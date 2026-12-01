@@ -9,6 +9,7 @@ from nicegui.client import Client
 from nicegui.page import page
 
 from exmekh_agent.exmekh_bridge.agents.collector import TurnStreamCollector
+from exmekh_agent.exmekh_bridge.history import compaction
 from exmekh_agent.exmekh_bridge.history.compaction import (
     CompactionActivity,
     ModelContextCheckpoint,
@@ -48,6 +49,17 @@ def test_progress_survives_live_snapshots_but_is_never_saved_in_messages():
     collector.set_compaction_progress(event(replace(second, phase="failed")))
     assert not collector.compaction_snapshot()
     assert len(snapshot.compaction_progress) == 2
+
+
+def test_live_compaction_order_uses_event_delivery_time(monkeypatch):
+    collector = TurnStreamCollector()
+    tool = ToolEvent(tool_name="lookup", timestamp=100)
+    collector.append_tool(tool)
+    monkeypatch.setattr(compaction.time, "time", lambda: 101)
+    progress = CompactionProgress("current", time.monotonic() - 10)
+    collector.set_compaction_progress(event(progress))
+    timeline = collector.snapshot_message().execution_timeline(include_stream=True)
+    assert [item.id for item in timeline.root_activity()] == [tool.id, "current"]
 
 
 def test_progress_bar_updates_in_place_and_removes_finished_operations():

@@ -1,15 +1,22 @@
 # ExMekh Lib patches in the bundled wheel
 
 The current wheel is built from ExMekh Lib revision
-`c0bd74b6d3ad17a9dca75b8ac7b64de1386e34f8`. This revision includes PNG
-conversion for additional raster formats and isolates web search provider
-failures. The SDK uses the first frame of an animated image and preserves
-the original file.
-The wheel SHA256 in `agent/uv.lock` is
-`2094daf8860224c46543a630ff304340610bdf5e51048e4a32e0a8d0876196da`.
+`e635fb23e28584ec8039d82c0ee91a0cef9db164` plus
+[`exmekh-lib-file-inspection-compaction.patch`](exmekh-lib-file-inspection-compaction.patch).
+The patch keeps file identity and inspection results in condensed tool output.
+It includes the SDK regression test. The wheel SHA-256 recorded in
+`agent/uv.lock` is
+`d529e871a1a1d38a75b5644e5257ed6bd0d257284130fddf7dabaa471d6b7950`.
 
-To rebuild, check out that SDK revision in `exmekh_lib/` and run
-`./agent/sync_exmekh_lib.sh` from the repository root.
+To rebuild from the repository root, check out the pinned SDK revision under
+`exmekh_lib/`, apply the patch from that checkout and run the existing sync.
+
+~~~sh
+git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-file-inspection-compaction.patch"
+./agent/sync_exmekh_lib.sh
+~~~
+
+## Earlier wheels
 
 The archived `exmekh-lib-native-image-upload.patch` reproduces the earlier
 wheel built from `260bc59397872c391333c3f9fd00a2832ff90b46` plus PNG

@@ -1,0 +1,147 @@
+diff --git a/src/exmekh_lib/core/history_compaction/outputs.py b/src/exmekh_lib/core/history_compaction/outputs.py
+index 98ee1d1..94bc6fa 100644
+--- a/src/exmekh_lib/core/history_compaction/outputs.py
++++ b/src/exmekh_lib/core/history_compaction/outputs.py
+@@ -2,7 +2,9 @@
+ 
+ from collections.abc import Callable
+ from dataclasses import dataclass, replace
++from xml.etree import ElementTree as ET
+ 
++from exmekh_lib.config.default_capabilities import DEFAULT_CAPABILITIES
+ from exmekh_lib.config.history_compaction import HISTORY_COMPACTION
+ from exmekh_lib.core.cache.output_file_workspace import OutputFileWorkspace
+ from exmekh_lib.core.cache.tool_call_record import ToolCallRecord
+@@ -13,6 +15,7 @@ from exmekh_lib.core.models.tool_output_reference import ToolOutputReference
+ from exmekh_lib.core.models.xml_header import XmlHeader
+ from exmekh_lib.core.tool_calls.output_view import ToolOutputView
+ from exmekh_lib.interfaces.tokenizer import Tokenizer
++from exmekh_lib.utils.xml import read_text_element
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+@@ -38,6 +41,50 @@ class OutputCandidate:
+             recoverable=self.recoverable or result.external_output is not None,
+         )
+ 
++    def file_inspection_facts(self) -> dict[str, str | bool | int]:
++        """Keep the result and file identity even when the body is summarized."""
++        if self.name not in (
++            DEFAULT_CAPABILITIES.inspect_file,
++            DEFAULT_CAPABILITIES.read_file,
++        ):
++            return {}
++        try:
++            result = ET.fromstring(self.body)
++        except ET.ParseError:
++            return {}
++        if result.tag != "tool-result":
++            return {}
++        facts: dict[str, str | bool | int] = {}
++        for field in (
++            "ok",
++            "path",
++            "format",
++            "analysis_status",
++            "total_lines",
++            "size_bytes",
++            "error_code",
++            "error",
++            "start_index",
++            "end_index",
++        ):
++            element = result.find(field)
++            if element is None:
++                continue
++            try:
++                value = read_text_element(element)
++            except (ValueError, UnicodeError):
++                continue
++            match element.get("type"):
++                case "boolean" if value in ("true", "false"):
++                    facts[field] = value == "true"
++                case "integer" if (
++                    value.isascii() and value.isdecimal() and len(value) <= 20
++                ):
++                    facts[field] = int(value)
++                case "string" if len(value) <= 1024:
++                    facts[field] = value
++        return facts
++
+     def preview(self, tokenizer: Tokenizer) -> dict[str, object]:
+         limit = HISTORY_COMPACTION.preview_tokens
+         text = (
+diff --git a/src/exmekh_lib/core/history_compaction/presentation.py b/src/exmekh_lib/core/history_compaction/presentation.py
+index e91ca93..54b3962 100644
+--- a/src/exmekh_lib/core/history_compaction/presentation.py
++++ b/src/exmekh_lib/core/history_compaction/presentation.py
+@@ -116,6 +116,8 @@ class CompactionPresenter:
+             "score": score,
+             "recoverable": candidate.recoverable,
+         }
++        if facts := candidate.file_inspection_facts():
++            result["file_inspection"] = facts
+         if candidate.used_tools:
+             result["used-tools"] = [
+                 reference.to_dict() for reference in candidate.used_tools
+diff --git a/tests/core/history_compaction/test_compactor.py b/tests/core/history_compaction/test_compactor.py
+index 61eb052..199e42a 100644
+--- a/tests/core/history_compaction/test_compactor.py
++++ b/tests/core/history_compaction/test_compactor.py
+@@ -197,6 +197,56 @@ def test_scoring_many_outputs_fits_the_remaining_context_without_dropping_entrie
+     assert history.dump_history() == before
+ 
+ 
++def test_active_file_work_keeps_manifest_and_completed_inspection_at_low_scores(
++    tmp_path,
++):
++    provider = CompactionProvider(score=1)
++    with SessionCache(tmp_path / "cache") as session:
++        cache = NodeCache("node", session)
++        files = OutputFileWorkspace(
++            lambda: cache, tmp_path, ToolOutputSettings(max_tokens=5)
++        )
++        preparer = ToolOutputPreparer(provider.get_tokenizer(), files)
++        exported = preparer.prepare(
++            ToolOutputPresentation(
++                ToolOutputReference("read-web-page", "download"),
++                PreformattedToolResult("first line\n" * 40),
++            )
++        )
++        manifest = exported.external_output
++        assert manifest is not None
++        history = MessageHistory(
++            [
++                SystemMessage("system"),
++                UserMessage("Use the updated inspection tool"),
++                *output_batch(
++                    manifest.render(),
++                    name="read-web-page",
++                    output_id="download",
++                    external_output=manifest,
++                ),
++                *output_batch(
++                    '<tool-result type="object"><ok type="boolean">true</ok>'
++                    '<analysis_status type="string">complete</analysis_status>'
++                    '<total_lines type="integer">40</total_lines></tool-result>',
++                    call_id="inspect",
++                    output_id="inspection",
++                    name="inspect-file",
++                ),
++            ]
++        )
++        result = HistoryCompactor(provider, files=files).compact(history)
++    outputs = compacted_payload(result.history.get_history()[-1])["outputs"]
++    assert outputs[0]["files"]["files"][0]["path"] == manifest.files[0].path
++    assert outputs[1]["representation"] == "reference"
++    assert outputs[1]["file_inspection"] == {
++        "ok": True,
++        "analysis_status": "complete",
++        "total_lines": 40,
++    }
++    assert provider.summary_requests == []
++
++
+ def test_reused_call_and_output_ids_have_independent_scores_per_message():
+     provider = CompactionProvider(score=9)
+     provider.score_transform = lambda scores: {

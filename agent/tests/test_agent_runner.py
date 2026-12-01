@@ -114,6 +114,7 @@ def test_execute_agent_turn_sync_quick_chat() -> None:
         "read-web-page",
         "inspect-file",
         "read-file",
+        "read_tool_output",
         "generate-image",
     } <= names
     assert (

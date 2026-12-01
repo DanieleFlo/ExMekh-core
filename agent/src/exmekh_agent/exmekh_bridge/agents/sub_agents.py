@@ -23,7 +23,6 @@ from exmekh_agent.config.catalogs import message as app_text
 from exmekh_agent.exmekh_bridge.history.compaction import (
     HistoryArchive,
     ModelContextCheckpoint,
-    compaction_start_time,
     latest_model_context,
 )
 from exmekh_agent.exmekh_bridge.history.converter import (
@@ -168,7 +167,6 @@ class ObservedNode(Node):
             child_event = SubAgentEvent(
                 action="compaction",
                 compaction_progress=event,
-                timestamp=compaction_start_time(event),
                 **shared,
             )
         elif isinstance(event, DeepAgentStreamEvent):

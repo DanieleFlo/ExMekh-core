@@ -26,6 +26,7 @@
     "read-web-page",
     "inspect-file",
     "read-file",
+    "read_tool_output",
     "generate-image"
   ],
   "image_tool": "generate-image"

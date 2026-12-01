@@ -25,11 +25,6 @@ class CompactionActivity:
         return self.source.skill_path
 
 
-def compaction_start_time(event: DeepAgentCompactionProgressEvent) -> float:
-    """Translate the provider's monotonic start into the transcript clock."""
-    return time.time() - event.progress.elapsed_seconds()
-
-
 def update_compaction_activity(
     active: list[CompactionActivity],
     event: DeepAgentCompactionProgressEvent,
@@ -47,8 +42,10 @@ def update_compaction_activity(
             return False
     if event.progress.finished:
         return False
-    started_at = compaction_start_time(event) if timestamp is None else timestamp
-    active.append(CompactionActivity(operation_id, started_at, event))
+    # Timeline entries use receipt time. The progress timer uses the provider's
+    # monotonic start independently, so it cannot reorder a preceding tool.
+    observed_at = time.time() if timestamp is None else timestamp
+    active.append(CompactionActivity(operation_id, observed_at, event))
     return True
 
 
