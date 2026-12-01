@@ -67,6 +67,8 @@ typedef struct {
     int continued_interval_tokens;
     int boundary_trim_tokens;
     int boundary_align_tokens;
+    int max_system_prompts; /* Negative uses the server default; zero disables the count limit. */
+    bool unlimited_bytes;
 } ds4_kvstore_options;
 
 typedef struct {
@@ -164,6 +166,9 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
                        const ds4_kvstore_eviction_context *incoming);
 /* Remove entries outside keep_reasons and cap durable system-prompt anchors by
  * strict LRU for the server cache policy. */
+/* Returns 0 on removal, otherwise an errno value. */
+int ds4_kvstore_delete(ds4_kvstore *kc, const char *name);
+
 void ds4_kvstore_prune(ds4_kvstore *kc, uint32_t keep_reasons,
                        int max_system_prompts);
 int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,

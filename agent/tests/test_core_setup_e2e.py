@@ -76,6 +76,17 @@ def core_http():
     catalog = deepcopy(CATALOG)
     jobs = {}
     cache_policy = {"budget_mib": None, "minimum_tokens": None}
+    checkpoints = [
+        {
+            "name": f"{digest * 40}.kv",
+            "path": f"/var/lib/core/kv/{digest * 40}.kv",
+            "bytes": 2048,
+            "kind": kind,
+            "tokens": 120,
+            "hits": hits,
+        }
+        for digest, kind, hits in (("a", "system_prompt", 12), ("b", "shutdown", 1))
+    ]
     state = {
         "version": 1,
         "boot_id": "boot-1",
@@ -110,7 +121,12 @@ def core_http():
                 "/v1/manage/jobs": list(reversed(jobs.values())),
                 "/v1/manage/hardware": catalog["hardware"],
                 "/v1/manage/checkpoints": {
-                    "durable": {"files": 2, "bytes": 4096},
+                    "durable": {
+                        "files": len(checkpoints),
+                        "bytes": sum(item["bytes"] for item in checkpoints),
+                    },
+                    "directory": "/var/lib/core/kv",
+                    "checkpoints": checkpoints,
                     "agentic": {"files": 1, "bytes": 1024},
                     "system_prompts": {"files": 1, "bytes": 2048},
                     "system_prompt_hits": 12,
@@ -121,6 +137,14 @@ def core_http():
                 {f"/v1/manage/jobs/{job_id}": job for job_id, job in jobs.items()}
             )
             self.reply(data[path]) if path in data else self.reply({}, 404)
+
+        def do_DELETE(self):
+            for checkpoint in checkpoints:
+                if self.path == f"/v1/manage/checkpoints/{checkpoint['name']}":
+                    checkpoints.remove(checkpoint)
+                    self.reply({"deleted": True})
+                    return
+            self.reply({}, 404)
 
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -1631,7 +1655,7 @@ async def test_settings_navigation_shows_skeletons_and_disconnected_server(
                 ).to_be_visible()
                 await expect(page.get_by_text("File count 2 · 4.0 KB")).to_be_visible()
                 await expect(
-                    page.get_by_text("Private agent checkpoints")
+                    page.get_by_text("Private agent checkpoints", exact=True)
                 ).to_be_visible()
                 await expect(page.get_by_text("File count 1 · 1.0 KB")).to_be_visible()
 
@@ -1639,7 +1663,7 @@ async def test_settings_navigation_shows_skeletons_and_disconnected_server(
                     page.get_by_text("12 recorded disk hits", exact=False)
                 ).to_be_visible()
                 await page.get_by_role(
-                    "spinbutton", name="Disk cache budget (MiB)"
+                    "spinbutton", name="Maximum disk cache size (MiB, up to 9,216)"
                 ).fill("6144")
                 await page.get_by_role(
                     "spinbutton", name="Minimum cached prefix (tokens)"
@@ -1654,8 +1678,64 @@ async def test_settings_navigation_shows_skeletons_and_disconnected_server(
                 ).to_be_visible()
                 await page.reload()
                 await expect(
-                    page.get_by_role("spinbutton", name="Disk cache budget (MiB)")
+                    page.get_by_role(
+                        "spinbutton", name="Maximum disk cache size (MiB, up to 9,216)"
+                    )
                 ).to_have_value("6144")
+
+                file_limit = page.get_by_role(
+                    "switch", name="Limit the number of system prompt checkpoints"
+                )
+                byte_limit = page.get_by_role(
+                    "switch", name="Limit total disk cache size"
+                )
+                files = page.get_by_role(
+                    "spinbutton", name="Maximum system prompt checkpoints"
+                )
+                budget = page.get_by_role(
+                    "spinbutton", name="Maximum disk cache size (MiB, up to 9,216)"
+                )
+                save = page.get_by_role("button", name="Save checkpoint settings")
+                await expect(files).to_have_value("10")
+                await files.fill("3")
+                await byte_limit.click()
+                await expect(budget).to_be_disabled()
+                await expect(files).to_be_enabled()
+                await save.click()
+                await expect(
+                    page.get_by_text("Settings saved.", exact=False)
+                ).to_be_visible()
+                await page.reload()
+                await expect(byte_limit).to_have_attribute("aria-checked", "false")
+                await expect(files).to_have_value("3")
+                await expect(budget).to_have_value("6144")
+                await byte_limit.click()
+                await file_limit.click()
+                await expect(files).to_be_disabled()
+                await expect(budget).to_be_enabled()
+                await save.click()
+                await expect(
+                    page.get_by_text("Settings saved.", exact=False)
+                ).to_be_visible()
+                await page.reload()
+                await expect(byte_limit).to_have_attribute("aria-checked", "true")
+                await expect(file_limit).to_have_attribute("aria-checked", "false")
+
+                selected = f"/var/lib/core/kv/{'a' * 40}.kv"
+                other = f"/var/lib/core/kv/{'b' * 40}.kv"
+                await expect(page.get_by_text(selected, exact=True)).to_be_visible()
+                await expect(page.get_by_text(other, exact=True)).to_be_visible()
+                await page.get_by_role(
+                    "button", name=f"Remove checkpoint {'a' * 40}.kv"
+                ).click()
+                dialog = page.get_by_role("dialog")
+                await expect(dialog.get_by_text(selected, exact=True)).to_be_visible()
+                await dialog.get_by_role("button", name="Remove", exact=True).click()
+                await expect(page.get_by_text(selected, exact=True)).to_have_count(0)
+                await expect(page.get_by_text(other, exact=True)).to_be_visible()
+                assert await page.evaluate(
+                    "document.documentElement.scrollWidth <= innerWidth"
+                )
 
                 state["reachable"] = False
                 await page.goto(f"{agent}/settings/server")

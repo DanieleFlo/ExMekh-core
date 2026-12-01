@@ -11,6 +11,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -169,6 +170,7 @@ ds4_kvstore_options ds4_kvstore_default_options(void) {
         .continued_interval_tokens = KV_CACHE_DEFAULT_CONTINUED_INTERVAL_TOKENS,
         .boundary_trim_tokens = KV_CACHE_DEFAULT_BOUNDARY_TRIM_TOKENS,
         .boundary_align_tokens = KV_CACHE_DEFAULT_BOUNDARY_ALIGN_TOKENS,
+        .max_system_prompts = -1,
     };
 }
 
@@ -450,7 +452,7 @@ bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
 bool ds4_kvstore_read_entry_file(const char *path, const char sha[41],
                                  ds4_kvstore_entry *out) {
     struct stat st;
-    if (stat(path, &st) != 0 ||
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
         st.st_size < (off_t)(DS4_KVSTORE_FIXED_HEADER + 4))
         return false;
     FILE *fp = fopen(path, "rb");
@@ -490,6 +492,22 @@ static void kv_cache_refresh(ds4_kvstore *kc) {
     closedir(d);
 }
 
+int ds4_kvstore_delete(ds4_kvstore *kc, const char *name) {
+    char sha[41];
+    if (!ds4_kvstore_sha_hex_name(name, sha)) return EINVAL;
+    if (!kc->enabled) return ENOENT;
+    const int dir = open(kc->dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dir < 0) return errno;
+    struct stat st;
+    int error = 0;
+    if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) != 0) error = errno;
+    else if (!S_ISREG(st.st_mode)) error = ENOENT;
+    else if (unlinkat(dir, name, 0) != 0) error = errno;
+    close(dir);
+    if (error == 0 || error == ENOENT) kv_cache_refresh(kc);
+    return error;
+}
+
 void ds4_kvstore_prune(ds4_kvstore *kc, uint32_t keep_reasons,
                        int max_system_prompts) {
     if (!kc || !kc->enabled) return;
@@ -505,8 +523,7 @@ void ds4_kvstore_prune(ds4_kvstore *kc, uint32_t keep_reasons,
         }
     }
 
-    if (max_system_prompts < 0) max_system_prompts = 0;
-    for (;;) {
+    while (max_system_prompts >= 0) {
         kv_cache_refresh(kc);
         int count = 0;
         int victim = -1;
@@ -715,15 +732,16 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
     kc->enabled = true;
     kc->dir = kv_xstrdup(dir);
     if (budget_mb == 0) budget_mb = DS4_KVSTORE_DEFAULT_MB;
-    kc->budget_bytes = budget_mb * 1024ull * 1024ull;
+    kc->budget_bytes = opt.unlimited_bytes ? 0 : budget_mb * 1024ull * 1024ull;
     kc->reject_different_quant = reject_different_quant;
     kc->opt = opt;
     ds4_kvstore_evict(kc, NULL, 0, NULL);
     kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-            "%s: KV disk cache %s (budget=%llu MiB, cross-quant=%s, min=%d, cold_max=%d, continued=%d, trim=%d, align=%d, hit_half_life=%llus)",
+            "%s: KV disk cache %s (budget=%llu MiB%s, cross-quant=%s, min=%d, cold_max=%d, continued=%d, trim=%d, align=%d, hit_half_life=%llus)",
             kv_log_name(kc),
             kc->dir,
             (unsigned long long)(kc->budget_bytes / (1024ull * 1024ull)),
+            opt.unlimited_bytes ? " (unlimited)" : "",
             reject_different_quant ? "reject" : "accept",
             kc->opt.min_tokens,
             kc->opt.cold_max_tokens,

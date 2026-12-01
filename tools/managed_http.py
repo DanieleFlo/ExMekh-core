@@ -165,6 +165,11 @@ class Handler(BaseHTTPRequestHandler):
                 key = path.removeprefix("jobs/") if path != "jobs" else None
                 self.json_response(200, core.get_jobs(key))
                 return
+        if self.command == "DELETE" and path.startswith("checkpoints/"):
+            self.json_response(
+                200, core.delete_checkpoint(path.removeprefix("checkpoints/"))
+            )
+            return
         if self.command == "POST":
             if path == "checkpoints/settings":
                 self.json_response(

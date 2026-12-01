@@ -341,6 +341,8 @@ static void print_kv_cache(FILE *fp, const help_colors *c) {
     title(fp, c, "Disk KV Cache");
     opt(fp, c, "--kv-disk-dir DIR", "Enable disk KV checkpoints in DIR (audited Qwen Q4_K_S models use generation-specific ~/.ds4 caches).");
     opt(fp, c, "--kv-disk-space-mb N", "Disk budget. Default: 4096; audited Qwen Q4_K_S: 8192, max 9216");
+    opt(fp, c, "--kv-cache-no-byte-limit", "Disable the disk cache byte limit");
+    opt(fp, c, "--kv-cache-system-files N", "Maximum system prompt checkpoints. 0 disables the limit");
     opt(fp, c, "--kv-cache-min-tokens N", "Do not save/load shorter checkpoints. Default: 512; audited Qwen Q4_K_S: 1");
     opt(fp, c, "--kv-cache-cold-max-tokens N", "Save cold first prompts up to N tokens. 0 disables. Default: 30000");
     opt(fp, c, "--kv-cache-continued-interval-tokens N", "Save aligned continued frontiers. 0 disables. Default: 10000");

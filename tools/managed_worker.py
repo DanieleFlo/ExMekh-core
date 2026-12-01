@@ -222,15 +222,33 @@ class NativeWorker:
         )
 
     def _get_json(self, path, *, timeout):
+        return self._request_json(path, timeout=timeout)
+
+    def _request_json(self, path, *, timeout, method="GET"):
         with self.connect(timeout=timeout) as connection:
             connection.sendall(
-                f"GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode()
+                f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode()
             )
             with http.client.HTTPResponse(connection) as response:
                 response.begin()
                 if response.status != 200:
-                    raise ValueError("unexpected HTTP status")
+                    raise ValueError(f"unexpected HTTP status {response.status}")
                 return json.loads(response.read())
+
+    def delete_checkpoint(self, name):
+        try:
+            data = self._request_json(
+                f"/internal/checkpoints/{name}", timeout=10, method="DELETE"
+            )
+            if not isinstance(data, dict) or type(data.get("deleted")) is not bool:
+                raise ValueError("invalid checkpoint deletion response")
+            return data["deleted"]
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            raise Problem(
+                "CHECKPOINT_DELETE_FAILED",
+                "The inference worker could not remove the checkpoint.",
+                503,
+            ) from error
 
     def device_memory(self):
         try:

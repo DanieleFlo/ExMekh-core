@@ -9,6 +9,7 @@ from qwen_flash_launcher import FLASH_CUDA_STANDARD
 
 GIB = 2**30
 CUDA_RESERVE = 2 * GIB  # Driver, dynamic workspaces and checkpoints outside the graph.
+QWEN27_RTX3090_MTP_RESERVE = 1280 * 2**20
 METAL_RUNTIME = GIB // 4
 VISION_RUNTIME = GIB // 2
 PREFILL_ROWS = {
@@ -82,6 +83,20 @@ MODEL_MEMORY = {
 }
 
 
+def _cuda_runtime_reserve(model, device, mtp):
+    # The measured reserve applies to the pinned Qwen27 + MTP CUDA profile.
+    if (
+        model == "qwen27"
+        and mtp
+        and device
+        and device.get("name") == "NVIDIA GeForce RTX 3090"
+        and device.get("compute") == "8.6"
+        and device.get("total_bytes") == 24 * GIB
+    ):
+        return QWEN27_RTX3090_MTP_RESERVE
+    return CUDA_RESERVE
+
+
 @dataclass(frozen=True)
 class ReplacementMemory:
     gpu_uuid: str | None = None
@@ -100,12 +115,22 @@ class ReplacementMemory:
         )
         if mode == "ssd":
             weights = MODEL_MEMORY[model].stream_binding_bytes
+        mtp = profile["mtp"]
+        reserve = (
+            _cuda_runtime_reserve(model, cuda_device(before), mtp)
+            if mode in CUDA_MODES
+            else METAL_RUNTIME
+        )
+        vision_resident = vision + VISION_RUNTIME if vision else 0
+        if model == "qwen27" and mode == "vram":
+            # Qwen CUDA only maps the vision encoder while the text graph is parked.
+            vision_resident = 0
         resident = (
             weights
-            + (vision + VISION_RUNTIME if vision else 0)
+            + vision_resident
             + mtp_bytes
-            + context_bytes(model, mode, tokens, profile["mtp"])
-            + (CUDA_RESERVE if mode in CUDA_MODES else METAL_RUNTIME)
+            + context_bytes(model, mode, tokens, mtp)
+            + reserve
         )
 
         def released(old, current):
@@ -208,7 +233,8 @@ def max_context(
     descriptor = MODEL_MEMORY[model]
     if mode not in descriptor.modes:
         return 0
-    auxiliary = mtp_bytes + (vision_bytes + VISION_RUNTIME if vision_bytes else 0)
+    vision = vision_bytes + VISION_RUNTIME if vision_bytes else 0
+    auxiliary = mtp_bytes + vision
     if mode == "vram":
         device = cuda_device(host)
         if not device:
@@ -216,9 +242,16 @@ def max_context(
         budget = (
             min(device["free_bytes"], device["total_bytes"])
             - weight_bytes
-            - CUDA_RESERVE
-            - auxiliary
+            - mtp_bytes
+            - _cuda_runtime_reserve(model, device, mtp)
         )
+        if model == "qwen27":
+            # On CUDA, ds4.c parks the text and MTP graphs before running
+            # Vision and releases the encoder mapping before restoring them.
+            if vision > budget:
+                return 0
+        else:
+            budget -= vision
 
         def fits(tokens):
             rows = min(tokens, PREFILL_ROWS[mode])

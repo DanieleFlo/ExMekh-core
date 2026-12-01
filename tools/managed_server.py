@@ -326,6 +326,33 @@ class Core:
         with self._lock:
             return self._checkpoints.save_policy(payload)
 
+    def delete_checkpoint(self, name):
+        self._checkpoints.validate_name(name)
+        with self._lock:
+            if self._draining or self.is_closing():
+                raise Problem(
+                    "CHECKPOINT_WORKER_CHANGING",
+                    "Wait for Core to finish the model transition.",
+                    409,
+                )
+            if not self._running_profile():
+                return self._checkpoint_removal_result(self._checkpoints.delete(name))
+            self._inflight += 1
+        try:
+            return self._checkpoint_removal_result(self._worker.delete_checkpoint(name))
+        finally:
+            with self._lock:
+                self._inflight -= 1
+                self._lock.notify_all()
+
+    @staticmethod
+    def _checkpoint_removal_result(removed):
+        if not removed:
+            raise Problem(
+                "CHECKPOINT_NOT_FOUND", "This checkpoint is no longer present.", 404
+            )
+        return {"deleted": True}
+
     def status(self):
         with self._lock:
             self._running_profile()

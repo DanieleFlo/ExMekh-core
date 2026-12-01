@@ -142,6 +142,18 @@ class CheckpointUsage(BaseModel):
 class CheckpointPolicy(BaseModel):
     budget_mib: int | None = None
     minimum_tokens: int | None = None
+    budget_enabled: bool = True
+    file_limit_enabled: bool = True
+    system_file_limit: int = 10
+
+
+class CheckpointFile(BaseModel):
+    name: str = Field(pattern=r"^[a-fA-F0-9]{40}\.kv$")
+    path: str
+    bytes: int = Field(ge=0)
+    kind: str
+    tokens: int | None = Field(default=None, ge=0)
+    hits: int | None = Field(default=None, ge=0)
 
 
 class CheckpointStorage(BaseModel):
@@ -151,6 +163,8 @@ class CheckpointStorage(BaseModel):
         default_factory=lambda: CheckpointUsage(files=0, bytes=0)
     )
     system_prompt_hits: int = Field(default=0, ge=0)
+    directory: str | None = None
+    checkpoints: list[CheckpointFile] = Field(default_factory=list)
     policy: CheckpointPolicy | None = None
 
 
@@ -261,6 +275,9 @@ class CoreClient:
         return await self._read(
             "POST", "checkpoints/settings", CheckpointPolicy, policy.model_dump()
         )
+
+    async def delete_checkpoint(self, checkpoint: CheckpointFile) -> None:
+        await self._request("DELETE", f"checkpoints/{checkpoint.name}")
 
     async def catalog(self, *, refresh: bool = False) -> dict:
         return await self._request("GET", "catalog?refresh=1" if refresh else "catalog")

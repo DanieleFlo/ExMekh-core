@@ -15413,7 +15413,7 @@ static bool skill_frame_save(server *s, server_slot *slot,
         return false;
     }
     const uint64_t expected_bytes = ds4_session_payload_bytes(slot->session);
-    if (s->qwen_session_cache && s->kv.enabled) {
+    if (s->qwen_session_cache && s->kv.enabled && s->kv.budget_bytes) {
         pthread_mutex_lock(&s->tool_mu);
         uint64_t reserved = s->skill_checkpoint_live_bytes;
         pthread_mutex_unlock(&s->tool_mu);
@@ -17140,6 +17140,14 @@ static ds4_kvstore_trailer_hooks kv_cache_tool_map_hooks(server *s,
     };
 }
 
+static void kv_cache_prune_agent_entries(server *s) {
+    const int limit = s->kv.opt.max_system_prompts;
+    if (!s->qwen_session_cache && limit <= 0) return;
+    const uint32_t keep = s->qwen_session_cache
+        ? DS4_KVSTORE_REASON_BIT(DS4_KVSTORE_REASON_AGENT_SYSTEM) : DS4_KVSTORE_REASON_ALL;
+    ds4_kvstore_prune(&s->kv, keep, limit > 0 ? limit : -1);
+}
+
 static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
                                             const ds4_tokens *tokens,
                                             int store_len, const char *reason,
@@ -17173,13 +17181,8 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
                                                   cache_text_ext,
                                                   cache_text_key,
                                                   &hooks, err, sizeof(err));
-    if (ok && s->qwen_session_cache &&
-        ds4_kvstore_reason_code(reason) == DS4_KVSTORE_REASON_AGENT_SYSTEM) {
-        ds4_kvstore_prune(
-            &s->kv,
-            DS4_KVSTORE_REASON_BIT(DS4_KVSTORE_REASON_AGENT_SYSTEM),
-            DS4_KVSTORE_AGENT_SYSTEM_MAX);
-    }
+    if (ok && ds4_kvstore_reason_code(reason) == DS4_KVSTORE_REASON_AGENT_SYSTEM)
+        kv_cache_prune_agent_entries(s);
     if (ok && reserved > 0)
         ds4_kvstore_evict(&s->kv, tokens, reserved, NULL);
     pthread_mutex_unlock(&s->kv_mu);
@@ -23605,6 +23608,23 @@ static void *client_main(void *arg) {
         http_request_free(&hr);
         goto done;
     }
+    const char checkpoint_prefix[] = "/internal/checkpoints/";
+    if (s->managed_listener && !strcmp(hr.method, "DELETE") &&
+        !strncmp(hr.path, checkpoint_prefix, sizeof(checkpoint_prefix) - 1)) {
+        pthread_mutex_lock(&s->kv_mu);
+        const int error = ds4_kvstore_delete(
+            &s->kv, hr.path + sizeof(checkpoint_prefix) - 1);
+        pthread_mutex_unlock(&s->kv_mu);
+        if (error == 0 || error == ENOENT) {
+            http_response(fd, false, 200, "application/json",
+                          error == 0 ? "{\"deleted\":true}" : "{\"deleted\":false}");
+        } else {
+            http_error(fd, false, error == EINVAL ? 400 : 500,
+                       "Could not remove the disk checkpoint");
+        }
+        http_request_free(&hr);
+        goto done;
+    }
     if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/models")) {
         send_models(s, fd);
         http_request_free(&hr);
@@ -24089,6 +24109,11 @@ static server_config parse_options(int argc, char **argv) {
             c.kv_disk_dir = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--kv-disk-space-mb")) {
             c.kv_disk_space_mb = (uint64_t)parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--kv-cache-no-byte-limit")) {
+            c.kv_cache.unlimited_bytes = true;
+        } else if (!strcmp(arg, "--kv-cache-system-files")) {
+            c.kv_cache.max_system_prompts =
+                parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--kv-cache-min-tokens")) {
             c.kv_cache.min_tokens = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
             c.kv_cache_min_tokens_set = true;
@@ -24344,11 +24369,14 @@ int main(int argc, char **argv) {
     const bool qwen_session_cache = loaded_model &&
         loaded_model->managed_cache_subdir != NULL;
     if (qwen_session_cache) {
+        if (cfg.kv_cache.max_system_prompts < 0)
+            cfg.kv_cache.max_system_prompts = DS4_KVSTORE_AGENT_SYSTEM_MAX;
         if (!cfg.kv_cache_min_tokens_set)
             cfg.kv_cache.min_tokens = 1;
         if (cfg.kv_disk_space_mb == 0)
             cfg.kv_disk_space_mb = DS4_QWEN_SESSION_CACHE_DEFAULT_MB;
-        if (cfg.kv_disk_space_mb > DS4_QWEN_SESSION_CACHE_MAX_MB) {
+        if (!cfg.kv_cache.unlimited_bytes &&
+            cfg.kv_disk_space_mb > DS4_QWEN_SESSION_CACHE_MAX_MB) {
             server_log(DS4_LOG_DEFAULT,
                        DS4_SERVER_TEXT_AUDITED_QWEN_Q4_K_S_SESSION_CACHE_BUDGET_MUST_BE_LLU,
                        (unsigned long long)DS4_QWEN_SESSION_CACHE_MAX_MB);
@@ -24478,12 +24506,7 @@ int main(int argc, char **argv) {
     if (cfg.kv_disk_dir) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
-        if (s.qwen_session_cache && s.kv.enabled) {
-            ds4_kvstore_prune(
-                &s.kv,
-                DS4_KVSTORE_REASON_BIT(DS4_KVSTORE_REASON_AGENT_SYSTEM),
-                DS4_KVSTORE_AGENT_SYSTEM_MAX);
-        }
+        kv_cache_prune_agent_entries(&s);
     }
     free(automatic_kv_dir);
     const char *skill_checkpoint_base =
@@ -31465,6 +31488,90 @@ static void test_qwen_system_prompt_prune_keeps_exactly_ten(void) {
     rmdir(dir);
 }
 
+static void test_checkpoint_delete_request(server *s, const char *name,
+                                           const char *status, const char *body) {
+    int pair[2];
+    const int opened = socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+    TEST_ASSERT(opened == 0);
+    if (opened != 0) return;
+    char request[160];
+    int length = snprintf(request, sizeof(request),
+                          "DELETE /internal/checkpoints/%s HTTP/1.1\r\n"
+                          "Host: localhost\r\nConnection: close\r\n\r\n", name);
+    TEST_ASSERT(write(pair[0], request, (size_t)length) == length);
+    client_arg *arg = xmalloc(sizeof(*arg));
+    *arg = (client_arg){.srv = s, .fd = pair[1]};
+    client_main(arg);
+    char response[512] = {0};
+    size_t read_bytes = 0;
+    while (read_bytes < sizeof(response) - 1) {
+        ssize_t got = read(pair[0], response + read_bytes, sizeof(response) - 1 - read_bytes);
+        if (got <= 0) break;
+        read_bytes += (size_t)got;
+    }
+    TEST_ASSERT(strstr(response, status) != NULL);
+    if (body) TEST_ASSERT(strstr(response, body) != NULL);
+    close(pair[0]);
+}
+
+static void test_checkpoint_storage_limits_and_single_removal(void) {
+    for (unsigned flags = 0; flags < 4; flags++) {
+        const bool limit_files = (flags & 1) != 0;
+        const bool limit_bytes = (flags & 2) != 0;
+        char tmpl[] = "/tmp/ds4-kv-policy-test.XXXXXX";
+        const char *dir = mkdtemp(tmpl);
+        TEST_ASSERT(dir != NULL);
+        if (!dir) return;
+        char names[3][44];
+        for (int i = 0; i < 3; i++) {
+            char sha[41];
+            snprintf(sha, sizeof(sha), "%040x", i + 1);
+            snprintf(names[i], sizeof(names[i]), "%s.kv", sha);
+            test_kv_stub_file(dir, sha, DS4_KVSTORE_REASON_AGENT_SYSTEM,
+                              512, 0, (uint64_t)time(NULL) - 30 + (uint64_t)i,
+                              600 * 1024);
+        }
+        char *argv[] = {
+            "ds4-server", "--kv-disk-space-mb", "1",
+            "--kv-cache-system-files", limit_files ? "2" : "0",
+            "--kv-cache-no-byte-limit",
+        };
+        const server_config config = parse_options(limit_bytes ? 5 : 6, argv);
+        server s = {.qwen_session_cache = true};
+        TEST_ASSERT(kv_cache_open(&s.kv, dir, config.kv_disk_space_mb, true,
+                                  config.kv_cache));
+        kv_cache_prune_agent_entries(&s);
+        const int expected = limit_bytes ? 1 : limit_files ? 2 : 3;
+        TEST_ASSERT(s.kv.len == expected);
+        char *newest = path_join(dir, names[2]);
+        TEST_ASSERT(access(newest, F_OK) == 0);
+        TEST_ASSERT(ds4_kvstore_delete(&s.kv, "../foreign.kv") == EINVAL);
+        pthread_mutex_init(&s.mu, NULL);
+        pthread_mutex_init(&s.kv_mu, NULL);
+        pthread_cond_init(&s.clients_cv, NULL);
+        test_checkpoint_delete_request(&s, names[2], "HTTP/1.1 404", NULL);
+        TEST_ASSERT(access(newest, F_OK) == 0);
+        s.managed_listener = true;
+        test_checkpoint_delete_request(&s, names[2], "HTTP/1.1 200", "{\"deleted\":true}");
+        TEST_ASSERT(access(newest, F_OK) != 0);
+        TEST_ASSERT(s.kv.len == expected - 1);
+        test_checkpoint_delete_request(&s, names[2], "HTTP/1.1 200", "{\"deleted\":false}");
+        pthread_cond_destroy(&s.clients_cv);
+        pthread_mutex_destroy(&s.kv_mu);
+        pthread_mutex_destroy(&s.mu);
+        free(newest);
+
+        for (int i = 0; i < 2; i++) {
+            char *path = path_join(dir, names[i]);
+            TEST_ASSERT((access(path, F_OK) == 0) == (i >= 3 - expected));
+            unlink(path);
+            free(path);
+        }
+        kv_cache_close(&s.kv);
+        rmdir(dir);
+    }
+}
+
 static void test_kv_cache_eviction_makes_room_before_store(void) {
     char tmpl[] = "/tmp/ds4-kv-pre-store-evict-test.XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -34818,6 +34925,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_eviction_prefers_anchor_reason();
     test_qwen_system_prompt_eviction_is_lru();
     test_qwen_system_prompt_prune_keeps_exactly_ten();
+    test_checkpoint_storage_limits_and_single_removal();
     test_kv_cache_eviction_makes_room_before_store();
     test_kv_cache_eviction_ignores_oversize_incoming();
     test_kv_cache_eviction_prefers_superseded_continued_prefix();

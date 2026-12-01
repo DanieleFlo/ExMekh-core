@@ -96,7 +96,7 @@ class ManagedMemoryTests(unittest.TestCase):
                 context_bytes("qwen27", "vram", tokens) + scores <= budget, fits
             )
         vision_limit = max_context("qwen27", "vram", host, weights, vision)
-        self.assertLess(vision_limit, limit)
+        self.assertEqual(vision_limit, limit)
         self.assertEqual(mode["estimated_max_context_tokens_with_vision"], vision_limit)
         self.assertEqual(max_context("qwen27", "vram", self.cuda_host(GIB), weights), 0)
         large = self.cuda_host(128 * GIB)
@@ -113,10 +113,39 @@ class ManagedMemoryTests(unittest.TestCase):
         }
         catalog = ModelCatalog(None, None, suite_store=None, native_stores={})
         catalog.validate(profile, host)
-        with self.assertRaisesRegex(Problem, f"{vision_limit:,} tokens"):
-            catalog.validate({**profile, "features": ["vision"]}, host)
+        catalog.validate({**profile, "features": ["vision"]}, host)
+        constrained = self.cuda_host(weights + CUDA_RESERVE + vision)
+        self.assertGreater(max_context("qwen27", "vram", constrained, weights), 0)
+        self.assertEqual(max_context("qwen27", "vram", constrained, weights, vision), 0)
         with self.assertRaisesRegex(Problem, "262,144 tokens"):
             catalog.parse_profile({**profile, "context_tokens": 262145})
+
+    def test_rtx3090_budget_accepts_the_measured_24k_mtp_profile(self):
+        host = self.cuda_host(free=23_374_856_192)
+        gpu = host["devices"][0]
+        gpu["name"] = "NVIDIA GeForce RTX 3090"
+        option = next(
+            item for item in modes("qwen27", host) if item["mode_id"] == "vram"
+        )
+        limit = option["estimated_max_context_tokens_with_mtp_and_vision"]
+        self.assertGreaterEqual(limit, 24 * 1024)
+        self.assertEqual(option["estimated_max_context_tokens_with_mtp"], limit)
+        catalog = ModelCatalog(None, None, suite_store=None, native_stores={})
+        profile = catalog.parse_profile(
+            {
+                "model_id": "qwen27",
+                "mode_id": "vram",
+                "context_tokens": 24 * 1024,
+                "features": ["vision"],
+                "mtp": True,
+            }
+        )
+        catalog.validate(profile, host)
+        with self.assertRaisesRegex(Problem, f"{limit:,} tokens"):
+            catalog.validate({**profile, "context_tokens": limit + 1}, host)
+        gpu["name"] = "Different GPU"
+        with self.assertRaises(Problem):
+            catalog.validate(profile, host)
 
     def test_flash_cuda_streaming_uses_available_vram_and_ram(self):
         host = {**self.cuda_host(), "ram_available_bytes": 24 * GIB}
@@ -146,7 +175,7 @@ class ManagedMemoryTests(unittest.TestCase):
         limit = option["estimated_max_context_tokens_with_mtp"]
         combined = option["estimated_max_context_tokens_with_mtp_and_vision"]
         self.assertGreater(combined, 0)
-        self.assertLess(combined, limit)
+        self.assertEqual(combined, limit)
         self.assertLess(limit, option["estimated_max_context_tokens"])
         profile = catalog.parse_profile(
             {
@@ -877,7 +906,7 @@ class ManagedCoreTests(unittest.TestCase):
         digest = hashlib.sha256(payload).hexdigest()
         model = Artifact("model.gguf", "", len(payload), digest)
         vision = Artifact("vision.gguf", "", len(payload), digest)
-        tokens = 8192
+        tokens = 512
         profile = {
             "model_id": "qwen27",
             "mode_id": "vram",
@@ -1175,12 +1204,16 @@ with socket.socket(fileno=int(os.environ["DS4_MANAGED_LISTENER_FD"])) as listene
                 HEADER.pack(b"KVC\x01", 4, 5, 0, 4, 125, 3, 4096, 3, 10, 11, 5, 0)
                 + b"cache"
             )
-            (cache / ("a" * 40 + ".kv")).write_bytes(checkpoint)
+            saved = cache / ("a" * 40 + ".kv")
+            saved.write_bytes(checkpoint)
             (private / "skill.dsk").write_bytes(b"skill")
             (private / "context.dsh").write_bytes(b"context")
             (private / "pending.dsk.tmp.1").write_bytes(b"ignored")
             (cache / "untitled.kv").write_bytes(b"ignored")
             (cache / ("b" * 40 + ".kv")).symlink_to(cache / "untitled.kv")
+            (path / "state" / "checkpoint-settings.json").write_text(
+                json.dumps({"version": 1, "budget_mib": None, "minimum_tokens": None})
+            )
             core = Core(path / "state", path / "gguf", "cpu")
             try:
                 with ServerFixture(
@@ -1204,14 +1237,38 @@ with socket.socket(fileno=int(os.environ["DS4_MANAGED_LISTENER_FD"])) as listene
                                 },
                                 "system_prompt_hits": 3,
                                 "agentic": {"files": 2, "bytes": 12},
-                                "policy": {"budget_mib": None, "minimum_tokens": None},
+                                "directory": str(cache),
+                                "checkpoints": [
+                                    {
+                                        "name": saved.name,
+                                        "path": str(saved),
+                                        "bytes": len(checkpoint),
+                                        "kind": "system_prompt",
+                                        "tokens": 125,
+                                        "hits": 3,
+                                        "last_used": 11,
+                                    }
+                                ],
+                                "policy": {
+                                    "budget_mib": None,
+                                    "minimum_tokens": None,
+                                    "budget_enabled": True,
+                                    "file_limit_enabled": True,
+                                    "system_file_limit": 10,
+                                },
                             },
                         )
                     headers = {
                         "Authorization": "Bearer secret",
                         "Content-Type": "application/json",
                     }
-                    policy = {"budget_mib": 6144, "minimum_tokens": 64}
+                    policy = {
+                        "budget_mib": 6144,
+                        "minimum_tokens": 64,
+                        "budget_enabled": False,
+                        "file_limit_enabled": True,
+                        "system_file_limit": 3,
+                    }
                     request = urllib.request.Request(
                         url + "/settings",
                         data=json.dumps(policy).encode(),
@@ -1230,10 +1287,35 @@ with socket.socket(fileno=int(os.environ["DS4_MANAGED_LISTENER_FD"])) as listene
                         cache,
                         cache_policy=restored,
                     )
-                    self.assertEqual(launch.argv.count("--kv-disk-space-mb"), 1)
                     self.assertEqual(
-                        launch.argv[-4:],
-                        ("--kv-disk-space-mb", "6144", "--kv-cache-min-tokens", "64"),
+                        launch.argv[-5:],
+                        (
+                            "--kv-cache-system-files",
+                            "3",
+                            "--kv-cache-no-byte-limit",
+                            "--kv-cache-min-tokens",
+                            "64",
+                        ),
+                    )
+                    policy.update(budget_enabled=True, file_limit_enabled=False)
+                    request = urllib.request.Request(
+                        url + "/settings",
+                        data=json.dumps(policy).encode(),
+                        headers=headers,
+                    )
+                    with urllib.request.urlopen(request, timeout=5) as response:
+                        self.assertEqual(json.load(response), policy)
+                    restored = CheckpointStore(path / "state").policy()
+                    self.assertEqual(
+                        restored.launch_arguments("tiered"),
+                        [
+                            "--kv-cache-system-files",
+                            "0",
+                            "--kv-disk-space-mb",
+                            "6144",
+                            "--kv-cache-min-tokens",
+                            "64",
+                        ],
                     )
                     request = urllib.request.Request(
                         url + "/settings",
@@ -1245,6 +1327,32 @@ with socket.socket(fileno=int(os.environ["DS4_MANAGED_LISTENER_FD"])) as listene
                     with self.assertRaises(urllib.error.HTTPError) as error:
                         urllib.request.urlopen(request, timeout=5)
                     self.assertEqual(error.exception.code, 400)
+
+                    def delete(name, status=200):
+                        request = urllib.request.Request(
+                            f"{url}/{name}", headers=headers, method="DELETE"
+                        )
+                        if status == 200:
+                            with urllib.request.urlopen(request, timeout=5) as response:
+                                self.assertEqual(json.load(response), {"deleted": True})
+                        else:
+                            with self.assertRaises(urllib.error.HTTPError) as error:
+                                urllib.request.urlopen(request, timeout=5)
+                            self.assertEqual(error.exception.code, status)
+
+                    unauthenticated = urllib.request.Request(
+                        f"{url}/{saved.name}", method="DELETE"
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as error:
+                        urllib.request.urlopen(unauthenticated, timeout=5)
+                    self.assertEqual(error.exception.code, 401)
+                    delete("%2E%2E%2Funtitled.kv", 400)
+                    delete("b" * 40 + ".kv", 404)
+                    delete(saved.name)
+                    delete(saved.name, 404)
+                    self.assertFalse(saved.exists())
+                    self.assertTrue((cache / "untitled.kv").is_file())
+                    self.assertTrue((cache / ("b" * 40 + ".kv")).is_symlink())
                 self.assertTrue((private / "context.dsh").is_file())
             finally:
                 core.close()
