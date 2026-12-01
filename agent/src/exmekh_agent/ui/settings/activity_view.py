@@ -2,7 +2,6 @@
 
 import asyncio
 from datetime import UTC, tzinfo
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from nicegui import ui
 
@@ -27,11 +26,13 @@ from exmekh_agent.ui.settings.core_views import (
     action_button,
     action_link,
     block,
+    browser_timezone,
     job_controls,
     notify_error,
     page,
     progress,
     show_connection,
+    subheading,
     transfer_queue,
 )
 
@@ -75,6 +76,7 @@ async def _activity_view(
     history: list[CoreJob] | None = None
     startup: tuple[CoreStatus, CoreJob | None] | None = None
     page = 0
+    history_filter = "all"
     file_details: dict[str, bool] = {}
     timezone: tzinfo = UTC
     startup_panel = ui.column().classes(STYLES["classes.w_full_gap_4"])
@@ -125,20 +127,32 @@ async def _activity_view(
 
                 action_button(ui_text("system_settings.retry"), retry, tone="accent")
 
+    def filtered_history() -> list[CoreJob]:
+        items = history or []
+        if history_filter == "failed":
+            return [job for job in items if job.failed]
+        return items
+
+    def set_history_filter(value: str) -> None:
+        nonlocal history_filter, page
+        if history_filter == value:
+            return
+        history_filter = value
+        page = 0
+        render_history.refresh()
+
     def show_page(target: int) -> None:
         nonlocal page
         page = max(0, min(target, last_history_page()))
         render_history.refresh()
 
     def last_history_page() -> int:
-        return max(0, len(history or ()) - 1) // HISTORY_PAGE_SIZE
+        return max(0, len(filtered_history()) - 1) // HISTORY_PAGE_SIZE
 
     @ui.refreshable
     def render_active() -> None:
         if active_jobs:
-            ui.label(ui_text("system_settings.active_operations")).props(
-                STYLES["props.subheading"]
-            ).classes(STYLES["classes.font_medium"])
+            subheading(ui_text("system_settings.active_operations"))
             with ui.column().classes(STYLES["classes.surface"]):
                 for job in active_jobs:
                     render_job(job)
@@ -149,9 +163,27 @@ async def _activity_view(
             return
         if not history and startup and not (startup[1] and startup[1].active):
             return
-        ui.label(ui_text("system_settings.operation_history")).props(
-            STYLES["props.subheading"]
-        ).classes(STYLES["classes.font_medium"])
+        with ui.row().classes(
+            STYLES["classes.w_full_items_center_justify_between_gap_3"]
+        ):
+            subheading(ui_text("system_settings.operation_history"))
+            if history:
+                with (
+                    ui.row()
+                    .classes(STYLES["classes.gap_2"])
+                    .props(
+                        f'role=group aria-label="{ui_text("system_settings.activity_filter_label")}"'
+                    )
+                ):
+                    for key, text_key in (
+                        ("all", "activity_filter_all"),
+                        ("failed", "activity_filter_failed"),
+                    ):
+                        btn = action_button(
+                            ui_text(f"system_settings.{text_key}"),
+                            lambda value=key: set_history_filter(value),
+                        ).classes(STYLES["classes.context_preset"])
+                        btn.props(f"aria-pressed={str(history_filter == key).lower()}")
         if not history:
             key = (
                 "no_completed_operations"
@@ -160,9 +192,13 @@ async def _activity_view(
             )
             ui.label(ui_text(f"system_settings.{key}"))
             return
+        visible = filtered_history()
+        if not visible:
+            ui.label(ui_text("system_settings.no_failed_operations"))
+            return
         offset = page * HISTORY_PAGE_SIZE
-        end = min(offset + HISTORY_PAGE_SIZE, len(history))
-        if len(history) > HISTORY_PAGE_SIZE:
+        end = min(offset + HISTORY_PAGE_SIZE, len(visible))
+        if len(visible) > HISTORY_PAGE_SIZE:
             with ui.row().classes(
                 STYLES["classes.w_full_items_center_justify_between_gap_3"]
             ):
@@ -171,7 +207,7 @@ async def _activity_view(
                         "system_settings.operation_history_range",
                         first=offset + 1,
                         last=end,
-                        total=len(history),
+                        total=len(visible),
                     )
                 ).props(STYLES["props.role_status"])
                 with ui.row().classes(STYLES["classes.gap_2"]):
@@ -184,9 +220,9 @@ async def _activity_view(
                         ui_text("system_settings.operation_older"),
                         lambda: show_page(page + 1),
                     )
-                    older.set_enabled(end < len(history))
+                    older.set_enabled(end < len(visible))
         with ui.column().classes(STYLES["classes.surface"]):
-            for job in history[offset:end]:
+            for job in visible[offset:end]:
                 render_job(job)
 
     def render(jobs: list[CoreJob], *, focus_changed: bool) -> None:
@@ -298,13 +334,7 @@ async def _activity_view(
 
     async def set_browser_timezone() -> None:
         nonlocal timezone
-        try:
-            name = await ui.run_javascript(
-                "Intl.DateTimeFormat().resolvedOptions().timeZone"
-            )
-            timezone = ZoneInfo(name)
-        except (TimeoutError, TypeError, ValueError, ZoneInfoNotFoundError):
-            return
+        timezone = await browser_timezone()
         render_active.refresh()
         render_history.refresh()
 

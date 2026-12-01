@@ -35,6 +35,18 @@ class TemporaryInventory:
     def unused_files(self) -> list[TempFileInfo]:
         return [item.file for item in self.files if item.use == "unused"]
 
+    @property
+    def removable_files(self) -> list[TempFileInfo]:
+        return [] if self.busy else self.unused_files
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(item.file.size for item in self.files)
+
+    @property
+    def unused_bytes(self) -> int:
+        return sum(file.size for file in self.unused_files)
+
     def can_remove(self, item: TemporaryFile) -> bool:
         return not self.busy and item.use == "unused"
 
@@ -47,6 +59,13 @@ class TemporaryFiles:
         storage = self._sessions.temporary_storage(project_id)
         return await self._inventory(storage, project_id)
 
+    async def inventories(
+        self, project_ids: Iterable[str | None]
+    ) -> dict[str | None, TemporaryInventory]:
+        ids = list(project_ids)
+        results = await asyncio.gather(*(self.inventory(pid) for pid in ids))
+        return dict(zip(ids, results, strict=True))
+
     async def remove(
         self, project_id: str | None, requested: Iterable[TempFileInfo]
     ) -> tuple[int, int]:
@@ -56,6 +75,17 @@ class TemporaryFiles:
             return 0, 0
         allowed = set(inventory.unused_files)
         return await asyncio.to_thread(storage.discard, allowed.intersection(requested))
+
+    async def remove_many(
+        self, batches: Iterable[tuple[str | None, Iterable[TempFileInfo]]]
+    ) -> tuple[int, int]:
+        total_count = 0
+        total_size = 0
+        for project_id, files in batches:
+            count, size = await self.remove(project_id, files)
+            total_count += count
+            total_size += size
+        return total_count, total_size
 
     async def _inventory(
         self, storage: TempStorage, project_id: str | None

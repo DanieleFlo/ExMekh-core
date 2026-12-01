@@ -186,3 +186,36 @@ async def test_temporary_cleanup_rechecks_open_drafts_and_changed_files(tmp_path
 
     assert await service.remove(project.id, candidates) == (1, 7)
     assert not attachment.file_path.exists()
+
+
+async def test_temporary_files_inventories_and_remove_many(tmp_path):
+    sessions = SessionManager(tmp_path / "chats")
+    first_root = tmp_path / "alpha"
+    second_root = tmp_path / "beta"
+    first_root.mkdir()
+    second_root.mkdir()
+    alpha = sessions.create_project(first_root)
+    beta = sessions.create_project(second_root)
+    alpha_chat = sessions.create_session(project_id=alpha.id)
+    beta_chat = sessions.create_session(project_id=beta.id)
+    alpha_file, _ = sessions.temp_storage(alpha_chat).write_file("a.txt", b"1234")
+    beta_file, _ = sessions.temp_storage(beta_chat).write_file("b.txt", b"123456")
+    past = time() - 7200
+    os.utime(alpha_file, (past, past))
+    os.utime(beta_file, (past, past))
+
+    service = TemporaryFiles(sessions)
+    inventories = await service.inventories([alpha.id, beta.id])
+    assert inventories[alpha.id].total_bytes == 4
+    assert inventories[alpha.id].unused_bytes == 4
+    assert inventories[beta.id].unused_bytes == 6
+    assert len(inventories[alpha.id].removable_files) == 1
+
+    count, size = await service.remove_many(
+        [
+            (alpha.id, inventories[alpha.id].removable_files),
+            (beta.id, inventories[beta.id].removable_files),
+        ]
+    )
+    assert (count, size) == (2, 10)
+    assert not alpha_file.exists() and not beta_file.exists()

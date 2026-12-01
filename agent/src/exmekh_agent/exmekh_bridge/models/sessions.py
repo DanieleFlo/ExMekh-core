@@ -119,6 +119,10 @@ class ChatSession(BaseModel):
         )
 
     @property
+    def message_count(self) -> int:
+        return len(self.messages)
+
+    @property
     def subagent_count(self) -> int:
         return len(self.sub_agent_conversations)
 

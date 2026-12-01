@@ -10,6 +10,7 @@
   "build.props.flat_round_dense_aria_label_open_projects_men": "flat round dense aria-label='Open projects menu'",
   "build.size.sm": "sm",
   "build.props.flat_round_dense": "flat round dense",
+  "build.props.settings_button": "flat round dense aria-label='System settings'",
   "build.icon.menu": "menu",
   "build.icon.tune": "tune",
   "build.icon.terminal": "terminal"

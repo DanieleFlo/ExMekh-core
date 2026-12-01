@@ -30,6 +30,8 @@
 }
 
 .core-console .core-brand { gap: 12px; align-items: center; font-size: .95rem; font-weight: 700; }
+.core-console .core-topbar-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.core-console .theme-switch { border-color: light-dark(#596b81, #9ca3af); }
 
 .core-console .core-status {
     display: flex;
@@ -147,6 +149,40 @@
     margin-inline-start: 13px;
     padding-inline-start: 8px;
     border-inline-start: 1px solid var(--core-line);
+    counter-reset: setup-step;
+}
+
+.core-console .core-setup-steps > * {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    counter-increment: setup-step;
+}
+
+.core-console .core-setup-steps > *::before {
+    content: counter(setup-step);
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    inline-size: 20px;
+    block-size: 20px;
+    border-radius: 999px;
+    border: 1px solid var(--core-line);
+    font-size: .74rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+}
+
+.core-console .core-setup-steps > [aria-current="step"]::before {
+    border-color: var(--core-action);
+    background: var(--core-action);
+    color: var(--core-action-text);
+}
+
+.core-console .core-setup-steps > [aria-disabled="true"]::before {
+    color: var(--text-muted);
+    opacity: .65;
 }
 
 .core-console .core-navigation [aria-current] {
@@ -243,7 +279,89 @@
     font-size: .85rem;
     font-variant-numeric: tabular-nums;
 }
-.core-console .core-action-row { justify-content: flex-end; width: 100%; gap: 10px; }
+.core-console .core-action-row { justify-content: flex-end; align-items: center; width: 100%; gap: 10px; flex-wrap: wrap; }
+.core-console .core-action-row-split { justify-content: space-between; }
+
+.core-console .core-job-state {
+    display: inline-flex;
+    align-items: center;
+    width: fit-content;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--core-line);
+    font-size: .82rem;
+    font-weight: 650;
+    line-height: 1.3;
+    color: var(--text-secondary);
+    background: color-mix(in srgb, var(--text-secondary) 8%, transparent);
+}
+.core-console .core-job-state[data-job-state="completed"] {
+    color: var(--green-soft);
+    border-color: color-mix(in srgb, var(--green-soft) 55%, transparent);
+    background: color-mix(in srgb, var(--green-soft) 11%, transparent);
+}
+.core-console .core-job-state[data-job-state="failed"] {
+    color: var(--red-soft);
+    border-color: color-mix(in srgb, var(--red-soft) 55%, transparent);
+    background: color-mix(in srgb, var(--red-soft) 11%, transparent);
+}
+.core-console .core-job-state:is(
+    [data-job-state="paused"],
+    [data-job-state="pausing"],
+    [data-job-state="cancelling"],
+    [data-job-state="cancelled"],
+    [data-job-state="interrupted"]
+) {
+    color: var(--yellow);
+    border-color: color-mix(in srgb, var(--yellow) 55%, transparent);
+    background: color-mix(in srgb, var(--yellow) 11%, transparent);
+}
+.core-console .core-job-state[data-job-state="running"] {
+    color: var(--core-action);
+    border-color: color-mix(in srgb, var(--core-action) 55%, transparent);
+    background: color-mix(in srgb, var(--core-action) 11%, transparent);
+}
+
+.core-console .core-unsaved-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--yellow) 60%, transparent);
+    background: color-mix(in srgb, var(--yellow) 11%, transparent);
+    color: var(--yellow);
+    font-size: .8rem;
+    font-weight: 600;
+}
+
+.core-console .core-path-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    width: 100%;
+    gap: 8px;
+}
+
+.core-console .core-slider {
+    width: 100%;
+    max-width: 32rem;
+    color: var(--core-action);
+}
+
+.core-project-dialog {
+    background: var(--bg-card) !important;
+    color: var(--text-main) !important;
+    border: 1px solid var(--border-active);
+    border-radius: 14px !important;
+}
+.core-project-dialog .q-btn.core-primary {
+    min-height: 40px;
+    border-radius: 9px;
+    background: light-dark(#354b93, #bdc9ff) !important;
+    color: light-dark(#fff, #131c38) !important;
+    font-weight: 650;
+}
 
 .core-console .q-btn.core-primary {
     min-height: 44px;
@@ -363,16 +481,36 @@
     }
     .core-console .core-navigation {
         flex-direction: row;
-        flex-wrap: wrap;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        scrollbar-width: thin;
         border-right: 0;
         border-bottom: 1px solid var(--core-line);
         padding: 10px;
     }
+    .core-console .core-navigation:has(.core-setup-branch) {
+        flex-wrap: wrap;
+        overflow-x: visible;
+    }
     .core-console .core-navigation > :not(.core-setup-branch),
     .core-console .core-setup-parent,
-    .core-console .core-setup-steps > * { padding: 9px 10px; font-size: .86rem; }
-    .core-console .core-setup-branch { flex-basis: 100%; }
-    .core-console .core-setup-steps { flex-direction: row; flex-wrap: wrap; }
+    .core-console .core-setup-steps > * {
+        flex: 0 0 auto;
+        white-space: nowrap;
+        padding: 8px 10px;
+        font-size: .85rem;
+    }
+    .core-console .core-setup-branch { flex-basis: 100%; min-width: 0; }
+    .core-console .core-setup-steps {
+        flex-direction: row;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        scrollbar-width: thin;
+        margin-inline-start: 0;
+        padding-inline-start: 0;
+        border-inline-start: 0;
+        padding-bottom: 2px;
+    }
     .core-console .core-body { gap: 17px; padding: 19px 15px 23px; }
     .core-console .core-item { padding-inline: 13px; }
 }

@@ -2,9 +2,11 @@
 
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
+from datetime import UTC, tzinfo
 from functools import partial
 from itertools import groupby
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from nicegui import ui
 from nicegui.events import ClickEventArguments, Handler
@@ -14,7 +16,9 @@ from exmekh_agent.exmekh_bridge.providers.core_management import (
     CoreJob,
     CoreProblem,
     CoreStatus,
+    connect_core,
 )
+from exmekh_agent.ui.navigation.header import ThemeSwitch
 from exmekh_agent.ui.resources import presentation_config, render_html, ui_text
 from exmekh_agent.ui.settings.core_navigation import (
     FEATURES,
@@ -73,6 +77,90 @@ def action_button(
     )
 
 
+def primary_button(
+    label: str,
+    on_click: Handler[ClickEventArguments] | None = None,
+    *,
+    icon: str | None = None,
+) -> ui.button:
+    return (
+        ui.button(label, on_click=on_click, icon=icon)
+        .props(STYLES["props.unelevated_no_caps"])
+        .classes(STYLES["classes.primary"])
+    )
+
+
+def copy_text(
+    value: str, feedback_key: str = "system_settings.copied_to_clipboard"
+) -> None:
+    ui.clipboard.write(value)
+    ui.notify(ui_text(feedback_key), type="positive")
+
+
+def subheading(text: str) -> ui.label:
+    return (
+        ui.label(text)
+        .props(STYLES["props.subheading"])
+        .classes(STYLES["classes.font_medium"])
+    )
+
+
+def path_row(path: str) -> None:
+    with ui.row().classes(STYLES["classes.path_row"]):
+        ui.label(path).classes(STYLES["classes.file_path"])
+        action_button(
+            ui_text("system_settings.copy_path"),
+            partial(copy_text, path, "system_settings.path_copied"),
+            icon=STYLES["props.copy_icon"],
+        )
+
+
+def unsaved_badge() -> ui.label:
+    badge = (
+        ui.label(ui_text("system_settings.unsaved_changes"))
+        .classes(STYLES["classes.unsaved_badge"])
+        .props(STYLES["props.role_status"])
+    )
+    badge.set_visibility(False)
+    return badge
+
+
+class DirtyTracker:
+    """Own unsaved-changes detection and badge visibility for a settings form."""
+
+    def __init__(self, snapshot: Callable[[], object]) -> None:
+        self._snapshot = snapshot
+        self._saved = snapshot()
+        self._badge: ui.label | None = None
+
+    def build_badge(self) -> ui.label:
+        self._badge = unsaved_badge()
+        self.sync()
+        return self._badge
+
+    def bind(self, *controls) -> None:
+        for control in controls:
+            control.on_value_change(lambda _: self.sync())
+
+    def sync(self) -> None:
+        if self._badge is not None:
+            self._badge.set_visibility(self._snapshot() != self._saved)
+
+    def mark_saved(self, value: object = ...) -> None:
+        self._saved = self._snapshot() if value is ... else value
+        self.sync()
+
+
+async def browser_timezone() -> tzinfo:
+    try:
+        name = await ui.run_javascript(
+            "Intl.DateTimeFormat().resolvedOptions().timeZone"
+        )
+        return ZoneInfo(name)
+    except (TimeoutError, TypeError, ValueError, ZoneInfoNotFoundError):
+        return UTC
+
+
 @contextmanager
 def _core_frame(
     destination: str,
@@ -91,29 +179,46 @@ def _core_frame(
         )
     )
     ui.dark_mode().enable()
+    client_view = ui.context.client
     with ui.element("section").classes(STYLES["classes.console"]):
         with ui.element("header").classes(STYLES["classes.topbar"]):
             with ui.row().classes(STYLES["classes.brand"]):
                 ui.label(ui_text("system_settings.exmekh_agent"))
-                badge = None
+                badge = (
+                    ui.label("")
+                    .classes(STYLES["classes.status"])
+                    .props(STYLES["props.role_status"])
+                )
                 if connection_state is not None:
-                    badge = (
-                        ui.label("")
-                        .classes(STYLES["classes.status"])
-                        .props(STYLES["props.role_status"])
-                    )
                     show_connection(badge, connection_state)
+                else:
+                    show_connection(badge, "checking")
+
+                    async def refresh_connection_badge() -> None:
+                        connection = await connect_core()
+                        if client_view.is_deleted:
+                            return
+                        with client_view:
+                            show_connection(badge, connection.badge_state)
+
+                    ui.timer(0, refresh_connection_badge, once=True)
             back = None
-            if show_back:
-                target = (
-                    activity_link(destination, startup_job, follow=True)
-                    if startup_job is not None
-                    else destination
-                )
-                key = "back_to_activity" if startup_job is not None else "back_to_chat"
-                back = ui.link(ui_text(f"system_settings.{key}"), target).classes(
-                    STYLES["classes.header_link"]
-                )
+            with ui.row().classes(STYLES["classes.topbar_actions"]):
+                ThemeSwitch()
+                if show_back:
+                    target = (
+                        activity_link(destination, startup_job, follow=True)
+                        if startup_job is not None
+                        else destination
+                    )
+                    key = (
+                        "back_to_activity"
+                        if startup_job is not None
+                        else "back_to_chat"
+                    )
+                    back = ui.link(ui_text(f"system_settings.{key}"), target).classes(
+                        STYLES["classes.header_link"]
+                    )
         label = ui_text("system_settings.settings_groups")
         with (
             ui.element("nav")
@@ -333,7 +438,14 @@ def progress(job: CoreJob, *, details: bool = False, show_error: bool = True) ->
         "cancelled",
     }:
         label = state.capitalize()
-    block(label, job.file if details else "")
+    with ui.column().classes(STYLES["classes.gap_0"]):
+        ui.label(label).classes(STYLES["classes.job_state_badge"]).props(
+            f'data-job-state="{state}"'
+        )
+        if details and job.file:
+            ui.label(job.file).classes(
+                STYLES["classes.text_sm_opacity_75_whitespace_normal_break_words"]
+            )
     data = job.progress
     elapsed = timespan(
         data.elapsed_seconds
@@ -619,7 +731,12 @@ def row_for_model(
 
 
 def _removal_button(
-    client: CoreClient, model_id: str, confirmation: str, *, unavailable: str | None
+    client: CoreClient,
+    model_id: str,
+    confirmation: str,
+    *,
+    unavailable: str | None,
+    on_remove: Callable[[str, str], None] | None = None,
 ) -> None:
     label = ui_text("system_settings.remove")
     button = action_button(
@@ -629,6 +746,10 @@ def _removal_button(
     button.props["title"] = unavailable or label
     if unavailable:
         button.disable()
+        button.tooltip(unavailable)
+        return
+    if on_remove is not None:
+        button.on_click(partial(on_remove, model_id, confirmation))
         return
 
     async def remove() -> None:
@@ -638,9 +759,12 @@ def _removal_button(
         except CoreProblem as error:
             notify_error(error)
 
-    with ui.dialog() as confirm, ui.card():
+    with ui.dialog() as confirm, ui.card().classes(STYLES["classes.file_dialog"]):
+        ui.label(ui_text("system_settings.remove_model_title")).props(
+            STYLES["props.subheading"]
+        ).classes(STYLES["classes.font_medium"])
         ui.label(confirmation)
-        with ui.row():
+        with ui.row().classes(STYLES["classes.gap_2"]):
             action_button(ui_text("system_settings.keep_model"), confirm.close)
             action_button(label, remove, tone="danger")
     button.on_click(confirm.open)
@@ -655,6 +779,9 @@ def row_for_inventory_model(
     selection: tuple[str, str] | None = None,
     deselection: str | None = None,
     reason: str | None = None,
+    on_remove: Callable[[str, str], None] | None = None,
+    selection_tooltip: str | None = None,
+    deselection_tooltip: str | None = None,
 ) -> None:
     model_id = model["id"]
     optional = model_id in FEATURES
@@ -703,13 +830,17 @@ def row_for_inventory_model(
                     _file_action(client, model_id, "import" if present else "download")
                 if not busy and not active and installed and selection:
                     label, target = selection
-                    action_link(label, target, tone="accent")
+                    link = action_link(label, target, tone="accent")
+                    if selection_tooltip:
+                        link.tooltip(selection_tooltip)
                 if deselection:
-                    action_link(
+                    link = action_link(
                         ui_text("system_settings.disable_optional_model"),
                         deselection,
                         tone="caution",
                     )
+                    if deselection_tooltip:
+                        link.tooltip(deselection_tooltip)
                 if present or active or model.get("has_files"):
                     removal_note = (
                         ui_text("system_settings.optional_model_local_source")
@@ -732,7 +863,11 @@ def row_for_inventory_model(
                         )
                     )
                     _removal_button(
-                        client, model_id, confirmation, unavailable=removal_note
+                        client,
+                        model_id,
+                        confirmation,
+                        unavailable=removal_note,
+                        on_remove=on_remove,
                     )
         if detail := model.get("activation_error") or model.get("error") or reason:
             ui.label(detail).classes(STYLES["classes.item_detail"])

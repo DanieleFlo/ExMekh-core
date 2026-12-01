@@ -125,6 +125,10 @@ class CoreJob(BaseModel):
             "cancelled",
         }
 
+    @property
+    def failed(self) -> bool:
+        return self.state == "failed" or bool(self.error)
+
 
 class ActivationPlan(BaseModel):
     id: str
@@ -167,6 +171,10 @@ class CheckpointStorage(BaseModel):
     checkpoints: list[CheckpointFile] = Field(default_factory=list)
     policy: CheckpointPolicy | None = None
 
+    @property
+    def checkpoints_bytes(self) -> int:
+        return sum(item.bytes for item in self.checkpoints)
+
 
 @dataclass(frozen=True)
 class Connection:
@@ -178,6 +186,12 @@ class Connection:
     @property
     def ready_profile(self) -> ActiveProfile | None:
         return self.status.ready_profile if self.status else None
+
+    @property
+    def badge_state(self) -> Literal["connected", "external", "unavailable"]:
+        if self.status is not None:
+            return "connected"
+        return "external" if self.kind == "manual" else "unavailable"
 
 
 def validated_url(value: str) -> str:
@@ -276,8 +290,28 @@ class CoreClient:
             "POST", "checkpoints/settings", CheckpointPolicy, policy.model_dump()
         )
 
-    async def delete_checkpoint(self, checkpoint: CheckpointFile) -> None:
-        await self._request("DELETE", f"checkpoints/{checkpoint.name}")
+    async def delete_checkpoint(
+        self, checkpoint: CheckpointFile, *, ignore_missing: bool = False
+    ) -> bool:
+        try:
+            await self._request("DELETE", f"checkpoints/{checkpoint.name}")
+            return True
+        except CoreProblem as error:
+            if ignore_missing and error.code == "CHECKPOINT_NOT_FOUND":
+                return False
+            raise
+
+    async def delete_checkpoints(
+        self, checkpoints: Iterable[CheckpointFile]
+    ) -> tuple[int, CoreProblem | None]:
+        removed = 0
+        for checkpoint in checkpoints:
+            try:
+                if await self.delete_checkpoint(checkpoint, ignore_missing=True):
+                    removed += 1
+            except CoreProblem as error:
+                return removed, error
+        return removed, None
 
     async def catalog(self, *, refresh: bool = False) -> dict:
         return await self._request("GET", "catalog?refresh=1" if refresh else "catalog")

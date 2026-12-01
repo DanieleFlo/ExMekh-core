@@ -11,14 +11,14 @@ SETTINGS = {
     "connection": ui_text("system_settings.connection"),
     "models": ui_text("system_settings.models"),
     "activity": ui_text("system_settings.activity"),
-    "agent-files": ui_text("system_settings.agent_files"),
+    "checkpoints": ui_text("system_settings.checkpoints"),
     "profile": ui_text("system_settings.startup_profile"),
     "conversations": ui_text("system_settings.conversations"),
     "chat-history": ui_text("system_settings.chat_history"),
     "storage": ui_text("system_settings.temporary_files"),
 }
 SETTINGS_GROUPS = {
-    "server": ("server", "connection", "models", "activity", "profile", "agent-files"),
+    "server": ("server", "connection", "models", "activity", "profile", "checkpoints"),
     "client": ("conversations", "chat-history", "storage"),
 }
 SETTINGS_GROUP_LABELS = {

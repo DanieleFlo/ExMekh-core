@@ -66,6 +66,6 @@ class HeaderComponent:
                 ui.button(
                     icon=UI_PRESENTATION["build.icon.tune"],
                     on_click=self.on_toggle_drawer,
-                ).props(UI_PRESENTATION["build.props.flat_round_dense"]).classes(
+                ).props(UI_PRESENTATION["build.props.settings_button"]).classes(
                     UI_PRESENTATION["build.classes.text_zinc_400_hover_text_zinc_200"]
-                )
+                ).tooltip(ui_text("navigation.header.system_settings"))

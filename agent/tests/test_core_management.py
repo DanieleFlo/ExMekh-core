@@ -8,6 +8,10 @@ import pytest
 from exmekh_agent.config import config
 from exmekh_agent.exmekh_bridge.providers.core_management import (
     ActiveProfile,
+    CheckpointFile,
+    CheckpointStorage,
+    CheckpointUsage,
+    Connection,
     CoreClient,
     CoreJob,
     CoreProblem,
@@ -62,7 +66,9 @@ JOB = {
         ("models", "server"),
         ("profile", "server"),
         ("activity", "server"),
+        ("checkpoints", "server"),
         ("conversations", "client"),
+        ("chat-history", "client"),
         ("storage", "client"),
     ],
 )
@@ -352,3 +358,67 @@ def test_feature_compatibility_uses_the_catalog_mode_and_legacy_fallback():
     assert not feature_matches_mode({"available": True}, "tiered")
     assert feature_matches_mode({"available": True}, "ssd", legacy=True)
     assert not feature_matches_mode({"available": False}, "vram")
+
+
+def test_connection_badge_state_and_job_failed_properties():
+    status = CoreStatus.model_validate(STATUS)
+    assert Connection("managed", status=status).badge_state == "connected"
+    assert Connection("manual").badge_state == "external"
+    assert Connection("unavailable").badge_state == "unavailable"
+    assert not CoreJob.model_validate(JOB).failed
+    assert CoreJob.model_validate({**JOB, "state": "failed"}).failed
+    assert CoreJob.model_validate(
+        {**JOB, "state": "cancelled", "error": {"message": "boom"}}
+    ).failed
+
+
+async def test_checkpoint_storage_totals_and_batch_deletion(server):
+    _, responses = server
+    first = CheckpointFile(
+        name=f"{'a' * 40}.kv", path=f"/kv/{'a' * 40}.kv", bytes=128, kind="cold"
+    )
+    second = CheckpointFile(
+        name=f"{'b' * 40}.kv", path=f"/kv/{'b' * 40}.kv", bytes=256, kind="continued"
+    )
+    third = CheckpointFile(
+        name=f"{'c' * 40}.kv", path=f"/kv/{'c' * 40}.kv", bytes=64, kind="evict"
+    )
+    storage = CheckpointStorage(
+        durable=CheckpointUsage(files=3, bytes=448),
+        agentic=CheckpointUsage(files=0, bytes=0),
+        checkpoints=[first, second, third],
+    )
+    assert storage.checkpoints_bytes == 448
+
+    client = CoreClient()
+    responses.extend(
+        [
+            httpx.Response(200, json={}),
+            httpx.Response(
+                404,
+                json={"error": {"code": "CHECKPOINT_NOT_FOUND", "message": "gone"}},
+            ),
+            httpx.Response(
+                500, json={"error": {"code": "IO_ERROR", "message": "disk busy"}}
+            ),
+        ]
+    )
+    removed, error = await client.delete_checkpoints([first, second, third])
+    assert removed == 1
+    assert error is not None and error.code == "IO_ERROR"
+
+    responses.append(httpx.Response(200, json={}))
+    assert await client.delete_checkpoint(first, ignore_missing=True) is True
+    responses.append(
+        httpx.Response(
+            404, json={"error": {"code": "CHECKPOINT_NOT_FOUND", "message": "gone"}}
+        )
+    )
+    assert await client.delete_checkpoint(second, ignore_missing=True) is False
+    responses.append(
+        httpx.Response(
+            404, json={"error": {"code": "CHECKPOINT_NOT_FOUND", "message": "gone"}}
+        )
+    )
+    with pytest.raises(CoreProblem):
+        await client.delete_checkpoint(second)

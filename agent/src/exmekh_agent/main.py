@@ -114,6 +114,11 @@ async def settings_page(
     if section == "features":
         ui.navigate.to(route("/setup/features", return_to, startup_job=from_startup))
         return
+    if section == "agent-files":
+        ui.navigate.to(
+            route("/settings/checkpoints", return_to, startup_job=from_startup)
+        )
+        return
     if section not in SETTINGS:
         raise HTTPException(status_code=404)
     if section == "profile":

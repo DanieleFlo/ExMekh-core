@@ -84,7 +84,7 @@ class ProjectSettingsDialogComponent:
                 ui_text("settings.project_settings_dialog.save_project_settings"),
                 on_click=self._save_settings,
             ).props(UI_PRESENTATION["build.props.no_caps_icon_check"]).classes(
-                UI_PRESENTATION["build.classes.w_full"]
+                UI_PRESENTATION["build.classes.save_button"]
             )
         return dialog
 

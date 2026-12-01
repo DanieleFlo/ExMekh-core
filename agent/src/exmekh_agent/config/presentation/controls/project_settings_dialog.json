@@ -1,14 +1,15 @@
 {
   "save_settings.props.persistent": "persistent",
   "save_settings.props.inert": "inert",
-  "build.classes.bg_zinc_900_text_zinc_100_p_4_w_min_90vw_440p": "bg-zinc-900 text-zinc-100 p-4 w-[min(90vw,540px)] gap-4",
+  "build.classes.bg_zinc_900_text_zinc_100_p_4_w_min_90vw_440p": "core-project-dialog p-4 w-[min(90vw,540px)] gap-4",
   "build.classes.text_xs_text_zinc_400_break_all": "text-xs text-zinc-400 break-all",
   "build.classes.w_full": "w-full",
   "build.classes.text_xs_text_zinc_400": "text-xs text-zinc-400",
   "build.classes.items_center_justify_between_w_full": "items-center justify-between w-full",
   "build.classes.font_bold_text_sm": "font-bold text-sm",
   "build.props.flat_round_dense": "flat round dense",
-  "build.props.outlined_dense_dark": "outlined dense dark",
-  "build.props.no_caps_icon_check": "no-caps icon=check",
+  "build.props.outlined_dense_dark": "outlined dense",
+  "build.props.no_caps_icon_check": "unelevated no-caps icon=check",
+  "build.classes.save_button": "w-full core-primary",
   "build.icon.close": "close"
 }

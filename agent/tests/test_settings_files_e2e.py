@@ -34,14 +34,42 @@ async def test_saved_data_separates_chat_history_and_keeps_history_default(tmp_p
             try:
                 await page.goto(f"{agent}/settings/agent-files")
                 await expect(
-                    page.get_by_role("heading", name="Saved data", level=1)
+                    page.get_by_role("heading", name="Checkpoints", level=1)
                 ).to_be_visible()
                 groups = page.get_by_role("navigation", name="System settings groups")
                 await expect(groups.locator('[aria-current="page"]')).to_have_text(
                     "Server"
                 )
+                await expect(
+                    page.get_by_role("heading", name="Prompt and subagent definitions")
+                ).to_have_count(0)
+                await expect(
+                    page.get_by_role("heading", name="Core checkpoints")
+                ).to_be_visible()
+                await expect(
+                    page.get_by_role("switch", name="Reuse coding subagent history")
+                ).to_have_count(0)
                 await expect(page.get_by_text("Checkpoint example")).to_have_count(0)
+
                 await page.get_by_role("link", name="Client").click()
+                await expect(groups.locator('[aria-current="page"]')).to_have_text(
+                    "Client"
+                )
+                history = page.get_by_role(
+                    "switch", name="Reuse coding subagent history"
+                )
+                before = await history.get_attribute("aria-checked")
+                await history.click()
+                await expect(
+                    page.get_by_text("Unsaved changes", exact=True)
+                ).to_be_visible()
+                await page.get_by_role("button", name="Save preferences").click()
+                await expect(page.get_by_text("Preferences saved.")).to_be_visible()
+                await page.reload()
+                await expect(history).to_have_attribute(
+                    "aria-checked", "false" if before == "true" else "true"
+                )
+
                 await page.get_by_role("link", name="Chat history", exact=True).click()
                 await expect(groups.locator('[aria-current="page"]')).to_have_text(
                     "Client"
@@ -49,12 +77,16 @@ async def test_saved_data_separates_chat_history_and_keeps_history_default(tmp_p
                 await expect(
                     page.get_by_role("heading", name="Chat history", level=1)
                 ).to_be_visible()
+                await expect(
+                    page.get_by_text("Showing 1 of 1 conversations", exact=True)
+                ).to_be_visible()
                 row = page.locator(".core-file-row").filter(
                     has_text="Checkpoint example"
                 )
                 await expect(
                     row.get_by_text("Context snapshots 1", exact=False)
                 ).to_be_visible()
+                await expect(row.get_by_text("1 msg", exact=False)).to_be_visible()
                 async with page.expect_download() as exported:
                     await row.get_by_role("button", name="Download JSON").click()
                 download = await exported.value
@@ -68,25 +100,10 @@ async def test_saved_data_separates_chat_history_and_keeps_history_default(tmp_p
                     == "main/researcher"
                 )
                 await page.get_by_role("link", name="Server", exact=True).click()
-                await page.get_by_role("link", name="Saved data", exact=True).click()
-                await expect(
-                    page.get_by_role("heading", name="Prompt and subagent definitions")
-                ).to_have_count(0)
+                await page.get_by_role("link", name="Checkpoints", exact=True).click()
                 await expect(
                     page.get_by_role("heading", name="Core checkpoints")
                 ).to_be_visible()
-
-                history = page.get_by_role(
-                    "switch", name="Reuse coding subagent history"
-                )
-                before = await history.get_attribute("aria-checked")
-                await history.click()
-                await page.get_by_role("button", name="Save preferences").click()
-                await expect(page.get_by_text("Preferences saved.")).to_be_visible()
-                await page.reload()
-                await expect(history).to_have_attribute(
-                    "aria-checked", "false" if before == "true" else "true"
-                )
             finally:
                 await browser.close()
 
@@ -124,10 +141,10 @@ async def test_temporary_files_identify_saved_and_queued_files_and_remove_only_u
                 await expect(groups.locator('[aria-current="page"]')).to_have_text(
                     "Client"
                 )
-                await expect(page.get_by_role("link", name="Saved data")).to_have_count(
-                    0
-                )
-                await page.get_by_text("Quick chats", exact=True).click()
+                await expect(
+                    page.get_by_role("link", name="Checkpoints")
+                ).to_have_count(0)
+                await page.get_by_label("Location", exact=True).click()
                 await page.get_by_role("option", name="demo").click()
                 for file, label in (
                     (saved, "Used in saved chat"),

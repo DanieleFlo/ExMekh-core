@@ -1,6 +1,7 @@
 """Browse and export persisted Client conversations."""
 
 import asyncio
+from datetime import UTC, datetime, tzinfo
 from functools import partial
 
 from nicegui import ui
@@ -14,11 +15,15 @@ from exmekh_agent.ui.settings.core_views import (
     STYLES,
     action_button,
     action_link,
+    browser_timezone,
     notify_error,
     page,
+    path_row,
 )
 
 RECORDS_PER_PAGE = 12
+ALL_LOCATIONS = "__all__"
+QUICK_CHATS = ""
 
 
 def chat_history_page(destination: str, *, startup_job: str | None) -> None:
@@ -39,7 +44,13 @@ def _conversation_records(view: Client) -> None:
         for session in session_manager.list_sessions_sorted()
         if not session.is_empty
     ]
+    projects = {project.id: project.name for project in session_manager.list_projects()}
+    quick_label = ui_text("system_settings.temporary_files_quick")
     limit = RECORDS_PER_PAGE
+    timezone: tzinfo = UTC
+
+    def location_name(session: ChatSession) -> str:
+        return projects.get(session.project_id or "") or quick_label
 
     async def download(session: ChatSession) -> None:
         try:
@@ -57,10 +68,41 @@ def _conversation_records(view: Client) -> None:
                     content, f"{session.id}.json", media_type="application/json"
                 )
 
+    def clear_filters() -> None:
+        if search is not None:
+            search.value = ""
+        if location_filter is not None:
+            location_filter.value = ALL_LOCATIONS
+        filter_records()
+
     def render() -> None:
         rows.clear()
         term = (search.value or "").strip().casefold() if search else ""
-        matches = [session for session in records if term in session.title.casefold()]
+        selected_location = location_filter.value if location_filter else ALL_LOCATIONS
+        matches = [
+            session
+            for session in records
+            if (
+                selected_location == ALL_LOCATIONS
+                or (selected_location == QUICK_CHATS and session.project_id is None)
+                or session.project_id == selected_location
+            )
+            and (
+                not term
+                or term in session.title.casefold()
+                or term in location_name(session).casefold()
+            )
+        ]
+        shown_items = matches[:limit]
+        if count_label is not None:
+            count_label.set_text(
+                ui_text(
+                    "system_settings.chat_history_count",
+                    shown=len(shown_items),
+                    total=len(matches),
+                )
+            )
+            count_label.set_visibility(bool(matches))
         with rows:
             if not matches:
                 ui.label(
@@ -70,17 +112,24 @@ def _conversation_records(view: Client) -> None:
                         else "system_settings.no_records"
                     )
                 )
-            for session in matches[:limit]:
-                project = session_manager.get_project(session.project_id)
+                if records and (term or selected_location != ALL_LOCATIONS):
+                    action_button(
+                        ui_text("system_settings.chat_history_clear_filters"),
+                        clear_filters,
+                    )
+            for session in shown_items:
+                updated = datetime.fromtimestamp(session.updated_at, timezone).strftime(
+                    "%d %b %Y, %H:%M"
+                )
                 with ui.row().classes(STYLES["classes.file_row"]):
                     with ui.column().classes(STYLES["classes.gap_0"]):
                         ui.label(session.title).classes(STYLES["classes.item_title"])
                         ui.label(
                             ui_text(
-                                "system_settings.conversation_record_detail",
-                                location=project.name
-                                if project
-                                else ui_text("system_settings.temporary_files_quick"),
+                                "system_settings.chat_history_detail",
+                                location=location_name(session),
+                                messages=session.message_count,
+                                updated=updated,
                                 checkpoints=session.saved_context_count(),
                                 children=session.subagent_count,
                             )
@@ -107,13 +156,41 @@ def _conversation_records(view: Client) -> None:
         limit += RECORDS_PER_PAGE
         render()
 
+    async def set_browser_timezone() -> None:
+        nonlocal timezone
+        timezone = await browser_timezone()
+        if not view.is_deleted:
+            with view:
+                render()
+
     with ui.column().classes(STYLES["classes.section_surface"]):
-        ui.label(str(session_manager.storage_dir)).classes(STYLES["classes.file_path"])
+        path_row(str(session_manager.storage_dir))
         search = None
+        location_filter = None
+        count_label = None
         if records:
-            search = ui.input(ui_text("system_settings.search_records")).classes(
-                STYLES["classes.w_full_max_w_lg"]
+            location_options = {
+                ALL_LOCATIONS: ui_text("system_settings.chat_history_all_locations"),
+                QUICK_CHATS: quick_label,
+                **projects,
+            }
+            with ui.row().classes(STYLES["classes.file_filters"]):
+                search = ui.input(ui_text("system_settings.search_records")).props(
+                    STYLES["props.search_input"]
+                )
+                location_filter = ui.select(
+                    location_options,
+                    value=ALL_LOCATIONS,
+                    label=ui_text("system_settings.chat_history_location"),
+                ).props(STYLES["props.outlined_dense"])
+            search.on_value_change(lambda _: filter_records())
+            location_filter.on_value_change(lambda _: filter_records())
+            count_label = (
+                ui.label("")
+                .classes(STYLES["classes.item_detail"])
+                .props(STYLES["props.role_status"])
             )
-            search.on_value_change(filter_records)
         rows = ui.column().classes(STYLES["classes.w_full_gap_1"])
         render()
+    if records:
+        ui.timer(0, set_browser_timezone, once=True)

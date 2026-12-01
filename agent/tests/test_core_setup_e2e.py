@@ -532,7 +532,11 @@ async def test_context_estimate_refresh_and_vision_adjustment(tmp_path, core_htt
                 context = page.get_by_role("spinbutton")
                 presets = page.get_by_role("group", name="Quick context sizes")
                 await expect(presets.get_by_role("button")).to_have_text(["4K", "8K"])
-                await expect(page.get_by_text("| 8,192", exact=True)).to_be_visible()
+                await expect(
+                    page.get_by_text(
+                        "Recommended: 8,192 tokens · Maximum: 8,192 tokens", exact=True
+                    )
+                ).to_be_visible()
                 four_k = presets.get_by_role("button", name="Use 4,096 tokens")
                 eight_k = presets.get_by_role("button", name="Use 8,192 tokens")
                 await expect(eight_k).to_have_attribute("aria-pressed", "true")
@@ -568,7 +572,11 @@ async def test_context_estimate_refresh_and_vision_adjustment(tmp_path, core_htt
                 steps = page.get_by_role("group", name="Startup profile")
                 await steps.get_by_role("link", name="Memory and context").click()
                 await expect(context).to_have_value("3072")
-                await expect(page.get_by_text("| 3,072", exact=True)).to_be_visible()
+                await expect(
+                    page.get_by_text(
+                        "Recommended: 3,072 tokens · Maximum: 3,072 tokens", exact=True
+                    )
+                ).to_be_visible()
                 await expect(presets.get_by_role("button")).to_have_text(["3K"])
                 await page.get_by_role("button", name="Continue", exact=True).click()
                 await review.click()
@@ -632,7 +640,11 @@ async def test_mtp_switch_recalculates_context_and_survives_skipping_features(
                 await expect(context).to_have_value("8192")
                 await switch.click()
                 await expect(context).to_have_value("4100")
-                await expect(page.get_by_text("| 4,100", exact=True)).to_be_visible()
+                await expect(
+                    page.get_by_text(
+                        "Recommended: 4,100 tokens · Maximum: 4,100 tokens", exact=True
+                    )
+                ).to_be_visible()
                 presets = page.get_by_role("group", name="Quick context sizes")
                 await expect(presets.get_by_role("button")).to_have_text(
                     ["4K", "4,100"]
@@ -651,7 +663,11 @@ async def test_mtp_switch_recalculates_context_and_survives_skipping_features(
                 await expect(context).to_have_value("4100")
                 await switch.click()
                 await expect(context).to_have_value("8192")
-                await expect(page.get_by_text("| 8,192", exact=True)).to_be_visible()
+                await expect(
+                    page.get_by_text(
+                        "Recommended: 8,192 tokens · Maximum: 8,192 tokens", exact=True
+                    )
+                ).to_be_visible()
                 await switch.click()
                 await page.get_by_role("button", name="Continue", exact=True).click()
                 await expect(page.get_by_text(label, exact=True)).to_be_visible()
@@ -1171,7 +1187,11 @@ async def test_settings_navigation_and_setup_layout(tmp_path, core_http, width, 
                 await expect(context).to_have_value("2048")
                 presets = page.get_by_role("group", name="Quick context sizes")
                 await expect(presets.get_by_role("button")).to_have_text(["4K", "2K"])
-                await expect(page.get_by_text("| 2,048", exact=True)).to_be_visible()
+                await expect(
+                    page.get_by_text(
+                        "Recommended: 2,048 tokens · Maximum: 4,096 tokens", exact=True
+                    )
+                ).to_be_visible()
                 await context.fill("4097")
                 await expect(steps.get_by_text("Review", exact=True)).to_have_attribute(
                     "aria-disabled", "true"
@@ -1182,18 +1202,19 @@ async def test_settings_navigation_and_setup_layout(tmp_path, core_http, width, 
                 ).to_be_visible()
                 await presets.get_by_role("button", name="Use 2,048 tokens").click()
                 await expect(context).to_have_value("2048")
-                memory_mode = page.get_by_role("combobox", name="Memory mode")
-                await memory_mode.click()
-                await page.get_by_role("option", name="Fully in VRAM").click()
+                modes = page.get_by_role("radiogroup", name="Memory mode")
+                vram_mode = modes.get_by_role(
+                    "radio", name=re.compile("^Fully in VRAM")
+                )
+                ssd_mode = modes.get_by_role("radio", name=re.compile("^SSD streaming"))
+                await vram_mode.click()
                 await expect(context).to_have_value("4096")
                 await expect(presets.get_by_role("button")).to_have_text(["4K", "8K"])
-                await memory_mode.click()
-                await page.get_by_role("option", name="SSD streaming").click()
+                await ssd_mode.click()
                 await expect(context).to_have_value("2048")
                 await expect(presets.get_by_role("button")).to_have_text(["4K", "2K"])
                 await context.fill("3000")
-                await memory_mode.click()
-                await page.get_by_role("option", name="Fully in VRAM").click()
+                await vram_mode.click()
                 await expect(context).to_have_value("3000")
                 await steps.get_by_role("link", name="Optional features").click()
                 await expect(steps.locator('[aria-current="step"]')).to_have_text(
@@ -1626,8 +1647,14 @@ async def test_settings_navigation_shows_skeletons_and_disconnected_server(
                     page.get_by_text("Core connected", exact=True)
                 ).to_be_visible()
                 await expect(
-                    page.get_by_role("link", name="Startup profile")
+                    page.get_by_role("link", name="Startup profile", exact=True)
                 ).to_have_count(1)
+                await expect(
+                    page.get_by_role("link", name="Change startup profile", exact=True)
+                ).to_be_visible()
+                await expect(
+                    page.get_by_role("link", name="Edit connection", exact=True)
+                ).to_be_visible()
                 await page.route(f"{agent}/settings/models", delay)
                 await observe_outgoing_page()
                 async with page.expect_console_message(
@@ -1721,18 +1748,23 @@ async def test_settings_navigation_shows_skeletons_and_disconnected_server(
                 await expect(byte_limit).to_have_attribute("aria-checked", "true")
                 await expect(file_limit).to_have_attribute("aria-checked", "false")
 
-                selected = f"/var/lib/core/kv/{'a' * 40}.kv"
-                other = f"/var/lib/core/kv/{'b' * 40}.kv"
-                await expect(page.get_by_text(selected, exact=True)).to_be_visible()
-                await expect(page.get_by_text(other, exact=True)).to_be_visible()
+                selected_name = f"{'a' * 40}.kv"
+                other_name = f"{'b' * 40}.kv"
+                selected = f"/var/lib/core/kv/{selected_name}"
+                await expect(
+                    page.get_by_text(selected_name, exact=True)
+                ).to_be_visible()
+                await expect(page.get_by_text(other_name, exact=True)).to_be_visible()
                 await page.get_by_role(
-                    "button", name=f"Remove checkpoint {'a' * 40}.kv"
+                    "button", name=f"Remove checkpoint {selected_name}"
                 ).click()
                 dialog = page.get_by_role("dialog")
                 await expect(dialog.get_by_text(selected, exact=True)).to_be_visible()
                 await dialog.get_by_role("button", name="Remove", exact=True).click()
-                await expect(page.get_by_text(selected, exact=True)).to_have_count(0)
-                await expect(page.get_by_text(other, exact=True)).to_be_visible()
+                await expect(page.get_by_text(selected_name, exact=True)).to_have_count(
+                    0
+                )
+                await expect(page.get_by_text(other_name, exact=True)).to_be_visible()
                 assert await page.evaluate(
                     "document.documentElement.scrollWidth <= innerWidth"
                 )

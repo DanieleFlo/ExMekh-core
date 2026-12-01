@@ -4,10 +4,6 @@ from collections.abc import Callable
 
 from nicegui import ui
 
-from exmekh_agent.config import config
-from exmekh_agent.exmekh_bridge.capabilities.capability_repository import (
-    CapabilityRepository,
-)
 from exmekh_agent.exmekh_bridge.providers.core_management import (
     CheckpointFile,
     CheckpointPolicy,
@@ -18,74 +14,47 @@ from exmekh_agent.exmekh_bridge.providers.core_management import (
 from exmekh_agent.ui.resources import ui_text
 from exmekh_agent.ui.settings.core_views import (
     STYLES,
+    DirtyTracker,
     action_button,
     block,
     fact,
     notify_error,
     page,
+    path_row,
+    primary_button,
+    subheading,
     whole_number,
 )
 from exmekh_agent.utils.formatting import format_file_size
 
+KNOWN_CHECKPOINT_KINDS = frozenset(
+    {
+        "system_prompt",
+        "cold",
+        "continued",
+        "evict",
+        "shutdown",
+        "agent_session",
+        "agent_history",
+        "unreadable",
+    }
+)
 
-async def agent_files_page(destination: str, *, startup_job: str | None) -> None:
-    repository = CapabilityRepository()
-    view = ui.context.client
+
+async def checkpoints_page(destination: str, *, startup_job: str | None) -> None:
     with page(
-        ui_text("system_settings.agent_files"),
-        ui_text("system_settings.agent_files_description"),
+        ui_text("system_settings.checkpoints"),
+        ui_text("system_settings.checkpoints_description"),
         destination,
-        "agent-files",
+        "checkpoints",
         startup_job=startup_job,
     ):
         _checkpoint_storage()
-        with ui.column().classes(STYLES["classes.section_surface"]):
-            title("system_settings.agent_file_settings")
-            block(
-                ui_text("system_settings.generated_agent_files"),
-                ui_text("system_settings.generated_agent_files_description"),
-            )
-            ui.label(str(repository.generated_directory)).classes(
-                STYLES["classes.file_path"]
-            )
-            history = ui.switch(
-                ui_text("system_settings.reuse_coding_history"),
-                value=config.coding_agent_persistent_history,
-            )
-            ui.label(
-                ui_text("system_settings.reuse_coding_history_description")
-            ).classes(STYLES["classes.item_detail"])
-
-            async def save_history() -> None:
-                if not apply.enabled:
-                    return
-                apply.disable()
-                try:
-                    saved = await config.update_async(
-                        coding_agent_persistent_history=history.value
-                    )
-                    if not view.is_deleted:
-                        with view:
-                            ui.notify(
-                                ui_text(
-                                    "system_settings.preferences_saved"
-                                    if saved
-                                    else "system_settings.preferences_save_failed"
-                                ),
-                                type="positive" if saved else "negative",
-                            )
-                finally:
-                    if not view.is_deleted:
-                        apply.enable()
-
-            apply = action_button(
-                ui_text("system_settings.save_preferences"), save_history
-            )
 
 
 def _checkpoint_storage() -> None:
     with ui.column().classes(STYLES["classes.section_surface"]):
-        title("system_settings.core_checkpoint_storage")
+        subheading(ui_text("system_settings.core_checkpoint_storage"))
         result = ui.column().classes(STYLES["classes.w_full_gap_1"])
 
     async def load() -> None:
@@ -132,11 +101,7 @@ def _checkpoint_inventory(client: CoreClient, storage: CheckpointStorage) -> Non
         removing = True
         confirm.close()
         try:
-            try:
-                await client.delete_checkpoint(checkpoint)
-            except CoreProblem as error:
-                if error.code != "CHECKPOINT_NOT_FOUND":
-                    raise
+            await client.delete_checkpoint(checkpoint, ignore_missing=True)
             if view.is_deleted:
                 return
             storage = await client.checkpoint_storage()
@@ -150,12 +115,76 @@ def _checkpoint_inventory(client: CoreClient, storage: CheckpointStorage) -> Non
         finally:
             removing = False
 
+    def ask_remove_all() -> None:
+        if removing or not storage.checkpoints:
+            return
+        remove_all_detail.set_text(
+            ui_text(
+                "system_settings.checkpoint_remove_all_confirm",
+                count=len(storage.checkpoints),
+                size=format_file_size(storage.checkpoints_bytes),
+            )
+        )
+        confirm_all.open()
+
+    async def remove_all() -> None:
+        nonlocal removing, storage
+        if removing or not storage.checkpoints:
+            return
+        items = list(storage.checkpoints)
+        removing = True
+        confirm_all.close()
+        try:
+            removed, error = await client.delete_checkpoints(items)
+            if error is not None and not view.is_deleted:
+                with view:
+                    notify_error(error)
+            if view.is_deleted:
+                return
+            storage = await client.checkpoint_storage()
+            if not view.is_deleted:
+                with view:
+                    if removed == len(items):
+                        ui.notify(
+                            ui_text(
+                                "system_settings.checkpoints_removed", count=removed
+                            ),
+                            type="positive",
+                        )
+                    elif removed:
+                        ui.notify(
+                            ui_text(
+                                "system_settings.checkpoints_removed_partial",
+                                removed=removed,
+                                total=len(items),
+                            ),
+                            type="warning",
+                        )
+                    render.refresh()
+        except CoreProblem as error:
+            if not view.is_deleted:
+                with view:
+                    notify_error(error)
+        finally:
+            removing = False
+
     with ui.dialog() as confirm, ui.card().classes(STYLES["classes.file_dialog"]):
-        title("system_settings.checkpoint_delete_title")
+        subheading(ui_text("system_settings.checkpoint_delete_title"))
         path_label = ui.label().classes(STYLES["classes.file_path"])
-        with ui.row():
+        with ui.row().classes(STYLES["classes.gap_2"]):
             action_button(ui_text("system_settings.keep_files"), confirm.close)
             action_button(ui_text("system_settings.remove"), remove, tone="danger")
+
+    with ui.dialog() as confirm_all, ui.card().classes(STYLES["classes.file_dialog"]):
+        subheading(ui_text("system_settings.checkpoint_remove_all_title"))
+        remove_all_detail = ui.label("")
+        with ui.row().classes(STYLES["classes.gap_2"]):
+            action_button(ui_text("system_settings.keep_files"), confirm_all.close)
+            action_button(
+                ui_text("system_settings.checkpoint_remove_all"),
+                remove_all,
+                tone="danger",
+            )
 
     def show_more() -> None:
         nonlocal shown
@@ -164,9 +193,18 @@ def _checkpoint_inventory(client: CoreClient, storage: CheckpointStorage) -> Non
 
     @ui.refreshable
     def render() -> None:
-        title("system_settings.checkpoint_files")
+        with ui.row().classes(
+            STYLES["classes.w_full_items_center_justify_between_gap_3"]
+        ):
+            subheading(ui_text("system_settings.checkpoint_files"))
+            if len(storage.checkpoints) > 1:
+                action_button(
+                    ui_text("system_settings.checkpoint_remove_all"),
+                    ask_remove_all,
+                    tone="danger",
+                )
         if storage.directory is not None:
-            ui.label(storage.directory).classes(STYLES["classes.file_path"])
+            path_row(storage.directory)
         groups = [("durable", storage.durable), ("agentic", storage.agentic)]
         if storage.policy is not None:
             groups.insert(1, ("system_prompts", storage.system_prompts))
@@ -203,19 +241,9 @@ def _checkpoint_inventory(client: CoreClient, storage: CheckpointStorage) -> Non
 
 
 def _checkpoint_row(checkpoint: CheckpointFile, remove: Callable[[], None]) -> None:
-    known_kinds = {
-        "system_prompt",
-        "cold",
-        "continued",
-        "evict",
-        "shutdown",
-        "agent_session",
-        "agent_history",
-        "unreadable",
-    }
     kind = ui_text(
         f"system_settings.checkpoint_kind_{checkpoint.kind}"
-        if checkpoint.kind in known_kinds
+        if checkpoint.kind in KNOWN_CHECKPOINT_KINDS
         else "system_settings.checkpoint_kind_unspecified"
     )
     with ui.column().classes(STYLES["classes.item"]):
@@ -240,11 +268,13 @@ def _checkpoint_row(checkpoint: CheckpointFile, remove: Callable[[], None]) -> N
             )
             remove_button.props["aria-label"] = label
             remove_button.props["title"] = label
-        ui.label(checkpoint.path).classes(STYLES["classes.file_path"])
+        ui.label(checkpoint.name).classes(STYLES["classes.file_path"]).tooltip(
+            checkpoint.path
+        )
 
 
 def _checkpoint_policy(client: CoreClient, policy: CheckpointPolicy) -> None:
-    title("system_settings.checkpoint_settings")
+    subheading(ui_text("system_settings.checkpoint_settings"))
     ui.label(ui_text("system_settings.checkpoint_default_policy")).classes(
         STYLES["classes.item_detail"]
     )
@@ -260,8 +290,21 @@ def _checkpoint_policy(client: CoreClient, policy: CheckpointPolicy) -> None:
     )
     budget = _checkpoint_number("budget_mib", policy.budget_mib)
     budget.bind_enabled_from(budget_on, "value")
+    ui.label(ui_text("system_settings.checkpoint_budget_hint")).classes(
+        STYLES["classes.item_detail"]
+    )
     minimum = _checkpoint_number("minimum_tokens", policy.minimum_tokens)
     view = ui.context.client
+    dirty = DirtyTracker(
+        lambda: (
+            bool(count_on.value),
+            str(count.value or "").strip(),
+            bool(budget_on.value),
+            str(budget.value or "").strip(),
+            str(minimum.value or "").strip(),
+        )
+    )
+    dirty.bind(count_on, count, budget_on, budget, minimum)
 
     async def save() -> None:
         nonlocal policy
@@ -306,13 +349,18 @@ def _checkpoint_policy(client: CoreClient, policy: CheckpointPolicy) -> None:
                     notify_error(error)
         else:
             policy = saved
+            if not view.is_deleted:
+                with view:
+                    dirty.mark_saved()
         finally:
             if not view.is_deleted:
                 apply.enable()
 
-    apply = action_button(
-        ui_text("system_settings.save_checkpoint_settings"), save, tone="accent"
-    )
+    with ui.row().classes(STYLES["classes.items_center_gap_2"]):
+        apply = primary_button(
+            ui_text("system_settings.save_checkpoint_settings"), save
+        )
+        dirty.build_badge()
 
 
 def _checkpoint_number(field: str, value: int | None) -> ui.input:
@@ -323,10 +371,4 @@ def _checkpoint_number(field: str, value: int | None) -> ui.input:
         )
         .props(STYLES["props.positive_integer"])
         .classes(STYLES["classes.w_full_max_w_lg"])
-    )
-
-
-def title(key: str) -> None:
-    ui.label(ui_text(key)).props(STYLES["props.subheading"]).classes(
-        STYLES["classes.font_medium"]
     )
