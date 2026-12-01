@@ -435,8 +435,10 @@ async def test_edit_replaces_attachments_and_cancel_keeps_original(
         page.locator(".exmekh-message-images .exmekh-image-thumbnail")
     ).to_have_count(1)
     dialog = await open_editor(page)
-    for _ in range(2):
-        await dialog.get_by_role("button", name="Remove", exact=False).first.click()
+    remove_buttons = dialog.get_by_role("button", name="Remove", exact=False)
+    for remaining in (1, 0):
+        await remove_buttons.first.click()
+        await expect(remove_buttons).to_have_count(remaining)
     await dialog.get_by_label("Message", exact=True).fill("")
     await expect(
         dialog.get_by_role("button", name="Save & regenerate")

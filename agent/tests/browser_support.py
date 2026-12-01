@@ -32,6 +32,7 @@ from pathlib import Path
 from exmekh_agent.config import config
 
 config.data_dir = Path(os.environ["EXMEKH_AGENT_TEST_DATA_DIR"])
+config.env_path = config.data_dir / ".env"
 if os.environ.get("EXMEKH_AGENT_TEST_BYPASS_CORE_HTTP") == "1":
     from exmekh_agent.exmekh_bridge.providers import core_management
 
@@ -74,6 +75,7 @@ class BrowserTestServer:
         self.url = ""
 
     def __enter__(self) -> str:
+        self._data_dir.mkdir(parents=True, exist_ok=True)
         with socket.socket() as available_port:
             available_port.bind(("127.0.0.1", 0))
             port = available_port.getsockname()[1]

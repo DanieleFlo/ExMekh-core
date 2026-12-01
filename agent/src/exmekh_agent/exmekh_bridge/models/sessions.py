@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Iterator
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -95,6 +96,31 @@ class ChatSession(BaseModel):
                 child.model_dump(mode="json") for child in self.sub_agent_conversations
             ]
         return data
+
+    def _recorded_messages(self) -> Iterator[ChatMessage]:
+        yield from self.messages
+        for child in self.sub_agent_conversations:
+            yield from child.message_history()
+
+    def retained_inputs(self) -> Iterator[ChatMessage]:
+        """Include steering saved inside completed or interrupted turns."""
+        for message in self._recorded_messages():
+            yield message
+            yield from (
+                guidance.to_chat_message() for guidance in message.steering_messages
+            )
+
+    def pending_inputs(self) -> Iterator[ChatMessage]:
+        return (message.to_chat_message() for message in self.queued_messages)
+
+    def saved_context_count(self) -> int:
+        return sum(
+            message.model_context is not None for message in self._recorded_messages()
+        )
+
+    @property
+    def subagent_count(self) -> int:
+        return len(self.sub_agent_conversations)
 
     @property
     def is_empty(self) -> bool:

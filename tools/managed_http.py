@@ -7,6 +7,7 @@ import logging
 import select
 import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
 from urllib.parse import urlsplit
 
 from managed_assets import Problem
@@ -23,6 +24,44 @@ class ManagedHTTP(ThreadingHTTPServer):
         super().__init__(address, Handler)
         self.core = core
         self.token = token
+
+    def authorize_management(self, *, host, origin, authorization, peer):
+        """Keep loopback convenient and require authentication for LAN management."""
+        try:
+            address = urlsplit(f"//{host}")
+            if (
+                address.netloc != host
+                or address.path
+                or address.query
+                or address.fragment
+                or address.username is not None
+            ):
+                raise ValueError("invalid management host")
+            hostname = address.hostname
+            host_ip = ip_address("127.0.0.1" if hostname == "localhost" else hostname)
+            peer_ip = ip_address(peer)
+            listening_ip = ip_address(self.server_address[0])
+        except ValueError:
+            raise Problem(
+                "MANAGEMENT_ORIGIN", "Use the Core management address.", 403
+            ) from None
+
+        if origin is not None or not (
+            host_ip.is_loopback
+            or listening_ip.is_unspecified
+            or host_ip == listening_ip
+        ):
+            raise Problem("MANAGEMENT_ORIGIN", "Use the Core management address.", 403)
+        if not self.token and not (host_ip.is_loopback and peer_ip.is_loopback):
+            raise Problem(
+                "MANAGEMENT_AUTH",
+                "Configure a Core management token for remote access.",
+                401,
+            )
+        if self.token and not hmac.compare_digest(
+            authorization.encode(), ("Bearer " + self.token).encode()
+        ):
+            raise Problem("MANAGEMENT_AUTH", "Provide the Core management token.", 401)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -100,19 +139,12 @@ class Handler(BaseHTTPRequestHandler):
             LOG.debug("HTTP request ended", exc_info=True)
 
     def manage(self, path):
-        # Reject browser cross-origin requests and DNS-rebinding hosts, including
-        # when the loopback management API uses its local trust default.
-        host = self.headers.get("Host", "").partition(":")[0].lower()
-        if host not in {"127.0.0.1", "localhost"} or self.headers.get("Origin"):
-            raise Problem(
-                "MANAGEMENT_ORIGIN", "Use the local management endpoint.", 403
-            )
-        token = self.server.token
-        supplied = self.headers.get("Authorization", "")
-        if token and not hmac.compare_digest(
-            supplied.encode(), ("Bearer " + token).encode()
-        ):
-            raise Problem("MANAGEMENT_AUTH", "Provide the Core management token.", 401)
+        self.server.authorize_management(
+            host=self.headers.get("Host", ""),
+            origin=self.headers.get("Origin"),
+            authorization=self.headers.get("Authorization", ""),
+            peer=self.client_address[0],
+        )
         core = self.server.core
         if self.command == "GET":
             if path == "status":
@@ -120,6 +152,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "hardware":
                 self.json_response(200, core.host())
+                return
+            if path == "checkpoints":
+                self.json_response(200, core.checkpoint_storage())
                 return
             if path == "catalog":
                 self.json_response(
@@ -131,6 +166,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response(200, core.get_jobs(key))
                 return
         if self.command == "POST":
+            if path == "checkpoints/settings":
+                self.json_response(
+                    200, core.save_checkpoint_policy(self.json_payload())
+                )
+                return
             if path == "inference/stop":
                 self.json_response(202, core.stop_inference())
                 return

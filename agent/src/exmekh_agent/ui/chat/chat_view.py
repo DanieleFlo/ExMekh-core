@@ -773,9 +773,9 @@ class ChatViewComponent:
     def _open_message_editor(self, session_id: str, message: ChatMessage) -> None:
         session = self.sessions.get_session(session_id)
         if session is not None and self.on_edit_message:
-            MessageEditor(self.on_edit_message).open(
-                session_id, message, self.sessions.temp_storage(session)
-            )
+            MessageEditor(
+                self.on_edit_message, self.sessions.track_draft_attachments
+            ).open(session_id, message, self.sessions.temp_storage(session))
 
     def _render_message(self, msg: ChatMessage) -> None:
         self._render_message_body(msg)

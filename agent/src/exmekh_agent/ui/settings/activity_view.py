@@ -1,5 +1,6 @@
-"""Show active Core operations and a bounded page of operation history."""
+"""Follow Core startup and show the rest of the operation history."""
 
+import asyncio
 from datetime import UTC, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -9,15 +10,28 @@ from exmekh_agent.exmekh_bridge.providers.core_management import (
     CoreClient,
     CoreJob,
     CoreProblem,
+    CoreStatus,
 )
 from exmekh_agent.ui.resources import ui_text
+from exmekh_agent.ui.settings.core_navigation import (
+    FEATURES,
+    SETTINGS,
+    activity_link,
+    chat_destination,
+    gate,
+    profile_link,
+    route,
+)
 from exmekh_agent.ui.settings.core_views import (
     STYLES,
     action_button,
+    action_link,
+    block,
     job_controls,
-    job_poll,
     notify_error,
+    page,
     progress,
+    show_connection,
     transfer_queue,
 )
 
@@ -32,12 +46,39 @@ OPERATION_LABELS = {
 }
 
 
-def activity_view(client: CoreClient) -> None:
+async def activity_page(return_to: str, job: str, *, follow: bool) -> None:
+    destination = chat_destination(return_to)
+    with page(
+        SETTINGS["activity"],
+        ui_text("system_settings.activity_description"),
+        destination,
+        "activity",
+        show_back=not follow,
+        startup_job=job if follow else None,
+        connection_state="checking",
+    ) as (_, badge, back):
+        if back is not None:
+            back.set_visibility(False)
+        await _activity_view(destination, badge, back, tracked_job=job, follow=follow)
+
+
+async def _activity_view(
+    destination: str,
+    badge: ui.label,
+    back: ui.link | None,
+    *,
+    tracked_job: str,
+    follow: bool,
+) -> None:
+    client: CoreClient
     active_jobs: list[CoreJob] = []
     history: list[CoreJob] | None = None
+    startup: tuple[CoreStatus, CoreJob | None] | None = None
     page = 0
     file_details: dict[str, bool] = {}
     timezone: tzinfo = UTC
+    startup_panel = ui.column().classes(STYLES["classes.w_full_gap_4"])
+    startup_panel.set_visibility(False)
 
     def render_job(job: CoreJob) -> None:
         operation_key = OPERATION_LABELS.get(job.kind)
@@ -106,11 +147,17 @@ def activity_view(client: CoreClient) -> None:
     def render_history() -> None:
         if history is None:
             return
+        if not history and startup and not (startup[1] and startup[1].active):
+            return
         ui.label(ui_text("system_settings.operation_history")).props(
             STYLES["props.subheading"]
         ).classes(STYLES["classes.font_medium"])
         if not history:
-            key = "no_completed_operations" if active_jobs else "no_recent_activity"
+            key = (
+                "no_completed_operations"
+                if active_jobs or startup
+                else "no_recent_activity"
+            )
             ui.label(ui_text(f"system_settings.{key}"))
             return
         offset = page * HISTORY_PAGE_SIZE
@@ -142,7 +189,7 @@ def activity_view(client: CoreClient) -> None:
             for job in history[offset:end]:
                 render_job(job)
 
-    def render(jobs: list[CoreJob], _inventory: dict | None) -> None:
+    def render(jobs: list[CoreJob], *, focus_changed: bool) -> None:
         nonlocal active_jobs, history, page
         active = [job for job in jobs if job.active]
         completed = sorted(
@@ -158,10 +205,96 @@ def activity_view(client: CoreClient) -> None:
         if active != active_jobs:
             active_jobs = active
             render_active.refresh()
-        if completed != history or (not completed and bool(active) != had_active_jobs):
+        if completed != history or (
+            not completed and (focus_changed or bool(active) != had_active_jobs)
+        ):
             history = completed
             page = min(page, last_history_page())
             render_history.refresh()
+
+    async def refresh() -> None:
+        nonlocal client, startup, tracked_job
+        try:
+            client = CoreClient()
+            connection = await client.connect()
+            status = connection.status
+            if back is not None:
+                back.set_visibility(
+                    connection.kind == "manual" or bool(status and status.chat_ready)
+                )
+            if connection.kind == "manual":
+                if follow:
+                    client.follow(connection)
+                    polling.cancel()
+                    ui.navigate.to(destination)
+                else:
+                    show_connection(badge, "external")
+                    show_notice("activity_external_provider", connection.detail)
+                return
+            if status is None:
+                raise CoreProblem(connection.detail)
+            show_connection(badge, "connected")
+            selected = status.job_id or tracked_job
+            jobs, activation = await asyncio.gather(
+                client.jobs(), client.activation(status, selected)
+            )
+            if status.error and activation is None:
+                activation = next(
+                    (
+                        job
+                        for job in jobs
+                        if job.kind in {"apply", "restore"}
+                        and job.error == status.error
+                    ),
+                    None,
+                )
+            if follow:
+                tracked_job = selected
+                if (
+                    status.ready_profile
+                    and not status.error
+                    and (activation is None or activation.state == "completed")
+                ):
+                    client.follow(connection)
+                    polling.cancel()
+                    ui.navigate.to(destination)
+                    return
+                if status.state == "empty" and activation is None:
+                    polling.cancel()
+                    ui.navigate.to(gate(connection, destination) or destination)
+                    return
+            focused = (
+                (status, activation)
+                if status.state in {"starting", "error"}
+                or status.error
+                or (activation and (activation.active or follow))
+                else None
+            )
+            focus_changed = focused != startup
+            if focus_changed or reconnecting.visible:
+                startup = focused
+                startup_panel.clear()
+                if focused:
+                    with startup_panel:
+                        _render_startup(
+                            client, destination, status, activation, follow=follow
+                        )
+            startup_panel.set_visibility(focused is not None)
+            reconnecting.set_visibility(False)
+            operations.set_visibility(True)
+            if focused and activation:
+                jobs = [job for job in jobs if job.id != activation.id]
+            render(jobs, focus_changed=focus_changed)
+        except CoreProblem as error:
+            show_connection(badge, "unavailable")
+            show_notice("reconnecting_to_core", str(error))
+
+    def show_notice(title: str, message: str) -> None:
+        startup_panel.set_visibility(False)
+        operations.set_visibility(False)
+        notice_title.set_text(ui_text(f"system_settings.{title}"))
+        failure.set_text(message)
+        reconnecting.set_visibility(True)
 
     async def set_browser_timezone() -> None:
         nonlocal timezone
@@ -175,7 +308,96 @@ def activity_view(client: CoreClient) -> None:
         render_active.refresh()
         render_history.refresh()
 
-    render_active()
-    render_history()
+    with ui.column().classes(STYLES["classes.w_full_gap_4"]) as reconnecting:
+        notice_title = ui.label("").classes(STYLES["classes.font_medium"])
+        failure = ui.label("")
+        action_link(
+            ui_text("system_settings.connection_settings"),
+            route(
+                "/settings/connection",
+                destination,
+                startup_job=tracked_job if follow else None,
+            ),
+            tone="accent",
+        )
+    reconnecting.set_visibility(False)
+    with ui.column().classes(STYLES["classes.w_full_gap_4"]) as operations:
+        render_active()
+        render_history()
     ui.timer(0, set_browser_timezone, once=True)
-    job_poll(client, render)
+    polling = ui.timer(1.5, refresh, immediate=False)
+    await refresh()
+
+
+def _render_startup(
+    client: CoreClient,
+    destination: str,
+    status: CoreStatus,
+    job: CoreJob | None,
+    *,
+    follow: bool,
+) -> None:
+    failure = (job.error if job else None) or (
+        status.error if not job or not job.active else None
+    )
+    preparing = job and job.preparing_files
+    if failure or (job and job.state == "failed"):
+        title = "core_startup_failed"
+    elif job and job.state in {"cancelled", "interrupted"}:
+        title = f"core_startup_{job.state}"
+    else:
+        title = "model_files" if preparing else "core_startup"
+    with ui.column().classes(STYLES["classes.surface"]):
+        with ui.column().classes(STYLES["classes.item"]):
+            ui.label(ui_text(f"system_settings.{title}")).props(
+                STYLES["props.subheading"]
+            ).classes(STYLES["classes.font_medium"])
+            if job:
+                ui.label(job.model_name or job.model_id).classes(
+                    STYLES["classes.item_detail"]
+                )
+                if preparing and job.files:
+                    transfer_queue(job)
+                else:
+                    progress(job, details=bool(preparing), show_error=False)
+                job_controls(client, job)
+            elif status.state == "starting":
+                ui.label(ui_text("system_settings.checking_saved_profile"))
+            if failure:
+                ui.label(failure["message"]).classes(STYLES["classes.text_negative"])
+            for feature, error in status.feature_errors.items():
+                block(FEATURES.get(feature, feature), error)
+            if (job and job.active) or (not job and status.state == "starting"):
+                return
+            with ui.row().classes(STYLES["classes.gap_2"]):
+                if status.ready_profile and follow:
+                    action_button(
+                        ui_text("system_settings.open_chat"),
+                        lambda: ui.navigate.to(destination),
+                        tone="accent",
+                    )
+                if status.saved_profile and not status.job_id and not status.chat_ready:
+
+                    async def restore() -> None:
+                        try:
+                            restored = await client.start_job("restore")
+                            ui.navigate.to(
+                                activity_link(destination, restored.id, follow=follow)
+                            )
+                        except CoreProblem as error:
+                            notify_error(error)
+
+                    action_button(
+                        ui_text("system_settings.retry_saved_profile"),
+                        restore,
+                        tone="accent",
+                    )
+                action_link(
+                    ui_text("system_settings.configure_startup"),
+                    profile_link(
+                        (job.profile if job else None)
+                        or status.profile_configuration(),
+                        destination,
+                        startup_job=job.id if job else "",
+                    ),
+                )

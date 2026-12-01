@@ -219,6 +219,10 @@ The downloader and both managed and manual launchers use `gguf/` for Qwen27, Fla
 Core's managed catalog covers Qwen3.8-27B and Flash Next Q2. On supported CUDA systems, select Qwen27 in VRAM or Flash Next with a tiered VRAM, RAM and SSD cache. Apple Silicon supports bounded SSD streaming and a resident Qwen27 profile. Agent shows the estimated context ceiling for each mode. The native worker checks the current resources at load time.
 
 For a remote Core, forward port 8080 over SSH and point Agent at the forwarded loopback endpoint. Set `DS4_MANAGE_TOKEN` on Core if local management also requires a bearer token, then enter it under **Connection** in Agent. Model sources that require Hugging Face access use `HF_TOKEN` from the Core environment.
+Managed Core listens on loopback by default. To bind it directly to a LAN interface, set
+`DS4_SERVER_HOST` to its IP address and configure `DS4_MANAGE_TOKEN` for management
+requests. In Agent, use that IP address and enter the token under **Connection**.
+
 
 ### 3. Optional features and manual serving
 

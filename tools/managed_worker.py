@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from managed_assets import ROOT, Problem, atomic_json
+from managed_checkpoints import CachePolicy
 from managed_memory import PREFILL_ROWS
 from qwen_flash_launcher import FLASH_CUDA_STANDARD
 
@@ -31,7 +32,19 @@ class NativeLaunch:
     environment: tuple[tuple[str, str], ...] = ()
 
     @classmethod
-    def for_profile(cls, binary, backend, profile, model, vision, suite, kv_dir):
+    def for_profile(
+        cls,
+        binary,
+        backend,
+        profile,
+        model,
+        vision,
+        suite,
+        kv_dir,
+        *,
+        mtp_path=None,
+        cache_policy=None,
+    ):
         mode = profile["mode_id"]
         argv = [
             str(binary),
@@ -42,10 +55,15 @@ class NativeLaunch:
             str(model),
             "--ctx",
             str(profile["context_tokens"]),
-            "--mtp" if mode == "tiered" else "--no-mtp",
             "--kv-disk-dir",
             str(kv_dir),
         ]
+        if not profile["mtp"]:
+            argv.append("--no-mtp")
+        elif mtp_path:
+            argv.extend(["--mtp-model", str(mtp_path)])
+        else:
+            argv.append("--mtp")
         # Resident Qwen27 on CUDA already has a tuned native prefill default.
         if mode != "vram":
             argv.extend(["--prefill-chunk", str(PREFILL_ROWS[mode])])
@@ -53,8 +71,7 @@ class NativeLaunch:
             argv.extend(["--ssd-streaming", "--ssd-streaming-cold"])
         elif mode == "unified":
             argv.append("--warm-weights")
-        elif mode == "tiered":
-            argv.extend(["--kv-disk-space-mb", "8192"])
+        argv.extend((cache_policy or CachePolicy()).launch_arguments(mode))
         if vision:
             argv.extend(["--vision", str(vision)])
         environment = tuple(FLASH_CUDA_STANDARD.items()) if mode == "tiered" else ()
@@ -95,7 +112,8 @@ class NativeModel:
             "embeddings": {"embed"},
         }
         return [
-            feature for feature in configured
+            feature
+            for feature in configured
             if feature == "vision"
             or (feature in requirements and requirements[feature] <= self._operations)
         ]

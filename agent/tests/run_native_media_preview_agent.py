@@ -28,7 +28,6 @@ from nicegui import app
 from openai import OpenAI
 from PIL import Image
 
-from exmekh_agent.config import application as configuration
 from exmekh_agent.config import config
 from exmekh_agent.exmekh_bridge.agents import agent_runner
 from exmekh_agent.main import main
@@ -216,7 +215,6 @@ agent_runner.generate_chat_title_sync = lambda *args, **kwargs: "Generated image
 config.default_model = "native-preview"
 config.agent_mode = "quick_chat"
 config.work_root = str(config.data_dir / "work")
-configuration.DEFAULT_ENV_PATH = config.data_dir / ".env"
 
 
 async def health(*args, **kwargs):
@@ -246,9 +244,8 @@ def legacy_image_policy():
 def media_state():
     return {
         "include_generated_images": config.include_generated_images_in_context,
-        "saved_image_preference": configuration.DEFAULT_ENV_PATH.is_file()
-        and "INCLUDE_GENERATED_IMAGES_IN_CONTEXT=false"
-        in configuration.DEFAULT_ENV_PATH.read_text(),
+        "saved_image_preference": config.env_path.is_file()
+        and "INCLUDE_GENERATED_IMAGES_IN_CONTEXT=false" in config.env_path.read_text(),
         "generated_calls": generated_calls,
         "edit_requests": edit_requests,
         "provider_calls": provider_calls,

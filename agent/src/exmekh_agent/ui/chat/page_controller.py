@@ -201,6 +201,9 @@ class ChatPageController:
                 take_staged_draft=self.sessions.take_draft_attachments,
             )
             self.input_bar.build()
+            self._client.on_delete(
+                self.sessions.track_draft_attachments(self.input_bar.staged_drafts)
+            )
             session = self.sessions.get_current_session()
             self.input_bar.set_session_id(session.id)
             self.input_bar.set_approval_mode(session.settings.tool_approval_mode)

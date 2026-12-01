@@ -1,5 +1,6 @@
 """Browser coverage of the managed Core setup and restart gate."""
 
+import asyncio
 import json
 import re
 from copy import deepcopy
@@ -74,6 +75,7 @@ ACTIVE_PROFILE = {
 def core_http():
     catalog = deepcopy(CATALOG)
     jobs = {}
+    cache_policy = {"budget_mib": None, "minimum_tokens": None}
     state = {
         "version": 1,
         "boot_id": "boot-1",
@@ -107,6 +109,13 @@ def core_http():
                 "/v1/manage/catalog": catalog,
                 "/v1/manage/jobs": list(reversed(jobs.values())),
                 "/v1/manage/hardware": catalog["hardware"],
+                "/v1/manage/checkpoints": {
+                    "durable": {"files": 2, "bytes": 4096},
+                    "agentic": {"files": 1, "bytes": 1024},
+                    "system_prompts": {"files": 1, "bytes": 2048},
+                    "system_prompt_hits": 12,
+                    "policy": cache_policy,
+                },
             }
             data.update(
                 {f"/v1/manage/jobs/{job_id}": job for job_id, job in jobs.items()}
@@ -116,7 +125,10 @@ def core_http():
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             plan_id = f"plan-{state['revision']}"
-            if self.path == "/v1/manage/plans":
+            if self.path == "/v1/manage/checkpoints/settings":
+                cache_policy.update(payload)
+                self.reply(cache_policy)
+            elif self.path == "/v1/manage/plans":
                 assert payload == state.get("expected_profile", PROFILE)
                 missing = 0 if catalog["models"][0]["installed"] else 1000
                 self.reply({"id": plan_id, "missing_bytes": missing})
@@ -152,6 +164,20 @@ def core_http():
                     "id": "remove-1",
                     "model_id": "embeddings",
                     "kind": "remove",
+                    "state": "queued",
+                    "phase": "queued",
+                }
+                jobs[job["id"]] = job
+                self.reply(job, 202)
+            elif self.path == "/v1/manage/jobs" and payload == {
+                "kind": "download",
+                "model_id": "embeddings",
+            }:
+                job = {
+                    **ACTIVITY,
+                    "id": "download-1",
+                    "kind": "download",
+                    "model_id": "embeddings",
                     "state": "queued",
                     "phase": "queued",
                 }
@@ -211,17 +237,28 @@ async def test_optional_models_inventory_and_profile_actions(tmp_path, core_http
                 page = await browser.new_page()
                 models_url = f"{agent_url.rstrip('/')}/settings/models"
                 await page.goto(models_url)
-                installed = page.get_by_role("tab", name="Installed")
-                catalog_tab = page.get_by_role("tab", name="Catalog")
-                await expect(installed).to_have_attribute("aria-selected", "true")
+                await expect(page.get_by_role("tab")).to_have_count(0)
+                image_row = page.locator(".core-item").filter(
+                    has_text="Qwen-Image-2.1-Turbo"
+                )
+                embedding_row = page.locator(".core-item").filter(
+                    has_text="EmbeddingGemma 2"
+                )
+                await expect(
+                    image_row.get_by_text("In use", exact=True)
+                ).to_be_visible()
+                await expect(
+                    image_row.get_by_role("button", name="Remove")
+                ).to_be_disabled()
+                await expect(
+                    embedding_row.get_by_text("Already downloaded", exact=True)
+                ).to_be_visible()
                 await expect(
                     page.get_by_text("EmbeddingGemma 2", exact=True)
                 ).to_be_visible()
                 await expect(
                     page.get_by_text("Files managed outside Core", exact=False)
                 ).to_be_visible()
-                await catalog_tab.click()
-                await expect(catalog_tab).to_have_attribute("aria-selected", "true")
                 image_model = page.get_by_text("Qwen-Image-2.1-Turbo", exact=True)
                 await expect(image_model).to_be_visible()
                 state["expected_profile"] = {
@@ -229,7 +266,7 @@ async def test_optional_models_inventory_and_profile_actions(tmp_path, core_http
                     "features": ["embeddings", "images"],
                 }
                 enable = page.get_by_role("link", name="Enable", exact=True)
-                await expect(enable).to_have_attribute("data-tone", "positive")
+                await expect(enable).to_have_attribute("data-tone", "accent")
                 await expect(enable).to_have_css("text-decoration-line", "none")
                 await enable.click()
                 await expect(
@@ -238,6 +275,15 @@ async def test_optional_models_inventory_and_profile_actions(tmp_path, core_http
                 await expect(
                     page.get_by_text("Semantic search and embeddings", exact=False)
                 ).to_be_visible()
+                settings = page.get_by_role(
+                    "navigation", name="System settings sections"
+                )
+                steps = settings.get_by_role("group", name="Startup profile")
+                await expect(steps.locator('[aria-current="step"]')).to_have_text(
+                    "Review"
+                )
+                await settings.get_by_role("link", name="Models", exact=True).click()
+                await expect(embedding_row).to_be_visible()
 
                 catalog["profile"] = state["expected_profile"]
                 embedding["removable"] = False
@@ -273,7 +319,7 @@ async def test_optional_models_inventory_and_profile_actions(tmp_path, core_http
                 state["saved_profile"] = profile
                 embedding.update(active=False, removable=True)
                 await page.goto(models_url)
-                button = page.get_by_role("button", name="Remove files")
+                button = embedding_row.get_by_role("button", name="Remove")
                 dialog = page.get_by_role("dialog")
                 await expect(button).to_have_attribute("data-tone", "danger")
                 await expect(button).to_have_css("border-top-style", "solid")
@@ -288,30 +334,35 @@ async def test_optional_models_inventory_and_profile_actions(tmp_path, core_http
                 assert not jobs
                 state["block_removal"] = True
                 await button.click()
-                await dialog.get_by_role("button", name="Remove files").click()
+                await dialog.get_by_role("button", name="Remove", exact=True).click()
                 await expect(
                     page.get_by_text("Files are still in use.")
                 ).to_be_visible()
                 await expect(dialog).to_be_hidden()
                 state["block_removal"] = False
                 await button.click()
-                await dialog.get_by_role("button", name="Remove files").click()
+                await dialog.get_by_role("button", name="Remove", exact=True).click()
                 await expect(page.get_by_text("Queued", exact=True)).to_be_visible()
                 embedding.update(
                     installed=False, present=False, removable=False, missing_bytes=1000
                 )
                 jobs["remove-1"].update(state="completed", phase="completed")
                 await expect(
-                    page.get_by_text("EmbeddingGemma 2", exact=True)
+                    embedding_row.get_by_text("Available to download")
+                ).to_be_visible()
+                await expect(
+                    embedding_row.get_by_role("link", name="Enable", exact=True)
                 ).to_have_count(0)
-                await catalog_tab.click()
-                await expect(catalog_tab).to_have_attribute("aria-selected", "true")
                 await expect(
-                    page.get_by_text("EmbeddingGemma 2", exact=True)
-                ).to_be_visible()
+                    embedding_row.get_by_role("button", name="Remove")
+                ).to_have_count(0)
+                await embedding_row.get_by_role(
+                    "button", name="Download", exact=True
+                ).click()
                 await expect(
-                    page.get_by_role("link", name="Enable", exact=True)
+                    embedding_row.get_by_text("Queued", exact=True)
                 ).to_be_visible()
+                assert jobs["download-1"]["model_id"] == "embeddings"
             finally:
                 await browser.close()
 
@@ -358,7 +409,7 @@ async def test_activity_shows_dates_active_operations_and_paged_history(
                 )
                 await page.goto(f"{agent.rstrip('/')}/settings/activity")
                 await expect(
-                    page.get_by_text("Track Core operations", exact=False)
+                    page.get_by_role("heading", name="Activity", level=1)
                 ).to_be_visible()
                 await expect(
                     page.get_by_role("heading", name="Active operations")
@@ -457,6 +508,7 @@ async def test_context_estimate_refresh_and_vision_adjustment(tmp_path, core_htt
                 context = page.get_by_role("spinbutton")
                 presets = page.get_by_role("group", name="Quick context sizes")
                 await expect(presets.get_by_role("button")).to_have_text(["4K", "8K"])
+                await expect(page.get_by_text("| 8,192", exact=True)).to_be_visible()
                 four_k = presets.get_by_role("button", name="Use 4,096 tokens")
                 eight_k = presets.get_by_role("button", name="Use 8,192 tokens")
                 await expect(eight_k).to_have_attribute("aria-pressed", "true")
@@ -489,10 +541,11 @@ async def test_context_estimate_refresh_and_vision_adjustment(tmp_path, core_htt
                 await expect(review).to_be_disabled()
                 await page.get_by_role("button", name="Use 3,072 tokens").click()
                 await expect(review).to_be_enabled()
-                steps = page.get_by_role("navigation", name="Setup steps")
+                steps = page.get_by_role("group", name="Startup profile")
                 await steps.get_by_role("link", name="Memory and context").click()
                 await expect(context).to_have_value("3072")
-                await expect(presets).to_be_hidden()
+                await expect(page.get_by_text("| 3,072", exact=True)).to_be_visible()
+                await expect(presets.get_by_role("button")).to_have_text(["3K"])
                 await page.get_by_role("button", name="Continue", exact=True).click()
                 await review.click()
                 await expect(
@@ -517,6 +570,93 @@ async def test_context_estimate_refresh_and_vision_adjustment(tmp_path, core_htt
                 await browser.close()
 
 
+async def test_mtp_switch_recalculates_context_and_survives_skipping_features(
+    tmp_path, core_http
+):
+    base_url, state, _, catalog = core_http
+    model = catalog["models"][0]
+    mode = model["modes"][0]
+    mode.update(
+        recommended_context_tokens=8192,
+        estimated_max_context_tokens_with_vision=6144,
+        estimated_max_context_tokens_with_mtp=4100,
+        estimated_max_context_tokens_with_mtp_and_vision=3072,
+    )
+    state["expected_profile"] = {**PROFILE, "context_tokens": 4100, "mtp": True}
+    with BrowserTestServer(tmp_path, environment={"BASE_URL": base_url}) as agent_url:
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch()
+            try:
+                page = await browser.new_page()
+                runtime = f"{agent_url.rstrip('/')}/setup/runtime?model=test&mode=vram"
+                await page.goto(runtime)
+                label = "Multi-token prediction (MTP)"
+                switch = page.get_by_role("switch", name=label)
+                await expect(switch).to_have_attribute("aria-disabled", "true")
+                model["mtp"] = {
+                    "available_modes": ["vram"],
+                    "installed": False,
+                    "size_bytes": 1024,
+                    "missing_bytes": 0,
+                }
+                mode["estimated_max_context_tokens_with_mtp"] = 0
+                await page.reload()
+                await expect(switch).to_have_attribute("aria-disabled", "true")
+                mode["estimated_max_context_tokens_with_mtp"] = 4100
+                await page.reload()
+                context = page.get_by_role("spinbutton")
+                await expect(context).to_have_value("8192")
+                await switch.click()
+                await expect(context).to_have_value("4100")
+                await expect(page.get_by_text("| 4,100", exact=True)).to_be_visible()
+                presets = page.get_by_role("group", name="Quick context sizes")
+                await expect(presets.get_by_role("button")).to_have_text(
+                    ["4K", "4,100"]
+                )
+                await expect(
+                    page.get_by_role("button", name="Use 8,192 tokens")
+                ).to_be_hidden()
+                await switch.click()
+                await expect(context).to_have_value("8192")
+                await context.fill("4000")
+                await switch.click()
+                await expect(context).to_have_value("4000")
+                suggested = presets.get_by_role("button", name="Use 4,100 tokens")
+                await suggested.click()
+                await expect(suggested).to_have_attribute("aria-pressed", "true")
+                await expect(context).to_have_value("4100")
+                await switch.click()
+                await expect(context).to_have_value("8192")
+                await expect(page.get_by_text("| 8,192", exact=True)).to_be_visible()
+                await switch.click()
+                await page.get_by_role("button", name="Continue", exact=True).click()
+                await expect(page.get_by_text(label, exact=True)).to_be_visible()
+                await expect(
+                    page.get_by_text("Enabled in Memory and context")
+                ).to_be_visible()
+                await expect(
+                    page.get_by_text("Available locally · verification required")
+                ).to_be_visible()
+                await expect(switch).to_have_count(0)
+                vision = page.get_by_role("checkbox", name="Analyze images in chat")
+                await vision.click()
+                await expect(
+                    page.get_by_role("button", name="Use 3,072 tokens")
+                ).to_be_visible()
+                await vision.click()
+                await page.get_by_role("link", name="Memory and context").click()
+                await expect(switch).to_have_attribute("aria-checked", "true")
+                await expect(context).to_have_value("4100")
+                await page.get_by_role("button", name="Continue", exact=True).click()
+                await page.get_by_role("button", name="Skip optional features").click()
+                await expect(
+                    page.get_by_role("button", name="Download and start")
+                ).to_be_visible()
+                await expect(page.get_by_text(label, exact=True)).to_be_visible()
+            finally:
+                await browser.close()
+
+
 async def test_cancelled_startup_shows_its_final_download_queue(tmp_path, core_http):
     base_url, _, jobs, _ = core_http
     jobs["load-1"] = {
@@ -531,6 +671,9 @@ async def test_cancelled_startup_shows_its_final_download_queue(tmp_path, core_h
             try:
                 page = await browser.new_page()
                 await page.goto(f"{agent_url.rstrip('/')}/startup?job=load-1")
+                await expect(page).to_have_url(
+                    re.compile(r"/settings/activity\?job=load-1&follow=1$")
+                )
                 await expect(page.get_by_text("Core startup cancelled")).to_be_visible()
                 await expect(page.get_by_text("test.gguf")).to_be_visible()
                 await expect(
@@ -563,7 +706,7 @@ async def test_startup_gate_remounts_and_settings_are_separate(
                 ).to_have_text("Chat model")
                 await expect(
                     browser_page.get_by_role(
-                        "navigation", name="Setup steps"
+                        "group", name="Startup profile"
                     ).get_by_text("Review", exact=True)
                 ).to_have_attribute("aria-disabled", "true")
                 assert await browser_page.evaluate(
@@ -590,6 +733,31 @@ async def test_startup_gate_remounts_and_settings_are_separate(
                 await expect(
                     browser_page.get_by_text("Opening model weights")
                 ).to_be_visible()
+                await expect(
+                    browser_page.get_by_role("heading", name="Activity")
+                ).to_be_visible()
+                settings = browser_page.get_by_role(
+                    "navigation", name="System settings sections"
+                )
+                await expect(settings.locator('[aria-current="page"]')).to_have_text(
+                    "Activity"
+                )
+                await expect(
+                    settings.get_by_role("group", name="Startup profile")
+                ).to_have_count(0)
+                await browser_page.get_by_role(
+                    "link", name="Client", exact=True
+                ).click()
+                back_to_activity = browser_page.get_by_role(
+                    "link", name="Back to activity"
+                )
+                await expect(back_to_activity).to_have_attribute(
+                    "href", re.compile(r"/settings/activity\?job=load-1")
+                )
+                await back_to_activity.click()
+                await expect(browser_page).to_have_url(
+                    re.compile(r"/settings/activity\?job=load-1&follow=1$")
+                )
                 await browser_page.reload()
                 await expect(
                     browser_page.get_by_text("Opening model weights")
@@ -616,7 +784,7 @@ async def test_startup_gate_remounts_and_settings_are_separate(
                     '.lm-header button:has(i:text-is("tune"))'
                 ).click()
                 await expect(
-                    browser_page.get_by_role("link", name="Reconfigure startup")
+                    browser_page.get_by_role("link", name="Startup profile", exact=True)
                 ).to_be_visible()
                 await browser_page.get_by_role(
                     "link", name="Client", exact=True
@@ -733,6 +901,13 @@ async def test_agent_opened_before_core_follows_the_restore(tmp_path, core_http)
                 await expect(page.get_by_text("Opening model weights")).to_be_visible()
                 await expect(page.get_by_text("Core connected")).to_be_visible()
                 await expect(page.locator(".lm-header")).to_have_count(0)
+                activity = await browser.new_page()
+                await activity.goto(f"{agent_url}/settings/activity")
+                await expect(
+                    activity.get_by_text("Opening model weights", exact=True)
+                ).to_have_count(1)
+                back = activity.get_by_role("link", name="Back to chat")
+                await expect(back).to_be_hidden()
                 jobs["load-1"] = {
                     **jobs["load-1"],
                     "state": "completed",
@@ -745,6 +920,17 @@ async def test_agent_opened_before_core_follows_the_restore(tmp_path, core_http)
                     job_id=None,
                 )
                 await expect(page.locator(".lm-header")).to_be_visible()
+                await expect(
+                    activity.get_by_role("heading", name="Activity")
+                ).to_be_visible()
+                await expect(
+                    activity.get_by_text("Restore startup profile · test")
+                ).to_be_visible()
+                await expect(
+                    activity.get_by_text("Completed", exact=True)
+                ).to_be_visible()
+                await expect(back).to_be_visible()
+                await expect(activity).to_have_url(re.compile(r"/settings/activity$"))
             finally:
                 await browser.close()
 
@@ -816,26 +1002,59 @@ async def test_settings_navigation_and_setup_layout(tmp_path, core_http, width, 
                 ).to_be_visible()
                 await expect(settings.get_by_text("Models")).to_have_count(0)
                 await groups.get_by_role("link", name="Server", exact=True).click()
-                await page.get_by_role(
+                profile_menu = settings.get_by_role(
+                    "link", name="Startup profile", exact=True
+                )
+                await expect(profile_menu).to_have_attribute("aria-expanded", "false")
+                await expect(profile_menu.locator(".q-icon")).to_have_text(
+                    "chevron_right"
+                )
+                await expect(
+                    settings.get_by_role("link", name="Features", exact=True)
+                ).to_have_count(0)
+                await profile_menu.click()
+                await expect(
+                    settings.locator(".core-setup-parent .q-icon")
+                ).to_have_text("expand_more")
+                steps = settings.get_by_role("group", name="Startup profile")
+                await expect(steps.locator('[aria-current="step"]')).to_have_text(
+                    "Chat model"
+                )
+                await steps.get_by_role(
                     "link", name="Memory and context", exact=True
                 ).click()
                 await expect(
                     page.get_by_role("spinbutton", name="Context tokens")
                 ).to_have_value("4096")
-                await groups.get_by_role("link", name="Server", exact=True).click()
-                await settings.get_by_role("link", name="Models", exact=True).click()
-                await expect(
-                    page.get_by_role("tab", name="Installed")
-                ).to_have_attribute("aria-selected", "true")
-                model_row = page.locator(".core-item").filter(has_text="Test model")
-                await expect(model_row.get_by_text("Active chat model")).to_be_visible()
-                configure = model_row.get_by_role(
-                    "button", name="Configure as chat model"
+                for label in ("Server", "Connection", "Models", "Activity"):
+                    await expect(
+                        settings.get_by_role("link", name=label, exact=True)
+                    ).to_be_visible()
+                await expect(steps.locator('[aria-current="step"]')).to_have_text(
+                    "Memory and context"
                 )
-                await expect(configure).to_be_disabled()
-                await expect(configure).to_have_attribute("data-tone", "accent")
-                await expect(configure).to_have_css("text-decoration-line", "none")
-                await expect(configure).to_have_css("border-top-style", "solid")
+                await settings.get_by_role("link", name="Models", exact=True).click()
+                await expect(steps).to_have_count(0)
+                await expect(page.get_by_role("tab")).to_have_count(0)
+                model_row = page.locator(".core-item").filter(has_text="Test model")
+                await expect(
+                    model_row.get_by_text("In use", exact=True)
+                ).to_be_visible()
+                await expect(
+                    model_row.get_by_role("button", name="Remove")
+                ).to_be_disabled()
+                await expect(
+                    model_row.get_by_role("link", name="Use model")
+                ).to_have_count(0)
+                streaming = page.locator(".core-item").filter(
+                    has_text="Streaming model"
+                )
+                await expect(
+                    streaming.get_by_role("button", name="Download")
+                ).to_be_visible()
+                await expect(
+                    streaming.get_by_role("link", name="Use model")
+                ).to_have_count(0)
                 assert await page.evaluate(
                     "document.documentElement.scrollWidth <= innerWidth"
                 )
@@ -845,30 +1064,30 @@ async def test_settings_navigation_and_setup_layout(tmp_path, core_http, width, 
                     for item in model_contrast["findings"]
                     if item["status"] == "NOT PASS"
                 ], model_contrast["findings"]
-                await page.get_by_role("tab", name="Catalog").click()
+                await page.goto(f"{agent}/settings/features")
+                await expect(steps.locator('[aria-current="step"]')).to_have_text(
+                    "Optional features"
+                )
                 await expect(
-                    page.get_by_text("Streaming model", exact=True)
-                ).to_be_visible()
-                await settings.get_by_role("link", name="Features", exact=True).click()
-                await expect(
-                    page.get_by_text("Available for this profile", exact=True)
-                ).to_be_visible()
-                await expect(
-                    page.get_by_text("Unavailable for the active profile", exact=True)
-                ).to_have_count(2)
+                    settings.get_by_role("link", name="Features", exact=True)
+                ).to_have_count(0)
                 await settings.get_by_role("link", name="Activity", exact=True).click()
                 await expect(page.get_by_text("No recent activity.")).to_be_visible()
                 await settings.get_by_role("link", name="Server", exact=True).click()
-                reconfigure = page.get_by_role("link", name="Reconfigure startup")
-                await expect(reconfigure).to_have_css("text-decoration-line", "none")
-                await reconfigure.click()
+                await expect(
+                    page.get_by_role("link", name="Reconfigure startup")
+                ).to_have_count(0)
+                await expect(profile_menu).to_have_css("text-decoration-line", "none")
+                await profile_menu.click()
 
-                steps = page.get_by_role("navigation", name="Setup steps")
                 heading = page.get_by_role("heading", name="Choose your chat model")
                 await expect(heading).to_be_visible()
                 await expect(steps.locator('[aria-current="step"]')).to_have_text(
                     "Chat model"
                 )
+                await expect(
+                    settings.get_by_text("Startup profile", exact=True)
+                ).to_be_visible()
                 await expect(
                     steps.get_by_role("link", name="Review", exact=True)
                 ).to_be_visible()
@@ -927,7 +1146,8 @@ async def test_settings_navigation_and_setup_layout(tmp_path, core_http, width, 
                 context = page.get_by_role("spinbutton", name="Context tokens")
                 await expect(context).to_have_value("2048")
                 presets = page.get_by_role("group", name="Quick context sizes")
-                await expect(presets.get_by_role("button")).to_have_text(["4K"])
+                await expect(presets.get_by_role("button")).to_have_text(["4K", "2K"])
+                await expect(page.get_by_text("| 2,048", exact=True)).to_be_visible()
                 await context.fill("4097")
                 await expect(steps.get_by_text("Review", exact=True)).to_have_attribute(
                     "aria-disabled", "true"
@@ -936,7 +1156,7 @@ async def test_settings_navigation_and_setup_layout(tmp_path, core_http, width, 
                 await expect(
                     page.get_by_text("Enter a whole number from 1 to 4,096 tokens.")
                 ).to_be_visible()
-                await page.get_by_role("button", name="Use recommended").click()
+                await presets.get_by_role("button", name="Use 2,048 tokens").click()
                 await expect(context).to_have_value("2048")
                 memory_mode = page.get_by_role("combobox", name="Memory mode")
                 await memory_mode.click()
@@ -946,7 +1166,7 @@ async def test_settings_navigation_and_setup_layout(tmp_path, core_http, width, 
                 await memory_mode.click()
                 await page.get_by_role("option", name="SSD streaming").click()
                 await expect(context).to_have_value("2048")
-                await expect(presets.get_by_role("button")).to_have_text(["4K"])
+                await expect(presets.get_by_role("button")).to_have_text(["4K", "2K"])
                 await context.fill("3000")
                 await memory_mode.click()
                 await page.get_by_role("option", name="Fully in VRAM").click()
@@ -961,15 +1181,34 @@ async def test_settings_navigation_and_setup_layout(tmp_path, core_http, width, 
                 await expect(context).to_have_value("3000")
                 await steps.get_by_role("link", name="Optional features").click()
                 await expect(vision).to_be_checked()
+                await settings.get_by_role(
+                    "link", name="Connection", exact=True
+                ).click()
+                await page.get_by_role(
+                    "button", name="Verify and save connection"
+                ).click()
+                await expect(
+                    page.get_by_text("Connection verified and saved.")
+                ).to_be_visible()
+                settings_file = tmp_path / "agent" / ".env"
+                assert (
+                    f"EXMEKH_AGENT_PORT={agent.rsplit(':', 1)[1]}"
+                    in settings_file.read_text()
+                )
+                await expect(settings.locator('[aria-current="page"]')).to_have_text(
+                    "Connection"
+                )
             finally:
                 await browser.close()
 
 
-async def test_only_the_running_chat_model_cannot_be_configured(tmp_path, core_http):
+async def test_inventory_tracks_the_running_chat_model(tmp_path, core_http):
     base_url, state, _, catalog = core_http
     model = catalog["models"][0]
     model["installed"] = True
-    catalog["models"].append({**model, "id": "other", "name": "Other chat model"})
+    catalog["models"].append(
+        {**model, "id": "other", "name": "Other chat model", "removable": True}
+    )
     catalog["profile"] = PROFILE
     state.update(
         state="ready",
@@ -987,18 +1226,30 @@ async def test_only_the_running_chat_model_cannot_be_configured(tmp_path, core_h
                 other_model = page.locator(".core-item").filter(
                     has_text="Other chat model"
                 )
-                action = "Configure as chat model"
+                action = "Use model"
+                await expect(test_model.get_by_role("link", name=action)).to_have_count(
+                    0
+                )
                 await expect(
-                    test_model.get_by_role("button", name=action)
+                    test_model.get_by_role("button", name="Remove")
                 ).to_be_disabled()
+                remove_other = other_model.get_by_role("button", name="Remove")
+                await expect(remove_other).to_be_enabled()
+                await expect(remove_other.locator(".q-icon")).to_have_text(
+                    "delete_outline"
+                )
                 await expect(
                     other_model.get_by_role("link", name=action)
                 ).to_have_attribute("href", re.compile(r"model=other"))
 
                 state["active_profile"] = {**ACTIVE_PROFILE, "model_id": "other"}
                 await expect(
-                    other_model.get_by_role("button", name=action)
-                ).to_be_disabled()
+                    other_model.get_by_text("In use", exact=True)
+                ).to_be_visible()
+                await expect(remove_other).to_be_disabled()
+                await expect(
+                    other_model.get_by_role("link", name=action)
+                ).to_have_count(0)
                 configure_saved = test_model.get_by_role("link", name=action)
                 await expect(configure_saved).to_have_attribute(
                     "href", re.compile(r"tokens=4096")
@@ -1016,7 +1267,9 @@ async def test_only_the_running_chat_model_cannot_be_configured(tmp_path, core_h
                 await browser.close()
 
 
-async def test_catalog_stays_selected_when_first_model_finishes(tmp_path, core_http):
+async def test_inventory_updates_the_same_row_when_download_finishes(
+    tmp_path, core_http
+):
     base_url, _, _, catalog = core_http
     with BrowserTestServer(tmp_path, environment={"BASE_URL": base_url}) as agent:
         async with async_playwright() as playwright:
@@ -1024,16 +1277,21 @@ async def test_catalog_stays_selected_when_first_model_finishes(tmp_path, core_h
             try:
                 page = await browser.new_page()
                 await page.goto(f"{agent.rstrip('/')}/settings/models")
-                tab = page.get_by_role("tab", name="Catalog")
-                await expect(tab).to_have_attribute("aria-selected", "true")
+                row = page.locator(".core-item").filter(has_text="Test model")
+                await expect(row.get_by_text("Available to download")).to_be_visible()
                 await expect(
                     page.get_by_role("button", name="Download")
                 ).to_be_visible()
-                catalog["models"][0]["installed"] = True
+                catalog["models"][0].update(installed=True, removable=True)
                 await expect(
-                    page.get_by_text("Already downloaded", exact=True)
+                    row.get_by_text("Already downloaded", exact=True)
                 ).to_be_visible()
-                await expect(tab).to_have_attribute("aria-selected", "true")
+                await expect(row.get_by_role("link", name="Use model")).to_be_visible()
+                await expect(row.get_by_role("button", name="Remove")).to_be_enabled()
+                await expect(row.get_by_role("button", name="Download")).to_have_count(
+                    0
+                )
+                await expect(row).to_have_count(1)
             finally:
                 await browser.close()
 
@@ -1219,9 +1477,20 @@ async def test_agent_menu_selects_optional_models_for_streamed_flash(
                 else:
                     await expect(gemma).to_be_disabled()
                 await page.get_by_role(
-                    "button", name="Review Core model settings"
+                    "button", name="Review optional features"
                 ).click()
                 await expect(page).to_have_url(re.compile(r"/setup/features\?"))
+                settings = page.get_by_role(
+                    "navigation", name="System settings sections"
+                )
+                await expect(
+                    settings.get_by_role("link", name="Server", exact=True)
+                ).to_be_visible()
+                await expect(
+                    settings.get_by_role("group", name="Startup profile").locator(
+                        '[aria-current="step"]'
+                    )
+                ).to_have_text("Optional features")
                 await expect(
                     page.get_by_role("checkbox", name="Generate and edit images")
                 ).to_be_checked()
@@ -1257,6 +1526,14 @@ async def test_startup_reconnects_when_the_server_mode_changes(
                     page.get_by_text("Reconnecting to Core", exact=True)
                 ).to_be_visible()
                 await expect(chat).to_have_count(0)
+                await page.get_by_role("link", name="Connection settings").click()
+                await expect(
+                    page.get_by_role("heading", name="Connect to Core")
+                ).to_be_visible()
+                await page.get_by_role("link", name="Back to activity").click()
+                await expect(
+                    page.get_by_text("Reconnecting to Core", exact=True)
+                ).to_be_visible()
                 state.update(
                     reachable=True,
                     boot_id="boot-2",
@@ -1267,10 +1544,134 @@ async def test_startup_reconnects_when_the_server_mode_changes(
                 )
                 if manual:
                     await expect(chat).to_be_visible()
+                    await page.goto(f"{agent}/settings/activity")
+                    await expect(
+                        page.get_by_text("External provider", exact=True)
+                    ).to_be_visible()
+                    await expect(
+                        page.get_by_text(
+                            "Operations are available for managed Core servers."
+                        )
+                    ).to_be_visible()
+                    await expect(page.get_by_text("Core disconnected")).to_have_count(0)
                 else:
                     await expect(
                         page.get_by_role("heading", name="Choose your chat model")
                     ).to_be_visible()
                     await expect(chat).to_have_count(0)
+            finally:
+                await browser.close()
+
+
+async def test_settings_navigation_shows_skeletons_and_disconnected_server(
+    tmp_path, core_http
+):
+    base_url, state, _, _ = core_http
+    state.update(
+        state="ready",
+        chat_ready=True,
+        saved_profile=PROFILE,
+        active_profile=ACTIVE_PROFILE,
+    )
+    with BrowserTestServer(tmp_path, environment={"BASE_URL": base_url}) as agent:
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch()
+            page = await browser.new_page(viewport={"width": 390, "height": 844})
+
+            async def delay(route):
+                await asyncio.sleep(0.25)
+                await route.continue_()
+
+            async def observe_outgoing_page():
+                await page.evaluate("""() => {
+                    document.addEventListener('click', () => {
+                        const skeleton = document.querySelector(
+                            '#exmekh-startup, .core-loading-skeleton'
+                        );
+                        const status = skeleton?.matches('[role=status]')
+                            ? skeleton : skeleton?.querySelector('[role=status]');
+                        if (status?.getBoundingClientRect().height > 0) {
+                            console.info(status.getAttribute('aria-label'));
+                        }
+                    }, {capture: true, once: true});
+                }""")
+
+            try:
+                await page.goto(f"{agent}/settings/server")
+                await expect(
+                    page.get_by_text("Core connected", exact=True)
+                ).to_be_visible()
+                await expect(
+                    page.get_by_role("link", name="Startup profile")
+                ).to_have_count(1)
+                await page.route(f"{agent}/settings/models", delay)
+                await observe_outgoing_page()
+                async with page.expect_console_message(
+                    lambda message: message.text == "Loading settings…"
+                ):
+                    await page.get_by_role("link", name="Models").click()
+                await expect(
+                    page.get_by_role("heading", name="Models", level=1, exact=True)
+                ).to_be_visible()
+
+                await page.route(f"{agent}/", delay)
+                await observe_outgoing_page()
+                async with page.expect_console_message(
+                    lambda message: message.text == "Loading conversation…"
+                ):
+                    await page.get_by_role("link", name="Back to chat").click()
+                await expect(
+                    page.locator(".chat-input-textarea textarea")
+                ).to_be_visible()
+                await expect(page.locator("#exmekh-startup")).to_have_count(0)
+
+                await page.goto(f"{agent}/settings/agent-files")
+                await expect(
+                    page.get_by_role("heading", name="Core checkpoints")
+                ).to_be_visible()
+                await expect(page.get_by_text("File count 2 · 4.0 KB")).to_be_visible()
+                await expect(
+                    page.get_by_text("Private agent checkpoints")
+                ).to_be_visible()
+                await expect(page.get_by_text("File count 1 · 1.0 KB")).to_be_visible()
+
+                await expect(
+                    page.get_by_text("12 recorded disk hits", exact=False)
+                ).to_be_visible()
+                await page.get_by_role(
+                    "spinbutton", name="Disk cache budget (MiB)"
+                ).fill("6144")
+                await page.get_by_role(
+                    "spinbutton", name="Minimum cached prefix (tokens)"
+                ).fill("64")
+                await page.get_by_role(
+                    "button", name="Save checkpoint settings"
+                ).click()
+                await expect(
+                    page.get_by_text(
+                        "Settings saved. They apply the next time a model starts."
+                    )
+                ).to_be_visible()
+                await page.reload()
+                await expect(
+                    page.get_by_role("spinbutton", name="Disk cache budget (MiB)")
+                ).to_have_value("6144")
+
+                state["reachable"] = False
+                await page.goto(f"{agent}/settings/server")
+                await expect(page.get_by_text("Core disconnected")).to_have_attribute(
+                    "data-state", "unavailable"
+                )
+                alert = page.get_by_role("alert").filter(
+                    has_text="Cannot connect to Core"
+                )
+                await expect(alert).to_be_visible()
+                await expect(alert.get_by_text(base_url, exact=True)).to_be_visible()
+                await expect(
+                    page.get_by_role("link", name="Connection", exact=True)
+                ).to_be_visible()
+                await expect(
+                    page.get_by_role("link", name="Back to chat")
+                ).to_have_count(0)
             finally:
                 await browser.close()

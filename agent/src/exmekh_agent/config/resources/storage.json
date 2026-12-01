@@ -1,5 +1,6 @@
 {
   "alert_threshold_bytes": 1073741824,
+  "attachment_cleanup_grace_seconds": 3600,
   "filename_stem_limit": 60,
   "filename_suffix_limit": 15,
   "fallback_upload_name": "uploaded_file",

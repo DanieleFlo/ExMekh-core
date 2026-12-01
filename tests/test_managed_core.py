@@ -31,6 +31,7 @@ from managed_catalog import (  # noqa: E402
     ModelCatalog,
     modes,
 )
+from managed_checkpoints import HEADER, CheckpointStore  # noqa: E402
 from managed_hardware import HardwareProbe, cuda_device  # noqa: E402
 from managed_http import ManagedHTTP  # noqa: E402
 from managed_memory import (  # noqa: E402
@@ -43,6 +44,7 @@ from managed_memory import (  # noqa: E402
     max_context,
 )
 from managed_server import Core  # noqa: E402
+from managed_startup import StartupEstimate  # noqa: E402
 from managed_worker import NativeLaunch, NativeModel, NativeWorker  # noqa: E402
 from qwen_flash_launcher import FLASH_CUDA_STANDARD  # noqa: E402
 
@@ -107,6 +109,7 @@ class ManagedMemoryTests(unittest.TestCase):
             "mode_id": "vram",
             "context_tokens": limit,
             "features": [],
+            "mtp": False,
         }
         catalog = ModelCatalog(None, None, suite_store=None, native_stores={})
         catalog.validate(profile, host)
@@ -125,6 +128,7 @@ class ManagedMemoryTests(unittest.TestCase):
         )
         self.assertEqual(option["estimated_max_context_tokens"], 262144)
         self.assertEqual(option["recommended_context_tokens"], 65536)
+        self.assertTrue(option["mtp_default"])
         self.assertEqual(option["estimated_max_context_tokens_with_vision"], 262144)
 
         host["ram_available_bytes"] = 4 * GIB
@@ -132,6 +136,64 @@ class ManagedMemoryTests(unittest.TestCase):
         self.assertEqual(limit, ((2 * GIB) // (13 * 4 * 2048)) * 4)
         host["devices"][0]["free_bytes"] = 6 * GIB
         self.assertEqual(max_context("flash", "tiered", host, weights), 0)
+
+    def test_mtp_context_limits_and_launch_selection(self):
+        catalog = ModelCatalog(None, None, suite_store=None, native_stores={})
+        host = self.cuda_host()
+        option = next(
+            item for item in modes("qwen27", host) if item["mode_id"] == "vram"
+        )
+        limit = option["estimated_max_context_tokens_with_mtp"]
+        combined = option["estimated_max_context_tokens_with_mtp_and_vision"]
+        self.assertGreater(combined, 0)
+        self.assertLess(combined, limit)
+        self.assertLess(limit, option["estimated_max_context_tokens"])
+        profile = catalog.parse_profile(
+            {
+                "model_id": "qwen27",
+                "mode_id": "vram",
+                "context_tokens": combined,
+                "features": ["vision"],
+                "mtp": True,
+            }
+        )
+        catalog.validate(profile, host)
+        with self.assertRaisesRegex(Problem, f"{combined:,} tokens"):
+            catalog.validate({**profile, "context_tokens": combined + 1}, host)
+        with self.assertRaisesRegex(Problem, "whether to enable MTP"):
+            catalog.parse_profile({**profile, "mtp": "false"})
+
+        flash = catalog.parse_profile(
+            {**profile, "model_id": "flash", "mode_id": "tiered"}
+        )
+        legacy = catalog.parse_profile(
+            {key: value for key, value in flash.items() if key != "mtp"}
+        )
+        self.assertTrue(legacy["mtp"])
+        self.assertEqual(catalog.files_for("flash", "mtp")[1], [])
+        flash_host = {**self.cuda_host(12 * GIB), "ram_available_bytes": 24 * GIB}
+        tiered = next(
+            item for item in modes("flash", flash_host) if item["mode_id"] == "tiered"
+        )
+        self.assertGreater(tiered["estimated_max_context_tokens_with_mtp"], 0)
+        self.assertLess(
+            tiered["estimated_max_context_tokens_with_mtp"],
+            tiered["estimated_max_context_tokens"],
+        )
+        for enabled in (True, False):
+            configured = catalog.parse_profile({**legacy, "mtp": enabled})
+            self.assertIs(configured["mtp"], enabled)
+            launch = NativeLaunch.for_profile(
+                Path("ds4-server"),
+                "cuda",
+                configured,
+                Path("flash.gguf"),
+                None,
+                None,
+                Path("kv"),
+            )
+            self.assertEqual("--mtp" in launch.argv, enabled)
+            self.assertEqual("--no-mtp" in launch.argv, not enabled)
 
     def test_flash_streaming_accepts_native_suite_features(self):
         cuda = {**self.cuda_host(), "ram_available_bytes": 24 * GIB}
@@ -154,6 +216,7 @@ class ManagedMemoryTests(unittest.TestCase):
                         "mode_id": mode,
                         "context_tokens": 8192,
                         "features": ["images"],
+                        "mtp": mode == "tiered",
                     }
                     catalog.validate(profile, host)
                     both = {**profile, "features": ["images", "embeddings"]}
@@ -173,7 +236,9 @@ class ManagedMemoryTests(unittest.TestCase):
         )
         for model, backend, mode, rows, override in profiles:
             with self.subTest(model=model, backend=backend, mode=mode):
-                profile = {"model_id": model, "mode_id": mode, "context_tokens": 8192}
+                profile = ModelCatalog.parse_profile(
+                    {"model_id": model, "mode_id": mode, "context_tokens": 8192}
+                )
                 launch = NativeLaunch.for_profile(
                     Path("ds4-server"),
                     backend,
@@ -255,7 +320,9 @@ class ManagedMemoryTests(unittest.TestCase):
 
     def test_replacement_recovers_only_memory_of_the_worker_on_the_same_gpu(self):
         weights = MODELS["qwen27"]["artifact"].size
-        profile = {"model_id": "qwen27", "mode_id": "vram", "context_tokens": 16384}
+        profile = ModelCatalog.parse_profile(
+            {"model_id": "qwen27", "mode_id": "vram", "context_tokens": 16384}
+        )
         resident = weights + context_bytes("qwen27", "vram", profile["context_tokens"])
         cold = self.cuda_host()
         active = self.cuda_host(22 * GIB - resident)
@@ -280,7 +347,9 @@ class ManagedMemoryTests(unittest.TestCase):
         self.assertEqual(warm, cold)
 
     def test_flash_replacement_credits_anonymous_ram_to_the_plan(self):
-        profile = {"model_id": "flash", "mode_id": "tiered", "context_tokens": 65536}
+        profile = ModelCatalog.parse_profile(
+            {"model_id": "flash", "mode_id": "tiered", "context_tokens": 65536}
+        )
         cold = self.cuda_host()
         active = {
             **self.cuda_host(3 * GIB),
@@ -302,7 +371,9 @@ class ManagedMemoryTests(unittest.TestCase):
         self.assertEqual(active["devices"][0]["free_bytes"], 21 * GIB)
 
     def test_streaming_cache_growth_is_credited_once_in_unified_memory(self):
-        profile = {"model_id": "flash", "mode_id": "ssd", "context_tokens": 4096}
+        profile = ModelCatalog.parse_profile(
+            {"model_id": "flash", "mode_id": "ssd", "context_tokens": 4096}
+        )
         cold = {
             "devices": [],
             "unified_memory": True,
@@ -374,7 +445,9 @@ class ManagedMemoryTests(unittest.TestCase):
 
         active = probe.snapshot()
         cuda_device(active)["free_bytes"] -= 16 * GIB
-        profile = {"model_id": "qwen27", "mode_id": "vram", "context_tokens": 8192}
+        profile = ModelCatalog.parse_profile(
+            {"model_id": "qwen27", "mode_id": "vram", "context_tokens": 8192}
+        )
         replacement = ReplacementMemory.observed(host, active, profile, weights, 0)
         replacement.credit(active, worker_vram=16 * GIB)
         self.assertEqual(active, host)
@@ -483,9 +556,39 @@ class ManagedCoreTests(unittest.TestCase):
                         root / "models" / "suite" / item["path"]
                         for item in spec["files"]
                     ]
-                    for path, item in zip(managed_files, spec["files"]):
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        path.write_bytes(item["path"].encode())
+
+                    def download(_store, artifact, partial, _offset, _report, _check):
+                        partial.write_bytes(artifact.path.encode())
+
+                    with patch.object(
+                        PinnedStore, "_download", autospec=True, side_effect=download
+                    ):
+                        job = core.submit(
+                            {"kind": "download", "model_id": "embeddings"}
+                        )
+                        deadline = time.monotonic() + 5
+                        while core.get_jobs(job["id"])["state"] not in {
+                            "completed",
+                            "failed",
+                        }:
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(0.02)
+                    downloaded = core.get_jobs(job["id"])
+                    self.assertEqual(downloaded["state"], "completed")
+                    self.assertEqual(len(downloaded["files"]), len(managed_files))
+                    self.assertTrue(
+                        all(item["state"] == "verified" for item in downloaded["files"])
+                    )
+                    self.assertTrue(features()["embeddings"]["installed"])
+                    self.assertIsNone(core.status()["saved_profile"])
+                    managed_files[0].write_bytes(b"corrupt")
+                    damaged = next(
+                        item
+                        for item in core.catalog()["optional_models"]
+                        if item["id"] == "embeddings"
+                    )
+                    self.assertFalse(damaged["present"])
+                    self.assertTrue(damaged["removable"])
                     removal = {"kind": "remove", "model_id": "embeddings"}
                     with core._lock:
                         core._saved = {**profile, "features": ["embeddings"]}
@@ -840,6 +943,86 @@ class ManagedCoreTests(unittest.TestCase):
             finally:
                 core.close()
 
+    def test_mtp_sidecar_downloads_once_and_restores_from_the_model_directory(self):
+        payload = b"pinned sidecar"
+        digest = hashlib.sha256(payload).hexdigest()
+        model = Artifact("target.gguf", "", len(payload), digest)
+        mtp = Artifact("mtp.gguf", "https://example.test/mtp", len(payload), digest)
+        profile = {
+            "model_id": "qwen27",
+            "mode_id": "vram",
+            "context_tokens": 8192,
+            "features": [],
+            "mtp": True,
+        }
+        host = {
+            **ManagedMemoryTests().cuda_host(),
+            "disk_free_bytes": GIB,
+        }
+
+        def download(store, artifact, path, offset, report, check):
+            self.assertEqual(artifact, mtp)
+            path.write_bytes(payload)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(MODELS["qwen27"], artifact=model, mtp=mtp),
+            patch.object(Core, "host", return_value=host),
+            patch.dict(os.environ, {"DS4_MANAGED_SERVER_BIN": sys.executable}),
+            patch.object(NativeWorker, "is_running", return_value=True),
+            patch.object(
+                NativeWorker,
+                "start",
+                return_value=NativeModel("test", "ds4.c", frozenset()),
+            ) as start,
+            patch.object(
+                PinnedStore, "_download", autospec=True, side_effect=download
+            ) as transfer,
+        ):
+            root = Path(directory)
+            models = root / "gguf"
+            models.mkdir()
+            (models / model.path).write_bytes(payload)
+            core = Core(root / "state", models, "cuda")
+            try:
+                plan = core.plan(profile)
+                self.assertEqual(plan["missing_bytes"], mtp.size)
+                self.assertEqual(
+                    core.plan({**profile, "mtp": False})["missing_bytes"], 0
+                )
+                job = core.submit({"kind": "apply", "plan_id": plan["id"]})
+                deadline = time.monotonic() + 5
+                while core.get_jobs(job["id"])["state"] not in ("completed", "failed"):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                status = core.status()
+                self.assertTrue(status["active_profile"]["mtp"])
+                self.assertTrue(status["saved_profile"]["mtp"])
+                launch = start.call_args.args[0]
+                self.assertEqual(
+                    launch.argv[launch.argv.index("--mtp-model") + 1],
+                    str(models / mtp.path),
+                )
+                transfer.assert_called_once()
+
+                (models / (mtp.path + ".verified.json")).unlink()
+                local_plan = core.plan(profile)
+                self.assertEqual(local_plan["missing_bytes"], 0)
+                self.assertFalse(local_plan["files"][1]["installed"])
+                restored = core.submit({"kind": "restore"})
+                deadline = time.monotonic() + 5
+                while core.get_jobs(restored["id"])["state"] not in (
+                    "completed",
+                    "failed",
+                ):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                self.assertEqual(core.get_jobs(restored["id"])["state"], "completed")
+                self.assertTrue(core.plan(profile)["files"][1]["installed"])
+                transfer.assert_called_once()
+            finally:
+                core.close()
+
     def test_other_store_cannot_mutate_an_artifact_during_verification(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -959,6 +1142,153 @@ with socket.socket(fileno=int(os.environ["DS4_MANAGED_LISTENER_FD"])) as listene
                     self.assertEqual(wrong_origin.exception.code, 403)
             finally:
                 core.close()
+
+    def test_explicit_lan_management_requires_token_and_numeric_address(self):
+        def authorize(server, host, authorization="", peer="192.168.10.2"):
+            server.authorize_management(
+                host=host, origin=None, authorization=authorization, peer=peer
+            )
+
+        with ManagedHTTP(("0.0.0.0", 0), None, None) as local:
+            authorize(local, "127.0.0.1:18080", peer="127.0.0.1")
+            with self.assertRaises(Problem) as rejected:
+                authorize(local, "192.168.10.10")
+            self.assertEqual(rejected.exception.status, 401)
+            with self.assertRaises(Problem):
+                authorize(local, "127.0.0.1")
+
+        with ManagedHTTP(("0.0.0.0", 0), None, "secret") as lan:
+            authorize(lan, "192.168.10.10", authorization="Bearer secret")
+            with self.assertRaises(Problem) as rejected:
+                authorize(
+                    lan, "192.168.attacker.example", authorization="Bearer secret"
+                )
+            self.assertEqual(rejected.exception.status, 403)
+
+    def test_checkpoint_storage_reports_only_managed_regular_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            cache = path / "state" / "kv"
+            private = cache / "agentic.abcdef"
+            private.mkdir(parents=True)
+            checkpoint = (
+                HEADER.pack(b"KVC\x01", 4, 5, 0, 4, 125, 3, 4096, 3, 10, 11, 5, 0)
+                + b"cache"
+            )
+            (cache / ("a" * 40 + ".kv")).write_bytes(checkpoint)
+            (private / "skill.dsk").write_bytes(b"skill")
+            (private / "context.dsh").write_bytes(b"context")
+            (private / "pending.dsk.tmp.1").write_bytes(b"ignored")
+            (cache / "untitled.kv").write_bytes(b"ignored")
+            (cache / ("b" * 40 + ".kv")).symlink_to(cache / "untitled.kv")
+            core = Core(path / "state", path / "gguf", "cpu")
+            try:
+                with ServerFixture(
+                    ManagedHTTP(("127.0.0.1", 0), core, "secret")
+                ) as base:
+                    url = base + "/v1/manage/checkpoints"
+                    with self.assertRaises(urllib.error.HTTPError) as error:
+                        urllib.request.urlopen(url, timeout=5)
+                    self.assertEqual(error.exception.code, 401)
+                    request = urllib.request.Request(
+                        url, headers={"Authorization": "Bearer secret"}
+                    )
+                    with urllib.request.urlopen(request, timeout=5) as response:
+                        self.assertEqual(
+                            json.load(response),
+                            {
+                                "durable": {"files": 1, "bytes": len(checkpoint)},
+                                "system_prompts": {
+                                    "files": 1,
+                                    "bytes": len(checkpoint),
+                                },
+                                "system_prompt_hits": 3,
+                                "agentic": {"files": 2, "bytes": 12},
+                                "policy": {"budget_mib": None, "minimum_tokens": None},
+                            },
+                        )
+                    headers = {
+                        "Authorization": "Bearer secret",
+                        "Content-Type": "application/json",
+                    }
+                    policy = {"budget_mib": 6144, "minimum_tokens": 64}
+                    request = urllib.request.Request(
+                        url + "/settings",
+                        data=json.dumps(policy).encode(),
+                        headers=headers,
+                    )
+                    with urllib.request.urlopen(request, timeout=5) as response:
+                        self.assertEqual(json.load(response), policy)
+                    restored = CheckpointStore(path / "state").policy()
+                    launch = NativeLaunch.for_profile(
+                        path / "ds4-server",
+                        "cuda",
+                        {"mode_id": "tiered", "mtp": True, "context_tokens": 4096},
+                        path / "model",
+                        None,
+                        None,
+                        cache,
+                        cache_policy=restored,
+                    )
+                    self.assertEqual(launch.argv.count("--kv-disk-space-mb"), 1)
+                    self.assertEqual(
+                        launch.argv[-4:],
+                        ("--kv-disk-space-mb", "6144", "--kv-cache-min-tokens", "64"),
+                    )
+                    request = urllib.request.Request(
+                        url + "/settings",
+                        data=json.dumps(
+                            {"budget_mib": 10000, "minimum_tokens": 64}
+                        ).encode(),
+                        headers=headers,
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as error:
+                        urllib.request.urlopen(request, timeout=5)
+                    self.assertEqual(error.exception.code, 400)
+                self.assertTrue((private / "context.dsh").is_file())
+            finally:
+                core.close()
+
+    def test_startup_estimate_reuses_context_neighbors_and_rebases_by_phase(self):
+        profile = {
+            "model_id": "qwen27",
+            "mode_id": "vram",
+            "mtp": True,
+            "context_tokens": 12000,
+            "features": ["images", "vision"],
+        }
+
+        def job(seconds, context, *, features=None, initializing=None):
+            return {
+                "state": "completed",
+                "native_load_seconds": seconds,
+                "loaded_profile": {
+                    **profile,
+                    "context_tokens": context,
+                    "features": features
+                    if features is not None
+                    else profile["features"],
+                },
+                "native_phase_offsets": {"initializing_runtime": initializing}
+                if initializing is not None
+                else {},
+            }
+
+        estimate = StartupEstimate(
+            [
+                job(5, 12000, features=[]),
+                job(100, 9973, initializing=7),
+                job(90, 13000, initializing=6),
+                {**job(2, 12000), "state": "failed"},
+            ],
+            profile,
+        )
+        estimate.record("opening_model", 0)
+        self.assertEqual(estimate.remaining(10), (85, False))
+        estimate.record("initializing_runtime", 13)
+        self.assertEqual(estimate.remaining(15), (87, False))
+        self.assertEqual(estimate.remaining(120), (None, True))
+        self.assertEqual(StartupEstimate([], profile).remaining(0), (None, False))
 
     def test_resume_download_and_require_verified_receipt(self):
         payload = b"fixture GGUF bytes"

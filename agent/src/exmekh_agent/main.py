@@ -16,13 +16,15 @@ from exmekh_agent.state.session_manager import SessionManager, session_manager
 from exmekh_agent.ui.chat.page_controller import ChatPageController
 from exmekh_agent.ui.navigation.chat_routes import ChatRoutes
 from exmekh_agent.ui.resources import render_html
+from exmekh_agent.ui.settings.activity_view import activity_page
 from exmekh_agent.ui.settings.core_navigation import (
     SETTINGS,
     STEPS,
+    activity_link,
     gate,
     route,
 )
-from exmekh_agent.ui.settings.setup_pages import setup_page, startup_page
+from exmekh_agent.ui.settings.setup_pages import setup_page
 from exmekh_agent.ui.settings.system_pages import system_settings
 from exmekh_agent.ui.shared.file_upload import upload_router
 from exmekh_agent.ui.styles import load_css
@@ -71,7 +73,7 @@ def _build_chat_page(sessions: SessionManager, connection: Connection) -> None:
             destination = ChatRoutes(sessions).path_for(session)
             current = await connect_core()
             target = (
-                route("/startup", destination)
+                activity_link(destination, follow=True)
                 if connection.status and current.kind == "unavailable"
                 else gate(current, destination)
             )
@@ -101,10 +103,30 @@ def settings_index() -> None:
 
 
 @ui.page("/settings/{section}")
-async def settings_page(section: str, return_to: str = "/", setup: int = 0) -> None:
+async def settings_page(
+    section: str,
+    return_to: str = "/",
+    setup: int = 0,
+    from_startup: str | None = None,
+    job: str = "",
+    follow: bool = False,
+) -> None:
+    if section == "features":
+        ui.navigate.to(route("/setup/features", return_to, startup_job=from_startup))
+        return
     if section not in SETTINGS:
         raise HTTPException(status_code=404)
-    await system_settings(section, return_to, setup)
+    if section == "profile":
+        await setup_page("model", return_to, startup_job=from_startup)
+        return
+    if section == "activity":
+        await activity_page(
+            return_to,
+            job or from_startup or "",
+            follow=follow or from_startup is not None,
+        )
+        return
+    await system_settings(section, return_to, setup, startup_job=from_startup)
 
 
 @ui.page("/setup/{step}")
@@ -115,15 +137,19 @@ async def configure_page(
     mode: str = "",
     tokens: int = 0,
     features: str = "",
+    mtp: bool | None = None,
+    from_startup: str | None = None,
 ) -> None:
     if step not in STEPS:
         raise HTTPException(status_code=404)
-    await setup_page(step, return_to, model, mode, tokens, features)
+    await setup_page(
+        step, return_to, model, mode, tokens, features, mtp, startup_job=from_startup
+    )
 
 
 @ui.page("/startup")
-async def loading_page(return_to: str = "/", job: str = "") -> None:
-    await startup_page(return_to, job)
+def loading_page(return_to: str = "/", job: str = "") -> None:
+    ui.navigate.to(activity_link(return_to, job, follow=True))
 
 
 def run() -> None:

@@ -40,6 +40,14 @@ class JsonRecordStore[T: BaseModel]:
                 )
         return records
 
+    def read_saved(self, record_id: str) -> str:
+        """Read the exact serialized record written by this store."""
+        path = self._path(record_id)
+        with self._write_lock:
+            if path.is_symlink():
+                raise FileNotFoundError(path.name)
+            return path.read_text(encoding="utf-8")
+
     def save(self, record_id: str, record: T) -> None:
         path = self._path(record_id)
         with self._write_lock:

@@ -32,9 +32,16 @@ MODELS = {
             927607488,
             "cbb841a9ee0636b2ec172f5bb8df2ea8dfeb01e90fe7c6126581d662a0b4e43e",
         ),
+        "mtp": qwen_artifact(
+            "mtp-Qwen3.8-27B-Q4_0.gguf",
+            "MTP/mtp-Qwen3.8-27B-Q4_0.gguf",
+            1369590656,
+            "50d9ce5a6da381bbcfb31061cf73df94a90e6faf8efeddee379a9cb8f1501c6e",
+        ),
     },
     "flash": {
         "name": "Qwen3.8 Flash Next Q2",
+        "embedded_mtp": True,
         "artifact": Artifact(
             "Qwen3.8-Flash-Next-Q2.gguf",
             f"{HF}/antirez/qwen3.8-flash-next-gguf/resolve/main/Qwen3.8-Flash-Next-Q2.gguf",
@@ -63,11 +70,19 @@ SUITE_MANIFESTS = {
 }
 
 
+def _default_mtp(model, mode):
+    return model == "flash" and mode == "tiered"
+
+
 def modes(model, host):
     """Expose qualified envelopes. The worker performs native admission at load."""
     metal = host["backend"] == "metal" and host["system"] == "Darwin"
-    weights = MODELS[model]["artifact"].size
-    vision = MODELS[model].get("vision")
+    entry = MODELS[model]
+    weights = entry["artifact"].size
+    vision = entry.get("vision")
+    mtp = entry.get("mtp")
+    supports_mtp = bool(mtp or entry.get("embedded_mtp"))
+    mtp_bytes = mtp.size if mtp else 0
     labels = {
         "ssd": "SSD streaming",
         "tiered": "CUDA streaming (VRAM, RAM and SSD)",
@@ -89,23 +104,46 @@ def modes(model, host):
         if key == "tiered" and (model != "flash" or host["backend"] != "cuda"):
             continue
         limit = max_context(model, key, host, weights)
+        vision_bytes = (
+            vision.size if vision and (model != "flash" or key == "tiered") else 0
+        )
         vision_limit = (
-            max_context(model, key, host, weights, vision.size)
-            if vision and limit and (model != "flash" or key == "tiered")
+            max_context(model, key, host, weights, vision_bytes)
+            if limit and vision_bytes
             else 0
         )
         recommended = min(limit, 65536) if key == "tiered" else limit
-        options.append(
-            {
-                "mode_id": key,
-                "label": label,
-                "available": bool(limit),
-                "reason": None if limit else reasons[key],
-                "estimated_max_context_tokens": limit or None,
-                "recommended_context_tokens": recommended or None,
-                "estimated_max_context_tokens_with_vision": vision_limit or None,
-            }
-        )
+        option = {
+            "mode_id": key,
+            "label": label,
+            "available": bool(limit),
+            "reason": None if limit else reasons[key],
+            "estimated_max_context_tokens": limit or None,
+            "recommended_context_tokens": recommended or None,
+            "estimated_max_context_tokens_with_vision": vision_limit or None,
+        }
+        if limit and supports_mtp:
+            mtp_limit = max_context(
+                model, key, host, weights, mtp=True, mtp_bytes=mtp_bytes
+            )
+            option.update(
+                mtp_default=_default_mtp(model, key),
+                estimated_max_context_tokens_with_mtp=mtp_limit,
+                estimated_max_context_tokens_with_mtp_and_vision=(
+                    max_context(
+                        model,
+                        key,
+                        host,
+                        weights,
+                        vision_bytes,
+                        mtp=True,
+                        mtp_bytes=mtp_bytes,
+                    )
+                    if mtp_limit and vision_bytes
+                    else 0
+                ),
+            )
+        options.append(option)
     return options
 
 
@@ -135,6 +173,10 @@ class ModelCatalog:
     @staticmethod
     def vision_file(model_id):
         return MODELS[model_id]["vision"]
+
+    @staticmethod
+    def mtp_file(model_id):
+        return MODELS[model_id].get("mtp")
 
     def suite_bundle(self, feature):
         try:
@@ -167,6 +209,7 @@ class ModelCatalog:
                     missing_bytes=sum(state.missing_bytes for state in states),
                     installed=all(state.installed for state in states),
                     present=all(store.has_complete_file(item) for item in assets),
+                    has_files=any(state.present for state in states),
                     managed=store is self._suite_store,
                 )
             except (OSError, Problem) as error:
@@ -186,6 +229,7 @@ class ModelCatalog:
             payload.get(key) for key in ("model_id", "mode_id", "context_tokens")
         )
         features = payload.get("features", [])
+        mtp = payload.get("mtp", _default_mtp(model, mode))
         if (
             not isinstance(model, str)
             or model not in MODELS
@@ -203,11 +247,14 @@ class ModelCatalog:
             feature not in ("vision", "images", "embeddings") for feature in features
         ):
             raise Problem("FEATURE_INVALID", "Choose supported features.")
+        if type(mtp) is not bool:
+            raise Problem("MTP_INVALID", "Choose whether to enable MTP.")
         return {
             "model_id": model,
             "mode_id": mode,
             "context_tokens": context,
             "features": sorted(set(features)),
+            "mtp": mtp,
         }
 
     def _features(self, model_id, host, mode=None):
@@ -262,6 +309,11 @@ class ModelCatalog:
             artifact = model["artifact"]
             state = self._store.inspect(artifact)
             options = modes(key, host)
+            mtp_modes = [
+                option["mode_id"]
+                for option in options
+                if option.get("estimated_max_context_tokens_with_mtp")
+            ]
             data.append(
                 {
                     "id": key,
@@ -273,9 +325,17 @@ class ModelCatalog:
                     "importable": not state.installed and state.present,
                     "modes": options,
                     "features": self._describe_features(key, host, options, suite),
+                    "mtp": self._describe_mtp(key, mtp_modes),
                 }
             )
         return data, list(suite.values())
+
+    def _describe_mtp(self, model, available_modes):
+        if MODELS[model].get("embedded_mtp"):
+            return {"available_modes": available_modes, "embedded": True}
+        if "mtp" in MODELS[model]:
+            return self._feature_entry(model, "mtp", available_modes, None, {})
+        return None
 
     def _describe_features(self, model, host, options, suite):
         qualified = {
@@ -337,8 +397,12 @@ class ModelCatalog:
 
     def inspect_profile_files(self, profile):
         files = []
-        for feature in (None, *profile["features"]):
-            store, artifacts = self.files_for(profile["model_id"], feature)
+        sources = self.required_files(profile)
+        sources.update(
+            (feature, self.files_for(profile["model_id"], feature))
+            for feature in profile["features"]
+        )
+        for feature, (store, artifacts) in sources.items():
             for artifact in artifacts:
                 state = store.inspect(artifact)
                 files.append(
@@ -352,11 +416,21 @@ class ModelCatalog:
                 )
         return files
 
+    def required_files(self, profile):
+        model = profile["model_id"]
+        required = {None: self.files_for(model, None)}
+        if profile["mtp"] and self.mtp_file(model):
+            required["mtp"] = self.files_for(model, "mtp")
+        return required
+
     def files_for(self, model_id, feature):
         if feature is None:
             return self._store, [self.model_file(model_id)]
         if feature == "vision":
             return self._store, [self.vision_file(model_id)]
+        if feature == "mtp":
+            artifact = self.mtp_file(model_id)
+            return self._store, [artifact] if artifact else []
         return self.suite_bundle(feature)
 
     @staticmethod
@@ -388,11 +462,17 @@ class ModelCatalog:
         for name in profile["features"]:
             if not features[name][0]:
                 raise Problem("FEATURE_UNAVAILABLE", features[name][1])
-        key = (
-            "estimated_max_context_tokens_with_vision"
-            if "vision" in profile["features"]
-            else "estimated_max_context_tokens"
-        )
+        key = "estimated_max_context_tokens"
+        if profile["mtp"]:
+            key += "_with_mtp"
+            if key not in option:
+                raise Problem(
+                    "MTP_UNAVAILABLE", "MTP is unavailable for this memory mode."
+                )
+            if "vision" in profile["features"]:
+                key += "_and_vision"
+        elif "vision" in profile["features"]:
+            key += "_with_vision"
         limit = option[key] or 0
         if profile["context_tokens"] > limit:
             raise Problem(

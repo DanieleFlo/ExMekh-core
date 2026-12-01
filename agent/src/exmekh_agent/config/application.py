@@ -119,6 +119,7 @@ class AppConfig:
         )
     )
     data_dir: Path = field(default_factory=lambda: DEFAULT_DATA_DIR)
+    env_path: Path = field(default_factory=lambda: DEFAULT_ENV_PATH)
 
     def __post_init__(self) -> None:
         self._validate_compaction_threshold(self.auto_compaction_threshold_percent)
@@ -130,7 +131,7 @@ class AppConfig:
 
     def save_to_env(self, env_path: Path | None = None) -> bool:
         """Persist settings atomically, reporting failure without changing the old file."""
-        env_path = env_path or DEFAULT_ENV_PATH
+        env_path = env_path or self.env_path
         lines: list[str] = []
         if env_path.exists():
             try:

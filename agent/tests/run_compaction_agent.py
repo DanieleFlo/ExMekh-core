@@ -7,7 +7,7 @@ from typing import Any
 
 from nicegui import app
 
-from exmekh_agent.config import application, config
+from exmekh_agent.config import config
 from exmekh_agent.exmekh_bridge.agents import agent_runner
 from exmekh_agent.main import main
 from exmekh_agent.state.session_manager import session_manager
@@ -39,7 +39,6 @@ config.capabilities_path = str(TEST_CAPABILITIES)
 config.work_root = str(config.data_dir / "work")
 config.base_url = f"http://{config.host}:{config.port}/provider/v1"
 config.auto_compaction_threshold_percent = 80
-application.DEFAULT_ENV_PATH = config.data_dir / "settings.env"
 
 
 @app.get("/provider/v1/models")

@@ -20,6 +20,7 @@ from exmekh_agent.config.agents import DEFAULTS as AGENT_DEFAULTS
 from exmekh_agent.config.catalogs import message as app_text
 from exmekh_agent.config.catalogs import presentation_settings
 from exmekh_agent.config.paths import BUNDLED_CAPABILITIES_DIR
+from exmekh_agent.config.storage import DEFAULTS as STORAGE_DEFAULTS
 from exmekh_agent.exmekh_bridge.resources import load_prompt
 from exmekh_agent.state.agent_design import AgentDesign, AgentProfile, DesignNode
 from exmekh_agent.utils.markdown import markdown_parts as markdown_parts
@@ -63,6 +64,14 @@ class CapabilityRepository:
         self._data_dir = data_dir or config.data_dir
         self._library_path = DefaultCapabilities().capabilities_path
 
+    @property
+    def reusable_directory(self) -> Path:
+        return self._data_dir / STORAGE_DEFAULTS["capability_cache_directory"]
+
+    @property
+    def generated_directory(self) -> Path:
+        return self._data_dir / "agent-designs"
+
     def default_capabilities_for(
         self, root_name: str, paths: list[Path], tool_hooks: dict[str, ToolHooks]
     ) -> DefaultCapabilities:
@@ -98,7 +107,7 @@ class CapabilityRepository:
             BUNDLED_CAPABILITIES_DIR,
         ]
         roots.extend(Path(path).expanduser() for path in paths or [] if path)
-        roots.append(self._data_dir / "agent-capabilities")
+        roots.append(self.reusable_directory)
         catalog: dict[tuple[str, str], DesignNode] = {}
         for root in roots:
             for kind, folder in (
@@ -428,7 +437,7 @@ class CapabilityRepository:
                     "errors_capabilities.capability_repository.choose_a_new_capability_name_using_letters_numbers_or"
                 )
             )
-        root = self._data_dir / "agent-capabilities"
+        root = self.reusable_directory
         folder = {"hds": "hds", "skill": "deep-skill", "tool": "tools"}[node.kind]
         destination = root / folder / name
         if node.kind != "tool":
@@ -478,7 +487,7 @@ class CapabilityRepository:
         """Generate a versioned capabilities folder per HDS from a validated design."""
         design = self.expand_skill_connections(design)
         design.validate_connected()
-        version = self._data_dir / "agent-designs" / uuid4().hex
+        version = self.generated_directory / uuid4().hex
         for hds in [node for node in design.nodes if node.kind == "hds"]:
             folder = version / hds.id / "capabilities"
             for kind in ("hds", "deep-skill", "tools", "exit-tool"):

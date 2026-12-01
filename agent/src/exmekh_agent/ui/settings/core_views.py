@@ -15,15 +15,14 @@ from exmekh_agent.exmekh_bridge.providers.core_management import (
     CoreProblem,
     CoreStatus,
 )
-from exmekh_agent.ui.resources import presentation_config, ui_text
+from exmekh_agent.ui.resources import presentation_config, render_html, ui_text
 from exmekh_agent.ui.settings.core_navigation import (
     FEATURES,
     SETTINGS,
     SETTINGS_GROUP_LABELS,
     SETTINGS_GROUPS,
     STEPS,
-    feature_matches_mode,
-    profile_link,
+    activity_link,
     route,
     settings_group,
 )
@@ -32,6 +31,7 @@ from exmekh_agent.utils.formatting import format_file_size
 
 STYLES = presentation_config("controls/system_pages")
 ActionTone = Literal["neutral", "accent", "positive", "caution", "danger"]
+ConnectionState = Literal["checking", "connected", "unavailable", "external"]
 PHASES = {
     "checking_profile": ui_text("system_settings.checking_saved_profile"),
     "queued": ui_text("system_settings.queued"),
@@ -63,9 +63,10 @@ def action_button(
     on_click: Handler[ClickEventArguments] | None = None,
     *,
     tone: ActionTone = "neutral",
+    icon: str | None = None,
 ) -> ui.button:
     return (
-        ui.button(label, on_click=on_click, color=None)
+        ui.button(label, on_click=on_click, color=None, icon=icon)
         .props(STYLES["props.unelevated_no_caps"])
         .classes(STYLES["classes.control"])
         .props(f"data-tone={tone}")
@@ -73,54 +74,85 @@ def action_button(
 
 
 @contextmanager
-def core_frame(
+def _core_frame(
     destination: str,
     *,
-    settings: bool = False,
-    group: str | None = None,
+    group: str,
     show_back: bool = True,
-    connected: bool | None = None,
-    extra_classes: str = "",
+    startup_job: str | None = None,
+    connection_state: ConnectionState | None = None,
 ):
     load_css()
+    ui.add_body_html(
+        render_html(
+            "settings/navigation_loading.html",
+            chat_label=ui_text("chat.page_controller.loading_conversation"),
+            settings_label=ui_text("system_settings.loading_settings"),
+        )
+    )
     ui.dark_mode().enable()
-    with (
-        ui.element("section").classes(STYLES["classes.console"]).classes(extra_classes)
-    ):
+    with ui.element("section").classes(STYLES["classes.console"]):
         with ui.element("header").classes(STYLES["classes.topbar"]):
             with ui.row().classes(STYLES["classes.brand"]):
                 ui.label(ui_text("system_settings.exmekh_agent"))
                 badge = None
-                if connected is not None:
+                if connection_state is not None:
                     badge = (
                         ui.label("")
                         .classes(STYLES["classes.status"])
                         .props(STYLES["props.role_status"])
                     )
-                    show_connection(badge, connected)
+                    show_connection(badge, connection_state)
+            back = None
             if show_back:
-                key = "back_to_chat" if settings else "system_settings"
                 target = (
-                    destination if settings else route("/settings/server", destination)
+                    activity_link(destination, startup_job, follow=True)
+                    if startup_job is not None
+                    else destination
                 )
-                ui.link(ui_text(f"system_settings.{key}"), target).classes(
+                key = "back_to_activity" if startup_job is not None else "back_to_chat"
+                back = ui.link(ui_text(f"system_settings.{key}"), target).classes(
                     STYLES["classes.header_link"]
                 )
-        if group:
-            label = ui_text("system_settings.settings_groups")
-            with (
-                ui.element("nav")
-                .classes(STYLES["classes.settings_tabs"])
-                .props(f'aria-label="{label}"')
-            ):
-                for key, sections in SETTINGS_GROUPS.items():
-                    link = ui.link(
-                        SETTINGS_GROUP_LABELS[key],
-                        route(f"/settings/{sections[0]}", destination),
-                    )
-                    if key == group:
-                        link.props(STYLES["props.aria_current_page"])
-        yield badge
+        label = ui_text("system_settings.settings_groups")
+        with (
+            ui.element("nav")
+            .classes(STYLES["classes.settings_tabs"])
+            .props(f'aria-label="{label}"')
+        ):
+            for key, sections in SETTINGS_GROUPS.items():
+                link = ui.link(
+                    SETTINGS_GROUP_LABELS[key],
+                    route(
+                        f"/settings/{sections[0]}", destination, startup_job=startup_job
+                    ),
+                )
+                if key == group:
+                    link.props(STYLES["props.aria_current_page"])
+        yield badge, back
+
+
+def _setup_navigation(step: str, targets: dict[str, str]) -> dict[str, ui.link]:
+    links = {}
+    with ui.element("div").classes(STYLES["classes.setup_branch"]):
+        with ui.row().classes(STYLES["classes.setup_parent"]):
+            parent = ui.label(SETTINGS["profile"])
+            ui.icon(STYLES["icons.collapse_profile"]).props(
+                STYLES["props.decorative_icon"]
+            )
+        with (
+            ui.element("div")
+            .classes(STYLES["classes.setup_steps"])
+            .props(f'role=group aria-labelledby="{parent.html_id}"')
+        ):
+            for key, label in STEPS.items():
+                if key == step:
+                    ui.label(label).props(STYLES["props.aria_current_step"])
+                elif target := targets.get(key):
+                    links[key] = ui.link(label, target)
+                else:
+                    ui.label(label).props(STYLES["props.aria_disabled"])
+    return links
 
 
 @contextmanager
@@ -132,82 +164,75 @@ def page(
     *,
     setup_step: str | None = None,
     setup_links: dict[str, str] | None = None,
-    configured_setup: bool = False,
     show_back: bool = True,
-    connected: bool | None = None,
+    startup_job: str | None = None,
+    connection_state: ConnectionState | None = None,
 ):
-    group = (
-        settings_group(section) if section else "server" if configured_setup else None
-    )
+    group = settings_group(section) if section else "server"
     links = {}
-    with core_frame(
+    with _core_frame(
         destination,
-        settings=group is not None,
         group=group,
         show_back=show_back,
-        connected=connected,
-    ):
-        has_navigation = section or setup_step
-        layout = (
-            STYLES["classes.settings_layout"]
-            if has_navigation
-            else STYLES["classes.w_full"]
-        )
-        with ui.element("div").classes(layout):
-            if has_navigation:
-                labels = (
-                    {key: SETTINGS[key] for key in SETTINGS_GROUPS[group]}
-                    if section
-                    else STEPS
-                    if configured_setup
-                    else {**STEPS, "startup": ui_text("system_settings.startup_step")}
-                )
-                navigation_label = ui_text(
-                    "system_settings.settings_sections"
-                    if section
-                    else "system_settings.setup_steps"
-                )
-                with (
-                    ui.element("nav")
-                    .classes(STYLES["classes.settings_navigation"])
-                    .props(f'aria-label="{navigation_label}"')
-                ):
-                    for key, label in labels.items():
-                        if key == (section or setup_step):
-                            ui.label(label).props(
-                                STYLES[
-                                    "props.aria_current_page"
-                                    if section
-                                    else "props.aria_current_step"
-                                ]
-                            )
-                            continue
-                        target = (
-                            route(f"/settings/{key}", destination)
-                            if section
-                            else (setup_links or {}).get(key)
-                        )
-                        if target:
-                            links[key] = ui.link(label, target)
+        startup_job=startup_job,
+        connection_state=connection_state,
+    ) as (badge, back):
+        with ui.element("div").classes(STYLES["classes.settings_layout"]):
+            navigation_label = ui_text("system_settings.settings_sections")
+            with (
+                ui.element("nav")
+                .classes(STYLES["classes.settings_navigation"])
+                .props(f'aria-label="{navigation_label}"')
+            ):
+                for key in SETTINGS_GROUPS[group]:
+                    if key == "profile":
+                        if setup_step:
+                            links = _setup_navigation(setup_step, setup_links or {})
                         else:
-                            ui.label(label).props(STYLES["props.aria_disabled"])
+                            with (
+                                ui.link(
+                                    target=route(
+                                        "/settings/profile",
+                                        destination,
+                                        startup_job=startup_job,
+                                    )
+                                )
+                                .classes(STYLES["classes.setup_parent"])
+                                .props(STYLES["props.aria_collapsed"])
+                            ):
+                                ui.label(SETTINGS[key])
+                                ui.icon(STYLES["icons.expand_profile"]).props(
+                                    STYLES["props.decorative_icon"]
+                                )
+                    elif key == section:
+                        ui.label(SETTINGS[key]).props(STYLES["props.aria_current_page"])
+                    else:
+                        ui.link(
+                            SETTINGS[key],
+                            route(
+                                f"/settings/{key}", destination, startup_job=startup_job
+                            ),
+                        )
             with ui.column().classes(STYLES["classes.settings_body"]):
-                with ui.column().classes(STYLES["classes.w_full_gap_1"]):
-                    ui.label(title).classes(STYLES["classes.heading"]).props(
-                        STYLES["props.heading"]
-                    )
-                    if subtitle:
-                        ui.label(subtitle).classes(STYLES["classes.subtitle"])
-                yield links
+                if title:
+                    with ui.column().classes(STYLES["classes.w_full_gap_1"]):
+                        ui.label(title).classes(STYLES["classes.heading"]).props(
+                            STYLES["props.heading"]
+                        )
+                        if subtitle:
+                            ui.label(subtitle).classes(STYLES["classes.subtitle"])
+                yield links, badge, back
 
 
-def show_connection(badge, connected: bool) -> None:
-    key = "core_connected" if connected else "connecting_to_core"
+def show_connection(badge: ui.label, state: ConnectionState) -> None:
+    key = {
+        "checking": "connecting_to_core",
+        "connected": "core_connected",
+        "unavailable": "core_disconnected",
+        "external": "external_provider",
+    }[state]
     badge.set_text(ui_text(f"system_settings.{key}"))
-    badge.classes(
-        add=STYLES["classes.connected"] if connected else None,
-        remove=None if connected else STYLES["classes.connected"],
-    )
+    badge.props["data-state"] = state
 
 
 def block(title: str, detail: str = "") -> None:
@@ -356,6 +381,8 @@ def progress(job: CoreJob, *, details: bool = False, show_error: bool = True) ->
             metrics.append(
                 ui_text(f"system_settings.{key}", duration=timespan(data.eta_seconds))
             )
+        elif data and data.unit == "milestones" and state == "running" and data.overdue:
+            metrics.append(ui_text("system_settings.startup_overdue"))
         elif data and data.unit == "milestones" and state == "running":
             metrics.append(ui_text("system_settings.load_estimate_unavailable"))
     if metrics:
@@ -387,9 +414,14 @@ def transfer_queue(job: CoreJob) -> None:
         )
     ).classes(STYLES["classes.transfer_count"])
     for feature, files in groupby(job.files, key=lambda file: file.feature):
-        ui.label(FEATURES.get(feature, ui_text("system_settings.chat_model"))).classes(
-            STYLES["classes.transfer_group"]
-        ).props(STYLES["props.subheading"])
+        label = (
+            ui_text("system_settings.mtp")
+            if feature == "mtp"
+            else FEATURES.get(feature, ui_text("system_settings.chat_model"))
+        )
+        ui.label(label).classes(STYLES["classes.transfer_group"]).props(
+            STYLES["props.subheading"]
+        )
         with ui.element("ul").classes(STYLES["classes.transfer_list"]):
             for file in files:
                 icon, key = FILE_STATES.get(file.state, FILE_STATES["queued"])
@@ -430,48 +462,6 @@ def transfer_queue(job: CoreJob) -> None:
                     ui.label(" · ".join(details)).classes(
                         STYLES["classes.transfer_details"]
                     )
-
-
-def activation_view(job: CoreJob | None, error: dict | None) -> None:
-    files = bool(job and job.preparing_files)
-    failure = job.error if job else None
-    if not failure and (job is None or not job.active):
-        failure = error
-    if failure or (job and job.state == "failed"):
-        icon, title = "error_outline", "core_startup_failed"
-    elif job and job.state in {"cancelled", "interrupted"}:
-        icon, title = "pause_circle_outline", f"core_startup_{job.state}"
-    elif files:
-        icon, title = "file_download", "model_files"
-    else:
-        icon, title = "memory", "core_startup"
-    subtitle = "model_files_detail" if files else "loading_model_detail"
-    classes = STYLES[
-        "classes.activation_files" if files else "classes.activation_loading"
-    ]
-    with ui.column().classes(classes):
-        with ui.row().classes(STYLES["classes.activation_heading"]):
-            with ui.element("span").classes(STYLES["classes.activation_icon"]):
-                ui.icon(icon).props(STYLES["props.decorative_icon"])
-            with ui.column().classes(STYLES["classes.gap_0"]):
-                ui.label(ui_text(f"system_settings.{title}")).classes(
-                    STYLES["classes.heading"]
-                ).props(STYLES["props.heading"])
-                if job:
-                    ui.label(job.model_name or job.model_id).classes(
-                        STYLES["classes.activation_model"]
-                    )
-                if title in {"core_startup", "model_files"}:
-                    ui.label(ui_text(f"system_settings.{subtitle}")).classes(
-                        STYLES["classes.subtitle"]
-                    )
-        if files and job.files:
-            transfer_queue(job)
-        elif job:
-            with ui.column().classes(STYLES["classes.activation_status"]):
-                progress(job, details=files, show_error=False)
-        if failure:
-            ui.label(failure["message"]).classes(STYLES["classes.text_negative"])
 
 
 async def job_action(client: CoreClient, job: CoreJob, action: str) -> None:
@@ -540,109 +530,107 @@ def job_poll(
     ui.timer(1.5, refresh)
 
 
-def row_for_model(
-    client: CoreClient,
-    model: dict,
-    jobs: list[CoreJob],
-    *,
-    choose=None,
-    selected=False,
-    configure_url: str | None = None,
-    active_chat_model: bool = False,
-) -> None:
-    model_id = model["id"]
-    model_jobs = [
-        item
-        for item in jobs
-        if item.model_id == model_id and item.kind in {"download", "import"}
+def _model_job(jobs: list[CoreJob], model_id: str) -> CoreJob | None:
+    matching = [
+        job
+        for job in jobs
+        if job.model_id == model_id
+        and job.kind in {"download", "import", "remove", "discard"}
     ]
-    latest = model_jobs[0] if model_jobs else None
-    job = next((item for item in model_jobs if item.active), latest)
+    return next(
+        (job for job in matching if job.active), matching[0] if matching else None
+    )
 
-    async def operation(kind: str) -> None:
+
+def _file_action(client: CoreClient, model_id: str, kind: str) -> ui.button:
+    async def run() -> None:
         try:
             await client.start_job(kind, model_id=model_id)
         except CoreProblem as error:
             notify_error(error)
 
+    label = {
+        "download": "download",
+        "import": "verify_local_file",
+        "discard": "discard_partial_download",
+    }[kind]
+    return action_button(
+        ui_text(f"system_settings.{label}"),
+        run,
+        tone="danger" if kind == "discard" else "accent",
+    )
+
+
+def _model_file_progress(
+    client: CoreClient, model_id: str, job: CoreJob | None, *, can_discard: bool = False
+) -> None:
+    if not job or job.state == "completed":
+        return
+    progress(job)
+    job_controls(client, job)
+    if can_discard and (job.error or {}).get("code") in {
+        "RESUME_UNAVAILABLE",
+        "CHECKSUM_MISMATCH",
+    }:
+        _file_action(client, model_id, "discard")
+
+
+def row_for_model(
+    client: CoreClient,
+    model: dict,
+    jobs: list[CoreJob],
+    *,
+    choose,
+    selected: bool,
+) -> None:
+    """A selectable model in the startup wizard, including download-and-start."""
+    model_id = model["id"]
+    job = _model_job(jobs, model_id)
     enabled = any(mode["available"] for mode in model["modes"])
     with ui.column().classes(STYLES["classes.item"]):
         with ui.row().classes(
             STYLES["classes.w_full_items_center_justify_between_gap_3"]
         ):
-            if choose is not None:
-                with ui.element("label").classes(STYLES["classes.choice"]):
-                    radio = (
-                        ui.element("input")
-                        .props(STYLES["props.model_radio"])
-                        .classes(STYLES["classes.radio"])
-                    )
-                    if selected:
-                        radio.props(STYLES["props.checked"])
-                    if not enabled:
-                        radio.props(STYLES["props.disabled"])
-                    radio.on("change", choose)
-                    model_identity(model)
-            else:
-                model_identity(model)
-            with ui.row().classes(STYLES["classes.items_center_gap_2"]):
-                if model["installed"]:
-                    status_key = (
-                        "active_chat_model"
-                        if active_chat_model
-                        else "already_downloaded"
-                    )
-                    ui.label(ui_text(f"system_settings.{status_key}")).classes(
-                        STYLES["classes.installed_status"]
-                    )
-                elif (choose is None or enabled) and (not job or not job.active):
-                    kind = "import" if model["importable"] else "download"
-                    label = ui_text(
-                        "system_settings.verify_local_file"
-                        if kind == "import"
-                        else "system_settings.download"
-                    )
-                    action_button(label, lambda: operation(kind), tone="accent")
-                if configure_url:
-                    label = ui_text("system_settings.configure_as_chat_model")
-                    if active_chat_model:
-                        action_button(label, tone="accent").disable()
-                    else:
-                        action_link(label, configure_url, tone="accent")
-                if choose is None and (not job or not job.active):
-                    if (model["installed"] or model["importable"]) and model.get(
-                        "removable", False
-                    ):
-                        removal_button(
-                            client,
-                            model_id,
-                            ui_text("system_settings.remove"),
-                            ui_text(
-                                "system_settings.confirm_model_removal",
-                                filename=model["filename"],
-                            ),
-                        )
-        if job and job.state != "completed":
-            progress(job)
-            job_controls(client, job)
-            if (job.error or {}).get("code") in {
-                "RESUME_UNAVAILABLE",
-                "CHECKSUM_MISMATCH",
-            } and not model["importable"]:
-                action_button(
-                    ui_text("system_settings.discard_partial_download"),
-                    lambda: operation("discard"),
-                    tone="danger",
+            with ui.element("label").classes(STYLES["classes.choice"]):
+                radio = (
+                    ui.element("input")
+                    .props(STYLES["props.model_radio"])
+                    .classes(STYLES["classes.radio"])
                 )
-        if choose is not None and not enabled:
+                if selected:
+                    radio.props(STYLES["props.checked"])
+                if not enabled:
+                    radio.props(STYLES["props.disabled"])
+                radio.on("change", choose)
+                model_identity(model)
+            if model["installed"]:
+                ui.label(ui_text("system_settings.already_downloaded")).classes(
+                    STYLES["classes.installed_status"]
+                )
+            elif enabled and not (job and job.active):
+                _file_action(
+                    client, model_id, "import" if model["importable"] else "download"
+                )
+        _model_file_progress(client, model_id, job, can_discard=not model["importable"])
+        if not enabled:
             ui.label(
                 ui_text("system_settings.no_qualified_memory_mode_for_this_hardware")
             ).classes(STYLES["classes.opacity_75_text_sm"])
 
 
-def removal_button(
-    client: CoreClient, model_id: str, label: str, confirmation: str
+def _removal_button(
+    client: CoreClient, model_id: str, confirmation: str, *, unavailable: str | None
 ) -> None:
+    label = ui_text("system_settings.remove")
+    button = action_button(
+        "", tone="danger", icon=STYLES["icons.remove_model"]
+    ).classes(STYLES["classes.model_remove"])
+    button.props["aria-label"] = label
+    button.props["title"] = unavailable or label
+    if unavailable:
+        button.disable()
+        return
+
     async def remove() -> None:
         confirm.close()
         try:
@@ -655,89 +643,102 @@ def removal_button(
         with ui.row():
             action_button(ui_text("system_settings.keep_model"), confirm.close)
             action_button(label, remove, tone="danger")
-    action_button(label, confirm.open, tone="danger")
+    button.on_click(confirm.open)
 
 
-def row_for_optional_model(
+def row_for_inventory_model(
     client: CoreClient,
     model: dict,
     jobs: list[CoreJob],
-    profile: dict,
-    capability: dict,
-    destination: str,
+    *,
+    active: bool,
+    selection: tuple[str, str] | None = None,
+    deselection: str | None = None,
+    reason: str | None = None,
 ) -> None:
     model_id = model["id"]
-    features = set(profile.get("features", ()))
-    enabled = model_id in features
-    compatible = feature_matches_mode(capability, profile["mode_id"])
-    job = next((item for item in jobs if item.model_id == model_id), None)
+    optional = model_id in FEATURES
+    installed = model.get("installed", False)
+    present = installed or model.get("present", False) or model.get("importable", False)
+    external = optional and present and not model.get("managed", True)
+    job = _model_job(jobs, model_id)
+    busy = bool(job and job.active)
+    status = (
+        "model_in_use"
+        if active
+        else "already_downloaded"
+        if installed
+        else "available_for_verification"
+        if present
+        else "model_unavailable"
+        if model.get("error")
+        else "model_available_to_download"
+    )
     with ui.column().classes(STYLES["classes.item"]):
-        with ui.row().classes(
-            STYLES["classes.w_full_items_center_justify_between_gap_3"]
-        ):
-            block(model["name"], FEATURES[model_id])
+        with ui.element("div").classes(STYLES["classes.inventory_row"]):
+            with ui.column().classes(STYLES["classes.w_full_gap_1"]):
+                if optional:
+                    details = [FEATURES[model_id]]
+                    if "size_bytes" in model:
+                        details.append(format_file_size(model["size_bytes"]))
+                    block(model["name"], " · ".join(details))
+                else:
+                    model_identity(model)
+                if not busy or active:
+                    ui.label(ui_text(f"system_settings.{status}")).classes(
+                        STYLES["classes.model_status"]
+                    ).props(
+                        f"data-state={'active' if active else 'installed' if installed else 'available'}"
+                    )
+                if external:
+                    ui.label(
+                        ui_text("system_settings.optional_model_local_source")
+                    ).classes(STYLES["classes.item_detail"])
+                if deselection and not active:
+                    ui.label(ui_text("system_settings.optional_model_enabled")).classes(
+                        STYLES["classes.item_detail"]
+                    )
             with ui.row().classes(STYLES["classes.items_center_gap_2"]):
-                if enabled or compatible:
-                    next_features = (
-                        features - {model_id} if enabled else features | {model_id}
-                    )
+                if not busy and not installed and not active and not model.get("error"):
+                    _file_action(client, model_id, "import" if present else "download")
+                if not busy and not active and installed and selection:
+                    label, target = selection
+                    action_link(label, target, tone="accent")
+                if deselection:
                     action_link(
-                        ui_text(
-                            "system_settings.disable_optional_model"
-                            if enabled
-                            else "system_settings.enable_optional_model"
-                        ),
-                        profile_link(
-                            {**profile, "features": sorted(next_features)},
-                            destination,
-                            "review",
-                        ),
-                        tone="caution" if enabled else "positive",
+                        ui_text("system_settings.disable_optional_model"),
+                        deselection,
+                        tone="caution",
                     )
-                if model["removable"] and not (job and job.active):
-                    removal_button(
-                        client,
-                        model_id,
-                        ui_text("system_settings.remove_downloaded_files"),
+                if present or active or model.get("has_files"):
+                    removal_note = (
+                        ui_text("system_settings.optional_model_local_source")
+                        if external
+                        else ui_text("system_settings.model_operation_in_progress")
+                        if busy
+                        else ui_text("system_settings.model_removal_unavailable")
+                        if active or not model.get("removable", False)
+                        else None
+                    )
+                    confirmation = (
                         ui_text(
                             "system_settings.confirm_optional_model_removal",
                             name=model["name"],
-                        ),
+                        )
+                        if optional
+                        else ui_text(
+                            "system_settings.confirm_model_removal",
+                            filename=model["filename"],
+                        )
                     )
-        details = []
-        if model.get("installed"):
-            details.append(ui_text("system_settings.already_downloaded"))
-        elif model.get("present"):
-            details.append(ui_text("system_settings.available_for_verification"))
-        elif not model.get("error"):
-            details.append(
-                ui_text(
-                    "system_settings.feature_download_remaining",
-                    size=format_file_size(model["missing_bytes"]),
-                )
-            )
-        if model.get("present") and not model["managed"]:
-            details.append(ui_text("system_settings.optional_model_local_source"))
-        if model["active"]:
-            details.append(ui_text("system_settings.optional_model_active"))
-        elif enabled:
-            details.append(ui_text("system_settings.optional_model_enabled"))
-        if details:
-            ui.label(" · ".join(details)).classes(STYLES["classes.item_detail"])
-        if (
-            reason := model.get("activation_error")
-            or model.get("error")
-            or (
-                None
-                if compatible
-                else capability.get("reason")
-                or ui_text("system_settings.optional_model_needs_profile")
-            )
-        ):
-            ui.label(reason).classes(STYLES["classes.item_detail"])
-        if job and job.state != "completed":
-            progress(job)
-            job_controls(client, job)
+                    _removal_button(
+                        client, model_id, confirmation, unavailable=removal_note
+                    )
+        if detail := model.get("activation_error") or model.get("error") or reason:
+            ui.label(detail).classes(STYLES["classes.item_detail"])
+        _model_file_progress(
+            client, model_id, job, can_discard=not optional and not present
+        )
 
 
 def model_identity(model: dict) -> None:

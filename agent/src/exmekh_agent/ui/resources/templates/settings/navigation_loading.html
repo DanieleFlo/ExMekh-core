@@ -1,0 +1,46 @@
+<template id="exmekh-chat-navigation">
+    {% with label=chat_label %}{% include "shared/startup_skeleton.html" %}{% endwith %}
+</template>
+<template id="exmekh-settings-navigation">
+    <div class="core-loading-skeleton" role="status" aria-label="{{ settings_label }}">
+        <span>{{ settings_label }}</span>
+        <span class="startup-block" aria-hidden="true"></span>
+        <span class="startup-block" aria-hidden="true"></span>
+    </div>
+</template>
+<script>
+    (() => {
+        const clear = () => {
+            document.getElementById('exmekh-startup')?.remove();
+            document.querySelector('.core-loading-skeleton')?.remove();
+        };
+        const show = target => {
+            if (target.origin !== location.origin || target.href === location.href) return false;
+            clear();
+            if (target.pathname === '/' || target.pathname.startsWith('/chat/')) {
+                const template = document.getElementById('exmekh-chat-navigation');
+                document.body.prepend(template.content.cloneNode(true));
+            } else if (target.pathname.startsWith('/settings/') || target.pathname.startsWith('/setup/')) {
+                const template = document.getElementById('exmekh-settings-navigation');
+                document.querySelector('.core-body')?.append(template.content.cloneNode(true));
+            } else {
+                return false;
+            }
+            return true;
+        };
+
+        window.exmekhSettingsLoading = { show, clear };
+        window.addEventListener('pageshow', event => { if (event.persisted) clear(); });
+        document.addEventListener('click', event => {
+            if (event.defaultPrevented || event.button !== 0 || event.ctrlKey ||
+                event.metaKey || event.shiftKey || event.altKey) return;
+            const link = event.target.closest('.core-console a[href]');
+            if (!link || link.hasAttribute('data-server-navigation') || link.hasAttribute('download') ||
+                (link.target && link.target !== '_self')) return;
+            const target = new URL(link.href, location.href);
+            if (!show(target)) return;
+            event.preventDefault();
+            requestAnimationFrame(() => requestAnimationFrame(() => location.assign(target.href)));
+        }, true);
+    })();
+</script>

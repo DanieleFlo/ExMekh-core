@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import copy
 from pathlib import Path
@@ -23,7 +23,7 @@ from exmekh_agent.exmekh_bridge.models import (
 )
 from exmekh_agent.state.active_turns import active_turns
 from exmekh_agent.state.agent_design import AgentDesign, AgentProfile
-from exmekh_agent.state.input_drafts import InputDraftStore
+from exmekh_agent.state.input_drafts import AttachmentSource, InputDraftStore
 from exmekh_agent.state.json_store import JsonRecordStore
 from exmekh_agent.state.temp_storage import TempStorage
 
@@ -194,9 +194,24 @@ class SessionManager:
 
     def temp_storage(self, session: ChatSession) -> TempStorage:
         """Use the same staging scope for uploads, input processing, previews, and cleanup."""
+        return self.temporary_storage(session.project_id)
+
+    def temporary_storage(self, project_id: str | None) -> TempStorage:
+        project = self.get_project(project_id)
+        if project_id is not None and project is None:
+            raise ValueError(
+                app_text("errors_state.session_manager.project_was_not_found")
+            )
         return TempStorage(
-            self.execution_settings(session).work_root, self.temp_dirname(session)
+            project.work_root if project else CODE_WORK_ROOT,
+            self._temp_dirname(project_id),
         )
+
+    def track_draft_attachments(self, source: AttachmentSource) -> Callable[[], None]:
+        return self._input_drafts.track_attachments(source)
+
+    def draft_attachment_paths(self, session_ids: set[str]) -> set[str]:
+        return self._input_drafts.attachment_paths(session_ids)
 
     def set_tool_approval_mode(self, session_id: str, mode: str) -> bool:
         session = self.get_session(session_id)
@@ -217,11 +232,12 @@ class SessionManager:
 
     @staticmethod
     def temp_dirname(session: ChatSession) -> str:
-        return (
-            f"tmp/projects/{session.project_id}"
-            if session.project_id
-            else "tmp/quickchats"
-        )
+        return SessionManager._temp_dirname(session.project_id)
+
+    @staticmethod
+    def _temp_dirname(project_id: str | None) -> str:
+        root = STORAGE_DEFAULTS["temp_directory"]
+        return f"{root}/projects/{project_id}" if project_id else f"{root}/quickchats"
 
     def create_session(
         self,
@@ -265,6 +281,9 @@ class SessionManager:
         if not self.current_session_id or self.current_session_id not in self.sessions:
             self._select_fallback()
         return self.sessions[self.current_session_id]
+
+    def read_conversation_record(self, session_id: str) -> str:
+        return self._session_store.read_saved(session_id)
 
     def get_session(self, session_id: str) -> ChatSession | None:
         return self.sessions.get(session_id)

@@ -16,6 +16,7 @@ from exmekh_agent.exmekh_bridge.providers.core_management import (
     validated_url,
 )
 from exmekh_agent.ui.settings.core_navigation import (
+    activity_link,
     chat_destination,
     feature_matches_mode,
     gate,
@@ -59,7 +60,7 @@ JOB = {
         ("server", "server"),
         ("connection", "server"),
         ("models", "server"),
-        ("features", "server"),
+        ("profile", "server"),
         ("activity", "server"),
         ("conversations", "client"),
         ("storage", "client"),
@@ -252,8 +253,8 @@ async def test_legacy_discovery_requires_chat_model(
     ("state", "destination"),
     [
         ("empty", "/setup/model"),
-        ("starting", "/startup"),
-        ("error", "/startup"),
+        ("starting", "/settings/activity?follow=1"),
+        ("error", "/settings/activity?follow=1"),
     ],
 )
 async def test_not_ready_routes(server, state, destination):
@@ -274,8 +275,17 @@ async def test_invalid_config_reports_unavailable(monkeypatch):
     assert chat_destination("/chat/a/b") == "/chat/a/b"
     assert chat_destination("//untrusted.test") == "/"
     assert (
-        route("/startup", "/chat/a/b", job="job-1")
-        == "/startup?job=job-1&return_to=%2Fchat%2Fa%2Fb"
+        activity_link("/chat/a/b", "job-1", follow=True)
+        == "/settings/activity?job=job-1&follow=1&return_to=%2Fchat%2Fa%2Fb"
+    )
+    assert activity_link("/") == "/settings/activity"
+    assert (
+        route("/settings/activity", startup_job="job-1")
+        == "/settings/activity?from_startup=job-1"
+    )
+    assert (
+        route("/settings/activity", startup_job="")
+        == "/settings/activity?from_startup="
     )
 
 
@@ -284,6 +294,10 @@ def test_reconfigure_link_carries_the_selected_profile():
         {**PROFILE, "features": ["vision"]}, "/chat/a/b", "features"
     ) == (
         "/setup/features?model=qwen27&mode=vram&tokens=8192&features=vision&return_to=%2Fchat%2Fa%2Fb"
+    )
+    assert "mtp=False" in profile_link({**PROFILE, "mtp": False}, "/", "features")
+    assert "from_startup=job-1" in profile_link(
+        PROFILE, "/", "features", startup_job="job-1"
     )
 
 
@@ -299,6 +313,21 @@ def test_active_profile_exports_only_configuration():
     }
     assert profile.configuration(features=[])["features"] == []
     assert profile.features == ["vision", "images"]
+    assert profile.model_copy(update={"mtp": False}).configuration()["mtp"] is False
+
+
+def test_status_prefers_the_saved_profile_for_configuration():
+    status = CoreStatus.model_validate(STATUS)
+    active = ActiveProfile.model_validate(PROFILE).configuration()
+    assert status.profile_configuration() == active
+    saved = {**active, "mtp": True}
+    assert (
+        status.model_copy(update={"saved_profile": saved}).profile_configuration()
+        == saved
+    )
+    assert (
+        status.model_copy(update={"active_profile": None}).profile_configuration() == {}
+    )
 
 
 async def test_model_capabilities_are_scoped_to_the_active_model(server):

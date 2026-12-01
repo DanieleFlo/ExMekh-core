@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
@@ -13,6 +14,9 @@ from exmekh_agent.state.json_store import JsonRecordStore
 
 if TYPE_CHECKING:
     from exmekh_agent.exmekh_bridge.history.pasted_input import StagedAttachment
+
+
+AttachmentSource = Callable[[], dict[str, list["StagedAttachment"]]]
 
 
 class InputDraft(BaseModel):
@@ -28,6 +32,30 @@ class InputDraftStore:
         self._write_lock = Lock()
         self._deleted: set[str] = set()
         self._attachments: dict[str, list[StagedAttachment]] = {}
+        self._attachment_sources: dict[object, AttachmentSource] = {}
+
+    def track_attachments(self, source: AttachmentSource) -> Callable[[], None]:
+        """Include staged files still held by a browser page."""
+        key = object()
+        self._attachment_sources[key] = source
+
+        def release() -> None:
+            self._attachment_sources.pop(key, None)
+
+        return release
+
+    def attachment_paths(self, sessions: set[str]) -> set[str]:
+        sources = [
+            self._attachments,
+            *(source() for source in self._attachment_sources.values()),
+        ]
+        return {
+            attachment.relative_path
+            for source in sources
+            for session_id in sessions & source.keys()
+            for attachment in source[session_id]
+            if attachment.relative_path
+        }
 
     def stash_attachments(
         self, session_id: str, attachments: list[StagedAttachment]

@@ -346,8 +346,10 @@ async def test_fresh_install_downloads_starts_and_restores_the_same_profile(
                     ).to_be_visible()
                     await expect(vision_file).to_have_count(0)
                     await expect(
-                        page.get_by_role("navigation", name="Setup steps")
-                    ).to_have_count(0)
+                        page.get_by_role(
+                            "navigation", name="System settings sections"
+                        ).locator('[aria-current="page"]')
+                    ).to_have_text("Activity")
                     await page.screenshot(
                         path=tmp_path / "model-startup.png", full_page=True
                     )
@@ -358,7 +360,10 @@ async def test_fresh_install_downloads_starts_and_restores_the_same_profile(
                         page.locator(".chat-input-textarea textarea")
                     ).to_be_visible()
                     status = (await http.get(f"{base_url}/manage/status")).json()
-                    assert json.loads(saved.read_text())["profile"] == PROFILE
+                    assert json.loads(saved.read_text())["profile"] == {
+                        **PROFILE,
+                        "mtp": False,
+                    }
                     assert status["active_profile"]["available_features"] == ["vision"]
                     assert (await http.get(f"{base_url}/models")).status_code == 200
                     history = (await http.get(f"{base_url}/manage/jobs")).json()
@@ -388,7 +393,7 @@ async def test_fresh_install_downloads_starts_and_restores_the_same_profile(
                     ).to_be_visible()
                     restore = (await http.get(f"{base_url}/manage/status")).json()
                     assert restore["boot_id"] != status["boot_id"]
-                    assert restore["saved_profile"] == PROFILE
+                    assert restore["saved_profile"] == {**PROFILE, "mtp": False}
                     assert restore["activation_job"]["kind"] == "restore"
                     assert (await http.get(f"{base_url}/models")).status_code == 503
                     ready.touch()
@@ -477,7 +482,7 @@ async def test_busy_core_stops_the_request_before_switching_models(
                             page.get_by_role("button", name="Stop active requests")
                         ).to_be_visible()
                         await page.get_by_role(
-                            "link", name="Reconfigure startup"
+                            "link", name="Startup profile", exact=True
                         ).click()
                         await page.get_by_role(
                             "radio", name=re.compile("Flash Next")

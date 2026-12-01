@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from time import time
 from unittest.mock import patch
 
 import pytest
@@ -11,8 +13,9 @@ from exmekh_agent.exmekh_bridge.history.pasted_input import (
     StagedAttachment,
     create_staged_attachment_from_file,
 )
-from exmekh_agent.state.session_manager import session_manager
+from exmekh_agent.state.session_manager import SessionManager, session_manager
 from exmekh_agent.state.temp_storage import TempStorage
+from exmekh_agent.state.temporary_files import TemporaryFiles
 from exmekh_agent.ui.shared.file_upload import upload_router
 
 
@@ -150,3 +153,36 @@ def test_upload_without_a_filename_receives_a_safe_default(tmp_path: Path) -> No
         )
     assert response.status_code == 200
     assert response.json()[0]["filename"] == "uploaded_file"
+
+
+async def test_temporary_cleanup_rechecks_open_drafts_and_changed_files(tmp_path):
+    sessions = SessionManager(tmp_path / "records" / "chats")
+    project = sessions.create_project(tmp_path)
+    session = sessions.create_session(project_id=project.id)
+    storage = sessions.temp_storage(session)
+    attachment = create_staged_attachment_from_file(
+        "draft.txt", b"pending", storage=storage
+    )
+    changed, _ = storage.write_file("changed.txt", b"original")
+    past = time() - 7200
+    for file in (attachment.file_path, changed):
+        os.utime(file, (past, past))
+
+    service = TemporaryFiles(sessions)
+    original = await service.inventory(project.id)
+    candidates = [item.file for item in original.files if item.use == "unused"]
+    assert len(candidates) == 2
+
+    release = sessions.track_draft_attachments(lambda: {session.id: [attachment]})
+    try:
+        protected = await service.inventory(project.id)
+        assert any(item.use == "draft" for item in protected.files)
+        changed.write_bytes(b"replacement")
+        assert await service.remove(project.id, candidates) == (0, 0)
+        assert changed.read_bytes() == b"replacement"
+        assert attachment.file_path.exists()
+    finally:
+        release()
+
+    assert await service.remove(project.id, candidates) == (1, 7)
+    assert not attachment.file_path.exists()

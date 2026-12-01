@@ -10,22 +10,22 @@ from exmekh_agent.config import config
 from exmekh_agent.config.provider import DEFAULTS as PROVIDER_DEFAULTS
 from exmekh_agent.exmekh_bridge.providers.core_management import (
     CoreClient,
+    CoreJob,
     CoreProblem,
+    CoreStatus,
     connect_core,
     validated_url,
 )
-from exmekh_agent.state.session_manager import session_manager
-from exmekh_agent.ui.navigation.chat_routes import ChatRoutes
 from exmekh_agent.ui.resources import ui_text
-from exmekh_agent.ui.settings.activity_view import activity_view
+from exmekh_agent.ui.settings.agent_files_page import agent_files_page
+from exmekh_agent.ui.settings.chat_history_page import chat_history_page
 from exmekh_agent.ui.settings.core_navigation import (
-    FEATURES,
     SETTINGS,
-    STEPS,
+    activity_link,
     chat_destination,
+    feature_matches_mode,
     gate,
     profile_link,
-    route,
 )
 from exmekh_agent.ui.settings.core_views import (
     STYLES,
@@ -38,14 +38,15 @@ from exmekh_agent.ui.settings.core_views import (
     job_poll,
     notify_error,
     page,
-    row_for_model,
-    row_for_optional_model,
+    row_for_inventory_model,
     whole_number,
 )
-from exmekh_agent.utils.formatting import format_file_size
+from exmekh_agent.ui.settings.temporary_files_page import temporary_files_page
 
 
-def settings_connection(destination: str, initial_setup: bool) -> None:
+def settings_connection(
+    destination: str, initial_setup: bool, *, startup_job: str | None
+) -> None:
     view = ui.context.client
     with page(
         ui_text("system_settings.connect_to_core"),
@@ -53,6 +54,7 @@ def settings_connection(destination: str, initial_setup: bool) -> None:
         destination,
         "connection",
         show_back=not initial_setup,
+        startup_job=startup_job,
     ):
         address = (
             ui.input(ui_text("system_settings.api_url"), value=config.base_url)
@@ -138,14 +140,11 @@ def settings_connection(destination: str, initial_setup: bool) -> None:
                 if not saved:
                     status.set_text(ui_text("system_settings.connection_save_failed"))
                     return
-                ui.navigate.to(
-                    gate(connection, destination)
-                    or (
-                        destination
-                        if initial_setup
-                        else route("/settings/server", destination)
-                    )
-                )
+                if initial_setup:
+                    ui.navigate.to(gate(connection, destination) or destination)
+                else:
+                    address.value = url
+                    status.set_text(ui_text("system_settings.connection_saved"))
             except CoreProblem as error:
                 if not view.is_deleted:
                     status.set_text(str(error))
@@ -165,13 +164,14 @@ def settings_connection(destination: str, initial_setup: bool) -> None:
             retry = ui.timer(1.5, reconnect, immediate=False)
 
 
-def client_preferences(destination: str) -> None:
+def client_preferences(destination: str, *, startup_job: str | None) -> None:
     view = ui.context.client
     with page(
         ui_text("system_settings.conversations"),
         ui_text("system_settings.defaults_for_conversations_in_agent"),
         destination,
         "conversations",
+        startup_job=startup_job,
     ):
         reasoning = ui.select(
             [effort.value for effort in ReasoningEffortLMX],
@@ -223,274 +223,273 @@ def client_preferences(destination: str) -> None:
         )
 
 
-def client_storage(destination: str) -> None:
-    session = ChatRoutes(session_manager).resolve(destination)
-    storage = session_manager.temp_storage(
-        session or session_manager.get_current_session()
-    )
-    with page(
-        ui_text("system_settings.temporary_files"),
-        ui_text("system_settings.local_agent_cache_and_staged_attachments"),
-        destination,
-        "storage",
-    ):
-        stats = ui.label(ui_text("system_settings.checking_temporary_files"))
-
-        async def refresh() -> None:
-            result = await asyncio.to_thread(storage.stats)
-            stats.set_text(
-                f"{result.total_files} files · {format_file_size(result.total_size)} · {result.folder_path}"
-            )
-            clear.set_enabled(result.total_files > 0)
-
-        async def clean() -> None:
-            confirm.close()
-            count, size = await asyncio.to_thread(storage.clean)
-            ui.notify(f"Removed {count} files · {format_file_size(size)} freed.")
-            await refresh()
-
-        with ui.dialog() as confirm, ui.card():
-            ui.label(
-                ui_text(
-                    "system_settings.clear_temporary_files_this_removes_staged_attachments_from_the_local"
-                )
-            )
-            with ui.row():
-                action_button(ui_text("system_settings.keep_files"), confirm.close)
-                action_button(
-                    ui_text("system_settings.clear_files"), clean, tone="danger"
-                )
-        with ui.row():
-            action_button(ui_text("system_settings.refresh"), refresh)
-            clear = action_button(
-                ui_text("system_settings.clear_cache"), confirm.open, tone="danger"
-            )
-            clear.disable()
-        ui.timer(0.1, refresh, once=True)
-
-
-async def system_settings(section: str, return_to: str, setup: int = 0) -> None:
+async def system_settings(
+    section: str, return_to: str, setup: int = 0, *, startup_job: str | None = None
+) -> None:
     destination = chat_destination(return_to)
     if section == "connection":
-        settings_connection(destination, bool(setup))
+        settings_connection(destination, bool(setup), startup_job=startup_job)
         return
     if section == "conversations":
-        client_preferences(destination)
+        client_preferences(destination, startup_job=startup_job)
+        return
+    if section == "chat-history":
+        chat_history_page(destination, startup_job=startup_job)
         return
     if section == "storage":
-        client_storage(destination)
+        await temporary_files_page(destination, startup_job=startup_job)
         return
+    if section == "agent-files":
+        await agent_files_page(destination, startup_job=startup_job)
+        return
+
     connection = await connect_core()
-    descriptions = {"server": "manage_core_server", "activity": "activity_description"}
-    description = descriptions.get(section)
+    status = connection.status
+    if (
+        startup_job is None
+        and status
+        and not status.chat_ready
+        and status.state in {"starting", "error"}
+    ):
+        startup_job = status.job_id or ""
     with page(
         SETTINGS[section],
-        ui_text(f"system_settings.{description}") if description else "",
+        "",
         destination,
         section,
-        connected=True if connection.status else None,
-        show_back=not connection.status or connection.status.chat_ready,
+        connection_state=(
+            "connected"
+            if status
+            else "unavailable"
+            if connection.kind == "unavailable"
+            else None
+        ),
+        show_back=(
+            startup_job is not None
+            or connection.kind == "manual"
+            or bool(status and status.chat_ready)
+        ),
+        startup_job=startup_job,
     ):
-        status = connection.status
-        if not status:
-            ui.label(connection.detail or ui_text("system_settings.core_unavailable"))
-            if section == "server" and connection.kind == "manual":
+        if connection.kind == "unavailable":
+            with (
+                ui.column()
+                .classes(
+                    STYLES["classes.section_surface"]
+                    + " "
+                    + STYLES["classes.connection_error"]
+                )
+                .props(STYLES["props.role_alert"])
+            ):
+                block(
+                    ui_text("system_settings.core_connection_failed"), connection.detail
+                )
+                fact(ui_text("system_settings.api_url"), config.base_url)
+                action_button(
+                    ui_text("system_settings.retry_connection"), ui.navigate.reload
+                )
+            return
+        if status is None:
+            block(ui_text("system_settings.external_provider"), connection.detail)
+            fact(ui_text("system_settings.api_url"), config.base_url)
+            if section == "server":
                 fact(ui_text("system_settings.chat_model"), config.default_model)
                 fact(
                     ui_text("system_settings.context"),
-                    f"{config.get_context_length():,} tokens",
+                    ui_text(
+                        "system_settings.token_count", count=config.get_context_length()
+                    ),
                 )
-            action_link(
-                ui_text("system_settings.connection_settings"),
-                route("/settings/connection", destination),
-                tone="accent",
-            )
             return
         client = CoreClient()
-        active = status.active_profile
-        saved = status.saved_profile or {}
-        profile = saved or (active.configuration() if active else {})
         if section == "server":
-            fact(ui_text("system_settings.connection"), config.base_url)
-            fact(
-                ui_text("system_settings.chat"),
-                active.api_model
-                if active and status.chat_ready
-                else status.state.capitalize(),
-            )
-            if active:
-                fact(
-                    ui_text("system_settings.context"),
-                    f"{active.context_tokens:,} tokens",
-                )
-                fact(ui_text("system_settings.memory_mode"), active.mode_id.upper())
-            fact(
-                ui_text("system_settings.profile_at_next_startup"),
-                saved.get("model_id") or ui_text("system_settings.no_saved_profile"),
-            )
-            inference_activity(client, status)
-            try:
-                hardware = await client.hardware()
-                block(
-                    ui_text("system_settings.server_hardware"),
-                    hardware_summary(hardware),
-                )
-            except CoreProblem as error:
-                ui.label(str(error))
-            with ui.column().classes(STYLES["classes.w_full_gap_1"]):
-                block(ui_text("system_settings.startup_profile"))
-                with ui.row():
-                    action_link(
-                        ui_text("system_settings.reconfigure_startup"),
-                        profile_link(profile, destination),
-                        tone="accent",
-                    )
-                    if profile:
-                        for step in ("runtime", "features"):
-                            action_link(
-                                STEPS[step], profile_link(profile, destination, step)
-                            )
-            with ui.row():
-                diagnostic = json.dumps(
-                    status.model_dump(
-                        include={
-                            "version",
-                            "boot_id",
-                            "revision",
-                            "state",
-                            "saved_profile",
-                            "job_id",
-                            "error",
-                        }
-                    ),
-                    indent=2,
-                )
-                action_button(
-                    ui_text("system_settings.copy_diagnostics"),
-                    lambda: ui.clipboard.write(diagnostic),
-                )
-                if status.job_id:
-                    action_link(
-                        ui_text("system_settings.view_startup"),
-                        route("/startup", destination),
-                    )
-                elif status.error:
-                    action_link(
-                        ui_text("system_settings.review_startup_error"),
-                        route("/startup", destination),
-                        tone="caution",
-                    )
+            await _server_overview(client, status, destination)
         elif section == "models":
-            current_tab = None
+            model_inventory(
+                client,
+                status.profile_configuration(),
+                destination,
+                startup_job=startup_job,
+            )
 
-            async def load_inventory() -> dict:
-                inventory, current_status = await asyncio.gather(
-                    client.catalog(), client.status()
-                )
-                ready = current_status.ready_profile
-                return {
-                    **inventory,
-                    "active_chat_model_id": ready.model_id if ready else None,
-                }
 
-            def remember_tab(event) -> None:
-                nonlocal current_tab
-                current_tab = event.value
+async def _server_overview(
+    client: CoreClient, status: CoreStatus, destination: str
+) -> None:
+    active = status.ready_profile
+    saved_model = (status.saved_profile or {}).get("model_id")
+    with ui.column().classes(STYLES["classes.section_surface"]):
+        fact(ui_text("system_settings.api_url"), config.base_url)
+        fact(
+            ui_text("system_settings.chat_model"),
+            active.api_model
+            if active
+            else ui_text(f"system_settings.model_{status.state}"),
+        )
+        if active:
+            fact(
+                ui_text("system_settings.context"),
+                ui_text("system_settings.token_count", count=active.context_tokens),
+            )
+            fact(ui_text("system_settings.memory_mode"), active.mode_id.upper())
+        if saved_model and (not active or saved_model != active.model_id):
+            fact(ui_text("system_settings.profile_at_next_startup"), saved_model)
+        if status.job_id or status.error:
+            action_link(
+                ui_text(
+                    "system_settings.view_startup"
+                    if status.job_id
+                    else "system_settings.review_startup_error"
+                ),
+                activity_link(destination, status.job_id or ""),
+            )
+        inference_activity(client, status)
 
-            def render(jobs, inventory):
-                nonlocal current_tab
-                models = inventory["models"]
-                optional_models = inventory.get("optional_models", ())
-                installed_models = [model for model in models if model["installed"]]
-                installed_optional = [
-                    model for model in optional_models if model.get("present")
-                ]
-                active_chat_model_id = inventory["active_chat_model_id"]
-                configured_profile = inventory.get("profile", profile) or {}
-                configured_model_id = configured_profile.get("model_id")
-                selected = next(
-                    (model for model in models if model["id"] == configured_model_id),
-                    {},
-                )
-                capabilities = {
-                    item["id"]: item for item in selected.get("features", ())
-                }
-                if current_tab is None:
-                    current_tab = (
-                        "installed"
-                        if installed_models or installed_optional
-                        else "catalog"
+    try:
+        hardware = await client.hardware()
+    except CoreProblem as error:
+        block(ui_text("system_settings.hardware_unavailable"), str(error))
+    else:
+        block(ui_text("system_settings.server_hardware"), hardware_summary(hardware))
+
+    diagnostic = json.dumps(
+        status.model_dump(
+            include={
+                "version",
+                "boot_id",
+                "revision",
+                "state",
+                "saved_profile",
+                "job_id",
+                "error",
+            }
+        ),
+        indent=2,
+    )
+    action_button(
+        ui_text("system_settings.copy_diagnostics"),
+        lambda: ui.clipboard.write(diagnostic),
+    )
+
+
+def model_inventory(
+    client: CoreClient, profile: dict, destination: str, *, startup_job: str | None
+) -> None:
+    async def load_inventory() -> dict:
+        inventory, status = await asyncio.gather(client.catalog(), client.status())
+        active = status.ready_profile
+        return {
+            **inventory,
+            "active_chat_model_id": active.model_id if active else None,
+            "profile": inventory.get("profile")
+            or status.profile_configuration()
+            or profile,
+        }
+
+    def render(jobs, inventory):
+        chat_models = inventory["models"]
+        optional_models = inventory.get("optional_models", ())
+        if not chat_models and not optional_models:
+            ui.label(ui_text("system_settings.no_models_available"))
+            return
+        configured = inventory["profile"]
+        configured_id = configured.get("model_id")
+        active_id = inventory["active_chat_model_id"]
+        if chat_models:
+            ui.label(ui_text("system_settings.chat_models")).props(
+                STYLES["props.subheading"]
+            ).classes(STYLES["classes.font_medium"])
+            with ui.column().classes(STYLES["classes.surface"]):
+                for model in sorted(
+                    chat_models, key=lambda item: item["id"] != active_id
+                ):
+                    active = model["id"] == active_id
+                    available = any(mode["available"] for mode in model["modes"])
+                    selection = None
+                    if available and not active:
+                        draft = (
+                            configured
+                            if model["id"] == configured_id
+                            else {"model_id": model["id"]}
+                        )
+                        selection = (
+                            ui_text("system_settings.use_model"),
+                            profile_link(
+                                draft, destination, "runtime", startup_job=startup_job
+                            ),
+                        )
+                    row_for_inventory_model(
+                        client,
+                        model,
+                        jobs,
+                        active=active,
+                        selection=selection,
+                        reason=None
+                        if available or active
+                        else ui_text(
+                            "system_settings.no_qualified_memory_mode_for_this_hardware"
+                        ),
                     )
-                with ui.tabs() as tabs:
-                    installed = ui.tab(
-                        "installed", label=ui_text("system_settings.installed")
+        if optional_models:
+            configured_model = next(
+                (model for model in chat_models if model["id"] == configured_id), {}
+            )
+            capabilities = {
+                item["id"]: item for item in configured_model.get("features", ())
+            }
+            ui.label(ui_text("system_settings.optional_models")).props(
+                STYLES["props.subheading"]
+            ).classes(STYLES["classes.font_medium"])
+            with ui.column().classes(STYLES["classes.surface"]):
+                for model in optional_models:
+                    optional_inventory_row(
+                        client,
+                        model,
+                        jobs,
+                        configured,
+                        capabilities.get(model["id"], {}),
+                        destination,
+                        startup_job=startup_job,
                     )
-                    catalog = ui.tab(
-                        "catalog", label=ui_text("system_settings.catalog")
-                    )
-                with ui.tab_panels(
-                    tabs, value=current_tab, on_change=remember_tab, animated=False
-                ).classes(STYLES["classes.w_full_bg_transparent"]):
-                    for tab, chat_models, extras in (
-                        (installed, installed_models, installed_optional),
-                        (catalog, models, optional_models),
-                    ):
-                        with ui.tab_panel(tab).classes(STYLES["classes.p_0_gap_3"]):
-                            if not chat_models and not extras:
-                                ui.label(ui_text("system_settings.no_verified_models"))
-                            if chat_models:
-                                block(ui_text("system_settings.chat_models"))
-                                with ui.column().classes(STYLES["classes.surface"]):
-                                    for model in chat_models:
-                                        model_profile = (
-                                            configured_profile
-                                            if model["id"] == configured_model_id
-                                            else {"model_id": model["id"]}
-                                        )
-                                        configure_url = (
-                                            profile_link(
-                                                model_profile, destination, "runtime"
-                                            )
-                                            if tab is installed
-                                            else None
-                                        )
-                                        row_for_model(
-                                            client,
-                                            model,
-                                            jobs,
-                                            configure_url=configure_url,
-                                            active_chat_model=model["id"]
-                                            == active_chat_model_id,
-                                        )
-                            if extras:
-                                block(ui_text("system_settings.optional_models"))
-                                with ui.column().classes(STYLES["classes.surface"]):
-                                    for model in extras:
-                                        row_for_optional_model(
-                                            client,
-                                            model,
-                                            jobs,
-                                            configured_profile,
-                                            capabilities.get(model["id"], {}),
-                                            destination,
-                                        )
 
-            job_poll(client, render, load_inventory=load_inventory)
-        elif section == "features":
-            ready = status.ready_profile
-            for key, title in FEATURES.items():
-                available = ready and key in ready.available_features
-                detail = status.feature_errors.get(key) or ui_text(
-                    "system_settings.feature_available"
-                    if available
-                    else "system_settings.feature_unavailable"
-                )
-                block(title, detail)
-            if profile:
-                action_link(
-                    ui_text("system_settings.configure_optional_features"),
-                    profile_link(profile, destination, "features"),
-                    tone="accent",
-                )
-        elif section == "activity":
-            activity_view(client)
+    job_poll(client, render, load_inventory=load_inventory)
+
+
+def optional_inventory_row(
+    client: CoreClient,
+    model: dict,
+    jobs: list[CoreJob],
+    profile: dict,
+    capability: dict,
+    destination: str,
+    *,
+    startup_job: str | None,
+) -> None:
+    model_id = model["id"]
+    features = set(profile.get("features", ()))
+    compatible = bool(profile) and feature_matches_mode(capability, profile["mode_id"])
+    selection = None
+    deselection = None
+    if model_id in features:
+        draft = {**profile, "features": sorted(features - {model_id})}
+        deselection = profile_link(
+            draft, destination, "review", startup_job=startup_job
+        )
+    elif compatible:
+        draft = {**profile, "features": sorted(features | {model_id})}
+        selection = (
+            ui_text("system_settings.enable_optional_model"),
+            profile_link(draft, destination, "review", startup_job=startup_job),
+        )
+    row_for_inventory_model(
+        client,
+        model,
+        jobs,
+        active=model["active"],
+        selection=selection,
+        deselection=deselection,
+        reason=None
+        if compatible
+        else capability.get("reason")
+        or ui_text("system_settings.optional_model_needs_profile"),
+    )

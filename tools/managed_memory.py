@@ -21,22 +21,36 @@ CUDA_MODES = frozenset({"vram", "tiered"})
 FLASH_DENSE_RESERVE = 21 * GIB // 4  # Pinned Flash Q2 has 5.14 GiB fixed CUDA weights.
 
 
-def qwen27_graph_bytes(tokens, rows):
+def qwen27_graph_bytes(tokens, rows, mtp=False):
     # ds4.c:qwen_graph_context_memory_estimate. Graph tensors and GDN are FP32.
     kv = 16 * 2 * tokens * 4 * 256 * 4
     projection = max(10240 + 6144 + 48 + 48, 12288 + 1024 + 1024)
     scratch = rows * (7 * 5120 + projection + 6144 + 2 * 17408 + 1) * 4
     recurrent = 48 * ((6144 + 2 * 16 * 128) * 4 + 48 * 128 * 128) * 4
-    return kv + scratch + recurrent + (5120 + 248320) * 4
+    graph = kv + scratch + recurrent + (5120 + 248320) * 4
+    if mtp:
+        # qwen_graph_mtp_memory_estimate at the native default of two drafts.
+        graph += 2 * tokens * 4 * 256 * 4
+        graph += ((rows + 6) * 5120 + 3 * 248320) * 4 + 3 * recurrent
+    return graph
 
 
-def flash_graph_bytes(tokens, rows):
+def flash_graph_bytes(tokens, rows, mtp=False):
     # ds4.c:ds4_context_memory_estimate_with_prefill_mode includes snapshot headroom.
     blocks = tokens // 4 + 1
     raw = 13 * tokens * 2 * 2 * 256 * 2 + tokens * 16
     index = 13 * (tokens * 128 * 4 + blocks * 128 * 2)
     scratch = rows * (12 * 10240 + 24 * 2560 + 11 * (2560 + 2 * 640) + 2 * blocks) * 4
     recurrent = 3 * 36 * (48 * 128 * 128 + 3 * 10240) * 4
+    if mtp:
+        # The native admission estimate already reserves NextN KV and two
+        # recurrent snapshots. Add the private NextN workspace and PLE history.
+        embeddings, vocab, channels = 2560, 248320, 4
+        logits = 2 * vocab
+        hidden = 3 * (1 + 3 * (channels + 1) + channels) * embeddings
+        argmax = 1 + 2 * ((vocab + 4095) // 4096)
+        ple_snapshots = 2 * 3 * 3 * channels * embeddings
+        scratch += (logits + hidden + argmax + ple_snapshots) * 4
     return raw + index + scratch + recurrent
 
 
@@ -46,7 +60,7 @@ class ModelMemory:
     stream_binding_bytes: int
     metal_kv_row_bytes: int
     modes: frozenset[str]
-    graph_bytes: Callable[[int, int], int]
+    graph_bytes: Callable[[int, int, bool], int]
 
 
 # GGUF metadata and tensor sizes for the exact hashes pinned in managed_catalog.
@@ -78,7 +92,9 @@ class ReplacementMemory:
     sample_anonymous_ram: bool = False
 
     @classmethod
-    def observed(cls, before, after, profile, weights, vision, device_bytes=None):
+    def observed(
+        cls, before, after, profile, weights, vision, device_bytes=None, *, mtp_bytes=0
+    ):
         model, mode, tokens = (
             profile[key] for key in ("model_id", "mode_id", "context_tokens")
         )
@@ -87,7 +103,8 @@ class ReplacementMemory:
         resident = (
             weights
             + (vision + VISION_RUNTIME if vision else 0)
-            + context_bytes(model, mode, tokens)
+            + mtp_bytes
+            + context_bytes(model, mode, tokens, profile["mtp"])
             + (CUDA_RESERVE if mode in CUDA_MODES else METAL_RUNTIME)
         )
 
@@ -170,9 +187,9 @@ class ReplacementMemory:
                     )
 
 
-def context_bytes(model, mode, tokens):
+def context_bytes(model, mode, tokens, mtp=False):
     """Use the native graph geometry, including the launcher's prefill capacity."""
-    return MODEL_MEMORY[model].graph_bytes(tokens, min(tokens, PREFILL_ROWS[mode]))
+    return MODEL_MEMORY[model].graph_bytes(tokens, min(tokens, PREFILL_ROWS[mode]), mtp)
 
 
 def metal_reserve():
@@ -184,12 +201,14 @@ def metal_reserve():
     return 2 * GIB
 
 
-def max_context(model, mode, host, weight_bytes, vision_bytes=0):
+def max_context(
+    model, mode, host, weight_bytes, vision_bytes=0, *, mtp=False, mtp_bytes=0
+):
     """Find the greatest fitting integer at or below the model's own maximum."""
     descriptor = MODEL_MEMORY[model]
     if mode not in descriptor.modes:
         return 0
-    vision = vision_bytes + VISION_RUNTIME if vision_bytes else 0
+    auxiliary = mtp_bytes + (vision_bytes + VISION_RUNTIME if vision_bytes else 0)
     if mode == "vram":
         device = cuda_device(host)
         if not device:
@@ -198,14 +217,14 @@ def max_context(model, mode, host, weight_bytes, vision_bytes=0):
             min(device["free_bytes"], device["total_bytes"])
             - weight_bytes
             - CUDA_RESERVE
-            - vision
+            - auxiliary
         )
 
         def fits(tokens):
             rows = min(tokens, PREFILL_ROWS[mode])
             # ds4_cuda.cu:qwen35_attention_gemm_rows_launch reuses one FP32 score matrix.
             scores = tokens * rows * 4 if rows >= 512 else 0
-            return context_bytes(model, mode, tokens) + scores <= budget
+            return context_bytes(model, mode, tokens, mtp) + scores <= budget
 
     elif mode == "tiered":
         device = cuda_device(host)
@@ -216,7 +235,7 @@ def max_context(model, mode, host, weight_bytes, vision_bytes=0):
             min(device["free_bytes"], device["total_bytes"])
             - FLASH_DENSE_RESERVE
             - CUDA_RESERVE
-            - vision
+            - auxiliary
         )
 
         def fits(tokens):
@@ -225,7 +244,7 @@ def max_context(model, mode, host, weight_bytes, vision_bytes=0):
             host_kv = 13 * ((tokens + 3) // 4 * 4) * 2048
             return (
                 host_kv + CUDA_RESERVE <= available_ram
-                and context_bytes(model, mode, tokens) <= budget
+                and context_bytes(model, mode, tokens, mtp) <= budget
             )
 
     elif mode in {"ssd", "unified"}:
@@ -253,7 +272,7 @@ def max_context(model, mode, host, weight_bytes, vision_bytes=0):
             - metal_reserve()
             - METAL_RUNTIME
             - minimum_weights
-            - vision
+            - auxiliary
         )
         graphs = (
             2 if mode == "ssd" else 1
@@ -263,7 +282,7 @@ def max_context(model, mode, host, weight_bytes, vision_bytes=0):
             # Per-layer K/V and Flash QSA keys are separate buffers.
             return (
                 tokens * descriptor.metal_kv_row_bytes <= metal["max_buffer_bytes"]
-                and graphs * context_bytes(model, mode, tokens) <= budget
+                and graphs * context_bytes(model, mode, tokens, mtp) <= budget
             )
 
     else:

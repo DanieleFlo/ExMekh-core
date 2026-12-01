@@ -19,9 +19,11 @@ from pathlib import Path
 
 from managed_assets import ROOT, PinnedStore, Problem, atomic_json
 from managed_catalog import ModelCatalog
+from managed_checkpoints import CheckpointStore
 from managed_hardware import HardwareProbe
 from managed_http import ManagedHTTP
 from managed_memory import ReplacementMemory
+from managed_startup import StartupEstimate
 from managed_suite import SuiteAssets
 from managed_worker import (
     STARTUP_PHASES,
@@ -62,6 +64,7 @@ class PreparedProfile:
     model_path: Path
     feature_errors: dict[str, str]
     vision_path: Path | None = None
+    mtp_path: Path | None = None
     suite: dict[str, dict] = field(default_factory=dict)
 
     def disable_feature(self, name, reason):
@@ -95,6 +98,7 @@ class Core:
     ):
         self._directory = state_dir.resolve()
         self._directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._checkpoints = CheckpointStore(self._directory)
         self._lock_file = (self._directory / "instance.lock").open("a")
         try:
             fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -214,7 +218,7 @@ class Core:
                 if error := self._feature_errors.get(feature):
                     entry["activation_error"] = error
                 entry["removable"] = (
-                    entry.get("present", False)
+                    entry.get("has_files", False)
                     and entry.get("managed", False)
                     and not self._suite_model_in_use(feature)
                 )
@@ -315,6 +319,13 @@ class Core:
             }
         return self._active
 
+    def checkpoint_storage(self):
+        return self._checkpoints.inventory()
+
+    def save_checkpoint_policy(self, payload):
+        with self._lock:
+            return self._checkpoints.save_policy(payload)
+
     def status(self):
         with self._lock:
             self._running_profile()
@@ -370,6 +381,7 @@ class Core:
             "request",
             "idempotency",
             "native_load_seconds",
+            "native_phase_offsets",
             "loaded_profile",
             "_start",
         }
@@ -449,10 +461,11 @@ class Core:
             for item in files
         ]
 
-    def _existing_artifact_job(self, kind, model, suite_removal):
-        if kind not in ("download", "import", "remove", "discard") or not (
-            self._catalog.has_model(model) or suite_removal
-        ):
+    def _existing_artifact_job(self, kind, model, suite_model):
+        supported = ("download", "import", "remove")
+        if not suite_model and self._catalog.has_model(model):
+            supported += ("discard",)
+        if kind not in supported or not (suite_model or self._catalog.has_model(model)):
             raise Problem("JOB_INVALID", "Choose a supported operation and model.")
         for old in self._jobs.values():
             if old["model_id"] != model or old["state"] in TERMINAL:
@@ -464,11 +477,11 @@ class Core:
                     "MODEL_BUSY", "The model has an operation in progress.", 409
                 )
         if kind == "remove":
-            self._check_removable(model, suite_removal)
+            self._check_removable(model, suite_model)
         return None
 
-    def _check_removable(self, model, suite_removal):
-        if suite_removal:
+    def _check_removable(self, model, suite_model):
+        if suite_model:
             if self._suite_model_in_use(model):
                 raise Problem(
                     "MODEL_IN_USE",
@@ -493,13 +506,13 @@ class Core:
                     return self._job_snapshot(old)
             kind = payload.get("kind")
             model = payload.get("model_id")
-            suite_removal = kind == "remove" and self._catalog.has_suite_model(model)
+            suite_model = self._catalog.has_suite_model(model)
             profile = None
             files = []
             if kind in ACTIVATIONS:
                 profile, files = self._activation_request(kind, payload.get("plan_id"))
                 model = profile["model_id"]
-            elif old := self._existing_artifact_job(kind, model, suite_removal):
+            elif old := self._existing_artifact_job(kind, model, suite_model):
                 return self._job_snapshot(old)
             if sum(job["state"] not in TERMINAL for job in self._jobs.values()) >= 16:
                 raise Problem("QUEUE_FULL", "Wait for an activity to finish.", 409)
@@ -520,7 +533,7 @@ class Core:
             if profile:
                 job["model_name"] = self._catalog.model_name(model)
                 job["files"] = files
-            elif suite_removal:
+            elif suite_model:
                 job["model_name"] = self._catalog.suite_model_name(model)
             self._jobs[job["id"]] = job
             if profile:
@@ -670,8 +683,23 @@ class Core:
         if kind in ACTIVATIONS:
             self._apply(job, restore=kind == "restore")
             return
-        if kind == "remove" and self._catalog.has_suite_model(model):
-            self._catalog.remove_suite_model(model)
+        if self._catalog.has_suite_model(model):
+            if kind == "remove":
+                self._catalog.remove_suite_model(model)
+            else:
+                store, artifacts = self._catalog.suite_bundle(model)
+                with self._lock:
+                    job["files"] = [
+                        self._job_file(
+                            asset.path, model, asset.size, store.installed(asset)
+                        )
+                        for asset in artifacts
+                    ]
+                for artifact in artifacts:
+                    self._check_job(job)
+                    self._ensure(
+                        artifact, job, import_only=kind == "import", store=store
+                    )
             return
         artifact = self._catalog.model_file(model)
         if kind in ("download", "import"):
@@ -693,8 +721,8 @@ class Core:
         model = profile["model_id"]
         effective = copy.deepcopy(profile)
         optional_errors = {}
-        chat_store, chat_files = self._catalog.files_for(model, None)
-        sources = {None: (chat_store, chat_files)}
+        sources = self._catalog.required_files(profile)
+        chat_store, (chat_file,) = sources[None]
         for feature in profile["features"]:
             try:
                 sources[feature] = self._catalog.files_for(model, feature)
@@ -713,10 +741,13 @@ class Core:
         ]
         with self._lock:
             job["files"] = files
-        model_path = self._ensure(
-            chat_files[0], job, import_only=restore, store=chat_store
-        )
+        model_path = self._ensure(chat_file, job, import_only=restore, store=chat_store)
         prepared = PreparedProfile(effective, model_path, optional_errors)
+        if mtp_source := sources.get("mtp"):
+            store, (artifact,) = mtp_source
+            prepared.mtp_path = self._ensure(
+                artifact, job, import_only=restore, store=store
+            )
         for feature in effective["features"][:]:
             try:
                 self._catalog.validate({**profile, "features": [feature]}, host)
@@ -839,7 +870,9 @@ class Core:
             prepared.model_path,
             prepared.vision_path,
             suite,
-            self._directory / "kv",
+            self._checkpoints.directory,
+            cache_policy=self._checkpoints.policy(),
+            mtp_path=prepared.mtp_path,
         )
 
     def _start_worker(self, launch, job, profile, *, recovering=False):
@@ -851,17 +884,8 @@ class Core:
             milestone_count,
             unit="milestones",
         )
-        started = time.monotonic()
         with self._lock:
-            historical = next(
-                (
-                    old["native_load_seconds"]
-                    for old in reversed(list(self._jobs.values()))
-                    if old.get("native_load_seconds")
-                    and old.get("loaded_profile") == profile
-                ),
-                None,
-            )
+            estimate = StartupEstimate(self._jobs.values(), profile)
 
         def report(phase, elapsed):
             with self._lock:
@@ -874,14 +898,16 @@ class Core:
                         milestone_count,
                         unit="milestones",
                     )
-                job["progress"]["elapsed_seconds"] = int(elapsed)
-                if historical and elapsed < historical:
-                    job["progress"]["eta_seconds"] = max(1, round(historical - elapsed))
-                else:
-                    job["progress"]["eta_seconds"] = None
+                estimate.record(phase, elapsed)
+                eta, overdue = estimate.remaining(elapsed)
+                job["progress"].update(
+                    elapsed_seconds=int(elapsed), eta_seconds=eta, overdue=overdue
+                )
 
         before = self.host(refresh=True)
+        started = time.monotonic()
         native = self._worker.start(launch, report, lambda: self._check_job(job))
+        native_load_seconds = time.monotonic() - started
         device_bytes = self._worker.device_memory()
         after = self.host(refresh=True)
         model = profile["model_id"]
@@ -890,6 +916,7 @@ class Core:
             if "vision" in profile["features"]
             else 0
         )
+        mtp = self._catalog.mtp_file(model) if profile["mtp"] else None
         with self._lock:
             self._replacement_memory = ReplacementMemory.observed(
                 before,
@@ -898,10 +925,12 @@ class Core:
                 self._catalog.model_file(model).size,
                 vision,
                 device_bytes,
+                mtp_bytes=mtp.size if mtp else 0,
             )
         if not recovering:
             with self._lock:
-                job["native_load_seconds"] = time.monotonic() - started
+                job["native_load_seconds"] = native_load_seconds
+                job["native_phase_offsets"] = estimate.phase_offsets
                 job["loaded_profile"] = copy.deepcopy(profile)
 
         return {
@@ -978,6 +1007,9 @@ class Core:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--host", default=os.environ.get("DS4_SERVER_HOST", "127.0.0.1")
+    )
+    parser.add_argument(
         "--port", type=int, default=int(os.environ.get("DS4_SERVER_PORT", "8080"))
     )
     parser.add_argument(
@@ -1008,7 +1040,7 @@ def main():
     )
     try:
         with ManagedHTTP(
-            ("127.0.0.1", args.port), core, os.environ.get("DS4_MANAGE_TOKEN")
+            (args.host, args.port), core, os.environ.get("DS4_MANAGE_TOKEN")
         ) as server:
 
             def stop(_signum, _frame):
@@ -1019,7 +1051,8 @@ def main():
             # The management listener is bound before any native model work.
             core.restore_saved_profile()
             LOG.info(
-                "Core management listening on http://127.0.0.1:%s/v1",
+                "Core management listening on http://%s:%s/v1",
+                server.server_address[0],
                 server.server_port,
             )
             server.serve_forever()

@@ -21,6 +21,7 @@ from exmekh_agent.exmekh_bridge.history.pasted_input import (
 )
 from exmekh_agent.exmekh_bridge.models import ChatMessage
 from exmekh_agent.exmekh_bridge.models.messages import ImageDestination
+from exmekh_agent.state.input_drafts import AttachmentSource
 from exmekh_agent.state.temp_storage import TempStorage
 from exmekh_agent.ui.chat.image_attachment import render_image_attachment
 from exmekh_agent.ui.chat.message_text import message_display_text
@@ -35,8 +36,13 @@ EditMessageCallback: TypeAlias = Callable[
 
 
 class MessageEditor:
-    def __init__(self, on_save: EditMessageCallback) -> None:
+    def __init__(
+        self,
+        on_save: EditMessageCallback,
+        track_draft_attachments: Callable[[AttachmentSource], Callable[[], None]],
+    ) -> None:
         self._on_save = on_save
+        self._track_draft_attachments = track_draft_attachments
         self._added: list[StagedAttachment] = []
         self._saved = False
         self._uploading = False
@@ -102,6 +108,9 @@ class MessageEditor:
                     self._render_attachments()
         self._dialog.on("hide", self._discard_uploads)
         self._client.on_delete(self._discard_uploads)
+        release = self._track_draft_attachments(lambda: {session_id: list(self._added)})
+        self._dialog.on("hide", release)
+        self._client.on_delete(release)
         self._dialog.open()
 
     def _update_enabled(self) -> None:

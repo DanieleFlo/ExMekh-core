@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import re
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from stat import S_ISREG
 
 from exmekh_agent.config import config
 from exmekh_agent.config.catalogs import message as app_text
@@ -27,6 +30,16 @@ class TempFileInfo:
     size: int
     modified: float
 
+    @property
+    def is_staged_attachment(self) -> bool:
+        identifier_length = STORAGE_DEFAULTS["file_id_length"]
+        return bool(
+            re.fullmatch(
+                rf".+_\d{{8}}_\d{{6}}_[0-9a-f]{{{identifier_length}}}(?:\.[^.]+)?",
+                self.name,
+            )
+        )
+
 
 @dataclass(frozen=True)
 class TempStorageStats:
@@ -49,7 +62,8 @@ class TempStorage:
         temp_dirname: str = STORAGE_DEFAULTS["temp_directory"],
     ) -> None:
         self._root = Path(work_root or config.work_root).resolve()
-        self._directory = (self._root / temp_dirname).resolve()
+        self._configured_directory = self._root / temp_dirname
+        self._directory = self._configured_directory.resolve()
         if self._directory == self._root or not self._directory.is_relative_to(
             self._root
         ):
@@ -104,7 +118,7 @@ class TempStorage:
         files: list[TempFileInfo] = []
         for entry in self._entries():
             try:
-                if entry.is_file():
+                if not entry.is_symlink() and entry.is_file():
                     stat = entry.stat()
                     files.append(TempFileInfo(entry.name, stat.st_size, stat.st_mtime))
             except OSError:
@@ -115,6 +129,36 @@ class TempStorage:
             total_size=sum(file.size for file in files),
             files=files,
         )
+
+    def relative_name(self, file: TempFileInfo) -> str:
+        return (self._directory / file.name).relative_to(self._root).as_posix()
+
+    @property
+    def can_discard(self) -> bool:
+        return self._configured_directory.resolve() == self._configured_directory
+
+    def discard(self, files: Iterable[TempFileInfo]) -> tuple[int, int]:
+        """Remove only listed staged files whose metadata still matches the inventory."""
+        count = size = 0
+        if not self.can_discard:
+            return count, size
+        for file in files:
+            if Path(file.name).name != file.name or not file.is_staged_attachment:
+                continue
+            path = self._directory / file.name
+            try:
+                current = path.stat(follow_symlinks=False)
+                if not S_ISREG(current.st_mode) or (
+                    current.st_size,
+                    current.st_mtime,
+                ) != (file.size, file.modified):
+                    continue
+                path.unlink()
+                count += 1
+                size += file.size
+            except OSError:
+                continue
+        return count, size
 
     def clean(self) -> tuple[int, int]:
         """Remove files only, returning their count and freed bytes."""

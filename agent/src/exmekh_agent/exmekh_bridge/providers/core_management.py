@@ -33,6 +33,7 @@ class ActiveProfile(BaseModel):
     owned_by: str
     available_features: list[str]
     runtime_id: str
+    mtp: bool | None = None
 
     def configuration(self, *, features: Iterable[str] | None = None) -> dict:
         return {
@@ -40,6 +41,7 @@ class ActiveProfile(BaseModel):
             "mode_id": self.mode_id,
             "context_tokens": self.context_tokens,
             "features": sorted(self.features if features is None else features),
+            **({"mtp": self.mtp} if self.mtp is not None else {}),
         }
 
 
@@ -62,6 +64,11 @@ class CoreStatus(BaseModel):
     def ready_profile(self) -> ActiveProfile | None:
         return self.active_profile if self.chat_ready else None
 
+    def profile_configuration(self) -> dict:
+        if self.saved_profile:
+            return self.saved_profile
+        return self.active_profile.configuration() if self.active_profile else {}
+
 
 class JobProgress(BaseModel):
     completed: int | None = None
@@ -69,6 +76,7 @@ class JobProgress(BaseModel):
     unit: Literal["bytes", "milestones"] = "bytes"
     percent: float | None = None
     eta_seconds: int | None = None
+    overdue: bool = False
     bytes_per_second: int | None = None
     elapsed_seconds: int | None = None
 
@@ -124,6 +132,26 @@ class ActivationPlan(BaseModel):
 
 
 _JOB_LIST = TypeAdapter(list[CoreJob])
+
+
+class CheckpointUsage(BaseModel):
+    files: int = Field(ge=0)
+    bytes: int = Field(ge=0)
+
+
+class CheckpointPolicy(BaseModel):
+    budget_mib: int | None = None
+    minimum_tokens: int | None = None
+
+
+class CheckpointStorage(BaseModel):
+    durable: CheckpointUsage
+    agentic: CheckpointUsage
+    system_prompts: CheckpointUsage = Field(
+        default_factory=lambda: CheckpointUsage(files=0, bytes=0)
+    )
+    system_prompt_hits: int = Field(default=0, ge=0)
+    policy: CheckpointPolicy | None = None
 
 
 @dataclass(frozen=True)
@@ -223,6 +251,16 @@ class CoreClient:
 
     async def hardware(self) -> dict:
         return await self._request("GET", "hardware")
+
+    async def checkpoint_storage(self) -> CheckpointStorage:
+        return await self._read("GET", "checkpoints", CheckpointStorage)
+
+    async def save_checkpoint_policy(
+        self, policy: CheckpointPolicy
+    ) -> CheckpointPolicy:
+        return await self._read(
+            "POST", "checkpoints/settings", CheckpointPolicy, policy.model_dump()
+        )
 
     async def catalog(self, *, refresh: bool = False) -> dict:
         return await self._request("GET", "catalog?refresh=1" if refresh else "catalog")

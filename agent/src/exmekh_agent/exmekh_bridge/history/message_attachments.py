@@ -30,6 +30,16 @@ def retained_attachment_paths(message: ChatMessage) -> list[str]:
     )
 
 
+def referenced_attachment_paths(message: ChatMessage) -> set[str]:
+    """Collect file references, including legacy inline paths and image metadata."""
+    return {
+        *(message.attachment_paths or ()),
+        *message.image_attachment_paths(),
+        *(image.path for image in message.image_attachments),
+        *extract_attached_files_from_content(message.content),
+    }
+
+
 def attached_files(message: ChatMessage) -> list[str]:
     """Return file links for attachments that have no separate image preview."""
     paths = dict.fromkeys(
