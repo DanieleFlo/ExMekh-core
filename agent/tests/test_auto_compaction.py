@@ -15,6 +15,7 @@ from exmekh_lib.core.models.assistant_message import (
     ToolCall,
 )
 from exmekh_lib.core.models.provider_request import ProviderRequest
+from exmekh_lib.core.models.provider_response import ProviderResponse
 from exmekh_lib.core.models.system_message import SystemMessage
 from exmekh_lib.core.models.tool_message import ToolMessage
 from exmekh_lib.core.models.user_message import UserMessage
@@ -130,8 +131,7 @@ def test_policy_boundary_and_no_repeated_attempts(monkeypatch, used, expected):
     )
     monkeypatch.setattr(config, "auto_compaction_threshold_percent", 80)
     tracker = MagicMock()
-    tracker.estimate_context.return_value = ProviderContextUsage(prompt_tokens=used)
-    tracker.last_context_total.return_value = 0
+    tracker.effective_context.return_value = ProviderContextUsage(prompt_tokens=used)
     policy = AutoCompactionPolicy(tracker, model="probe", base_url=config.base_url)
     request = ProviderRequest([UserMessage("task")])
     assert policy.before_inference(request) is expected
@@ -139,9 +139,9 @@ def test_policy_boundary_and_no_repeated_attempts(monkeypatch, used, expected):
     assert policy.before_inference(request) is expected
     policy.after_compaction(request)
     assert policy.before_inference(request) is False
-    tracker.estimate_context.return_value = ProviderContextUsage(prompt_tokens=100)
+    tracker.effective_context.return_value = ProviderContextUsage(prompt_tokens=100)
     assert not policy.before_inference(request)
-    tracker.estimate_context.return_value = ProviderContextUsage(prompt_tokens=used)
+    tracker.effective_context.return_value = ProviderContextUsage(prompt_tokens=used)
     assert policy.before_inference(request) is expected
 
 
@@ -170,16 +170,15 @@ def test_policy_rearms_only_after_effective_compaction(monkeypatch):
     )
     monkeypatch.setattr(config, "auto_compaction_threshold_percent", 80)
     tracker = MagicMock()
-    tracker.last_context_total.return_value = 0
-    tracker.estimate_context.return_value = ProviderContextUsage(prompt_tokens=900)
+    tracker.effective_context.return_value = ProviderContextUsage(prompt_tokens=900)
     policy = AutoCompactionPolicy(tracker, model="probe", base_url=config.base_url)
     request = ProviderRequest([UserMessage("task")])
     assert policy.before_inference(request)
     policy.after_compaction(request)
     assert not policy.before_inference(request)
-    tracker.estimate_context.return_value = ProviderContextUsage(prompt_tokens=100)
+    tracker.effective_context.return_value = ProviderContextUsage(prompt_tokens=100)
     policy.after_compaction(request)
-    tracker.estimate_context.return_value = ProviderContextUsage(prompt_tokens=900)
+    tracker.effective_context.return_value = ProviderContextUsage(prompt_tokens=900)
     assert policy.before_inference(request)
 
 
@@ -188,8 +187,7 @@ def test_policy_uses_content_to_rearm_after_restoration_or_edits(monkeypatch):
         config, "server_context_lengths", {(config.base_url.rstrip("/"), "probe"): 1000}
     )
     tracker = MagicMock()
-    tracker.last_context_total.return_value = 0
-    tracker.estimate_context.return_value = ProviderContextUsage(prompt_tokens=900)
+    tracker.effective_context.return_value = ProviderContextUsage(prompt_tokens=900)
     policy = AutoCompactionPolicy(tracker, model="probe", base_url=config.base_url)
     parts = ["original task"]
     request = ProviderRequest([UserMessage(parts)])
@@ -211,7 +209,7 @@ def test_unknown_endpoint_does_not_reuse_another_servers_limit(monkeypatch):
     assert not AutoCompactionPolicy(
         tracker, model="unknown", base_url="http://other"
     ).before_inference(ProviderRequest([UserMessage("task")]))
-    tracker.estimate_context.assert_not_called()
+    tracker.effective_context.assert_not_called()
 
 
 @pytest.mark.parametrize("threshold", [0, 100, -1, 80.5, True, "80", None])
@@ -297,8 +295,7 @@ def test_policy_rearms_for_new_history_even_when_last_compaction_stayed_over_thr
         config, "server_context_lengths", {(config.base_url.rstrip("/"), "probe"): 1000}
     )
     tracker = MagicMock()
-    tracker.estimate_context.return_value = ProviderContextUsage(prompt_tokens=900)
-    tracker.last_context_total.return_value = 0
+    tracker.effective_context.return_value = ProviderContextUsage(prompt_tokens=900)
     policy = AutoCompactionPolicy(tracker, model="probe", base_url=config.base_url)
     first = ProviderRequest([UserMessage("task")])
     policy.after_compaction(first)
@@ -832,3 +829,137 @@ def test_ds4_preflight_is_stable_and_does_not_change_the_sent_prompt(
             assert observations[0].prompt_tokens == first
         else:
             assert not observations
+
+
+def test_compaction_publishes_preflight_context_before_scoring(
+    probe, tmp_path, monkeypatch
+):
+    observed_during_scoring = []
+    contexts = []
+    probe.usage_tokens = 100
+    probe.script = [
+        tool_call("mock-tool", {"text": "large evidence " * 400}, "work"),
+        AssistantMessage("DONE"),
+    ]
+
+    def record_before_score():
+        observed_during_scoring.append(contexts[-1].prompt_tokens)
+
+    probe.on_score = record_before_score
+    estimator = ContextTrackingProvider(
+        probe, on_context=None, context_id=None, ds4_qwen=False, thinking=False
+    )
+
+    def tighten_limit(request):
+        if len(probe.requests) == 1:
+            config.set_model_context_length(
+                "compaction-probe",
+                estimator.estimate_context(request).prompt_tokens + 200,
+            )
+
+    probe.on_request = tighten_limit
+    session = ChatSession()
+    collector = TurnStreamCollector()
+    run_turn(
+        tmp_path,
+        session,
+        collector=collector,
+        on_context=lambda usage: (
+            contexts.append(usage),
+            collector.set_provider_context(usage),
+        ),
+    )
+    assert observed_during_scoring
+    assert observed_during_scoring[0] * 100 >= (
+        config.get_server_context_length("compaction-probe", config.base_url)
+        * config.auto_compaction_threshold_percent
+    )
+
+
+def test_policy_publishes_higher_last_context_total_and_clears_closure_flag(
+    probe, monkeypatch
+):
+    monkeypatch.setattr(
+        config, "server_context_lengths", {(config.base_url.rstrip("/"), "probe"): 1000}
+    )
+    monkeypatch.setattr(config, "auto_compaction_threshold_percent", 80)
+    observations = []
+    tracker = ContextTrackingProvider(
+        probe,
+        on_context=observations.append,
+        context_id="root",
+        ds4_qwen=False,
+        thinking=False,
+    )
+    tracker.restore_context_usage(
+        "root", ProviderContextUsage(prompt_tokens=800, completion_tokens=50)
+    )
+    policy = AutoCompactionPolicy(tracker, model="probe", base_url=config.base_url)
+    request = ProviderRequest(
+        [UserMessage("task")],
+        extra={"agentic": {"agent_context_id": "root"}},
+    )
+    assert policy.before_inference(request)
+    assert observations[-1].prompt_tokens == 850
+
+    tracker.publish_context(
+        request,
+        ProviderContextUsage(
+            prompt_tokens=900, return_call_id="open", closure_tokens_ready=True
+        ),
+    )
+    assert observations[-1].prompt_tokens == 900
+    assert not observations[-1].closure_tokens_ready
+
+    child_request = ProviderRequest(
+        [UserMessage("task")],
+        extra={"agentic": {"agent_context_id": "child"}},
+    )
+    before_count = len(observations)
+    tracker.publish_context(child_request, ProviderContextUsage(prompt_tokens=900))
+    assert len(observations) == before_count
+
+
+def test_skill_return_does_not_inherit_inner_skill_context_total(probe, monkeypatch):
+    monkeypatch.setattr(
+        config, "server_context_lengths", {(config.base_url.rstrip("/"), "probe"): 1000}
+    )
+    monkeypatch.setattr(config, "auto_compaction_threshold_percent", 80)
+    tracker = ContextTrackingProvider(
+        probe,
+        on_context=None,
+        context_id="root",
+        ds4_qwen=False,
+        thinking=False,
+    )
+    tracker.restore_context_usage(
+        "root", ProviderContextUsage(prompt_tokens=850, completion_tokens=50)
+    )
+    policy = AutoCompactionPolicy(tracker, model="probe", base_url=config.base_url)
+    returning = ProviderRequest(
+        [UserMessage("short return")],
+        extra={
+            "agentic": {
+                "agent_context_id": "root",
+                "operation": "return",
+                "skill_call_id": "open",
+            }
+        },
+    )
+    assert tracker.last_context_total(returning) == 0
+    assert not policy.before_inference(returning)
+
+    # Even if the provider omits usage on the return call, the stale inner-skill
+    # total must be cleared before the following outer-scope request.
+    monkeypatch.setattr(
+        probe,
+        "call",
+        lambda _request: ProviderResponse(AssistantMessage("outer reply"), usage=None),
+    )
+    tracker.call(returning)
+    outer_next = ProviderRequest(
+        [UserMessage("next outer turn")],
+        extra={"agentic": {"agent_context_id": "root"}},
+    )
+    assert tracker.last_context_total(outer_next) == 0
+    assert not policy.before_inference(outer_next)

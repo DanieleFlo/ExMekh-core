@@ -538,3 +538,16 @@ class ProviderContextUsage(BaseModel):
                 "is_final": True,
             }
         )
+
+    def as_preflight_estimate(
+        self, prompt_tokens: int | None = None
+    ) -> ProviderContextUsage:
+        """Return a non-final preflight estimate without freezing skill closure totals."""
+        return self.model_copy(
+            update={
+                "prompt_tokens": (
+                    self.prompt_tokens if prompt_tokens is None else prompt_tokens
+                ),
+                "closure_tokens_ready": False,
+            }
+        )

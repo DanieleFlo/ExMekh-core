@@ -6,6 +6,7 @@ from exmekh_lib.core.models.provider_request import ProviderRequest
 from exmekh_lib.core.models.request_budget import RequestBudget
 
 from exmekh_agent.config import config
+from exmekh_agent.exmekh_bridge.models import ProviderContextUsage
 from exmekh_agent.exmekh_bridge.providers.provider_context import (
     ContextTrackingProvider,
 )
@@ -28,27 +29,37 @@ class AutoCompactionPolicy:
             else None
         )
 
-    def _over_threshold(self, request: ProviderRequest) -> bool:
+    def _threshold_usage(
+        self, request: ProviderRequest
+    ) -> ProviderContextUsage | None:
         capacity = config.get_server_context_length(self._model, self._base_url)
         if capacity is None:
-            return False
-        usage = self._tracker.estimate_context(request)
-        used_tokens = max(
-            usage.prompt_tokens, self._tracker.last_context_total(request)
-        )
-        return used_tokens * 100 >= capacity * config.auto_compaction_threshold_percent
+            return None
+        usage = self._tracker.effective_context(request)
+        if (
+            usage.prompt_tokens * 100
+            < capacity * config.auto_compaction_threshold_percent
+        ):
+            return None
+        return usage
 
     def before_inference(self, request: ProviderRequest) -> bool:
-        if not self._over_threshold(request):
+        usage = self._threshold_usage(request)
+        if usage is None:
             self._compacted_messages = None
             return False
-        return self._snapshot(request) != self._compacted_messages
+        if self._snapshot(request) == self._compacted_messages:
+            return False
+        self._tracker.publish_context(request, usage)
+        return True
 
     def after_compaction(self, request: ProviderRequest) -> None:
         # Compare content so equivalent restored message objects do not rearm the
         # policy, while edits to existing messages still trigger compaction.
         self._compacted_messages = (
-            self._snapshot(request) if self._over_threshold(request) else None
+            self._snapshot(request)
+            if self._threshold_usage(request) is not None
+            else None
         )
 
     @staticmethod

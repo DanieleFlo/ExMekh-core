@@ -80,19 +80,45 @@ class ContextTrackingProvider(Provider):
         if usage.authoritative_total is not None:
             self._last_totals[context_id] = usage.authoritative_total
 
+    @staticmethod
+    def _agentic(request: ProviderRequest) -> dict:
+        return (request.get_extra() or {}).get("agentic") or {}
+
     def last_context_total(self, request: ProviderRequest) -> int:
-        agentic = (request.get_extra() or {}).get("agentic") or {}
+        agentic = self._agentic(request)
+        # Closing a skill rewinds the server context to the skill-opening prefix;
+        # the inner skill's final total no longer describes the returned request.
+        if agentic.get("operation") == "return":
+            return 0
         return self._last_totals.get(agentic.get("agent_context_id") or "", 0)
+
+    def effective_context(self, request: ProviderRequest) -> ProviderContextUsage:
+        """Return the higher of the prompt estimate and last authoritative total."""
+        usage = self.estimate_context(request)
+        used_tokens = max(usage.prompt_tokens, self.last_context_total(request))
+        return usage.as_preflight_estimate(used_tokens)
+
+    def publish_context(
+        self, request: ProviderRequest, usage: ProviderContextUsage
+    ) -> None:
+        """Publish an observed preflight context estimate for the tracked scope."""
+        if self._on_context is not None and self._observes(request):
+            self._on_context(usage.as_preflight_estimate())
 
     def _remember_totals(
         self,
         request: ProviderRequest,
         response: ProviderResponse | StructuredProviderResponse,
     ) -> None:
-        agentic = (request.get_extra() or {}).get("agentic") or {}
+        agentic = self._agentic(request)
+        if not agentic:
+            return
+        context_id = agentic.get("agent_context_id") or ""
+        if agentic.get("operation") == "return":
+            self._last_totals.pop(context_id, None)
         usage = response.usage
-        if agentic and usage is not None and usage.prompt_tokens is not None:
-            self._last_totals[agentic.get("agent_context_id") or ""] = (
+        if usage is not None and usage.prompt_tokens is not None:
+            self._last_totals[context_id] = (
                 usage.prompt_tokens + (usage.completion_tokens or 0)
             )
 
@@ -102,9 +128,7 @@ class ContextTrackingProvider(Provider):
 
     def estimate_context(self, request: ProviderRequest) -> ProviderContextUsage:
         """Estimate a node's next prompt without notifying UI or admitting inference."""
-        return self._estimate_request(
-            request, (request.get_extra() or {}).get("agentic") or {}
-        )
+        return self._estimate_request(request, self._agentic(request))
 
     def count_request_tokens(self, request: ProviderRequest) -> int:
         """Use the same complete prompt estimate for admission and observation."""
@@ -116,11 +140,11 @@ class ContextTrackingProvider(Provider):
         return None if effort is None else effort != "none"
 
     def _observes(self, request: ProviderRequest) -> bool:
-        agentic = (request.get_extra() or {}).get("agentic") or {}
+        agentic = self._agentic(request)
         return not agentic or agentic.get("agent_context_id") == self._context_id
 
     def _begin_request(self, request: ProviderRequest) -> ProviderContextUsage | None:
-        agentic = (request.get_extra() or {}).get("agentic") or {}
+        agentic = self._agentic(request)
         # Stateless thinking summaries have no agentic scope and are not chat context.
         if self._agentic_only and not agentic:
             return None
@@ -148,7 +172,7 @@ class ContextTrackingProvider(Provider):
             usage.prompt_tokens if has_prompt_usage else context.prompt_tokens
         )
         completion_tokens = usage.completion_tokens if has_prompt_usage else None
-        agentic = (request.get_extra() or {}).get("agentic") or {}
+        agentic = self._agentic(request)
         estimator = self._estimator(agentic)
         if estimator:
             estimator.record_response(
