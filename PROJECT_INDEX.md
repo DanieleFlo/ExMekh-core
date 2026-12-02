@@ -991,6 +991,9 @@ l'interno. Ogni capitolo presuppone quelli precedenti.
   `exmekh_lib/tests/core/agents/test_quick_hds.py`.
 - `agent/src/exmekh_agent/ui/chat/page_controller.py` — task posseduti per chat e
   ripristino del pannello di streaming al cambio di chat, con steering isolato.
+  `state/session_manager.py` possiede le transazioni di chat e progetti, inclusi
+  aggiornamenti della coda, salvataggi da ritentare e cronologia dei sub-agent.
+  `state/json_store.py` aggiorna i record esistenti senza ricrearli dopo una cancellazione.
   `input_bar.py` espone `stage_image` per riusare un risultato come allegato alla
   bozza; la policy effettiva `ToolEvent.images_in_context` è persistita per risultato.
   La capability nativa `generate-image` attende il risultato completo prima di
@@ -1093,6 +1096,10 @@ l'interno. Ogni capitolo presuppone quelli precedenti.
   normali/strutturate tramite `ProviderRequest.with_event_handler()`, conservando
   opzioni e allegati senza espanderli di nuovo; interrompe chiamate e stream
   dei turni cancellati.
+  `exmekh_bridge/providers/turn_transport.py` adatta il trasporto HTTP sincrono
+  al loop di cancellazione per i turni e la generazione del titolo.
+  `agent/src/exmekh_agent/utils/execution_clock.py` ordina gli eventi di
+  esecuzione con un orologio monotono ancorato all'epoca Unix.
 - `exmekh_lib/src/exmekh_lib/core/history_compaction/progress.py` — snapshot
   transitori, conteggio degli output e stima dei tempi basata sui soli riassunti
   effettivi. Il runtime emette `DeepAgentCompactionProgressEvent`; il collector
@@ -1119,7 +1126,9 @@ l'interno. Ogni capitolo presuppone quelli precedenti.
   la gerarchia senza conoscere figli bundled o layout delle capability.
 - `agent/src/exmekh_agent/exmekh_bridge/agents/collector.py`,
   `agent/src/exmekh_agent/state/active_turns.py` — il raccoglitore possiede
-  accumulo e steering; il registro gestisce i task attraverso la sua API pubblica.
+  accumulo e steering. Il registro possiede task, aggiornamenti concorrenti
+  di una chat e risposte in sospeso. I test di regressione sono in
+  `agent/tests/test_audit_regressions.py` e `agent/tests/test_audit_regressions_e2e.py`.
 - `agent/src/exmekh_agent/exmekh_bridge/models/messages.py`,
   `agent/src/exmekh_agent/exmekh_bridge/agents/event_handlers.py` — ChatMessage gestisce
   contenuto e segmenti reasoning; gli handler adattano una volta i callback legacy

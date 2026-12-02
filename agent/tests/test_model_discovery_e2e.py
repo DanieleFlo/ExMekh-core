@@ -68,5 +68,14 @@ async def test_loaded_qwen_model_context_and_requests_follow_server_restarts(
                     )
                     calls = await calls_response.json()
                     assert calls[-1] == {"model": model, "context_length": length}
+            assert (
+                await page.request.post(model_server + "/test/provider/new-provider")
+            ).ok
+            await expect(label).to_have_text("qwen3.8-flash-next")
+            await expect(tokens).to_have_text(re.compile(r"/22\.0k$"), timeout=20000)
+            assert (
+                await page.request.post(model_server + "/test/provider/provider")
+            ).ok
+            await expect(tokens).to_have_text(re.compile(r"/16\.4k$"), timeout=20000)
         finally:
             await browser.close()

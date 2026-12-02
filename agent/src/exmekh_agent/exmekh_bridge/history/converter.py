@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from collections.abc import Sequence
 from typing import Any
@@ -30,6 +31,7 @@ from exmekh_agent.exmekh_bridge.history.image_input import (
     tool_attachment_image_urls,
     user_content,
 )
+from exmekh_agent.exmekh_bridge.history.recorded_output import RecordedToolOutput
 from exmekh_agent.exmekh_bridge.history.tool_calls import parse_tool_calls
 from exmekh_agent.exmekh_bridge.models import (
     ChatMessage,
@@ -399,6 +401,16 @@ def chat_message_to_exmekh_messages(msg: ChatMessage) -> list[Message[Any]]:
     return exmekh_list
 
 
+def _is_skill_output(content: object, name: str) -> bool:
+    output = RecordedToolOutput.parse(content)
+    if output is not None:
+        return output.source == "DeepSkill" and output.name == name
+    # Older frontend exports used a named XML envelope for these calls.
+    return isinstance(content, str) and bool(
+        re.match(rf'<(?:DeepSkill|SubAgent) name="{re.escape(name)}"(?:\s|>)', content)
+    )
+
+
 def exmekh_messages_to_chat_messages(
     exmekh_messages: Sequence[Message[Any]],
 ) -> list[ChatMessage]:
@@ -421,6 +433,12 @@ def exmekh_messages_to_chat_messages(
         raw_hist = [exmekh_message_to_raw_dict(m) for m in current_assistant_exmekh]
         tool_events: list[ToolEvent] = []
         skills: list[SkillNode] = []
+        skill_calls: set[str] = set()
+        results = {
+            message.get_tool_call_id(): message.get_message()
+            for message in current_assistant_exmekh
+            if isinstance(message, ToolMessage)
+        }
         final_content = ""
 
         for m in current_assistant_exmekh:
@@ -432,23 +450,23 @@ def exmekh_messages_to_chat_messages(
                     for tc in tcs:
                         fn_name = tc.get_name()
                         fn_args = tc.get_arguments() or {}
-                        if isinstance(fn_args, dict) and "skill_node" in fn_args:
+                        call_id = tc.get_id()
+                        if isinstance(fn_args.get("skill_node"), dict):
                             skills.append(
                                 SkillNode.model_validate(fn_args["skill_node"])
                             )
-                        elif "skill" in fn_name.lower() or (
-                            isinstance(fn_args, dict) and "path" in fn_args
-                        ):
-                            path = str(fn_args.get("path") or f"/{fn_name}")
-                            depth = int(fn_args.get("depth", 1))
+                            skill_calls.add(call_id)
+                        elif _is_skill_output(results.get(call_id), fn_name):
                             skills.append(
                                 SkillNode(
                                     name=fn_name,
-                                    path=path,
-                                    depth=depth,
+                                    path=str(fn_args.get("path") or f"/{fn_name}"),
+                                    depth=fn_args.get("depth", 1),
                                     status="completed",
+                                    opening_tool_call_id=call_id,
                                 )
                             )
+                            skill_calls.add(call_id)
                         else:
                             depth = (
                                 int(fn_args.get("depth", 0))
@@ -480,11 +498,17 @@ def exmekh_messages_to_chat_messages(
             # Embedded steering stays in the turn until its final snapshot arrives.
             elif isinstance(m, ToolMessage):  # pragma: no branch
                 tname = m.get_name()
-                if not any(e.tool_name == tname for e in tool_events) and not any(
-                    s.name == tname for s in skills
+                call_id = m.get_tool_call_id()
+                if call_id not in skill_calls and not any(
+                    event.tool_call_id == call_id for event in tool_events
                 ):
                     tool_events.append(
-                        ToolEvent(tool_name=tname, depth=0, skill_path="/")
+                        ToolEvent(
+                            tool_name=tname,
+                            tool_call_id=call_id,
+                            depth=0,
+                            skill_path="/",
+                        )
                     )
 
         chat_messages.append(
@@ -573,6 +597,12 @@ def session_to_exmekh_messages(session: ChatSession) -> list[Message[Any]]:
             "system_prompt": session.system_prompt,
             "settings": session.settings.model_dump(),
             "queued_messages": [m.model_dump() for m in session.queued_messages],
+            "sub_agent_conversations": [
+                child.model_dump() for child in session.sub_agent_conversations
+            ],
+            "split_origin_id": session.split_origin_id,
+            "split_base_title": session.split_base_title,
+            "split_number": session.split_number,
         },
     )
     exmekh_messages.append(sys_msg)
@@ -622,6 +652,10 @@ def exmekh_messages_to_session(
             settings=session_meta.get("settings", {}),
             messages=messages,
             queued_messages=queued_messages,
+            sub_agent_conversations=session_meta.get("sub_agent_conversations", []),
+            split_origin_id=session_meta.get("split_origin_id"),
+            split_base_title=session_meta.get("split_base_title"),
+            split_number=session_meta.get("split_number", 0),
         )
 
     session = ChatSession(

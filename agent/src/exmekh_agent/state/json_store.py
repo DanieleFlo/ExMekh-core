@@ -51,9 +51,22 @@ class JsonRecordStore[T: BaseModel]:
     def save(self, record_id: str, record: T) -> None:
         path = self._path(record_id)
         with self._write_lock:
-            atomic_write_text(
-                path, record.model_dump_json(indent=FORMAT_DEFAULTS["indent_spaces"])
-            )
+            self._write(path, record)
+
+    def save_existing(self, record_id: str, record: T) -> bool:
+        """Update a record without recreating it if deletion won the write lock."""
+        path = self._path(record_id)
+        with self._write_lock:
+            if path.is_symlink() or not path.is_file():
+                return False
+            self._write(path, record)
+            return True
+
+    @staticmethod
+    def _write(path: Path, record: T) -> None:
+        atomic_write_text(
+            path, record.model_dump_json(indent=FORMAT_DEFAULTS["indent_spaces"])
+        )
 
     def delete(self, record_id: str) -> None:
         with self._write_lock:

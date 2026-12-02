@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 
 from nicegui import ui
+from nicegui.client import Client
 from nicegui.events import ValueChangeEventArguments
 
 from exmekh_agent.config import config
@@ -20,7 +21,7 @@ from exmekh_agent.exmekh_bridge.history.image_input import image_bytes_from_url
 from exmekh_agent.exmekh_bridge.history.pasted_input import (
     StagedAttachment,
     create_staged_attachment_from_file,
-    create_staged_attachments_from_text,
+    stage_pasted_text,
 )
 from exmekh_agent.exmekh_bridge.models import QueuedMessage
 from exmekh_agent.state.temp_storage import TempStorage
@@ -53,7 +54,7 @@ class _InputDraft:
 class InputBarComponent:
     def __init__(
         self,
-        on_send: Callable[[str], None],
+        on_send: Callable[[str], asyncio.Task[bool] | None],
         on_stop: Callable[[], None],
         on_edit_queued: Callable[[str], None] | None = None,
         on_delete_queued: Callable[[str], None] | None = None,
@@ -61,7 +62,7 @@ class InputBarComponent:
         on_resume_queue: Callable[[], None] | None = None,
         temp_storage_getter: Callable[[str | None], TempStorage] | None = None,
         on_send_with_attachments: (
-            Callable[[str, list[StagedAttachment]], None] | None
+            Callable[[str, list[StagedAttachment]], asyncio.Task[bool] | None] | None
         ) = None,
         on_approval_mode_changed: Callable[[str], None] | None = None,
         on_steer_queued: Callable[[str], None] | None = None,
@@ -69,6 +70,7 @@ class InputBarComponent:
         on_draft_changed: Callable[[str, str], None] | None = None,
         can_send: Callable[[list[StagedAttachment]], bool] | None = None,
         take_staged_draft: Callable[[str], list[StagedAttachment]] | None = None,
+        stash_staged_draft: Callable[[str, list[StagedAttachment]], None] | None = None,
     ) -> None:
         self.on_send = on_send
         self.on_send_with_attachments = on_send_with_attachments
@@ -84,6 +86,9 @@ class InputBarComponent:
         self.on_draft_changed = on_draft_changed
         self.can_send = can_send
         self.take_staged_draft = take_staged_draft
+        self.stash_staged_draft = stash_staged_draft
+        self._sending: dict[str | None, list[StagedAttachment]] = {}
+        self._pending_response = False
 
         self.root_container: ui.column | None = None
         self.queue_container: ui.column | None = None
@@ -511,11 +516,19 @@ class InputBarComponent:
         self.approval_container.set_visibility(False)
 
     def sync_queue(
-        self, queued_messages: list[QueuedMessage], *, can_steer: bool
+        self,
+        queued_messages: list[QueuedMessage],
+        *,
+        can_steer: bool,
+        pending_response: bool = False,
     ) -> None:
         """Refresh queue controls and rebuild rows only when their contents change."""
         self.set_steering_enabled(can_steer)
-        if self.queued_messages != queued_messages:
+        if (
+            self.queued_messages != queued_messages
+            or self._pending_response != pending_response
+        ):
+            self._pending_response = pending_response
             self.render_queue(queued_messages)
 
     def render_queue(self, queued_messages: list[QueuedMessage]) -> None:
@@ -528,7 +541,7 @@ class InputBarComponent:
 
         count = len(self.queued_messages)
         self.steering_buttons.clear()
-        if count == 0:
+        if count == 0 and not self._pending_response:
             self.queue_container.set_visibility(False)
             return
 
@@ -538,6 +551,11 @@ class InputBarComponent:
                 "chat.input_bar.queued_messages", count=count
             )
         if self.resume_queue_btn:
+            self.resume_queue_btn.set_text(
+                ui_text("chat.input_bar.retry_response_save")
+                if self._pending_response
+                else ui_text("chat.input_bar.send_queue")
+            )
             self.resume_queue_btn.set_visibility(not self.is_busy)
 
         self.queue_list.clear()
@@ -1085,13 +1103,21 @@ class InputBarComponent:
                 attachments=list(self.staged_attachments),
             )
 
-    def staged_drafts(self) -> dict[str, list[StagedAttachment]]:
+    def staged_drafts(
+        self, *, include_sending: bool = True
+    ) -> dict[str, list[StagedAttachment]]:
         self._remember_current_draft()
-        return {
-            session_id: list(draft.attachments)
-            for session_id, draft in self._drafts.items()
-            if draft.attachments
-        }
+        staged = {}
+        for session_id, draft in self._drafts.items():
+            sending = () if include_sending else self._sending.get(session_id, ())
+            attachments = [
+                attachment
+                for attachment in draft.attachments
+                if attachment not in sending
+            ]
+            if attachments:
+                staged[session_id] = attachments
+        return staged
 
     def _draft_for_session(self, session_id: str) -> _InputDraft:
         draft = self._drafts.get(session_id)
@@ -1104,8 +1130,13 @@ class InputBarComponent:
                 else [],
             )
             self._drafts[session_id] = draft
-            if self.take_staged_draft:
-                draft.attachments.extend(self.take_staged_draft(session_id))
+        if self.take_staged_draft:
+            existing = {attachment.id for attachment in draft.attachments}
+            draft.attachments.extend(
+                attachment
+                for attachment in self.take_staged_draft(session_id)
+                if attachment.id not in existing
+            )
         if self.draft_text_getter:
             draft.text = self.draft_text_getter(session_id)
         return draft
@@ -1227,6 +1258,8 @@ class InputBarComponent:
         )
 
     def _insert_attachment_into_message(self, att: StagedAttachment) -> None:
+        if att in self._sending.get(self.session_id, ()):
+            return
         self._remove_staged_attachment(att)
         if self.textarea:
             curr = (self.textarea.value or "").strip()
@@ -1240,6 +1273,8 @@ class InputBarComponent:
         self._remove_staged_attachment(att)
 
     def _remove_staged_attachment(self, att: StagedAttachment) -> None:
+        if att in self._sending.get(self.session_id, ()):
+            return
         if att in self.staged_attachments:
             self.staged_attachments.remove(att)
         att.delete_file()
@@ -1247,72 +1282,137 @@ class InputBarComponent:
 
     async def _handle_paste(self, e: object) -> None:
         args = getattr(e, "args", {})
-        pasted_text = (
-            args.get("text", "")
-            if isinstance(args, dict)
-            else args
-            if isinstance(args, str)
-            else ""
-        )
-        prevented = isinstance(args, dict) and bool(args.get("prevented", False))
-        pasted_text = pasted_text or (
-            self.textarea.value or "" if self.textarea else ""
-        )
-        if not pasted_text:
+        pasted_text = args.get("text") if isinstance(args, dict) else None
+        if not isinstance(pasted_text, str) or not pasted_text:
             return
         client = ui.context.client
         session_id = self.session_id
-        storage = self.get_temp_storage()
         try:
-            attachments = await asyncio.get_running_loop().run_in_executor(
-                None,
-                partial(
-                    create_staged_attachments_from_text, pasted_text, storage=storage
-                ),
+            storage = self.get_temp_storage()
+            replacement, attachments = await asyncio.get_running_loop().run_in_executor(
+                None, partial(stage_pasted_text, pasted_text, storage=storage)
             )
         except (OSError, ValueError) as error:
-            with client:
-                ui.notify(
-                    ui_text(
-                        "chat.input_bar.unable_to_prepare_pasted_input", error=error
-                    ),
-                    type="negative",
-                )
+            if not client.is_deleted:
+                with client:
+                    ui.notify(
+                        ui_text(
+                            "chat.input_bar.unable_to_prepare_pasted_input", error=error
+                        ),
+                        type="negative",
+                    )
             return
         if client.is_deleted:
+            for attachment in attachments:
+                attachment.delete_file()
             return
         with client:
-            if attachments:
-                if self.session_id == session_id and self.textarea and not prevented:
-                    self.textarea.set_value(
-                        (self.textarea.value or "").replace(pasted_text, "", 1)
+            # The browser already inserted the text at the real selection.
+            # Only replace that span while it still contains the original paste.
+            if not attachments:
+                return
+            start = args.get("start")
+            if (
+                type(start) is not int
+                or start < 0
+                or session_id != self.session_id
+                or session_id in self._sending
+                or not self.textarea
+            ):
+                for attachment in attachments:
+                    attachment.delete_file()
+                return
+            element_id = self.textarea.id
+            try:
+                removed = await client.run_javascript(
+                    render_html(
+                        "shared/finish_paste.js",
+                        element_id=element_id,
+                        session_id=session_id,
+                        start=start,
+                        pasted_text=pasted_text,
+                        replacement=replacement,
                     )
+                )
+            except TimeoutError:
+                removed = False
+            if removed and not client.is_deleted:
                 self._accept_attachments(attachments, session_id)
-            elif prevented:
-                if self.session_id == session_id and self.textarea:
-                    self.textarea.set_value((self.textarea.value or "") + pasted_text)
-                elif session_id is not None:
-                    draft = self._drafts.setdefault(session_id, _InputDraft())
-                    self._update_draft_text(session_id, draft.text + pasted_text)
+            else:
+                for attachment in attachments:
+                    attachment.delete_file()
 
     def _trigger_send(self) -> None:
-        if not self.textarea:
+        if not self.textarea or self.session_id in self._sending:
             return
 
-        text = (self.textarea.value or "").strip()
+        original_text = self.textarea.value or ""
+        text = original_text.strip()
         attachments = list(self.staged_attachments)
         if not text and not attachments:
             return
         if self.can_send and not self.can_send(attachments):
             return
 
-        self.textarea.set_value("")
-        self.staged_attachments.clear()
-        self.render_attachments()
         if self.on_send_with_attachments is None:
-            self.on_send(text)
+            send = self.on_send(text)
         else:
-            self.on_send_with_attachments(text, attachments)
+            send = self.on_send_with_attachments(
+                text, [replace(attachment) for attachment in attachments]
+            )
+        if send is None:
+            self.textarea.set_value("")
+            self.staged_attachments.clear()
+            self.render_attachments()
+            return
+
+        session_id = self.session_id
+        self._sending[session_id] = attachments
+        send.add_done_callback(
+            partial(self._finish_send, ui.context.client, session_id, original_text)
+        )
+
+    def _finish_send(
+        self,
+        client: Client,
+        session_id: str | None,
+        original_text: str,
+        send: asyncio.Task[bool],
+    ) -> None:
+        attachments = self._sending.pop(session_id)
+        saved = not send.cancelled() and send.exception() is None and send.result()
+        visible = self.session_id == session_id and self.textarea is not None
+        if visible:
+            self._remember_current_draft()
+        draft = self._drafts.get(session_id, _InputDraft())
+        current_text = draft.text
+        if (
+            session_id is not None
+            and self.draft_text_getter
+            and (not visible or client.is_deleted)
+        ):
+            current_text = self.draft_text_getter(session_id)
+        target_text = current_text
+        if saved:
+            draft.attachments = [
+                att for att in draft.attachments if att not in attachments
+            ]
+            if current_text == original_text:
+                target_text = ""
+        elif original_text and original_text not in current_text:
+            target_text = "\n\n".join(filter(None, (original_text, current_text)))
+
+        if not client.is_deleted and visible:
+            with client:
+                if target_text != draft.text:
+                    self.set_text(target_text)
+                self.staged_attachments = draft.attachments
+                self.render_attachments()
+        elif session_id is not None:
+            if target_text != current_text:
+                self._update_draft_text(session_id, target_text)
+            if client.is_deleted and not saved and self.stash_staged_draft:
+                self.stash_staged_draft(session_id, attachments)
 
     def _handle_approval_mode_change(self) -> None:
         if self.approval_select and self.approval_select.value:
@@ -1391,7 +1491,7 @@ class InputBarComponent:
                     )
         if self.resume_queue_btn:
             self.resume_queue_btn.set_visibility(
-                not busy and bool(self.queued_messages)
+                not busy and (bool(self.queued_messages) or self._pending_response)
             )
 
     def set_text(self, text: str) -> None:

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import tkinter
 from collections.abc import Callable
 from functools import partial
 
@@ -95,7 +94,7 @@ class NewProjectDialogComponent:
             selected = await asyncio.get_running_loop().run_in_executor(
                 None, pick_folder_dialog, self.folder_input.value
             )
-        except (OSError, tkinter.TclError) as error:
+        except OSError as error:
             if not client.is_deleted:
                 with client:
                     ui.notify(

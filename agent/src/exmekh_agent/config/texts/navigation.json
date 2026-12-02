@@ -1,4 +1,5 @@
 {
+  "new_project_dialog.folder_picker_requires_tk": "The folder picker requires Tkinter. Enter the folder path manually.",
   "chat_not_found": "Conversation not found",
   "new_project_dialog.new_project": "New project",
   "new_project_dialog.browse_folders": "Browse folders",

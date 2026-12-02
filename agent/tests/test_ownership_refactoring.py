@@ -20,6 +20,7 @@ from exmekh_agent.exmekh_bridge.history.pasted_input import StagedAttachment
 from exmekh_agent.exmekh_bridge.models import ProjectSettings
 from exmekh_agent.state.agent_design import AgentDesign, DesignLink, DesignNode
 from exmekh_agent.state.input_drafts import InputDraftStore
+from exmekh_agent.state.json_store import JsonRecordStore
 from exmekh_agent.state.session_manager import SessionManager
 from exmekh_agent.ui.agents.agent_designer import AgentDesigner
 from exmekh_agent.ui.agents.capability_editor import CapabilityEditor
@@ -264,17 +265,17 @@ async def test_async_project_save_preserves_late_approvals_and_concurrent_deleti
     project = manager.create_project(tmp_path)
     chat = manager.create_session(project_id=project.id)
     started, release = Event(), Event()
-    save_project = manager.save_project
+    save_existing = JsonRecordStore.save_existing
     caller_thread = get_ident()
     threads = []
 
-    def persist(updated):
+    def persist(store, record_id, updated):
         threads.append(get_ident())
         started.set()
         assert release.wait(5)
-        save_project(updated)
+        return save_existing(store, record_id, updated)
 
-    with patch.object(manager, "save_project", side_effect=persist):
+    with patch.object(JsonRecordStore, "save_existing", persist):
         task = asyncio.create_task(
             manager.save_project_settings_async(project.id, settings)
         )
@@ -304,3 +305,45 @@ async def test_async_project_save_preserves_late_approvals_and_concurrent_deleti
         assert restored.get_session(chat.id).settings.approved_commands_history == [
             "git status"
         ]
+
+
+async def test_sync_and_async_project_saves_publish_in_commit_order(tmp_path):
+    manager = SessionManager(tmp_path / "data" / "chats")
+    project = manager.create_project(tmp_path)
+    chat = manager.create_session(project_id=project.id)
+    first_started, second_started = asyncio.Event(), asyncio.Event()
+    release = Event()
+    loop = asyncio.get_running_loop()
+    save_existing = JsonRecordStore.save_existing
+
+    def persist(store, record_id, record):
+        if record.settings.name_hds == "first":
+            loop.call_soon_threadsafe(first_started.set)
+            assert release.wait(5)
+        return save_existing(store, record_id, record)
+
+    def save_synchronously():
+        loop.call_soon_threadsafe(second_started.set)
+        return manager.for_view().save_project_settings(
+            project.id, ProjectSettings(name_hds="second")
+        )
+
+    with patch.object(JsonRecordStore, "save_existing", persist):
+        first = asyncio.create_task(
+            manager.save_project_settings_async(
+                project.id, ProjectSettings(name_hds="first")
+            )
+        )
+        try:
+            await asyncio.wait_for(first_started.wait(), timeout=5)
+            second = asyncio.create_task(asyncio.to_thread(save_synchronously))
+            await asyncio.wait_for(second_started.wait(), timeout=5)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(second), timeout=0.1)
+        finally:
+            release.set()
+        assert await first
+        assert await second
+    assert project.settings.name_hds == chat.settings.name_hds == "second"
+    restored = SessionManager(manager.storage_dir)
+    assert restored.get_project(project.id).settings.name_hds == "second"

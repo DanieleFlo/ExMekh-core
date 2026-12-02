@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from time import time
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -32,6 +31,7 @@ from exmekh_agent.exmekh_bridge.history.converter import (
 from exmekh_agent.exmekh_bridge.models import SubAgentConversation, ToolEvent
 from exmekh_agent.exmekh_bridge.tools.tool_events import tool_event_from_execution
 from exmekh_agent.exmekh_bridge.tools.tool_feedback import ToolFeedback
+from exmekh_agent.utils.execution_clock import execution_timestamp
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +58,7 @@ class SubAgentEvent:
     tool_event: ToolEvent | None = None
     model_context: ModelContextCheckpoint | None = None
     compaction_progress: DeepAgentCompactionProgressEvent | None = None
-    timestamp: float = field(default_factory=time)
+    timestamp: float = field(default_factory=execution_timestamp)
 
 
 class SubAgentEventRouter:

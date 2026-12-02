@@ -80,7 +80,7 @@ async def test_settings_discovery_tracks_loaded_qwen_and_allocated_context(
 ) -> None:
     monkeypatch.setattr(config, "default_model", previous_model)
     monkeypatch.setattr(config, "context_length", 22000)
-    monkeypatch.setattr(config, "model_context_lengths", {previous_model: 22000})
+    monkeypatch.setattr(config, "server_context_lengths", {})
     monkeypatch.setattr(config, "model_owners", {})
     monkeypatch.setattr(config, "save_to_env", MagicMock())
     client = CoreClient()

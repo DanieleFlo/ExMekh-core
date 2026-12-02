@@ -53,7 +53,6 @@ class AppConfig:
             )
         )
     )
-    model_context_lengths: dict[str, int] = field(default_factory=dict)
     server_context_lengths: dict[tuple[str, str], int] = field(default_factory=dict)
     auto_compaction_threshold_percent: int = field(
         default_factory=lambda: int(
@@ -180,11 +179,6 @@ class AppConfig:
             self.server_context_lengths[self._model_endpoint_key(model, endpoint)] = (
                 length
             )
-            if endpoint.rstrip("/") != self.base_url.rstrip("/"):
-                return
-            self.model_context_lengths[model] = length
-            if model == self.default_model:
-                self.context_length = length
 
     @staticmethod
     def _model_endpoint_key(model: str, base_url: str) -> tuple[str, str]:
@@ -201,10 +195,10 @@ class AppConfig:
         )
 
     def get_context_length(self, model: str | None = None) -> int:
-        target_model = model or self.default_model
-        if target_model and target_model in self.model_context_lengths:
-            return self.model_context_lengths[target_model]
-        return self.context_length
+        return (
+            self.get_server_context_length(model or self.default_model, self.base_url)
+            or self.context_length
+        )
 
     def get_server_context_length(self, model: str, base_url: str) -> int | None:
         return self.server_context_lengths.get(
@@ -217,12 +211,6 @@ class AppConfig:
             return
         if self.default_model not in models:
             self.default_model = models[0]
-        known_context = self.get_server_context_length(
-            self.default_model, self.base_url
-        )
-        if known_context is not None:
-            self.set_model_context_length(self.default_model, known_context)
-        self.context_length = self.get_context_length()
 
     def _apply_updates(self, values: dict[str, object]) -> None:
         threshold = values.get(
@@ -233,8 +221,6 @@ class AppConfig:
         for name, value in values.items():
             if name in allowed_fields:
                 setattr(self, name, value)
-        if self.default_model in self.model_context_lengths:
-            self.context_length = self.model_context_lengths[self.default_model]
 
     def update(self, **kwargs: object) -> None:
         """Apply runtime settings and persist synchronously for non-UI callers."""

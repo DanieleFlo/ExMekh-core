@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -12,6 +11,7 @@ from exmekh_lib.core.agents.deep_agent import DeepAgentCompactionProgressEvent
 from pydantic import BaseModel, Field
 
 from exmekh_agent.exmekh_bridge.history.tool_calls import parse_tool_calls
+from exmekh_agent.utils.execution_clock import execution_timestamp
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,7 +44,7 @@ def update_compaction_activity(
         return False
     # Timeline entries use receipt time. The progress timer uses the provider's
     # monotonic start independently, so it cannot reorder a preceding tool.
-    observed_at = time.time() if timestamp is None else timestamp
+    observed_at = execution_timestamp() if timestamp is None else timestamp
     active.append(CompactionActivity(operation_id, observed_at, event))
     return True
 
@@ -123,10 +123,12 @@ class HistoryArchive:
         )
         self._prior_user_count = 0
         self._completed_compactions: dict[str, DeepAgentCompactionProgressEvent] = {}
+        self._compaction_times: dict[str, float] = {}
 
     def begin_turn(self, history: list[dict[str, Any]] | None = None) -> None:
         self._checkpoint.compactions = []
         self._completed_compactions.clear()
+        self._compaction_times.clear()
         if history is not None:
             self._checkpoint.history = deepcopy(history)
         self._prior_user_count = sum(
@@ -137,7 +139,16 @@ class HistoryArchive:
     def observe_compaction_progress(
         self, event: DeepAgentCompactionProgressEvent
     ) -> None:
-        if event.progress.phase == "completed":
+        progress = event.progress
+        if progress.phase == "failed":
+            self._compaction_times.pop(progress.operation_id, None)
+        else:
+            # Use the same receipt time as the live timeline. The monotonic
+            # clock used for durations cannot be used to reconstruct wall time.
+            self._compaction_times.setdefault(
+                progress.operation_id, execution_timestamp()
+            )
+        if progress.phase == "completed":
             self._completed_compactions[event.skill_path] = event
         else:
             self._completed_compactions.pop(event.skill_path, None)
@@ -166,6 +177,9 @@ class HistoryArchive:
         completed = self._completed_compactions.pop(skill_path, None)
         progress = completed.progress if completed is not None else None
         duration = progress.elapsed_seconds() if progress is not None else None
+        timestamp = execution_timestamp()
+        if progress is not None:
+            timestamp = self._compaction_times.pop(progress.operation_id, timestamp)
         self._checkpoint.compactions.append(
             RecordedCompaction(
                 id=operation_id,
@@ -174,7 +188,7 @@ class HistoryArchive:
                 following_user_count=following_users,
                 skill_path=skill_path,
                 depth=depth,
-                timestamp=time.time() - (duration or 0),
+                timestamp=timestamp,
                 duration_seconds=duration,
                 completed_summaries=progress.completed_summaries
                 if progress is not None

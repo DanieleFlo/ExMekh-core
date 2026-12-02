@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from threading import Event
 from typing import Any
@@ -21,10 +22,13 @@ from exmekh_lib.core.models.provider_stream_event import (
 from nicegui import app
 
 from exmekh_agent.config import config
+from exmekh_agent.config.execution import DEFAULTS as EXECUTION_DEFAULTS
 from exmekh_agent.exmekh_bridge.agents import agent_runner
 from exmekh_agent.exmekh_bridge.history.converter import exmekh_message_to_raw_dict
 from exmekh_agent.exmekh_bridge.history.image_input import content_text
+from exmekh_agent.exmekh_bridge.models import ChatSession
 from exmekh_agent.main import main
+from exmekh_agent.state.json_store import JsonRecordStore
 from exmekh_agent.state.session_manager import session_manager
 from tests.capability_fixtures import TEST_CAPABILITIES
 from tests.mock_client import MockClient, MockProvider
@@ -119,9 +123,32 @@ provider = MessageEditProvider()
 agent_runner.LocalProvider = lambda *args, **kwargs: provider
 agent_runner.Client = MockClient
 config.default_model = "edit-test-model"
-config.reasoning_effort = "none"
+config.reasoning_effort = os.getenv("EXMEKH_AGENT_TEST_REASONING", "none")
 config.capabilities_path = str(TEST_CAPABILITIES)
 config.work_root = str(config.data_dir / "work")
+
+
+fail_chat_save = "off"
+store_save = JsonRecordStore.save
+
+
+def save_for_test(store: JsonRecordStore, record_id: str, record: Any) -> None:
+    if isinstance(record, ChatSession):
+        role = record.messages[-1].role if record.messages else "empty"
+        if role == fail_chat_save:
+            raise OSError("Simulated conversation write failure")
+    store_save(store, record_id, record)
+
+
+JsonRecordStore.save = save_for_test
+if interval := os.getenv("EXMEKH_AGENT_TEST_TURN_SYNC"):
+    EXECUTION_DEFAULTS["turn_sync_interval_seconds"] = float(interval)
+
+
+@app.post("/test/fail-chat-save/{role}")
+def configure_save_failure(role: str) -> None:
+    global fail_chat_save
+    fail_chat_save = role
 
 
 @app.get("/test/state")

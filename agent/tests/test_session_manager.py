@@ -174,6 +174,39 @@ def test_managed_updates_persist_and_history_list_is_independent(
     assert restored_manager.is_current_session(session.id)
 
 
+def test_first_message_publishes_title_and_model_only_after_commit(
+    isolated_session_manager,
+):
+    manager = isolated_session_manager
+    chat = manager.get_current_session()
+    original_metadata = (chat.title, chat.model)
+    message = ChatMessage(role="user", content="First message")
+    attempts = []
+
+    def fail(updated):
+        attempts.append((updated.title, updated.model, chat.title, chat.model))
+        return False
+
+    with patch.object(manager, "save_session", side_effect=fail):
+        assert not manager.add_message(
+            chat, message, title="First title", model="first-model"
+        )
+    assert attempts == [("First title", "first-model", *original_metadata)]
+    assert not chat.messages
+    assert (chat.title, chat.model) == original_metadata
+
+    assert manager.add_message(chat, message, title="First title", model="first-model")
+    persisted = ChatSession.model_validate_json(
+        manager.read_conversation_record(chat.id)
+    )
+    assert persisted.messages == [message]
+    assert (
+        (persisted.title, persisted.model)
+        == (chat.title, chat.model)
+        == ("First title", "first-model")
+    )
+
+
 @pytest.mark.parametrize("state", ["copied", "reloaded", "deleted"])
 def test_late_updates_reject_stale_session_instances(
     isolated_session_manager: SessionManager, state: str

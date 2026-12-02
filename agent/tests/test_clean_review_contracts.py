@@ -55,7 +55,8 @@ def test_config_owns_runtime_model_selection_without_persisting_settings():
         assert settings.default_model == "old"
         settings.select_available_model(["flash"])
         assert settings.default_model == "flash"
-        assert settings.get_context_length() == settings.context_length == 16384
+        assert settings.get_context_length() == 16384
+        assert settings.context_length == 22000
         settings.select_available_model(["other", "flash"])
         assert settings.default_model == "flash"
         save.assert_not_called()

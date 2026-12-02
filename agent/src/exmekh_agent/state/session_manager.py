@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import copy
 from pathlib import Path
+from threading import RLock
 from typing import TYPE_CHECKING
 
 from exmekh_agent.config import config
@@ -25,9 +26,11 @@ from exmekh_agent.state.active_turns import active_turns
 from exmekh_agent.state.agent_design import AgentDesign, AgentProfile
 from exmekh_agent.state.input_drafts import AttachmentSource, InputDraftStore
 from exmekh_agent.state.json_store import JsonRecordStore
+from exmekh_agent.state.sub_agent_conversations import apply_sub_agent_event
 from exmekh_agent.state.temp_storage import TempStorage
 
 if TYPE_CHECKING:
+    from exmekh_agent.exmekh_bridge.agents.sub_agents import SubAgentEvent
     from exmekh_agent.exmekh_bridge.history.pasted_input import StagedAttachment
 
 logger = logging.getLogger(__name__)
@@ -60,6 +63,9 @@ class SessionManager:
             self.storage_dir.parent / STORAGE_DEFAULTS["drafts_directory"]
         )
         self._split_lock = asyncio.Lock()
+        self._project_settings_lock = RLock()
+        self._project_creation_lock = RLock()
+        self._session_lock = RLock()
         self.projects: dict[str, Project] = {}
         self.sessions: dict[str, ChatSession] = {}
         self.current_session_id: str | None = None
@@ -78,6 +84,9 @@ class SessionManager:
             self._project_store,
             self._input_drafts,
             self._split_lock,
+            self._project_settings_lock,
+            self._project_creation_lock,
+            self._session_lock,
             self.projects,
             self.sessions,
             self.current_session_id,
@@ -93,6 +102,9 @@ class SessionManager:
                 self._project_store,
                 self._input_drafts,
                 self._split_lock,
+                self._project_settings_lock,
+                self._project_creation_lock,
+                self._session_lock,
                 self.projects,
                 self.sessions,
                 self.current_session_id,
@@ -101,26 +113,34 @@ class SessionManager:
     def create_project(
         self, work_root: Path | str, settings: ProjectSettings | None = None
     ) -> Project:
-        root = Path(work_root).expanduser().resolve()
-        if not root.is_dir():
+        root = (
+            None
+            if work_root is None
+            or (isinstance(work_root, str) and not work_root.strip())
+            else Path(work_root).expanduser().resolve()
+        )
+        if root is None or not root.is_dir():
             raise ValueError(
                 app_text(
                     "errors_state.session_manager.select_an_existing_project_folder"
                 )
             )
-        if any(Path(project.work_root) == root for project in self.projects.values()):
-            raise ValueError(
-                app_text(
-                    "errors_state.session_manager.a_project_already_uses_this_folder"
+        with self._project_creation_lock:
+            if any(
+                Path(project.work_root) == root for project in self.projects.values()
+            ):
+                raise ValueError(
+                    app_text(
+                        "errors_state.session_manager.a_project_already_uses_this_folder"
+                    )
                 )
+            project = Project(
+                work_root=str(root),
+                settings=(settings or ProjectSettings()).model_copy(deep=True),
             )
-        project = Project(
-            work_root=str(root),
-            settings=(settings or ProjectSettings()).model_copy(deep=True),
-        )
-        self.save_project(project)
-        self.projects[project.id] = project
-        return project
+            self.save_project(project)
+            self.projects[project.id] = project
+            return project
 
     def get_project(self, project_id: str | None) -> Project | None:
         return self.projects.get(project_id) if project_id else None
@@ -134,38 +154,44 @@ class SessionManager:
         self._project_store.save(project.id, project)
 
     def save_project_settings(self, project_id: str, settings: ProjectSettings) -> bool:
-        project = self.get_project(project_id)
-        if project is None:
-            return False
-        updated = project.model_copy(
-            update={"settings": settings.model_copy(deep=True)}
-        )
-        self.save_project(updated)
-        self._apply_project_settings(project, updated.settings)
-        return True
+        """Commit project preferences and publish them in the same order."""
+        with self._project_settings_lock:
+            project = self.get_project(project_id)
+            if project is None:
+                return False
+            updated = project.model_copy(
+                update={"settings": settings.model_copy(deep=True)}
+            )
+            if not self._project_store.save_existing(project.id, updated):
+                return False
+            with self._session_lock:
+                if self.get_project(project_id) is not project:
+                    return False
+                self._apply_project_settings(project, updated.settings)
+            return True
 
     async def save_project_settings_async(
         self, project_id: str, settings: ProjectSettings
     ) -> bool:
-        """Offload persistence, then resolve chats from their latest state on the caller's loop."""
-        project = self.get_project(project_id)
-        if project is None:
-            return False
-        updated = project.model_copy(
-            update={"settings": settings.model_copy(deep=True)}
+        """Complete a committed save even if the page awaiting it disconnects."""
+        saving = asyncio.get_running_loop().run_in_executor(
+            None, self.save_project_settings, project_id, settings.model_copy(deep=True)
         )
-        await asyncio.get_running_loop().run_in_executor(
-            None, self.save_project, updated
-        )
-        project = self.get_project(project_id)
-        if project is None:
-            # A concurrent deletion must not leave a recreated project record.
-            await asyncio.get_running_loop().run_in_executor(
-                None, self._project_store.delete, project_id
+        try:
+            return await asyncio.shield(saving)
+        except asyncio.CancelledError:
+            saving.add_done_callback(self._report_project_save_failure)
+            raise
+
+    @staticmethod
+    def _report_project_save_failure(saving: asyncio.Future[bool]) -> None:
+        if not saving.cancelled() and (error := saving.exception()) is not None:
+            logger.error(
+                app_text(
+                    "errors_state.session_manager.could_not_save_project_preferences"
+                ),
+                exc_info=error,
             )
-            return False
-        self._apply_project_settings(project, updated.settings)
-        return True
 
     def _apply_project_settings(
         self, project: Project, settings: ProjectSettings
@@ -177,11 +203,12 @@ class SessionManager:
     def save_chat_agent(
         self, session_id: str, profile: AgentProfile, design: AgentDesign | None = None
     ) -> bool:
-        session = self.get_session(session_id)
-        if session is None:
-            return False
-        settings = session.settings.with_agent_override(profile, design)
-        return self._save_chat_settings(session, settings)
+        with self._session_lock:
+            session = self.get_session(session_id)
+            if session is None:
+                return False
+            settings = session.settings.with_agent_override(profile, design)
+            return self._save_chat_settings(session, settings)
 
     def execution_settings(self, session: ChatSession) -> ChatSettings:
         """Return an independent execution snapshot without mutating the conversation."""
@@ -214,12 +241,13 @@ class SessionManager:
         return self._input_drafts.attachment_paths(session_ids)
 
     def set_tool_approval_mode(self, session_id: str, mode: str) -> bool:
-        session = self.get_session(session_id)
-        if session is None:
-            return False
-        settings = session.settings.model_copy(deep=True)
-        settings.set_tool_approval_mode(mode)
-        return self._save_chat_settings(session, settings)
+        with self._session_lock:
+            session = self.get_session(session_id)
+            if session is None:
+                return False
+            settings = session.settings.model_copy(deep=True)
+            settings.set_tool_approval_mode(mode)
+            return self._save_chat_settings(session, settings)
 
     def _save_chat_settings(self, session: ChatSession, settings: ChatSettings) -> bool:
         """Publish a chat configuration only after persisting an independent snapshot."""
@@ -244,26 +272,32 @@ class SessionManager:
         title: str = app_text("state.session_manager.new_conversation"),
         project_id: str | None = None,
     ) -> ChatSession:
-        project = self.get_project(project_id)
-        if project_id is not None and project is None:
-            raise ValueError(
-                app_text("errors_state.session_manager.project_was_not_found")
+        with self._session_lock:
+            project = self.get_project(project_id)
+            if project_id is not None and project is None:
+                raise ValueError(
+                    app_text("errors_state.session_manager.project_was_not_found")
+                )
+            session = ChatSession(
+                title=title,
+                project_id=project_id,
+                model=config.default_model,
+                agent_mode="deep_agent" if project else "quick_chat",
+                settings=ChatSettings(
+                    **project.settings.model_dump(), work_root=project.work_root
+                )
+                if project
+                else ChatSettings(work_root=str(CODE_WORK_ROOT)),
             )
-        session = ChatSession(
-            title=title,
-            project_id=project_id,
-            model=config.default_model,
-            agent_mode="deep_agent" if project else "quick_chat",
-            settings=ChatSettings(
-                **project.settings.model_dump(), work_root=project.work_root
-            )
-            if project
-            else ChatSettings(work_root=str(CODE_WORK_ROOT)),
-        )
-        self.sessions[session.id] = session
-        self.switch_session(session.id)
-        self.save_session(session)
-        return session
+            if not self.save_session(session):
+                raise OSError(
+                    app_text(
+                        "errors_state.session_manager.unable_to_create_conversation"
+                    )
+                )
+            self.sessions[session.id] = session
+            self.switch_session(session.id)
+            return session
 
     def get_or_create_empty_session(self, project_id: str | None = None) -> ChatSession:
         """Select the most recent idle, empty chat, or create one if none exists."""
@@ -335,7 +369,10 @@ class SessionManager:
         """Capture persisted messages and the current unfinished response."""
         session = self.get_current_session().model_copy(deep=True)
         turn = active_turns.snapshot(session.id, after_revision=-1)
-        if turn is not None and turn.message is not None:
+        pending = active_turns.pending_response(session.id)
+        if pending is not None:
+            session.add_message(pending.model_copy(deep=True))
+        elif turn is not None and turn.message is not None:
             session.add_message(turn.message)
         return session
 
@@ -347,48 +384,142 @@ class SessionManager:
         return self.current_session_id == session_id
 
     def add_message(
-        self, session: ChatSession, message: ChatMessage, *, from_queue: bool = False
+        self,
+        session: ChatSession,
+        message: ChatMessage,
+        *,
+        from_queue: bool = False,
+        model: str | None = None,
+        title: str | None = None,
     ) -> bool:
-        """Append and persist a message while the session is still managed."""
-        if not self.owns_session(session):
-            return False
-        updated = session.with_message(message)
-        if from_queue:
-            updated = updated.queue_snapshot()
-            if updated.remove_queued_message(message.id) is None:
+        """Commit a message and its conversation metadata together."""
+        with self._session_lock:
+            if not self.owns_session(session):
                 return False
-        if not self.save_session(updated):
+            updated = session.with_message(message)
+            if model is not None:
+                updated.model = model
+            if title is not None:
+                updated.title = title
+            if from_queue and self.queued_message(session, message.id) is None:
+                return False
+            delivered = {guidance.id for guidance in message.steering_messages}
+            if from_queue:
+                delivered.add(message.id)
+            if delivered:
+                updated.queued_messages = [
+                    queued
+                    for queued in session.queued_messages
+                    if queued.id not in delivered
+                ]
+            if not self.save_session(updated):
+                return False
+            session.add_message(message)
+            session.model = updated.model
+            session.title = updated.title
+            if delivered:
+                session.queued_messages = updated.queued_messages
+            session.updated_at = updated.updated_at
+            return True
+
+    def save_turn_response(self, session: ChatSession, message: ChatMessage) -> bool:
+        """Keep a failed response available for retry while its chat exists."""
+        with self._session_lock:
+            if self.add_message(session, message):
+                return True
+            if self.owns_session(session):
+                active_turns.retain_response(session.id, message)
             return False
-        session.add_message(message)
-        if from_queue:
-            session.remove_queued_message(message.id)
-        session.updated_at = updated.updated_at
-        return True
+
+    def retry_turn_response(self, session: ChatSession) -> bool | None:
+        """Return None if the conversation has no response awaiting a save."""
+        with self._session_lock:
+            pending = active_turns.pending_response(session.id)
+            if pending is None:
+                return None
+            if not self.add_message(session, pending):
+                return False
+            active_turns.discard_pending_response(session.id)
+            return True
+
+    def queue(self, session: ChatSession) -> list[QueuedMessage]:
+        """List messages that remain available to send, edit or remove."""
+        reserved = active_turns.reserved_queue_ids(session.id)
+        return [
+            message for message in session.queued_messages if message.id not in reserved
+        ]
+
+    def queued_message(
+        self, session: ChatSession, message_id: str
+    ) -> QueuedMessage | None:
+        if message_id in active_turns.reserved_queue_ids(session.id):
+            return None
+        return session.find_queued_message(message_id)
 
     def enqueue_message(self, session: ChatSession, message: ChatMessage) -> bool:
-        if not self.owns_session(session):
-            return False
-        queued = QueuedMessage.from_user_message(message)
-        updated = session.queue_snapshot()
-        updated.enqueue_message(queued)
-        if not self.save_session(updated):
-            return False
-        session.enqueue_message(queued)
-        session.updated_at = updated.updated_at
-        return True
+        with self._session_lock:
+            if not self.owns_session(session):
+                return False
+            queued = QueuedMessage.from_user_message(message)
+            updated = session.queue_snapshot()
+            updated.enqueue_message(queued)
+            if not self.save_session(updated):
+                return False
+            session.enqueue_message(queued)
+            session.updated_at = updated.updated_at
+            return True
 
     def take_queued_message(
         self, session: ChatSession, message_id: str
     ) -> QueuedMessage | None:
-        if not self.owns_session(session):
-            return None
-        updated = session.queue_snapshot()
-        removed = updated.remove_queued_message(message_id)
-        if removed is None or not self.save_session(updated):
-            return None
-        session.remove_queued_message(message_id)
-        session.updated_at = updated.updated_at
-        return removed
+        with self._session_lock:
+            if (
+                not self.owns_session(session)
+                or self.queued_message(session, message_id) is None
+            ):
+                return None
+            updated = session.queue_snapshot()
+            removed = updated.remove_queued_message(message_id)
+            if removed is None or not self.save_session(updated):
+                return None
+            session.remove_queued_message(message_id)
+            session.updated_at = updated.updated_at
+            return removed
+
+    def reorder_queued_message(
+        self, session: ChatSession, source_id: str, target_id: str, position: str
+    ) -> bool | None:
+        with self._session_lock:
+            if not self.owns_session(session):
+                return None
+            reserved = active_turns.reserved_queue_ids(session.id)
+            if source_id in reserved or target_id in reserved:
+                return None
+            updated = session.queue_snapshot()
+            if not updated.reorder_queued_message(source_id, target_id, position):
+                return None
+            if not self.save_session(updated):
+                return False
+            session.queued_messages = updated.queued_messages
+            session.updated_at = updated.updated_at
+            return True
+
+    def record_sub_agent_event(
+        self, session: ChatSession, event: SubAgentEvent
+    ) -> bool:
+        """Apply a child event to an owned conversation and persist its boundaries."""
+        with self._session_lock:
+            if not self.owns_session(session):
+                return False
+            apply_sub_agent_event(session, event)
+            if event.action in {"started", "completed", "error"}:
+                self.save_session(session)
+            return True
+
+    def interrupt_sub_agents(self, session: ChatSession) -> None:
+        with self._session_lock:
+            if self.owns_session(session):
+                session.cleanup_active_sub_agents()
 
     def find_user_message(
         self, session: ChatSession, message_id: str
@@ -410,32 +541,35 @@ class SessionManager:
         self, session: ChatSession, message_id: str, replacement: ChatMessage
     ) -> bool:
         """Persist a revised branch atomically before exposing it to the UI."""
-        if not self.owns_session(session):
-            return False
-        updated = session.revised_user_message(message_id, replacement)
-        if updated is None or not self.save_session(updated):
-            return False
-        session.apply_revision(updated)
-        return True
+        with self._session_lock:
+            if not self.owns_session(session):
+                return False
+            updated = session.revised_user_message(message_id, replacement)
+            if updated is None or not self.save_session(updated):
+                return False
+            session.apply_revision(updated)
+            return True
 
     def update_title(self, session: ChatSession, title: str) -> bool:
-        if not title or not self.owns_session(session):
-            return False
-        updated = session.model_copy(update={"title": title})
-        if not self.save_session(updated):
-            return False
-        session.title = title
-        session.updated_at = updated.updated_at
-        return True
+        with self._session_lock:
+            if not title or not self.owns_session(session):
+                return False
+            updated = session.model_copy(update={"title": title})
+            if not self.save_session(updated):
+                return False
+            session.title = title
+            session.updated_at = updated.updated_at
+            return True
 
     def record_command_approval(
         self, session: ChatSession, command: str, raw_history: list[dict[str, str]]
     ) -> bool:
-        if not self.owns_session(session):
-            return False
-        settings = session.settings.model_copy(deep=True)
-        settings.record_command_approval(command, raw_history)
-        return self._save_chat_settings(session, settings)
+        with self._session_lock:
+            if not self.owns_session(session):
+                return False
+            settings = session.settings.model_copy(deep=True)
+            settings.record_command_approval(command, raw_history)
+            return self._save_chat_settings(session, settings)
 
     def draft_text(self, session_id: str) -> str:
         return (
@@ -477,27 +611,29 @@ class SessionManager:
         return None
 
     def delete_session(self, session_id: str) -> None:
-        session = self.get_session(session_id)
-        if session is None:
-            return
-        self._delete_session_record(session)
-        if self.current_session_id == session_id:
-            self._select_fallback(session.project_id)
+        with self._session_lock:
+            session = self.get_session(session_id)
+            if session is None:
+                return
+            self._delete_session_record(session)
+            if self.current_session_id == session_id:
+                self._select_fallback(session.project_id)
 
     def _delete_session_record(self, session: ChatSession) -> None:
-        # A failed disk deletion must leave the chat visible and its turn running.
-        self._session_store.delete(session.id)
-        active_turns.cancel_and_forget(session.id)
-        del self.sessions[session.id]
-        try:
-            self._input_drafts.delete(session.id)
-        except (OSError, ValueError) as error:
-            # Draft cleanup cannot undo an already completed chat deletion.
-            logger.warning(
-                app_text("errors_state.session_manager.could_not_delete_draft"),
-                session.id,
-                error,
-            )
+        with self._session_lock:
+            # A failed disk deletion must leave the chat visible and its turn running.
+            self._session_store.delete(session.id)
+            active_turns.cancel_and_forget(session.id)
+            del self.sessions[session.id]
+            try:
+                self._input_drafts.delete(session.id)
+            except (OSError, ValueError) as error:
+                # Draft cleanup cannot undo an already completed chat deletion.
+                logger.warning(
+                    app_text("errors_state.session_manager.could_not_delete_draft"),
+                    session.id,
+                    error,
+                )
 
     def _select_fallback(self, project_id: str | None = None) -> None:
         candidates = self.list_sessions(project_id) or self.list_sessions_sorted()
@@ -507,30 +643,32 @@ class SessionManager:
             self.create_session()
 
     def delete_project(self, project_id: str) -> None:
-        if self.get_project(project_id) is None:
-            return
-        try:
-            for session in self.list_sessions(project_id):
-                self._delete_session_record(session)
-            self._project_store.delete(project_id)
-            del self.projects[project_id]
-        finally:
-            if self.current_session_id not in self.sessions:
-                self._select_fallback(project_id)
+        with self._project_creation_lock, self._session_lock:
+            if self.get_project(project_id) is None:
+                return
+            try:
+                for session in self.list_sessions(project_id):
+                    self._delete_session_record(session)
+                self._project_store.delete(project_id)
+                del self.projects[project_id]
+            finally:
+                if self.current_session_id not in self.sessions:
+                    self._select_fallback(project_id)
 
     def save_session(self, session: ChatSession) -> bool:
-        updated = session.model_copy(update={"updated_at": time.time()})
-        try:
-            self._session_store.save(session.id, updated)
-        except (OSError, ValueError) as error:
-            logger.error(
-                app_text("errors_state.session_manager.failed_to_save_session_s_s"),
-                session.id,
-                error,
-            )
-            return False
-        session.updated_at = updated.updated_at
-        return True
+        with self._session_lock:
+            updated = session.model_copy(update={"updated_at": time.time()})
+            try:
+                self._session_store.save(session.id, updated)
+            except (OSError, ValueError) as error:
+                logger.error(
+                    app_text("errors_state.session_manager.failed_to_save_session_s_s"),
+                    session.id,
+                    error,
+                )
+                return False
+            session.updated_at = updated.updated_at
+            return True
 
     def load_all(self) -> None:
         self.projects.clear()
@@ -572,6 +710,21 @@ class SessionManager:
             session.agent_mode = (
                 "deep_agent" if self.get_project(session.project_id) else "quick_chat"
             )
+            if any(
+                child.status == "active"
+                or (child.messages and child.messages[-1].is_streaming)
+                for child in session.sub_agent_conversations
+            ):
+                session.cleanup_active_sub_agents()
+                try:
+                    self._session_store.save(session.id, session)
+                except (OSError, ValueError):
+                    logger.exception(
+                        app_text(
+                            "errors_state.session_manager.could_not_save_recovered_sub_agent_calls"
+                        ),
+                        session.id,
+                    )
         sessions = self.list_sessions_sorted()
         self.current_session_id = sessions[0].id if sessions else None
 

@@ -838,7 +838,7 @@ async def test_controller_steers_only_the_selected_item_and_keeps_other_sessions
         assert all(button.enabled for button in controller.input_bar.steering_buttons)
         controller.input_bar._trigger_steer(selected.id)
         assert accepted == [selected.text]
-        assert [item.id for item in active_session.queued_messages] == [
+        assert [item.id for item in controller.input_bar.queued_messages] == [
             first.id,
             last.id,
         ]
@@ -848,7 +848,11 @@ async def test_controller_steers_only_the_selected_item_and_keeps_other_sessions
                 encoding="utf-8"
             )
         )
-        assert [item.id for item in persisted.queued_messages] == [first.id, last.id]
+        assert [item.id for item in persisted.queued_messages] == [
+            first.id,
+            selected.id,
+            last.id,
+        ]
         assert collector.snapshot_message().steering_messages == [selected]
 
         manager.switch_session(other_session.id)
@@ -862,14 +866,14 @@ async def test_controller_steers_only_the_selected_item_and_keeps_other_sessions
             MagicMock(side_effect=RuntimeError("run closed")), history_start=2
         )
         controller.steer_queued_message(first.id)
-        assert [item.id for item in active_session.queued_messages] == [
+        assert [item.id for item in controller.input_bar.queued_messages] == [
             first.id,
             last.id,
         ]
         assert accepted == [selected.text]
         assert controller.input_bar.steering_enabled
         controller.steer_queued_message(first.id)
-        assert [item.id for item in active_session.queued_messages] == [
+        assert [item.id for item in controller.input_bar.queued_messages] == [
             first.id,
             last.id,
         ]
@@ -1132,7 +1136,8 @@ async def test_controller_steers_real_exmekh_after_refresh_and_preserves_next_tu
             assert refreshed.input_bar.steering_buttons[0].enabled
             refreshed.input_bar._trigger_steer(guidance.id)
             refreshed.steer_queued_message(guidance.id)  # A repeated click is harmless.
-            assert not session.queued_messages
+            assert session.queued_messages == [guidance]
+            assert not refreshed.input_bar.queued_messages
             assert original._active_tasks.get(session.id) is turn
             assert len(provider.requests) == 1
             assert original.input_bar.is_busy
@@ -1153,6 +1158,7 @@ async def test_controller_steers_real_exmekh_after_refresh_and_preserves_next_tu
             refreshed._sync_active_turn()
             assert not refreshed.input_bar.steering_enabled
             assert len(session.messages) == 4
+            assert not session.queued_messages
             answer = session.messages[-1]
             assert answer.raw_history_start == 4
             assert answer.steering_messages == [guidance]

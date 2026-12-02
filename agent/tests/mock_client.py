@@ -725,6 +725,7 @@ def install_mock_provider(mock_provider: MockProvider | None = None) -> MockProv
         base_url: str | None = None,
         api_key: str | None = None,
         api_type: str | None = None,
+        **kwargs: Any,
     ) -> str:
         mock_client = MockClient(provider=provider)
         req = ClientRequest(UserMessage(user_prompt))

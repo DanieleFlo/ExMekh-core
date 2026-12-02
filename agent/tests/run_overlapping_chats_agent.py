@@ -135,7 +135,7 @@ async def gated_navigation(controller, event):
 
 agent_runner.LocalProvider = lambda *args, **kwargs: OverlapProvider()
 ChatPageController._handle_chat_navigation = gated_navigation
-agent_runner.generate_chat_title_sync = lambda prompt, *args: prompt
+agent_runner.generate_chat_title_sync = lambda prompt, *args, **kwargs: prompt
 context_updates.compute_session_context_usage = count_context
 config.default_model = "overlap-probe"
 config.reasoning_effort = "none"

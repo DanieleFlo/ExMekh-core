@@ -34,6 +34,7 @@
 #define DS4_SERVER_TEXT_BAD_REQUEST "Bad Request"
 #define DS4_SERVER_TEXT_NOT_FOUND "Not Found"
 #define DS4_SERVER_TEXT_INTERNAL_SERVER_ERROR "Internal Server Error"
+#define DS4_SERVER_TEXT_COULD_NOT_REMOVE_DISK_CHECKPOINT "Could not remove the disk checkpoint"
 #define DS4_SERVER_TEXT_PROMPT_HAS_D_TOKENS_BUT_THE_CONFIGURED_CONTEXT_SIZE "Prompt has %d tokens, but the configured context size is %d tokens"
 #define DS4_SERVER_TEXT_INTERNAL_SERVER_ERROR_SSE_ERROR_EVENT "internal server error"
 #define DS4_SERVER_TEXT_ERROR_CODE_SERVER_ERROR_MESSAGE_GENERATION_FAILED \

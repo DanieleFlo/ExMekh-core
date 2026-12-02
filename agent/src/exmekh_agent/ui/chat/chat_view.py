@@ -61,6 +61,7 @@ from exmekh_agent.ui.shared.file_icons import get_file_icon
 from exmekh_agent.ui.shared.image_preview import render_image_thumbnail
 from exmekh_agent.ui.shared.markdown_parser import parse_markdown_to_html
 from exmekh_agent.ui.shared.output_format import format_output_html
+from exmekh_agent.utils.execution_clock import execution_timestamp
 from exmekh_agent.utils.formatting import format_duration
 
 UI_PRESENTATION = presentation_config("controls/chat_view")
@@ -1816,7 +1817,7 @@ class ChatViewComponent:
         for view in self.live_compaction_views.values():
             view.refresh()
         self._update_stream_duration_label()
-        now = time.time()
+        now = execution_timestamp()
         if (
             self.current_live_reasoning_block is not None
             and self.current_live_reasoning_timer_label is not None

@@ -15,6 +15,7 @@ from exmekh_agent.config import config
 from exmekh_agent.config.approvals import TOOL_APPROVAL_MANUAL
 from exmekh_agent.config.catalogs import message as app_text
 from exmekh_agent.config.execution import DEFAULTS as EXECUTION_DEFAULTS
+from exmekh_agent.config.execution import TITLE_GENERATION
 from exmekh_agent.exmekh_bridge.agents.agent_runner import (
     generate_chat_title,
     run_agent_turn,
@@ -54,7 +55,6 @@ from exmekh_agent.exmekh_bridge.providers.core_management import (
 from exmekh_agent.exmekh_bridge.tools.tool_approval import ApprovalModeChanged
 from exmekh_agent.state.active_turns import active_turns
 from exmekh_agent.state.session_manager import SessionManager, session_manager
-from exmekh_agent.state.sub_agent_conversations import apply_sub_agent_event
 from exmekh_agent.state.temp_storage import TempStorage
 from exmekh_agent.ui.agents.agent_selector import AgentSelector
 from exmekh_agent.ui.chat.chat_view import ChatViewComponent
@@ -118,8 +118,9 @@ class ChatPageController:
         self._followed_session_id: str | None = None
         self._snapshot_session_id: str | None = None
         self._followed_revision = -1
+        self._seen_history: tuple[str, int, ChatMessage | None] | None = None
         self._url_session_id: str | None = None
-        self._background_tasks: set[asyncio.Task[None]] = set()
+        self._background_tasks: set[asyncio.Task] = set()
         self._context_updates = ContextUsageUpdater(client, self._apply_context_usage)
         self.header: HeaderComponent | None = None
         self.sidebar: SidebarComponent | None = None
@@ -199,8 +200,10 @@ class ChatPageController:
                 on_draft_changed=self._input_draft_changed,
                 can_send=self._can_send,
                 take_staged_draft=self.sessions.take_draft_attachments,
+                stash_staged_draft=self.sessions.stash_draft_attachments,
             )
             self.input_bar.build()
+            self._client.on_delete(self._stash_input)
             self._client.on_delete(
                 self.sessions.track_draft_attachments(self.input_bar.staged_drafts)
             )
@@ -336,13 +339,16 @@ class ChatPageController:
                 self.chat_view.update_stream_history(snapshot.message)
                 self._followed_revision = snapshot.revision
         if snapshot is None:
-            if self._followed_session_id == session.id:
+            changed = self._observe_history(session)
+            if changed or self._followed_session_id == session.id:
                 with self._client:
                     if self.chat_view:
                         self.chat_view.finalize_session_stream(session.id)
                     if self.input_bar:
                         self.input_bar.set_busy(False)
                     self._render_queue_ui(session)
+                    if self.sidebar:
+                        self.sidebar.render_sessions()
                     self.update_context_usage(session=session)
                 self._followed_session_id = None
                 self._followed_revision = -1
@@ -372,6 +378,19 @@ class ChatPageController:
             if self.chat_view and snapshot:
                 self.chat_view.update_inference_timing(snapshot.timing)
             self._followed_session_id = session.id
+
+    def _observe_history(self, session: ChatSession) -> bool:
+        # Appends change the length; edits also replace the last message object.
+        # Title, preferences and queue commits leave the visible history intact.
+        count = len(session.messages)
+        last = session.messages[-1] if count else None
+        previous = self._seen_history
+        self._seen_history = (session.id, count, last)
+        return (
+            previous is not None
+            and previous[0] == session.id
+            and (previous[1] != count or previous[2] is not last)
+        )
 
     def update_context_usage(
         self,
@@ -413,7 +432,7 @@ class ChatPageController:
                 estimated=result.estimated,
             )
 
-    def _track_task(self, task: asyncio.Task[None]) -> None:
+    def _track_task(self, task: asyncio.Task) -> None:
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
 
@@ -428,7 +447,9 @@ class ChatPageController:
 
     def _stash_input(self) -> None:
         if self.input_bar:
-            for session_id, attachments in self.input_bar.staged_drafts().items():
+            for session_id, attachments in self.input_bar.staged_drafts(
+                include_sending=False
+            ).items():
                 self.sessions.stash_draft_attachments(session_id, attachments)
 
     def follow_core(self, profile: ActiveProfile | None) -> None:
@@ -529,16 +550,21 @@ class ChatPageController:
 
     def new_chat(self) -> None:
         with self._client:
-            self._prepare_conversation()
-            ui.notify(
-                ui_text("chat.page_controller.conversation_ready"), type="positive"
-            )
+            if self._prepare_conversation():
+                ui.notify(
+                    ui_text("chat.page_controller.conversation_ready"), type="positive"
+                )
 
-    def _prepare_conversation(self, project_id: str | None = None) -> None:
+    def _prepare_conversation(self, project_id: str | None = None) -> bool:
         # The client context survives the sidebar replacing its button's parent.
         with self._client:
-            session = self.sessions.get_or_create_empty_session(project_id)
+            try:
+                session = self.sessions.get_or_create_empty_session(project_id)
+            except OSError as error:
+                ui.notify(str(error), type="negative")
+                return False
             self.session_switched(session.id)
+            return True
 
     def use_suggested_prompt(self, prompt: str) -> None:
         if self.input_bar:
@@ -683,7 +709,7 @@ class ChatPageController:
         attachments: list[StagedAttachment] | None = None,
         image_destinations: dict[str, ImageDestination] | None = None,
     ) -> bool:
-        async with active_turns.edit_lock(session_id):
+        async with active_turns.updating(session_id):
             return await self._edit_message(
                 session_id,
                 message_id,
@@ -694,7 +720,7 @@ class ChatPageController:
             )
 
     async def split_conversation(self, session_id: str, message_id: str) -> None:
-        async with active_turns.edit_lock(session_id):
+        async with active_turns.updating(session_id):
             try:
                 branch = await self.sessions.split_session_async(session_id, message_id)
             except ValueError as error:
@@ -747,11 +773,16 @@ class ChatPageController:
             return False
         if not prepared.prompt and not prepared.image_urls:
             return False
+        replacement = prepared.to_chat_message()
+        with self._client:
+            if not self._can_send_message(replacement):
+                return False
         await active_turns.stop_and_wait(session.id)
         if not self.sessions.owns_session(session):
             return False
-        replacement = prepared.to_chat_message()
         with self._client:
+            if not self._retry_response_save(session):
+                return False
             if not self.sessions.edit_message(session, message_id, replacement):
                 ui.notify(
                     ui_text("chat.page_controller.unable_to_save_edited_message"),
@@ -770,56 +801,68 @@ class ChatPageController:
             )
         return True
 
-    def _can_send(self, attachments: list[StagedAttachment]) -> bool:
+    def _chat_is_ready(self) -> bool:
         if self._core_paused:
             ui.notify(
                 ui_text("system_settings.core_is_preparing_the_chat_model"),
                 type="warning",
             )
             return False
+        return True
+
+    def _can_send(self, attachments: list[StagedAttachment]) -> bool:
+        return self._chat_is_ready() and all(
+            self._can_send_media(
+                vision=bool(attachment.vision_urls),
+                image_reference=attachment.uses_image_tool,
+                pdf_pages=bool(attachment.pdf_pages),
+            )
+            for attachment in attachments
+        )
+
+    def _can_send_message(self, message: ChatMessage) -> bool:
+        return self._chat_is_ready() and self._can_send_media(
+            vision=bool(message.image_urls),
+            image_reference=bool(message.image_references),
+        )
+
+    def _can_send_media(
+        self, *, vision: bool, image_reference: bool, pdf_pages: bool = False
+    ) -> bool:
         if self._core_profile is None:
             return True
         features = self._core_profile.available_features
-        for attachment in attachments:
-            if (
-                attachment.pdf_pages
-                and attachment.vision_urls
-                and "vision" not in features
-            ):
-                ui.notify(
-                    ui_text("system_settings.enable_vision_for_pdf_pages"),
-                    type="warning",
-                )
-                return False
-            if attachment.is_raster_image:
-                destination = attachment.image_destination
-                if destination in ("llm", "both") and "vision" not in features:
-                    ui.notify(
-                        ui_text(
-                            "system_settings.enable_vision_in_system_settings_to_send_images_to_the_chat_model"
-                        ),
-                        type="warning",
-                    )
-                    return False
-                if destination in ("image", "both") and "images" not in features:
-                    ui.notify(
-                        ui_text(
-                            "system_settings.enable_image_generation_in_system_settings_to_use_an_image_reference"
-                        ),
-                        type="warning",
-                    )
-                    return False
+        if vision and "vision" not in features:
+            ui.notify(
+                ui_text(
+                    "system_settings.enable_vision_for_pdf_pages"
+                    if pdf_pages
+                    else "system_settings.enable_vision_in_system_settings_to_send_images_to_the_chat_model"
+                ),
+                type="warning",
+            )
+            return False
+        if image_reference and "images" not in features:
+            ui.notify(
+                ui_text(
+                    "system_settings.enable_image_generation_in_system_settings_to_use_an_image_reference"
+                ),
+                type="warning",
+            )
+            return False
         return True
 
     def start_send(
         self,
         user_text: str,
         attachments: list[StagedAttachment] | None = None,
-    ) -> None:
+    ) -> asyncio.Task[bool]:
         session = self.sessions.get_current_session()
-        self._track_task(
-            asyncio.create_task(self._send_to_session(session, user_text, attachments))
+        task = asyncio.create_task(
+            self._send_to_session(session, user_text, attachments)
         )
+        self._track_task(task)
+        return task
 
     async def send(
         self,
@@ -835,11 +878,22 @@ class ChatPageController:
         session: ChatSession,
         user_text: str,
         attachments: list[StagedAttachment] | None,
-    ) -> None:
+    ) -> bool:
+        # Acquire before preparing attachments so later submissions cannot overtake us.
+        async with active_turns.updating(session.id):
+            if not self.sessions.owns_session(session):
+                return False
+            return await self._prepare_send(session, user_text, attachments)
+
+    async def _prepare_send(
+        self,
+        session: ChatSession,
+        user_text: str,
+        attachments: list[StagedAttachment] | None,
+    ) -> bool:
         with self._client:
             if not attachments and apply_theme_command(self._client, user_text):
-                return
-            storage = self.sessions.temp_storage(session)
+                return True
         loop = asyncio.get_running_loop()
         try:
             prepared_input = await loop.run_in_executor(
@@ -847,7 +901,7 @@ class ChatPageController:
                 partial(
                     prepare_user_input,
                     user_text,
-                    storage=storage,
+                    storage=self.sessions.temp_storage(session),
                     attachments=attachments,
                     use_file_references=True,
                 ),
@@ -862,13 +916,13 @@ class ChatPageController:
                         ),
                         type="negative",
                     )
-            return
-        self._send_prepared(session, prepared_input)
+            return False
+        return self._send_prepared(session, prepared_input)
 
     def _send_prepared(
         self, session: ChatSession, prepared_input: PreparedUserInput
-    ) -> None:
-        self._send_user_message(
+    ) -> bool:
+        return self._send_user_message(
             session,
             prepared_input.to_chat_message(),
             title_text=prepared_input.title_text,
@@ -881,39 +935,48 @@ class ChatPageController:
         *,
         title_text: str,
         from_queue: bool = False,
-    ) -> None:
-        if self._core_paused or not self.sessions.owns_session(session):
-            return
+    ) -> bool:
+        if not self.sessions.owns_session(session):
+            return False
         with self._client:
-            if active_turns.is_running(session.id):
+            if not self._can_send_message(message) or not self._retry_response_save(
+                session
+            ):
+                return False
+            running = active_turns.is_running(session.id)
+            if running or (session.has_queued_messages and not from_queue):
                 if from_queue:
-                    return
+                    return False
                 if not self.sessions.enqueue_message(session, message):
                     ui.notify(
                         ui_text("chat.page_controller.unable_to_save_message"),
                         type="negative",
                     )
-                    return
+                    return False
                 self._render_queue_ui(session)
                 ui.notify(
                     ui_text("chat.page_controller.message_added_to_queue"),
                     type="info",
                     position="top",
                 )
-                return
+                if not running:
+                    self._check_and_dispatch_next_queued(session)
+                return True
 
-            session.model = config.default_model or session.model
             prior_history = session.message_history()
             generate_title = not prior_history
-            if generate_title:
-                session.title = self._fallback_title(title_text)
-
-            if not self.sessions.add_message(session, message, from_queue=from_queue):
+            if not self.sessions.add_message(
+                session,
+                message,
+                from_queue=from_queue,
+                model=config.default_model or None,
+                title=TITLE_GENERATION.fallback(title_text) if generate_title else None,
+            ):
                 ui.notify(
                     ui_text("chat.page_controller.unable_to_save_message"),
                     type="negative",
                 )
-                return
+                return False
             if from_queue:
                 self._render_queue_ui(session)
             self._start_turn(
@@ -923,6 +986,7 @@ class ChatPageController:
                 prior_history=prior_history,
                 generate_title=generate_title,
             )
+            return True
 
     def _start_turn(
         self,
@@ -966,6 +1030,7 @@ class ChatPageController:
                 )
             )
             self._active_tasks[session.id] = task
+            task.add_done_callback(partial(self._release_active_task, session.id))
             active_turns.start(
                 session.id,
                 task,
@@ -973,10 +1038,9 @@ class ChatPageController:
                 started_at=started_at,
             )
 
-    @staticmethod
-    def _fallback_title(user_text: str) -> str:
-        clean_text = user_text.strip().replace("\n", " ")
-        return clean_text[:30] + ("..." if len(clean_text) > 30 else "")
+    def _release_active_task(self, session_id: str, task: asyncio.Task[None]) -> None:
+        if self._active_tasks.get(session_id) is task:
+            self._active_tasks.pop(session_id, None)
 
     def _is_session_visible(self, session: ChatSession) -> bool:
         return self.sessions.is_current_session(session.id)
@@ -1255,11 +1319,11 @@ class ChatPageController:
                     app_text("chat.page_controller.agent_execution_cancelled_by_user")
                 )
                 cancelled = True
-                session.cleanup_active_sub_agents()
+                self.sessions.interrupt_sub_agents(session)
                 response_text = ui_text("chat.page_controller.stopped_response_marker")
                 message_error = "cancelled"
             except Exception as error:  # noqa: BLE001 - UI execution boundary
-                session.cleanup_active_sub_agents()
+                self.sessions.interrupt_sub_agents(session)
                 logger.exception(
                     app_text("chat.page_controller.agent_execution_failed")
                 )
@@ -1290,8 +1354,10 @@ class ChatPageController:
             )
             assistant_message.duration_seconds = time.time() - started_at
 
+            saved = False
             try:
-                if self.sessions.add_message(session, assistant_message):
+                saved = self.sessions.save_turn_response(session, assistant_message)
+                if saved:
                     if not self._client.is_deleted:
                         self._finalize_turn(session)
                     if generate_title and not cancelled:
@@ -1300,32 +1366,39 @@ class ChatPageController:
                                 self._update_title(session, title_text or user_text)
                             )
                         )
+                elif (
+                    self.sessions.owns_session(session) and not self._client.is_deleted
+                ):
+                    self._finalize_turn(session)
+                    self._render_queue_ui(session)
+                    self._notify_response_save_failed()
             finally:
-                if self._active_tasks.get(session.id) is turn_task:
-                    self._active_tasks.pop(session.id, None)
                 if turn_task is not None:
+                    self._release_active_task(session.id, turn_task)
                     active_turns.finish(
                         session.id,
                         turn_task,
                         handoff_queue=(
-                            not cancelled
+                            saved
+                            and not cancelled
                             and self._client.is_deleted
                             and session.has_queued_messages
                             and self.sessions.owns_session(session)
                         ),
                     )
             if (
-                not cancelled
+                saved
+                and not cancelled
                 and not self._client.is_deleted
                 and self.sessions.owns_session(session)
             ):
                 self._check_and_dispatch_next_queued(session)
 
     def _on_sub_agent(self, session: ChatSession, event: SubAgentEvent) -> None:
-        apply_sub_agent_event(session, event)
-        if event.action in {"started", "completed", "error"}:
-            self.sessions.save_session(session)
-        if self._client.is_deleted:
+        if (
+            not self.sessions.record_sub_agent_event(session, event)
+            or self._client.is_deleted
+        ):
             return
         with self._client:
             if (
@@ -1365,6 +1438,8 @@ class ChatPageController:
         if self.input_bar and self._is_session_visible(session):
             self.input_bar.set_busy(False)
         self.update_context_usage(session=session, include_live=False)
+        if self._is_session_visible(session):
+            self._observe_history(session)
 
     async def _update_title(self, session: ChatSession, user_text: str) -> None:
         with self._client:
@@ -1480,15 +1555,19 @@ class ChatPageController:
         active_session = session or self.sessions.get_current_session()
         if self.input_bar and self._is_session_visible(active_session):
             self.input_bar.sync_queue(
-                active_session.queued_messages,
+                self.sessions.queue(active_session),
                 can_steer=active_turns.can_steer(active_session.id),
+                pending_response=active_turns.pending_response(active_session.id)
+                is not None,
             )
 
     def steer_queued_message(self, message_id: str) -> None:
         with self._client:
             session = self.sessions.get_current_session()
-            message = session.find_queued_message(message_id)
+            message = self.sessions.queued_message(session, message_id)
             if message is None:
+                return
+            if not self._can_send_message(message.to_chat_message()):
                 return
             if not active_turns.steer(session.id, message):
                 self._render_queue_ui(session)
@@ -1499,12 +1578,33 @@ class ChatPageController:
                     type="warning",
                 )
                 return
-            session.remove_queued_message(message_id)
-            self.sessions.save_session(session)
             self._render_queue_ui(session)
             self._sync_active_turn()
 
+    def _notify_response_save_failed(self) -> None:
+        ui.notify(
+            ui_text("chat.page_controller.unable_to_save_response"),
+            type="negative",
+        )
+
+    def _retry_response_save(self, session: ChatSession) -> bool:
+        saved = self.sessions.retry_turn_response(session)
+        if saved is None:
+            return True
+        if not saved:
+            if not self._client.is_deleted:
+                self._notify_response_save_failed()
+            return False
+        if not self._client.is_deleted:
+            self._finalize_turn(session)
+            self._render_queue_ui(session)
+        return True
+
     def _check_and_dispatch_next_queued(self, session: ChatSession) -> None:
+        if active_turns.is_running(session.id) or not self._retry_response_save(
+            session
+        ):
+            return
         next_msg = session.next_queued_message()
         if next_msg is not None:
             self._send_user_message(
@@ -1517,7 +1617,7 @@ class ChatPageController:
     def edit_queued_message(self, message_id: str) -> None:
         with self._client:
             session = self.sessions.get_current_session()
-            queued = session.find_queued_message(message_id)
+            queued = self.sessions.queued_message(session, message_id)
             if queued is None or self.input_bar is None:
                 return
             paths = retained_attachment_paths(queued.to_chat_message())
@@ -1565,7 +1665,10 @@ class ChatPageController:
         queued: QueuedMessage,
         attachments: list[StagedAttachment],
     ) -> None:
-        if self.input_bar is None or session.find_queued_message(queued.id) is None:
+        if (
+            self.input_bar is None
+            or self.sessions.queued_message(session, queued.id) is None
+        ):
             return
         if self.sessions.take_queued_message(session, queued.id) is None:
             ui.notify(
@@ -1584,6 +1687,8 @@ class ChatPageController:
     def delete_queued_message(self, message_id: str) -> None:
         with self._client:
             session = self.sessions.get_current_session()
+            if self.sessions.queued_message(session, message_id) is None:
+                return
             removed = self.sessions.take_queued_message(session, message_id)
             if removed:
                 self._render_queue_ui(session)
@@ -1591,20 +1696,43 @@ class ChatPageController:
                     ui_text("chat.page_controller.message_removed_from_queue"),
                     type="info",
                 )
+            else:
+                ui.notify(
+                    ui_text("chat.page_controller.unable_to_save_message"),
+                    type="negative",
+                )
 
     def reorder_queued_message(
         self, source_id: str, target_id: str, position: str = "before"
     ) -> None:
         with self._client:
             session = self.sessions.get_current_session()
-            if session.reorder_queued_message(source_id, target_id, position):
-                self.sessions.save_session(session)
+            saved = self.sessions.reorder_queued_message(
+                session, source_id, target_id, position
+            )
+            if saved:
                 self._render_queue_ui(session)
+            elif saved is False:
+                ui.notify(
+                    ui_text("chat.page_controller.unable_to_save_message"),
+                    type="negative",
+                )
 
     def resume_queue(self) -> None:
         with self._client:
             session = self.sessions.get_current_session()
-            self._check_and_dispatch_next_queued(session)
+            if active_turns.is_updating(session.id):
+                self._track_task(
+                    asyncio.create_task(self._resume_queue_after_update(session))
+                )
+            else:
+                self._check_and_dispatch_next_queued(session)
+
+    async def _resume_queue_after_update(self, session: ChatSession) -> None:
+        async with active_turns.updating(session.id):
+            if self.sessions.owns_session(session):
+                with self._client:
+                    self._check_and_dispatch_next_queued(session)
 
     def _handle_queue_reorder_event(self, e: object) -> None:
         with self._client:

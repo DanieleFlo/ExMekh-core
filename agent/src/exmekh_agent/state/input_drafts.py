@@ -61,7 +61,9 @@ class InputDraftStore:
         self, session_id: str, attachments: list[StagedAttachment]
     ) -> None:
         if session_id not in self._deleted and attachments:
-            self._attachments[session_id] = list(attachments)
+            staged = {item.id: item for item in self._attachments.get(session_id, ())}
+            staged.update((item.id, item) for item in attachments)
+            self._attachments[session_id] = list(staged.values())
 
     def take_attachments(self, session_id: str) -> list[StagedAttachment]:
         return self._attachments.pop(session_id, [])

@@ -101,6 +101,20 @@ class TemporaryFiles:
         queued = _file_paths(
             message for session in sessions for message in session.pending_inputs()
         )
+        for session in sessions:
+            pending = active_turns.pending_response(session.id)
+            if pending is not None:
+                drafts.update(
+                    _file_paths(
+                        [
+                            pending,
+                            *(
+                                message.to_chat_message()
+                                for message in pending.steering_messages
+                            ),
+                        ]
+                    )
+                )
         cutoff = time() - STORAGE_DEFAULTS["attachment_cleanup_grace_seconds"]
         safe_directory = storage.can_discard
 

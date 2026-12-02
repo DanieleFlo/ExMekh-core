@@ -55,7 +55,7 @@ def test_live_compaction_order_uses_event_delivery_time(monkeypatch):
     collector = TurnStreamCollector()
     tool = ToolEvent(tool_name="lookup", timestamp=100)
     collector.append_tool(tool)
-    monkeypatch.setattr(compaction.time, "time", lambda: 101)
+    monkeypatch.setattr(compaction, "execution_timestamp", lambda: 101)
     progress = CompactionProgress("current", time.monotonic() - 10)
     collector.set_compaction_progress(event(progress))
     timeline = collector.snapshot_message().execution_timeline(include_stream=True)

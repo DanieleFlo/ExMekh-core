@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ast
+import hashlib
+import os
 import re
 import shutil
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import yaml
@@ -450,34 +453,49 @@ class CapabilityRepository:
                     "errors_capabilities.capability_repository.a_capability_with_this_name_already_exists"
                 )
             )
-        if node.kind == "tool":
-            if node.name in RUNTIME_TOOLS:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with TemporaryDirectory(dir=root, prefix=".copy-") as directory:
+                staged = Path(directory) / destination.name
+                if node.kind == "tool":
+                    if node.name in RUNTIME_TOOLS:
+                        raise ValueError(
+                            app_text(
+                                "errors_capabilities.capability_repository.runtime_tools_are_configured_by_connections_their_implementation"
+                            )
+                        )
+                    content = self._rename_tool(content, name)
+                    shutil.copytree(
+                        Path(node.source).parent,
+                        staged,
+                        ignore=shutil.ignore_patterns("__pycache__"),
+                    )
+                    (staged / "main.py").write_text(content, encoding="utf-8")
+                    staged.rename(destination)
+                    destination = destination / "main.py"
+                else:
+                    metadata, body = markdown_parts(content)
+                    metadata.setdefault("description", name)
+                    if node.kind == "hds":
+                        metadata.setdefault("exit-tool", "exit_agent")
+                    content = (
+                        "---\n"
+                        + yaml.safe_dump(metadata, sort_keys=False)
+                        + "---\n"
+                        + body
+                        + "\n"
+                    )
+                    staged.write_text(content, encoding="utf-8")
+                    # An exclusive hard link publishes a fully written file.
+                    os.link(staged, destination)
+        except OSError as error:
+            if destination.exists():
                 raise ValueError(
                     app_text(
-                        "errors_capabilities.capability_repository.runtime_tools_are_configured_by_connections_their_implementation"
+                        "errors_capabilities.capability_repository.a_capability_with_this_name_already_exists"
                     )
-                )
-            content = self._rename_tool(content, name)
-            shutil.copytree(
-                Path(node.source).parent,
-                destination,
-                ignore=shutil.ignore_patterns("__pycache__"),
-            )
-            destination = destination / "main.py"
-        else:
-            metadata, body = markdown_parts(content)
-            metadata.setdefault("description", name)
-            if node.kind == "hds":
-                metadata.setdefault("exit-tool", "exit_agent")
-            content = (
-                "---\n"
-                + yaml.safe_dump(metadata, sort_keys=False)
-                + "---\n"
-                + body
-                + "\n"
-            )
-            destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(content, encoding="utf-8")
+                ) from error
+            raise
         return node.model_copy(
             update={"name": name, "source": str(destination), "content": content},
             deep=True,
@@ -487,19 +505,41 @@ class CapabilityRepository:
         """Generate a versioned capabilities folder per HDS from a validated design."""
         design = self.expand_skill_connections(design)
         design.validate_connected()
-        version = self.generated_directory / uuid4().hex
-        for hds in [node for node in design.nodes if node.kind == "hds"]:
-            folder = version / hds.id / "capabilities"
-            for kind in ("hds", "deep-skill", "tools", "exit-tool"):
-                (folder / kind).mkdir(parents=True, exist_ok=True)
-            selected = [node for node in design.children(hds.id) if node.kind != "hds"]
-            self._write_hds(folder, hds, design)
-            included = self._write_dependencies(folder, selected, design)
-            if design.children(hds.id, kind="hds"):
-                included.add("call_sub_agent")
-            (folder.parent / "defaults.txt").write_text(
-                "\n".join(sorted(included)), encoding="utf-8"
-            )
+        self.generated_directory.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(
+            dir=self.generated_directory, prefix=".compile-"
+        ) as directory:
+            staged = Path(directory) / "design"
+            for hds in [node for node in design.nodes if node.kind == "hds"]:
+                folder = staged / hds.id / "capabilities"
+                for kind in ("hds", "deep-skill", "tools", "exit-tool"):
+                    (folder / kind).mkdir(parents=True, exist_ok=True)
+                selected = [
+                    node for node in design.children(hds.id) if node.kind != "hds"
+                ]
+                self._write_hds(folder, hds, design)
+                included = self._write_dependencies(folder, selected, design)
+                if design.children(hds.id, kind="hds"):
+                    included.add("call_sub_agent")
+                (folder.parent / "defaults.txt").write_text(
+                    "\n".join(sorted(included)), encoding="utf-8"
+                )
+            # Include supporting tool files, not just the designer's entry points.
+            digest = hashlib.sha256()
+            for item in sorted(staged.rglob("*")):
+                relative = item.relative_to(staged).as_posix().encode()
+                digest.update(len(relative).to_bytes(8, "big"))
+                digest.update(relative)
+                digest.update(item.stat().st_mode.to_bytes(4, "big"))
+                if item.is_file():
+                    with item.open("rb") as source:
+                        digest.update(hashlib.file_digest(source, "sha256").digest())
+            version = self.generated_directory / digest.hexdigest()
+            try:
+                staged.rename(version)
+            except OSError:
+                if not version.is_dir():
+                    raise
         return CompiledAgentDesign(version)
 
     def _is_bundled(self, node: DesignNode) -> bool:

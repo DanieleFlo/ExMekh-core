@@ -1,4 +1,7 @@
 {
+  "chat_export.attached_file": "Attachment {path}",
+  "input_bar.retry_response_save": "Retry saving response",
+  "page_controller.unable_to_save_response": "Could not save the response. Retry saving it to continue the conversation.",
   "split.button": "Split conversation here",
   "split.invalid_boundary": "Choose a completed assistant response to split the conversation.",
   "split.save_failed": "Unable to save the conversation split.",

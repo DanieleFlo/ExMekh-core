@@ -101,10 +101,11 @@ class TempStorage:
         self._directory.mkdir(parents=True, exist_ok=True)
         stem, suffix = sanitize_attachment_filename(filename)
         timestamp = datetime.now().strftime(STORAGE_DEFAULTS["timestamp_format"])
-        file_path = (
-            self._directory
-            / f"{stem}_{timestamp}_{uuid.uuid4().hex[: STORAGE_DEFAULTS['file_id_length']]}{suffix}"
-        )
+        tail = f"_{timestamp}_{uuid.uuid4().hex[: STORAGE_DEFAULTS['file_id_length']]}{suffix}"
+        # The filesystem limits the full component, including the generated suffix.
+        budget = 255 - len(tail.encode("utf-8"))
+        stem = stem.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
+        file_path = self._directory / f"{stem}{tail}"
         file_path.write_bytes(data)
         return file_path, file_path.relative_to(self._root).as_posix()
 

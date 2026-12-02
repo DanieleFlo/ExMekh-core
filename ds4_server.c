@@ -23620,7 +23620,7 @@ static void *client_main(void *arg) {
                           error == 0 ? "{\"deleted\":true}" : "{\"deleted\":false}");
         } else {
             http_error(fd, false, error == EINVAL ? 400 : 500,
-                       "Could not remove the disk checkpoint");
+                       DS4_SERVER_TEXT_COULD_NOT_REMOVE_DISK_CHECKPOINT);
         }
         http_request_free(&hr);
         goto done;

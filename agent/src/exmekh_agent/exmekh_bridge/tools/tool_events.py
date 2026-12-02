@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-import time
-
 from exmekh_lib.core.agents.deep_agent import DeepAgentExecutionEvent
 
 from exmekh_agent.exmekh_bridge.history.tool_calls import extract_tool_arguments
 from exmekh_agent.exmekh_bridge.models import ToolEvent
+from exmekh_agent.utils.execution_clock import execution_timestamp
 
 
 def tool_event_from_execution(
     event: DeepAgentExecutionEvent, *, now: float | None = None
 ) -> ToolEvent:
-    timestamp = time.time() if now is None else now
+    timestamp = execution_timestamp() if now is None else now
     running = event.is_tool_running
     return ToolEvent(
         tool_call_id=event.tool_call_id or None,

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import tkinter
 from functools import partial
 
 from nicegui import ui
@@ -105,7 +104,7 @@ class CapabilityPathsEditor:
             if selected and not client.is_deleted:
                 with client:
                     self.set_paths([*self._paths, selected])
-        except (OSError, ValueError, tkinter.TclError) as error:
+        except (OSError, ValueError) as error:
             if not client.is_deleted:
                 with client:
                     ui.notify(

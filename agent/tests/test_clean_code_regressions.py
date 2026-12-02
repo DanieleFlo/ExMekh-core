@@ -132,7 +132,7 @@ def test_execution_adapter_and_handler_keep_actual_elapsed_time():
         None,
     )
     with patch(
-        "exmekh_agent.exmekh_bridge.agents.event_handlers.time.time",
+        "exmekh_agent.exmekh_bridge.agents.event_handlers.execution_timestamp",
         side_effect=[10, 10, 15, 15],
     ):
         handler.handle(start)

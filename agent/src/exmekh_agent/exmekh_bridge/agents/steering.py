@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from threading import Lock
-from time import time
 from typing import Any
 
 from exmekh_lib.core.models.user_message import UserMessage, UserMessageContent
@@ -19,6 +18,7 @@ from exmekh_agent.exmekh_bridge.models import (
     QueuedMessage,
     SteeringInsertion,
 )
+from exmekh_agent.utils.execution_clock import execution_timestamp
 
 
 class TurnSteering:
@@ -97,7 +97,7 @@ class TurnSteering:
                     after_tool_call_id=after_tool_call_id,
                     tool_name=tool_name,
                     skill_path=skill_path,
-                    timestamp=time(),
+                    timestamp=execution_timestamp(),
                 )
             )
             return True

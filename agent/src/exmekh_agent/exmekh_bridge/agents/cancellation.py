@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from concurrent.futures import CancelledError
 from threading import Event
 
 from exmekh_lib.core.models.native_suite import NativeSuiteClient
@@ -23,6 +24,50 @@ from pydantic import BaseModel
 def raise_if_cancelled(cancellation: Event) -> None:
     if cancellation.is_set():
         raise asyncio.CancelledError
+
+
+class TurnCancellation(Event):
+    """Cancel HTTP operations on their owning loop and wake the turn worker."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        super().__init__()
+        self._loop = loop
+        self._pending: set[asyncio.Task] = set()
+
+    def set(self) -> None:
+        super().set()
+        self._loop.call_soon_threadsafe(self._cancel_pending)
+
+    def _cancel_pending(self) -> None:
+        for task in self._pending:
+            task.cancel()
+
+    def run_sync[Result](
+        self, operation: Callable[[], Awaitable[Result]], *, interruptible: bool = True
+    ) -> Result:
+        """Wait for I/O on the owning loop, including cleanup after cancellation."""
+        future = asyncio.run_coroutine_threadsafe(
+            self._run(operation, interruptible=interruptible), self._loop
+        )
+        try:
+            return future.result()
+        except CancelledError as error:
+            # BaseException bypasses the synchronous SDK's network retry loop.
+            raise asyncio.CancelledError from error
+
+    async def _run[Result](
+        self, operation: Callable[[], Awaitable[Result]], *, interruptible: bool
+    ) -> Result:
+        if not interruptible:
+            return await operation()
+        raise_if_cancelled(self)
+        task = asyncio.current_task()
+        assert task is not None
+        self._pending.add(task)
+        try:
+            return await operation()
+        finally:
+            self._pending.remove(task)
 
 
 class CancellationEventHandler(ProviderEventHandler):

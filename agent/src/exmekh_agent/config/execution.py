@@ -3,6 +3,11 @@
 from dataclasses import dataclass
 from typing import Any
 
+from exmekh_lib.core.models.reasoning_effort import (
+    ReasoningEffortLMH,
+    ReasoningEffortLMX,
+)
+
 from exmekh_agent.config.catalogs import message, settings
 
 DEFAULTS = settings("execution")
@@ -17,6 +22,7 @@ class TitleGenerationSettings:
     max_output_tokens: int
     reasoning_effort: str
     trim_characters: str
+    timeout_seconds: float = DEFAULTS["chat_title"]["timeout_seconds"]
 
     def fallback(self, prompt: str) -> str:
         clean = prompt.strip().replace("\n", " ")
@@ -44,3 +50,19 @@ class TitleGenerationSettings:
 
 
 TITLE_GENERATION = TitleGenerationSettings(**DEFAULTS["chat_title"])
+
+
+# LMX takes precedence for the values accepted by both framework types.
+_REASONING_EFFORTS = {
+    effort.value: effort for effort in (*ReasoningEffortLMH, *ReasoningEffortLMX)
+}
+
+
+def reasoning_effort_options() -> tuple[str, ...]:
+    return tuple(_REASONING_EFFORTS)
+
+
+def parse_reasoning_effort(
+    value: str | None,
+) -> ReasoningEffortLMH | ReasoningEffortLMX | None:
+    return _REASONING_EFFORTS.get(value.strip().lower()) if value else None

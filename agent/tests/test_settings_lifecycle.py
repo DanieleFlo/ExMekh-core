@@ -15,7 +15,8 @@ from exmekh_agent.exmekh_bridge.providers.provider_health import check_provider_
 async def test_async_settings_apply_on_caller_and_persist_an_independent_snapshot(
     monkeypatch,
 ):
-    configuration = AppConfig(model_context_lengths={"test-model": 8192})
+    configuration = AppConfig()
+    configuration.set_model_context_length("test-model", 8192)
     loop = asyncio.get_running_loop()
     started = asyncio.Event()
     release = Event()
@@ -40,7 +41,7 @@ async def test_async_settings_apply_on_caller_and_persist_an_independent_snapsho
     try:
         await asyncio.wait_for(started.wait(), timeout=2)
         assert configuration.port == 9079
-        assert configuration.context_length == 8192
+        assert configuration.get_context_length() == 8192
         assert callable(configuration.save_to_env)
         assert not hasattr(configuration, "unknown_field")
         # A later runtime change cannot change the snapshot being persisted.
@@ -164,7 +165,6 @@ async def test_old_provider_response_does_not_replace_current_context_capacity(
     monkeypatch.setattr(config, "api_key", "test-key")
     monkeypatch.setattr(config, "default_model", "Qwen-shared-model")
     monkeypatch.setattr(config, "context_length", 8192)
-    monkeypatch.setattr(config, "model_context_lengths", {"Qwen-shared-model": 8192})
     monkeypatch.setattr(config, "model_owners", {})
     started = asyncio.Event()
     release = asyncio.Event()
@@ -197,7 +197,6 @@ async def test_explicit_provider_probe_caches_capacity_for_the_probed_endpoint(
     monkeypatch,
 ):
     monkeypatch.setattr(config, "base_url", "http://current.test/v1")
-    monkeypatch.setattr(config, "model_context_lengths", {})
     monkeypatch.setattr(config, "server_context_lengths", {})
     monkeypatch.setattr(config, "default_model", "shared")
     config.set_model_context_length("shared", 8192)

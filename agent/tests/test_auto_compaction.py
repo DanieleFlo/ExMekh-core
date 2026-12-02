@@ -66,7 +66,6 @@ def probe(monkeypatch):
     provider = CompactionProbeProvider()
     monkeypatch.setattr(agent_runner, "LocalProvider", lambda **kwargs: provider)
     monkeypatch.setattr(config, "server_context_lengths", {})
-    monkeypatch.setattr(config, "model_context_lengths", {})
     monkeypatch.setattr(config, "auto_compaction_threshold_percent", 80)
     config.set_model_context_length("compaction-probe", 100000)
     return provider

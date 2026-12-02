@@ -168,3 +168,38 @@ async def test_images_pdf_preview_persistence_and_provider_protocol(image_server
             assert len(users[-1]["content"]) == 2
         finally:
             await browser.close()
+
+
+async def test_long_paste_respects_selection_and_stages_large_code(image_server):
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(
+            executable_path=get_edge_executable(), headless=True
+        )
+        try:
+            page = await browser.new_page(
+                permissions=["clipboard-read", "clipboard-write"]
+            )
+            await page.goto(image_server, wait_until="networkidle")
+            textarea = page.locator("textarea")
+            for pasted, expected, chips in (
+                ("x" * 450, "A\U0001f600" + "x" * 450 + "DE", 0),
+                (
+                    "\nCompare the two blocks.\n".join(
+                        ["```text\n" + "word " * 1800 + "\n```"] * 2
+                    ),
+                    "A\U0001f600\nCompare the two blocks.\nDE",
+                    2,
+                ),
+            ):
+                await textarea.fill("A\U0001f600BCDE")
+                await textarea.evaluate("(field) => field.setSelectionRange(3, 5)")
+                await page.evaluate(
+                    "(text) => navigator.clipboard.writeText(text)", pasted
+                )
+                await textarea.press("Control+v")
+                await expect(textarea).to_have_value(expected)
+                await expect(page.locator(".exmekh-attachment-chip")).to_have_count(
+                    chips
+                )
+        finally:
+            await browser.close()

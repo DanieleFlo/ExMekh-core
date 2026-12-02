@@ -315,8 +315,7 @@ def test_create_staged_attachments_from_text(tmp_path: Path) -> None:
     multi_text = f"Intro\n{b1}\nMiddle\n{b2}\nEnd"
     multi_list = create_staged_attachments_from_text(multi_text, work_root=tmp_path)
     assert len(multi_list) == 2
-    assert multi_list[0].content == b1
-    assert multi_list[1].content == b2
+    assert "".join(item.content for item in multi_list) == multi_text
 
 
 def test_input_bar_get_temp_storage(tmp_path: Path) -> None:
@@ -438,38 +437,27 @@ async def test_input_bar_paste_handling(ui_context: Client, tmp_path: Path) -> N
         await ib._handle_paste(mock_short_str)
         assert len(ib.staged_attachments) == 0
 
-        # 3. Prevented short text -> sets into textarea
-        ib.textarea.set_value("")
-        mock_prev_short = MagicMock()
-        mock_prev_short.args = {"text": "pasted short", "prevented": True}
-        await ib._handle_paste(mock_prev_short)
-        assert ib.textarea.value == "pasted short"
+        # The browser performs the native paste at the selected range.
+        ib.textarea.set_value("ABpasted shortCD")
+        mock_short = MagicMock(args={"text": "pasted short", "start": 2})
+        await ib._handle_paste(mock_short)
+        assert ib.textarea.value == "ABpasted shortCD"
 
-        # 4. Large text with prevented=False (already entered textarea)
-        long_code = "def large_fn():\n" + ("    x = 1\n" * 350)
-        ib.textarea.set_value(f"prefix {long_code}")
-        mock_large_unprev = MagicMock()
-        mock_large_unprev.args = {"text": long_code, "prevented": False}
-        await ib._handle_paste(mock_large_unprev)
-        assert ib.textarea.value == "prefix "
-        assert len(ib.staged_attachments) == 1
-        assert ib.staged_attachments[0].content == long_code
-
-        # 5. Large text with prevented=False but not in textarea
-        ib.textarea.set_value("unrelated")
-        long_code2 = "def second_fn():\n" + ("    y = 2\n" * 350)
-        mock_large_unprev2 = MagicMock()
-        mock_large_unprev2.args = {"text": long_code2, "prevented": False}
-        await ib._handle_paste(mock_large_unprev2)
-        assert ib.textarea.value == "unrelated"
-        assert len(ib.staged_attachments) == 2
-
-        # 6. Large text with prevented=True (browser didn't insert)
-        long_code3 = "def third_fn():\n" + ("    z = 3\n" * 350)
-        mock_large_prev = MagicMock()
-        mock_large_prev.args = {"text": long_code3, "prevented": True}
-        await ib._handle_paste(mock_large_prev)
-        assert len(ib.staged_attachments) == 3
+        large = "def large_fn():\n" + ("    x = 1\n" * 350)
+        event = MagicMock(args={"text": large, "start": 2})
+        with patch.object(
+            ui_context, "run_javascript", new_callable=AsyncMock
+        ) as replace_paste:
+            replace_paste.return_value = True
+            await ib._handle_paste(event)
+            assert len(ib.staged_attachments) == 1
+            assert ib.staged_attachments[0].content == large
+            assert "const start = 2;" in replace_paste.call_args.args[0]
+            paths_before = list(tmp_path.rglob("*.md"))
+            replace_paste.return_value = False
+            await ib._handle_paste(event)
+            assert len(ib.staged_attachments) == 1
+            assert list(tmp_path.rglob("*.md")) == paths_before
 
 
 def test_input_bar_trigger_send_with_attachments(

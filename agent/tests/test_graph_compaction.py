@@ -1,20 +1,27 @@
 import json
+import time
+from dataclasses import replace
 
 import pytest
+from exmekh_lib.core.agents.deep_agent import DeepAgentCompactionProgressEvent
+from exmekh_lib.core.history_compaction.progress import CompactionProgress
 from nicegui.client import Client
 from nicegui.page import page
 
+from exmekh_agent.exmekh_bridge.agents.collector import TurnStreamCollector
+from exmekh_agent.exmekh_bridge.history import compaction
 from exmekh_agent.exmekh_bridge.history.compaction import (
     HistoryArchive,
     ModelContextCheckpoint,
     RecordedCompaction,
 )
-from exmekh_agent.exmekh_bridge.models import ChatMessage, ChatSession
+from exmekh_agent.exmekh_bridge.models import ChatMessage, ChatSession, ToolEvent
 from exmekh_agent.ui.graph.graph_data import (
     _extract_nodes_from_raw_scope,
     build_graph_data_from_session,
 )
 from exmekh_agent.ui.graph.graph_view import GraphViewComponent
+from exmekh_agent.utils import execution_clock
 
 
 def call(name, call_id):
@@ -185,6 +192,43 @@ def test_archive_records_each_applied_batch_once_and_resets_only_turn_events():
     assert archive.checkpoint().compactions == []
     assert archive.checkpoint().replacements == replacements
     assert len(snapshot.compactions) == 1
+
+
+def test_archive_keeps_compaction_order_when_wall_time_changes(monkeypatch):
+    wall_time = 105.0
+    monkeypatch.setattr(compaction, "execution_timestamp", lambda: wall_time)
+    archive = HistoryArchive()
+    progress = CompactionProgress("compact", time.monotonic() - 10)
+    event = DeepAgentCompactionProgressEvent(0, "/", "session", progress)
+    archive.observe_compaction_progress(event)
+
+    # A clock correction during compaction must not move its marker before the tool.
+    wall_time = 110.0
+    archive.observe_compaction_progress(
+        replace(event, progress=replace(progress, phase="completed"))
+    )
+    archive.record_compaction({"replacement": call("tool", "original")})
+    record = archive.checkpoint().compactions[0]
+    assert record.timestamp == 105.0
+    assert record.duration_seconds >= 10
+
+
+def test_live_compaction_preserves_tool_order_after_clock_moves_back(monkeypatch):
+    wall_time, elapsed = 105.0, 5.0
+    monkeypatch.setattr(time, "time", lambda: wall_time)
+    monkeypatch.setattr(execution_clock, "_EPOCH_OFFSET", 100.0)
+    monkeypatch.setattr(execution_clock, "monotonic", lambda: elapsed)
+    collector = TurnStreamCollector()
+    collector.append_tool(ToolEvent(tool_name="read"))
+    wall_time, elapsed = 90.0, 6.0
+    event = DeepAgentCompactionProgressEvent(
+        0, "/", "session", CompactionProgress("compact", elapsed)
+    )
+    collector.set_compaction_progress(event)
+    timeline = collector.snapshot_message().execution_timeline(include_stream=True)
+    tool, progress = timeline.root_activity()
+    assert isinstance(tool, ToolEvent)
+    assert (tool.timestamp, progress.timestamp) == (105.0, 106.0)
 
 
 def test_compaction_point_opens_its_own_event_details():

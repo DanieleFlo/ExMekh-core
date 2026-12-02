@@ -141,16 +141,16 @@ def test_config_context_length_management(tmp_path) -> None:
     cfg = AppConfig()
     cfg.default_model = "model-a"
     cfg.context_length = 16000
-    cfg.model_context_lengths.clear()
+    cfg.server_context_lengths.clear()
 
-    # Fallback to cfg.context_length when model_context_lengths is empty
+    # Fallback to cfg.context_length when server_context_lengths is empty
     assert cfg.get_context_length("model-a") == 16000
     assert cfg.get_context_length("") == 16000
 
     # Ignore invalid set_model_context_length
     cfg.set_model_context_length("", 32000)
     cfg.set_model_context_length("model-a", -5)
-    assert cfg.model_context_lengths == {}
+    assert cfg.server_context_lengths == {}
 
     # Set context length for another model and default model
     cfg.set_model_context_length("model-b", 64000)
@@ -159,15 +159,15 @@ def test_config_context_length_management(tmp_path) -> None:
     assert cfg.get_context_length("model-a") == 16000
 
     cfg.set_model_context_length("model-a", 22000)
-    assert cfg.context_length == 22000
+    assert cfg.context_length == 16000
     assert cfg.get_context_length("model-a") == 22000
 
-    # Update syncs context_length when default_model changes to a known model
+    # Select the advertised limit for the active model without overwriting the fallback
     with patch.object(cfg, "save_to_env"):
         cfg.update(default_model="model-b")
-        assert cfg.context_length == 64000
+        assert cfg.get_context_length() == 64000
         cfg.update(default_model="unknown-model")
-        assert cfg.default_model == "unknown-model"
+        assert cfg.get_context_length() == 16000
 
 
 @pytest.mark.asyncio

@@ -4,10 +4,13 @@ import asyncio
 import json
 from functools import partial
 
-from exmekh_lib.core.models.reasoning_effort import ReasoningEffortLMX
 from nicegui import ui
 
 from exmekh_agent.config import config
+from exmekh_agent.config.execution import (
+    parse_reasoning_effort,
+    reasoning_effort_options,
+)
 from exmekh_agent.config.provider import DEFAULTS as PROVIDER_DEFAULTS
 from exmekh_agent.exmekh_bridge.capabilities.capability_repository import (
     CapabilityRepository,
@@ -206,9 +209,10 @@ def client_preferences(destination: str, *, startup_job: str | None) -> None:
     view = ui.context.client
     repository = CapabilityRepository()
     reasoning_options = {
-        effort.value: ui_text(f"system_settings.reasoning_effort_{effort.value}")
-        for effort in ReasoningEffortLMX
+        effort: ui_text(f"system_settings.reasoning_effort_{effort}")
+        for effort in reasoning_effort_options()
     }
+    selected_effort = parse_reasoning_effort(config.reasoning_effort)
     with page(
         ui_text("system_settings.conversations"),
         ui_text("system_settings.defaults_for_conversations_in_agent"),
@@ -221,7 +225,7 @@ def client_preferences(destination: str, *, startup_job: str | None) -> None:
                 reasoning = (
                     ui.select(
                         reasoning_options,
-                        value=config.reasoning_effort,
+                        value=selected_effort.value if selected_effort else "none",
                         label=ui_text("system_settings.reasoning_effort"),
                     )
                     .props(STYLES["props.outlined"])

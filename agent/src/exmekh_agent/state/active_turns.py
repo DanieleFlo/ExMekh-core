@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from functools import partial
 from weakref import WeakValueDictionary
 
 from exmekh_agent.exmekh_bridge.agents.collector import TurnStreamCollector
@@ -26,6 +29,7 @@ class _ActiveTurn:
     started_at: float
     revision: int = 0
     timing: InferenceTiming | None = None
+    steering_ids: set[str] = field(default_factory=set)
 
 
 class ActiveTurnRegistry:
@@ -34,11 +38,20 @@ class ActiveTurnRegistry:
     def __init__(self) -> None:
         self._turns: dict[str, _ActiveTurn] = {}
         self._queue_handoffs: set[str] = set()
-        self._edit_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._pending_responses: dict[str, ChatMessage] = {}
+        self._update_locks: WeakValueDictionary[str, asyncio.Lock] = (
+            WeakValueDictionary()
+        )
 
-    def edit_lock(self, session_id: str) -> asyncio.Lock:
-        """Serialize edits from multiple pages of the same conversation."""
-        return self._edit_locks.setdefault(session_id, asyncio.Lock())
+    @asynccontextmanager
+    async def updating(self, session_id: str) -> AsyncIterator[None]:
+        """Serialize submissions and history changes across pages of the same chat."""
+        async with self._update_locks.setdefault(session_id, asyncio.Lock()):
+            yield
+
+    def is_updating(self, session_id: str) -> bool:
+        lock = self._update_locks.get(session_id)
+        return lock is not None and lock.locked()
 
     def start(
         self,
@@ -50,6 +63,7 @@ class ActiveTurnRegistry:
     ) -> None:
         self._queue_handoffs.discard(session_id)
         self._turns[session_id] = _ActiveTurn(task, collector, started_at)
+        task.add_done_callback(partial(self.finish, session_id))
 
     def is_running(self, session_id: str) -> bool:
         return session_id in self._turns
@@ -126,12 +140,31 @@ class ActiveTurnRegistry:
         if not self.can_steer(session_id):
             return False
         turn = self._turns[session_id]
-        if not turn.collector.steer(message):
+        if message.id in turn.steering_ids or not turn.collector.steer(message):
             return False
+        turn.steering_ids.add(message.id)
         turn.revision += 1
         return True
 
+    def retain_response(self, session_id: str, message: ChatMessage) -> None:
+        self._pending_responses[session_id] = message
+
+    def pending_response(self, session_id: str) -> ChatMessage | None:
+        return self._pending_responses.get(session_id)
+
+    def discard_pending_response(self, session_id: str) -> None:
+        self._pending_responses.pop(session_id, None)
+
+    def reserved_queue_ids(self, session_id: str) -> set[str]:
+        """Hide delivered guidance until its answer can commit the queue removal."""
+        turn = self._turns.get(session_id)
+        pending = self._pending_responses.get(session_id)
+        return (turn.steering_ids if turn else set()) | {
+            message.id for message in (pending.steering_messages if pending else ())
+        }
+
     def cancel_and_forget(self, session_id: str) -> None:
+        self.discard_pending_response(session_id)
         turn = self._turns.pop(session_id, None)
         self._queue_handoffs.discard(session_id)
         if turn is not None and not turn.task.done():
@@ -142,9 +175,10 @@ class ActiveTurnRegistry:
         for session_id in list(self._turns):
             self.cancel_and_forget(session_id)
         self._queue_handoffs.clear()
+        self._pending_responses.clear()
 
     def claim_queue_handoff(self, session_id: str) -> bool:
-        if session_id not in self._queue_handoffs:
+        if self.is_updating(session_id) or session_id not in self._queue_handoffs:
             return False
         self._queue_handoffs.remove(session_id)
         return True

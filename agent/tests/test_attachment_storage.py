@@ -13,6 +13,8 @@ from exmekh_agent.exmekh_bridge.history.pasted_input import (
     StagedAttachment,
     create_staged_attachment_from_file,
 )
+from exmekh_agent.exmekh_bridge.models import ChatMessage, QueuedMessage
+from exmekh_agent.state.active_turns import active_turns
 from exmekh_agent.state.session_manager import SessionManager, session_manager
 from exmekh_agent.state.temp_storage import TempStorage
 from exmekh_agent.state.temporary_files import TemporaryFiles
@@ -186,6 +188,35 @@ async def test_temporary_cleanup_rechecks_open_drafts_and_changed_files(tmp_path
 
     assert await service.remove(project.id, candidates) == (1, 7)
     assert not attachment.file_path.exists()
+
+
+async def test_cleanup_can_free_space_without_removing_unsaved_response_attachments(
+    tmp_path,
+):
+    sessions = SessionManager(tmp_path / "records" / "chats")
+    project = sessions.create_project(tmp_path)
+    session = sessions.create_session(project_id=project.id)
+    storage = sessions.temp_storage(session)
+    retained, retained_path = storage.write_file("guidance.txt", b"Keep")
+    unused, _ = storage.write_file("unused.txt", b"Discard")
+    past = time() - 7200
+    for file in (retained, unused):
+        os.utime(file, (past, past))
+    active_turns.retain_response(
+        session.id,
+        ChatMessage(
+            role="assistant",
+            content="Answer",
+            steering_messages=[
+                QueuedMessage(text="Guidance", attachment_paths=[retained_path])
+            ],
+        ),
+    )
+    service = TemporaryFiles(sessions)
+    inventory = await service.inventory(project.id)
+    assert await service.remove(project.id, inventory.removable_files) == (1, 7)
+    assert retained.exists()
+    assert not unused.exists()
 
 
 async def test_temporary_files_inventories_and_remove_many(tmp_path):

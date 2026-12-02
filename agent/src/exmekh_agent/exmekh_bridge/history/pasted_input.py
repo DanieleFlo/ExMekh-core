@@ -69,12 +69,12 @@ class StagedAttachment:
             vision_index=vision_index if self.vision_urls else None,
         )
 
+    @property
+    def uses_image_tool(self) -> bool:
+        return self.is_raster_image and self.image_destination != "llm"
+
     def image_edit_reference(self) -> ImageReference | None:
-        if (
-            not self.is_raster_image
-            or self.image_destination == "llm"
-            or self.relative_path is None
-        ):
+        if not self.uses_image_tool or self.relative_path is None:
             return None
         return ImageReference(
             path=self.relative_path,
@@ -391,33 +391,64 @@ def create_staged_attachments_from_text(
     *,
     storage: TempStorage | None = None,
 ) -> list[StagedAttachment]:
-    """Inspect pasted text and return one or more StagedAttachment objects.
+    """Stage text without leaving any of it inline."""
+    _, attachments = stage_pasted_text(
+        text,
+        work_root,
+        threshold,
+        temp_dirname,
+        storage=storage,
+        keep_prose_inline=False,
+    )
+    return attachments
 
-    If multiple fenced code blocks exceed threshold, each becomes an attachment.
-    Otherwise, if the text exceeds threshold, the whole text becomes an attachment.
-    """
+
+def stage_pasted_text(
+    text: str,
+    work_root: Path | str | None = None,
+    threshold: int = PASTE_TOKEN_THRESHOLD,
+    temp_dirname: str = "tmp",
+    *,
+    storage: TempStorage | None = None,
+    keep_prose_inline: bool = True,
+) -> tuple[str, list[StagedAttachment]]:
+    """Replace large fenced blocks while preserving the surrounding prose."""
     if not text or not is_large_input(text, threshold=threshold):
-        return []
+        return text, []
 
-    code_blocks = list(re.finditer(r"```[a-zA-Z0-9_-]*\n[\s\S]*?\n```", text))
     large_blocks = [
-        m.group(0)
-        for m in code_blocks
-        if is_large_input(m.group(0), threshold=threshold)
+        match
+        for match in re.finditer(r"```[a-zA-Z0-9_-]*\n[\s\S]*?\n```", text)
+        if is_large_input(match.group(0), threshold=threshold)
     ]
-    if len(large_blocks) >= 2:
-        return [
-            create_staged_attachment(
-                b, work_root=work_root, temp_dirname=temp_dirname, storage=storage
+    inline = ""
+    if keep_prose_inline and len(large_blocks) >= 2:
+        prose = []
+        end = 0
+        for match in large_blocks:
+            prose.append(text[end : match.start()])
+            end = match.end()
+        inline = "".join(prose) + text[end:]
+        parts = [match.group(0) for match in large_blocks]
+    else:
+        boundaries = [0, *(match.start() for match in large_blocks[1:]), len(text)]
+        parts = [text[start:end] for start, end in zip(boundaries, boundaries[1:])]
+    attachments = []
+    try:
+        for content in parts:
+            attachments.append(
+                create_staged_attachment(
+                    content,
+                    work_root=work_root,
+                    temp_dirname=temp_dirname,
+                    storage=storage,
+                )
             )
-            for b in large_blocks
-        ]
-
-    return [
-        create_staged_attachment(
-            text, work_root=work_root, temp_dirname=temp_dirname, storage=storage
-        )
-    ]
+    except (OSError, ValueError):
+        for attachment in attachments:
+            attachment.delete_file()
+        raise
+    return inline, attachments
 
 
 def is_large_input(text: str, threshold: int = PASTE_TOKEN_THRESHOLD) -> bool:
@@ -603,17 +634,34 @@ def process_user_input_text(
     return xml_block, text, created_files
 
 
+# An attachment reference inside a Markdown code example is ordinary user text.
+_CODE = (
+    r"(?m:^[ \t]{0,3}(?P<fence>`{3,}|~{3,})[^\n]*\n[\s\S]*?"
+    r"(?:^[ \t]{0,3}(?P=fence)[`~]*[ \t]*(?=\r?$)|\Z))"
+    r"|(?<!`)(?P<ticks>`+)(?!`)[^\n]*?(?<!`)(?P=ticks)(?!`)"
+)
+_FILE_OPENING = rf'<{XML_TAG_NAME}\s+path="(?P<path>[^"]+)">'
+_FILE_OPENINGS = re.compile(rf"{_CODE}|{_FILE_OPENING}")
+_FILE_REFERENCES = re.compile(
+    rf"{_CODE}|(?P<left>\n{{0,2}}){_FILE_OPENING}[\s\S]*?</{XML_TAG_NAME}>(?P<right>\n{{0,2}})"
+)
+
+
 def extract_attached_files_from_content(content: str) -> list[str]:
-    """Extract relative paths of user_input_file XML tags from message content."""
-    if not content:
-        return []
-    return re.findall(rf'<{XML_TAG_NAME}\s+path="([^"]+)">', content)
+    """Extract relative paths from attachment tags outside Markdown code."""
+    return [
+        match["path"] for match in _FILE_OPENINGS.finditer(content) if match["path"]
+    ]
 
 
 def strip_user_input_file_xml(content: str) -> str:
-    """Remove user_input_file XML tags and their inner content from text."""
-    if not content:
-        return ""
-    pattern = rf'<{XML_TAG_NAME}\s+path="[^"]*">[\s\S]*?</{XML_TAG_NAME}>'
-    cleaned = re.sub(pattern, "", content)
-    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    """Remove attachment tags outside Markdown code, retaining literal examples."""
+
+    def remove_reference(match: re.Match[str]) -> str:
+        if match["path"] is None:
+            return match[0]
+        if match.start() == 0 or match.end() == len(content):
+            return ""
+        return max(match["left"], match["right"], key=len)
+
+    return _FILE_REFERENCES.sub(remove_reference, content)

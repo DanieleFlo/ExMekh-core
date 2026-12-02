@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from nicegui import app
 
@@ -31,6 +31,16 @@ def models() -> dict[str, Any]:
             for alias in aliases
         ],
     }
+
+
+@app.get("/new-provider/v1/models")
+def models_without_context() -> dict[str, Any]:
+    return {"data": [{"id": loaded["model"]}]}
+
+
+@app.post("/test/provider/{name}")
+def select_provider(name: Literal["provider", "new-provider"]) -> None:
+    config.base_url = f"http://{config.host}:{config.port}/{name}/v1"
 
 
 @app.post("/test/loaded-model")

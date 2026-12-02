@@ -9,6 +9,7 @@
   "provider_initial_delay_seconds": 0.5,
   "provider_refresh_interval_seconds": 10.0,
   "chat_title": {
+    "timeout_seconds": 10.0,
     "fallback_max_characters": 30,
     "temperature": 0.3,
     "max_output_tokens": 256,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 import uuid
 from collections.abc import Callable, Iterator
 from copy import deepcopy
@@ -10,6 +9,8 @@ from typing import Any, Literal
 
 from exmekh_lib.interfaces.operation_progress import OperationProgress
 from pydantic import BaseModel, Field
+
+from exmekh_agent.utils.execution_clock import execution_timestamp
 
 TerminalStatus = Literal["completed", "error"]
 ToolInvocationKey = tuple[str | None, str, str, int]
@@ -32,7 +33,7 @@ class ToolEvent(BaseModel):
     image_progress: OperationProgress | None = None
     depth: int = 0
     skill_path: str = "/"
-    timestamp: float = Field(default_factory=time.time)
+    timestamp: float = Field(default_factory=execution_timestamp)
     end_time: float | None = None
     duration_seconds: float | None = None
 
@@ -161,7 +162,7 @@ class ToolEvent(BaseModel):
         if self.is_running and status is not None:
             self.status = status
             self.event_type = "tool_end"
-            self.end_time = now if now is not None else time.time()
+            self.end_time = now if now is not None else execution_timestamp()
         if self.duration_seconds is None:
             if self.end_time is not None:
                 self.duration_seconds = max(0.0, self.end_time - self.timestamp)
@@ -175,7 +176,7 @@ class ToolEvent(BaseModel):
         if self.end_time is not None:
             return max(0.0, self.end_time - self.timestamp)
         if self.is_running:
-            current = now if now is not None else time.time()
+            current = now if now is not None else execution_timestamp()
             return max(0.0, current - self.timestamp)
         return 0.0
 
@@ -201,7 +202,7 @@ class ContentBlock(BaseModel):
     skill_path: str = "/"
     depth: int = 0
     content: str = ""
-    timestamp: float = Field(default_factory=time.time)
+    timestamp: float = Field(default_factory=execution_timestamp)
 
     def token_snapshot(self, token: str) -> ContentBlock:
         """Detach the published token from the block still being accumulated."""
@@ -216,7 +217,7 @@ class ReasoningBlock(ContentBlock):
     def finalize_timing(self, *, now: float | None = None) -> None:
         """Close this reasoning block without replacing previously recorded timing."""
         if self.end_time is None:
-            self.end_time = now if now is not None else time.time()
+            self.end_time = now if now is not None else execution_timestamp()
         if self.duration_seconds is None:
             self.duration_seconds = max(0.0, self.end_time - self.timestamp)
 
@@ -226,7 +227,7 @@ class ReasoningBlock(ContentBlock):
             return max(0.0, self.duration_seconds)
         if self.end_time is not None:
             return max(0.0, self.end_time - self.timestamp)
-        current = now if now is not None else time.time()
+        current = now if now is not None else execution_timestamp()
         return max(0.0, current - self.timestamp)
 
 
@@ -236,7 +237,7 @@ class SkillNode(BaseModel):
     path: str = "/"
     depth: int = 0
     status: Literal["active", "completed", "error"] = "active"
-    start_time: float = Field(default_factory=time.time)
+    start_time: float = Field(default_factory=execution_timestamp)
     end_time: float | None = None
     duration_seconds: float | None = None
     reasoning_blocks: list[ReasoningBlock] = Field(default_factory=list)
@@ -388,7 +389,7 @@ class SkillNode(BaseModel):
         self, status: TerminalStatus | None = None, *, now: float | None = None
     ) -> None:
         """Finalize this skill and its descendants, preserving completed/error states."""
-        current = now if now is not None else time.time()
+        current = now if now is not None else execution_timestamp()
         if self.status == "active" and status is not None:
             self.status = status
         terminal_status = None if self.status == "active" else self.status
@@ -413,7 +414,7 @@ class SkillNode(BaseModel):
         if self.end_time is not None:
             return max(0.0, self.end_time - self.start_time)
         if self.status == "active":
-            current = now if now is not None else time.time()
+            current = now if now is not None else execution_timestamp()
             return max(0.0, current - self.start_time)
         return 0.0
 

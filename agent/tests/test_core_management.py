@@ -118,7 +118,6 @@ def server(monkeypatch):
     monkeypatch.setattr(config, "api_key", "key")
     monkeypatch.setattr(config, "default_model", "previous")
     monkeypatch.setattr(config, "context_length", 4096)
-    monkeypatch.setattr(config, "model_context_lengths", {})
     monkeypatch.setattr(config, "server_context_lengths", {})
     monkeypatch.setattr(config, "model_owners", {})
     return requests, responses

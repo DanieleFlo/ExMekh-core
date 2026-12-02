@@ -67,17 +67,18 @@ async def test_generated_batch_loading_order_gallery_and_model_delivery(
                     else "Generate two images in background",
                 )
                 await expect(page.locator(".generated-image-loading")).to_have_count(2)
-                await page.wait_for_function("""() => {
+                placeholder_size = await page.wait_for_function("""() => {
                     const boxes = [...document.querySelectorAll('.generated-image-slot')]
                         .filter(node => node.querySelector('.generated-image-loading'))
                         .map(node => node.getBoundingClientRect())
                         .filter(box => box.width > 0 && box.height > 0);
-                    return boxes.length === 2 && boxes.every(box => Math.abs(box.width / box.height - 2) < 0.02);
+                    if (boxes.length !== 2 || !boxes.every(box => Math.abs(box.width / box.height - 2) < 0.02)) {
+                        return false;
+                    }
+                    const {width, height} = boxes[0];
+                    return {width, height};
                 }""")
-                placeholder = await page.locator(
-                    ".generated-image-slot"
-                ).first.bounding_box()
-                assert placeholder is not None
+                placeholder = await placeholder_size.json_value()
                 assert placeholder["width"] == pytest.approx(160, abs=1)
                 assert placeholder["height"] == pytest.approx(80, abs=1)
                 await page.request.post(url + "/test/release-images")

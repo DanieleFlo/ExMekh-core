@@ -760,9 +760,13 @@ def test_chat_view_timers_rendering_and_live_updates(ui_context: Client) -> None
 
         assert cv.stream_started_at is not None
         cv.stream_started_at = 930.0
-        with patch("exmekh_agent.ui.chat.chat_view.time") as clock:
-            clock.time.return_value = wall_time
-            clock.monotonic.return_value = 1000.0
+        with (
+            patch(
+                "exmekh_agent.ui.chat.chat_view.execution_timestamp",
+                return_value=wall_time,
+            ),
+            patch("exmekh_agent.ui.chat.chat_view.time.monotonic", return_value=1000.0),
+        ):
             cv._update_stream_duration()
 
         assert cv.stream_duration_label is not None

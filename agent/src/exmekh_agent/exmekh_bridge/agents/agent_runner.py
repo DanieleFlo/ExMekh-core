@@ -14,11 +14,6 @@ from exmekh_lib.core.agents.deep_agent import DeepAgentCompactionProgressEvent
 from exmekh_lib.core.agents.deep_agent.deep_agent import DeepAgent
 from exmekh_lib.core.models.client import Client
 from exmekh_lib.core.models.client_request import ClientRequest
-from exmekh_lib.core.models.reasoning_effort import (
-    ReasoningEffort,
-    ReasoningEffortLMH,
-    ReasoningEffortLMX,
-)
 from exmekh_lib.core.models.system_message import SystemMessage
 from exmekh_lib.core.models.tool_hooks import ToolHooks
 from exmekh_lib.core.models.user_message import UserMessage
@@ -27,10 +22,11 @@ from exmekh_lib.providers.local import LocalProvider
 from exmekh_agent.config import config
 from exmekh_agent.config.agents import DEFAULTS as AGENT_DEFAULTS
 from exmekh_agent.config.catalogs import message as app_text
-from exmekh_agent.config.execution import TITLE_GENERATION
+from exmekh_agent.config.execution import TITLE_GENERATION, parse_reasoning_effort
 from exmekh_agent.exmekh_bridge.agents.auto_compaction import AutoCompactionPolicy
 from exmekh_agent.exmekh_bridge.agents.cancellation import (
     CancellableProvider,
+    TurnCancellation,
     raise_if_cancelled,
 )
 from exmekh_agent.exmekh_bridge.agents.event_handlers import (
@@ -86,6 +82,7 @@ from exmekh_agent.exmekh_bridge.providers.provider_health import (
     extract_model_context_length as extract_model_context_length,
 )
 from exmekh_agent.exmekh_bridge.providers.stream_timing import timing_client
+from exmekh_agent.exmekh_bridge.providers.turn_transport import TurnTransport
 from exmekh_agent.exmekh_bridge.resources import load_prompt
 from exmekh_agent.exmekh_bridge.tools.tool_approval import (
     DEFAULT_TOOL_APPROVAL_MODE,
@@ -202,20 +199,16 @@ def execute_agent_turn_sync(
 
 def _execute_agent_turn_sync_unlocked(request: AgentTurnRequest) -> str:
     """Synchronous execution of a turn using exmekh_lib, dispatched in background thread."""
-    reasoning_effort: ReasoningEffort | None = None
-    if request.reasoning_effort_str:
-        clean_effort = request.reasoning_effort_str.strip().lower()
-        try:
-            reasoning_effort = ReasoningEffortLMX(clean_effort)
-        except ValueError:
-            try:
-                reasoning_effort = ReasoningEffortLMH(clean_effort)
-            except ValueError:
-                reasoning_effort = None
+    reasoning_effort = parse_reasoning_effort(request.reasoning_effort_str)
 
     with ExitStack() as resources:
         options = {}
-        if request.on_timing is not None:
+        cancellation = request.cancellation_event
+        if isinstance(cancellation, TurnCancellation):
+            options["http_client"] = resources.enter_context(
+                timing_client(request.on_timing, transport=TurnTransport(cancellation))
+            )
+        elif request.on_timing is not None:
             options["http_client"] = resources.enter_context(
                 timing_client(request.on_timing)
             )
@@ -518,7 +511,7 @@ async def run_agent_turn(
 
     mode = agent_mode or config.agent_mode
     settings = settings or ChatSettings()
-    cancellation_event = threading.Event()
+    cancellation_event = TurnCancellation(loop)
 
     def request_manual_approval(callback: Callable[[str], bool], command: str) -> bool:
         raise_if_cancelled(cancellation_event)
@@ -598,15 +591,20 @@ def generate_chat_title_sync(
     base_url: str | None = None,
     api_key: str | None = None,
     api_type: str | None = None,
+    *,
+    cancellation: TurnCancellation | None = None,
 ) -> str:
     """Generate a title without overlapping another local-provider request."""
     with _provider_request_lock:
+        if cancellation is not None:
+            raise_if_cancelled(cancellation)
         return _generate_chat_title_sync_unlocked(
             user_prompt=user_prompt,
             model=model,
             base_url=base_url,
             api_key=api_key,
             api_type=api_type,
+            cancellation=cancellation,
         )
 
 
@@ -616,6 +614,7 @@ def _generate_chat_title_sync_unlocked(
     base_url: str | None = None,
     api_key: str | None = None,
     api_type: str | None = None,
+    cancellation: TurnCancellation | None = None,
 ) -> str:
     """Generate a concise chat title from the user's first prompt."""
     if not user_prompt or not user_prompt.strip():
@@ -627,31 +626,34 @@ def _generate_chat_title_sync_unlocked(
     effective_api = api_type or config.api_type
 
     try:
-        provider = LocalProvider(
-            model=effective_model,
-            api="responses" if effective_api == "responses" else "chat_completions",
-            base_url=base_url or config.base_url,
-            api_key=api_key or config.api_key,
-        )
+        transport = TurnTransport(cancellation) if cancellation is not None else None
+        with timing_client(None, transport=transport) as http_client:
+            provider = LocalProvider(
+                model=effective_model,
+                api="responses" if effective_api == "responses" else "chat_completions",
+                base_url=base_url or config.base_url,
+                api_key=api_key or config.api_key,
+                http_client=http_client,
+            )
 
-        client = Client(
-            provider=provider,
-            system_message=SystemMessage(load_prompt("chat_title")),
-        )
+            client = Client(
+                provider=provider,
+                system_message=SystemMessage(load_prompt("chat_title")),
+            )
 
-        request = ClientRequest(
-            message=UserMessage(
-                load_prompt("chat_title_input").format(user_prompt=user_prompt)
-            ),
-            extra=TITLE_GENERATION.request_extra(effective_api),
-        )
+            request = ClientRequest(
+                message=UserMessage(
+                    load_prompt("chat_title_input").format(user_prompt=user_prompt)
+                ),
+                extra=TITLE_GENERATION.request_extra(effective_api),
+            )
 
-        response = client.call_structured(request, ChatTitle, strict=True)
+            response = client.call_structured(request, ChatTitle, strict=True)
 
-        title = TITLE_GENERATION.normalize(response.get_message().title)
+            title = TITLE_GENERATION.normalize(response.get_message().title)
 
-        if title:
-            return title
+            if title:
+                return title
     except Exception as e:  # noqa: BLE001 - title generation intentionally falls back
         logger.warning(
             app_text(
@@ -670,14 +672,24 @@ async def generate_chat_title(
     api_key: str | None = None,
     api_type: str | None = None,
 ) -> str:
-    """Asynchronously generates a chat title using the agentic Client in a worker thread."""
+    """Bound optional title work and release its provider lock on cancellation."""
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(
-        None,
+    cancellation = TurnCancellation(loop)
+    generate = partial(
         generate_chat_title_sync,
         user_prompt,
         model or config.default_model,
         base_url or config.base_url,
         api_key or config.api_key,
         api_type or config.api_type,
+        cancellation=cancellation,
     )
+    try:
+        async with asyncio.timeout(TITLE_GENERATION.timeout_seconds):
+            return await loop.run_in_executor(None, generate)
+    except TimeoutError:
+        cancellation.set()
+        return TITLE_GENERATION.fallback(user_prompt)
+    except asyncio.CancelledError:
+        cancellation.set()
+        raise

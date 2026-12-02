@@ -177,7 +177,9 @@ def test_handler_preserves_first_start_and_tracks_scoped_call_ids_independently(
             tool_call_id="reused-call",
         )
 
-    with patch("exmekh_agent.exmekh_bridge.agents.event_handlers.time.time") as clock:
+    with patch(
+        "exmekh_agent.exmekh_bridge.agents.event_handlers.execution_timestamp"
+    ) as clock:
         for timestamp, kind, name in [
             (10, DeepAgentExecutionEventType.TOOL_START, "read"),
             (12, DeepAgentExecutionEventType.TOOL_START, "read"),

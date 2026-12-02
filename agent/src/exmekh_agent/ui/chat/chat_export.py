@@ -6,6 +6,7 @@ import json
 import re
 from typing import Any, Literal
 
+from exmekh_agent.exmekh_bridge.history.message_attachments import attached_files
 from exmekh_agent.exmekh_bridge.models import ChatMessage, ChatSession
 from exmekh_agent.ui.chat.message_text import message_display_text
 from exmekh_agent.ui.resources import ui_text
@@ -22,25 +23,40 @@ def _json_block(value: Any) -> str:
     return f"{fence}json\n{text}\n{fence}"
 
 
+def _markdown_files(message: ChatMessage) -> list[str]:
+    sections = []
+    for path in attached_files(message):
+        fence = "`" * (
+            max((len(run) for run in re.findall(r"`+", path)), default=0) + 1
+        )
+        sections.append(
+            ui_text("chat.chat_export.attached_file", path=f"{fence} {path} {fence}")
+        )
+    return sections
+
+
 def _markdown_messages(
     messages: list[ChatMessage], *, include_history: bool
 ) -> list[str]:
     sections = []
     for message in messages:
         for guidance in message.steering_messages:
+            guidance_message = guidance.to_chat_message()
             sections.append(
                 ui_text("chat.chat_export.steering_heading")
-                + message_display_text(guidance.to_chat_message())
+                + message_display_text(guidance_message)
                 + "".join(
                     ui_text("chat.chat_export.steering_image", url=url)
                     for url in guidance.visible_image_urls
                 )
             )
+            sections.extend(_markdown_files(guidance_message))
         sections.append(f"## {message.role.title()}\n\n{message_display_text(message)}")
         sections.extend(
             ui_text("chat.chat_export.attached_image", index=index + 1, url=url)
             for index, url in enumerate(message.visible_image_urls)
         )
+        sections.extend(_markdown_files(message))
         data = message.export_data(include_history=include_history)
         if data["reasoning_blocks"]:
             sections.append(

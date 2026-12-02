@@ -75,9 +75,14 @@ class _TimingStream(SyncByteStream):
 
 
 def timing_client(
-    observe: TimingObserver, *, transport: BaseTransport | None = None
+    observe: TimingObserver | None, *, transport: BaseTransport | None = None
 ) -> DefaultHttpxClient:
     """Keep the SDK defaults and observe only streaming inference responses."""
+
+    if observe is None:
+        return DefaultHttpxClient(transport=transport)
+
+    on_timing = observe
 
     def request_timing(request: Request) -> None:
         if request.method == "POST" and request.url.path.endswith(
@@ -92,7 +97,7 @@ def timing_client(
             and response.headers.get("content-encoding", "identity") == "identity"
             and isinstance(response.stream, SyncByteStream)
         ):
-            response.stream = _TimingStream(response.stream, observe)
+            response.stream = _TimingStream(response.stream, on_timing)
 
     return DefaultHttpxClient(
         transport=transport,

@@ -296,6 +296,7 @@
   "reasoning_effort_none": "Off (no reasoning)",
   "reasoning_effort_low": "Low",
   "reasoning_effort_medium": "Medium",
+  "reasoning_effort_high": "High",
   "reasoning_effort_xhigh": "Extra high",
   "reasoning_effort_description": "Higher effort improves complex tasks at the cost of extra tokens and latency.",
   "automatic_compaction_description": "Summarize earlier messages automatically when context usage reaches this percentage.",
