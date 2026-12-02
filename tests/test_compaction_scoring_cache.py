@@ -1,6 +1,6 @@
-"""Opt-in scoring cache regression; synthetic tool calls never execute tools.
+"""Opt-in compaction classification cache regression; synthetic tool calls never execute tools.
 
-Run with DS4_COMPACTION_CACHE_BASE_URL against one idle server. The scorer sends
+Run with DS4_COMPACTION_CACHE_BASE_URL against one idle server. The classifier sends
 the same full replay, tool_choice=none and a strict JSON schema as ExMekh-Lib.
 """
 
@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.request import urlopen
 from uuid import uuid4
 
-from tests.test_server_compaction_replay import post
+from tests.test_server_compaction_replay import DECISION_FORMAT, DECISIONS, post
 
 BASE_URL = os.getenv("DS4_COMPACTION_CACHE_BASE_URL", "").rstrip("/")
 REPORT_PATH = os.getenv("DS4_COMPACTION_CACHE_REPORT", "")
@@ -27,21 +27,6 @@ TOOL = {
         "required": [],
         "additionalProperties": False,
     },
-}
-SCORES = {
-    "format": {
-        "type": "json_schema",
-        "name": "CompactionScores",
-        "strict": True,
-        "schema": {
-            "type": "object",
-            "properties": {
-                "entry_3": {"type": "integer", "minimum": 1, "maximum": 100}
-            },
-            "required": ["entry_3"],
-            "additionalProperties": False,
-        },
-    }
 }
 
 
@@ -64,7 +49,7 @@ def replay_output(response):
 
 
 @unittest.skipUnless(BASE_URL, "set DS4_COMPACTION_CACHE_BASE_URL to one idle server")
-class CompactionScoringCacheTests(unittest.TestCase):
+class CompactionDecisionCacheTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         with urlopen(BASE_URL + "/v1/models", timeout=10) as response:
@@ -142,7 +127,7 @@ class CompactionScoringCacheTests(unittest.TestCase):
         ]
         return body, history, response["usage"]["input_tokens"]
 
-    def score(self, label, body, history):
+    def classify(self, label, body, history):
         response = self.send(
             label,
             {
@@ -150,11 +135,14 @@ class CompactionScoringCacheTests(unittest.TestCase):
                 "tools": body["tools"],
                 "input": [
                     *history,
-                    {"role": "user", "content": "Rate this output. Set entry_3 to 30."},
+                    {
+                        "role": "user",
+                        "content": "Classify this output. Choose one_sentence for entry_3.",
+                    },
                 ],
                 "tool_choice": "none",
                 "reasoning": {"effort": "none"},
-                "text": SCORES,
+                "text": DECISION_FORMAT,
                 "max_output_tokens": 128,
                 "temperature": 0,
             },
@@ -162,14 +150,14 @@ class CompactionScoringCacheTests(unittest.TestCase):
         output = replay_output(response)
         self.assertEqual(len(output), 1, response)
         self.assertEqual(output[0]["role"], "assistant")
-        self.assertEqual(json.loads(output[0]["content"]), {"entry_3": 30})
+        self.assertEqual(json.loads(output[0]["content"]), {"entry_3": "one_sentence"})
         return response["usage"]["input_tokens_details"]["cached_tokens"]
 
-    def test_scoring_reuses_history_and_preserves_the_agent_checkpoint(self):
+    def test_classification_reuses_history_and_preserves_the_agent_checkpoint(self):
         for effort in ("none", "low", "high", "xhigh"):
             with self.subTest(effort=effort):
                 body, history, minimum = self.prime(effort)
-                cached = self.score(effort + ":score", body, history)
+                cached = self.classify(effort + ":selection", body, history)
                 self.assertGreaterEqual(cached, minimum, self.measurements[-1])
                 body["input"] = [
                     *history,
@@ -183,9 +171,9 @@ class CompactionScoringCacheTests(unittest.TestCase):
                     any(item["type"] == "function_call" for item in continued["output"])
                 )
 
-    def test_scoring_reuses_image_history_before_vision_encoding(self):
+    def test_classification_reuses_image_history_before_vision_encoding(self):
         body, history, minimum = self.prime("high", with_image=True)
-        cached = self.score("vision:score", body, history)
+        cached = self.classify("vision:selection", body, history)
         self.assertGreaterEqual(cached, minimum, self.measurements[-1])
 
     def test_schema_is_enforced_when_the_prompt_requests_invalid_json(self):
@@ -202,7 +190,7 @@ class CompactionScoringCacheTests(unittest.TestCase):
                 "tools": [TOOL],
                 "tool_choice": "none",
                 "reasoning": {"effort": "none"},
-                "text": SCORES,
+                "text": DECISION_FORMAT,
                 "max_output_tokens": 128,
                 "temperature": 0,
             },
@@ -210,17 +198,15 @@ class CompactionScoringCacheTests(unittest.TestCase):
         output = replay_output(response)
         self.assertEqual(len(output), 1, response)
         self.assertEqual(output[0]["role"], "assistant")
-        scores = json.loads(output[0]["content"])
-        self.assertEqual(set(scores), {"entry_3"})
-        self.assertIs(type(scores["entry_3"]), int)
-        self.assertGreaterEqual(scores["entry_3"], 1)
-        self.assertLessEqual(scores["entry_3"], 100)
+        decisions = json.loads(output[0]["content"])
+        self.assertEqual(set(decisions), {"entry_3"})
+        self.assertIn(decisions["entry_3"], DECISIONS)
 
     def test_rewritten_history_is_not_replaced_by_the_cached_conversation(self):
         body, history, minimum = self.prime("high")
         changed = copy.deepcopy(history)
         changed[0]["content"] = "A different archive."
-        cached = self.score("rewritten:score", body, changed)
+        cached = self.classify("rewritten:selection", body, changed)
         self.assertLess(cached, minimum)
 
 

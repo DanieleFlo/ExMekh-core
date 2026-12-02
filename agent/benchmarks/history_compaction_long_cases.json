@@ -1,0 +1,20 @@
+{
+  "sources": [
+    "conversations/multilingual/scenarios.json",
+    "conversations/recorded/excerpts.json",
+    "history_compaction_recorded_cases.json"
+  ],
+  "recorded_reports": [
+    "budget-validation",
+    "full-replay",
+    "budget-review",
+    "summary-progress",
+    "memory-lifecycles"
+  ],
+  "archives": [
+    "docs/performance/qwen38-flash-pipeline-20261004.json",
+    "docs/performance/qwen38-flash-prefill-latency-20261004.json",
+    "docs/performance/ds4-merge-acceptance-20261002.json",
+    "docs/performance/client-xml-clean-review-20261012.json"
+  ]
+}

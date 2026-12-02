@@ -1,18 +1,21 @@
 # ExMekh Lib patches in the bundled wheel
 
 The current wheel is built from ExMekh Lib revision
-`55522672272e6296f830acc67355ff34ed764dd9` plus
-[`exmekh-lib-history-compaction-audit.patch`](exmekh-lib-history-compaction-audit.patch).
-That revision already includes the upstream file-inspection compaction work. The
-patch also preserves scored image outputs and their workspace references.
+`55522672272e6296f830acc67355ff34ed764dd9` plus the patches
+[`exmekh-lib-history-compaction-audit.patch`](exmekh-lib-history-compaction-audit.patch)
+and [`exmekh-lib-compaction-decisions.patch`](exmekh-lib-compaction-decisions.patch).
+The patches preserve workspace references for images, constrain retention decisions
+to five literals, and store summarized text in workspace files.
+Image references use snapshots of the original pixels for later reads.
 The wheel SHA-256 recorded in `agent/uv.lock` is
-`f860977b02cff38ee11f445889e78aa67f6a28882b1e0132b9390b29f5984724`.
+`2fe07d78262592cfee74b2990a816bd9abbc1218482dbbaf28ac6d4f5c2bad6c`.
 
 From the repository root, use a clean SDK checkout at the pinned revision
-under `exmekh_lib/`, apply the patch, then run the wheel sync.
+under `exmekh_lib/`, apply both patches in order, and run the wheel sync.
 
 ~~~sh
 git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-history-compaction-audit.patch"
+git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-compaction-decisions.patch"
 ./agent/sync_exmekh_lib.sh
 ~~~
 

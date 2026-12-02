@@ -557,7 +557,7 @@ def test_compaction_uses_request_estimate_without_provider_totals(probe, tmp_pat
         if len(probe.requests) == 1:
             config.set_model_context_length(
                 "compaction-probe",
-                estimator.estimate_context(request).prompt_tokens + 2000,
+                estimator.estimate_context(request).prompt_tokens + 2500,
             )
 
     probe.on_request = limit_after_first_request

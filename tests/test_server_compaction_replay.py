@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Live regression: scoring a replay must not inherit the agent's tool frontier.
+"""Live regression: classifying a replay must not inherit the agent's tool frontier.
 
 Reuses an already running server; does not load a second model or execute tools.
-The same scoring prompt must have identical token usage with and without a live
+The same classification prompt must have identical token usage with and without a live
 binding for its last tool call. Run explicitly with --url and optionally --output.
 """
 
@@ -12,6 +12,30 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+DECISIONS = (
+    "reference_only",
+    "one_sentence",
+    "short_summary",
+    "detailed_summary",
+    "essential_context",
+)
+DECISION_FORMAT = {
+    "format": {
+        "type": "json_schema",
+        "name": "CompactionDecisions",
+        "strict": True,
+        "schema": {
+            "$defs": {
+                "CompactionDecision": {"enum": list(DECISIONS), "type": "string"}
+            },
+            "type": "object",
+            "properties": {"entry_3": {"$ref": "#/$defs/CompactionDecision"}},
+            "required": ["entry_3"],
+            "additionalProperties": False,
+        },
+    }
+}
 
 
 def post(url, model, payload):
@@ -27,9 +51,9 @@ def post(url, model, payload):
         raise RuntimeError(error.read().decode()) from error
 
 
-def scoring_request(call):
+def selection_request(call):
     return {
-        "instructions": "Rate the importance of the tool output. Return the requested scores.",
+        "instructions": "Classify each tool output using the retention schema.",
         "input": [
             {"role": "user", "content": "Call mock-tool once."},
             {key: call[key] for key in ("type", "call_id", "name", "arguments")},
@@ -40,26 +64,13 @@ def scoring_request(call):
             },
             {
                 "role": "user",
-                "content": "Score entry_3 as 30. Return only the JSON object.",
+                "content": "Choose one_sentence for entry_3. Return only the JSON object.",
             },
         ],
         "reasoning": {"effort": "none"},
         "tool_choice": "none",
-        "text": {
-            "format": {
-                "type": "json_schema",
-                "name": "CompactionScores",
-                "strict": True,
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "entry_3": {"type": "integer", "minimum": 1, "maximum": 100},
-                    },
-                    "required": ["entry_3"],
-                    "additionalProperties": False,
-                },
-            }
-        },
+        "text": DECISION_FORMAT,
+        "temperature": 0,
         "max_output_tokens": 128,
     }
 
@@ -94,9 +105,9 @@ def run(url):
         },
     )
     call = next(item for item in prime["output"] if item["type"] == "function_call")
-    payload = scoring_request(call)
+    payload = selection_request(call)
     bound = post(url, model, payload)
-    # Replace the active tool frontier, then replay the identical scoring input.
+    # Replace the active tool frontier, then replay the identical classification input.
     post(
         url,
         model,
@@ -136,7 +147,7 @@ def main():
         )
     )
     assert report["same_prompt_tokens"], (
-        "Scoring inherited the agent frontier instead of using its own prompt"
+        "Classification inherited the agent frontier instead of using its own prompt"
     )
     for response in (report["bound"], report["isolated"]):
         assert response["status"] == "completed", response
@@ -147,7 +158,7 @@ def main():
             for part in item["content"]
             if part["type"] == "output_text"
         )
-        assert json.loads(text) == {"entry_3": 30}, text
+        assert json.loads(text) == {"entry_3": "one_sentence"}, text
 
 
 if __name__ == "__main__":

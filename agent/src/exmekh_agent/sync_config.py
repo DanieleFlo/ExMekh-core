@@ -14,6 +14,7 @@ class WheelSyncSettings:
     wheel_pattern: str = "exmekh_lib-*.whl"
     temporary_prefix: str = "exmekh-wheel-"
     project_metadata: str = "pyproject.toml"
+    lockfile: str = "uv.lock"
     uv_environment: str = "UV_BIN"
     uv_executable: str = "uv"
     uv_home_path: tuple[str, ...] = (".local", "bin", "uv")

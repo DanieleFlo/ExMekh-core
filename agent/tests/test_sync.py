@@ -97,8 +97,9 @@ def test_sync_builds_current_source_and_installs_new_wheel(
 
 
 @pytest.mark.parametrize("stage", ["build", "add", "lock", "sync"])
-def test_sync_stops_on_uv_failure_and_preserves_previous_wheels(
-    source_projects: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+@pytest.mark.parametrize("version", ["0.0.9", "0.1.0"])
+def test_sync_restores_wheel_and_project_files_on_failure(
+    source_projects: Path, monkeypatch: pytest.MonkeyPatch, stage: str, version: str
 ) -> None:
     wheels_dir = source_projects / "wheels"
     wheels_dir.mkdir()
@@ -106,16 +107,23 @@ def test_sync_stops_on_uv_failure_and_preserves_previous_wheels(
     old_wheel.write_bytes(b"previous wheel")
     stale_wheel = wheels_dir / "exmekh_lib-0.0.8-py3-none-any.whl"
     stale_wheel.write_bytes(b"stale dependency")
+    metadata = source_projects / "pyproject.toml"
+    metadata.write_bytes(b"old dependency")
+    lock = source_projects / "uv.lock"
+    lock.write_bytes(b"old lock")
+    staged = wheels_dir / f"exmekh_lib-{version}-py3-none-any.whl"
     calls: list[str] = []
 
     def run(command: list[str], *, cwd: Path, check: bool) -> None:
         calls.append(command[1])
+        if command[1] == "add":
+            metadata.write_bytes(b"uncommitted dependency")
+        if command[1] == "lock":
+            lock.write_bytes(b"uncommitted lock")
         if command[1] == stage:
             raise subprocess.CalledProcessError(1, command)
         if command[1] == "build":
-            (Path(command[-1]) / "exmekh_lib-0.1.0-py3-none-any.whl").write_bytes(
-                b"new"
-            )
+            (Path(command[-1]) / staged.name).write_bytes(b"new")
 
     monkeypatch.setattr(sync.subprocess, "run", run)
     assert sync.sync_wheel() == 1
@@ -127,6 +135,12 @@ def test_sync_stops_on_uv_failure_and_preserves_previous_wheels(
     )
     assert old_wheel.read_bytes() == b"previous wheel"
     assert stale_wheel.read_bytes() == b"stale dependency"
+    assert metadata.read_bytes() == b"old dependency"
+    assert lock.read_bytes() == b"old lock"
+    assert {path.name for path in wheels_dir.iterdir()} == {
+        old_wheel.name,
+        stale_wheel.name,
+    }
 
 
 @pytest.mark.parametrize(

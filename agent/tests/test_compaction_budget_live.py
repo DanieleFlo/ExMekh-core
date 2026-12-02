@@ -58,10 +58,10 @@ class BudgetRecordingProvider(LocalProvider):
 
     def call_structured(self, request):
         self.budget.require_fits(request)
-        return self._record(request, super().call_structured(request), "scoring")
+        return self._record(request, super().call_structured(request), "selection")
 
 
-def test_oversized_history_is_externalized_before_live_scoring_and_resumes(tmp_path):
+def test_oversized_history_is_externalized_before_live_selection_and_resumes(tmp_path):
     provider = BudgetRecordingProvider()
     try:
         metadata = httpx.get(
@@ -120,12 +120,16 @@ def test_oversized_history_is_externalized_before_live_scoring_and_resumes(tmp_p
         files = OutputFileWorkspace(lambda: cache, tmp_path)
         result = HistoryCompactor(tracker, files=files, budget=budget).compact(history)
         assert history.dump_history() == original
-        assert provider.observations[0]["stage"] == "scoring"
+        assert provider.observations[0]["stage"] == "selection"
         assert "<files" in result.history.get_history()[-1].get_message()
         resumed = ProviderRequest(
-            result.history.get_history(),
+            [
+                *result.history.get_history(),
+                UserMessage("Reply with the active checkpoint from my instructions."),
+            ],
             tool_choice="none",
             reasoning_effort_override="none",
+            extra={"temperature": 0},
         )
         budget.require_fits(resumed)
         response = tracker.call(resumed)

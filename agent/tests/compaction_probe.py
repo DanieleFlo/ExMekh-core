@@ -31,7 +31,8 @@ class CompactionProbeProvider(MockProvider):
         super().__init__()
         self.rounds = rounds
         self.usage_tokens = usage_tokens
-        self.score = 30
+        self.decision = "one_sentence"
+        self.summary = "Preserved result and pending work."
         self.requests: list[Any] = []
         self.score_requests: list[Any] = []
         self.summary_requests: list[Any] = []
@@ -46,9 +47,7 @@ class CompactionProbeProvider(MockProvider):
             self.summary_requests.append(request)
             if self.summary_error:
                 raise self.summary_error
-            return ProviderResponse(
-                AssistantMessage("Preserved result and pending work.")
-            )
+            return ProviderResponse(AssistantMessage(self.summary))
         self.requests.append(request)
         if self.on_request:
             self.on_request(request)
@@ -102,6 +101,8 @@ class CompactionProbeProvider(MockProvider):
         model = request.get_response_model()
         return StructuredProviderResponse(
             StructuredAssistantMessage(
-                model.model_validate({name: self.score for name in model.model_fields})
+                model.model_validate(
+                    {name: self.decision for name in model.model_fields}
+                )
             )
         )

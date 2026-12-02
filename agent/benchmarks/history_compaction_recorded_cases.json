@@ -1,0 +1,162 @@
+[
+  {
+    "id": "budget-validation",
+    "source": "adaptive-compaction-budget-20261016",
+    "artifact": "docs/performance/adaptive-compaction-budget-20261016.json",
+    "section": "validation/library",
+    "question": "How many library tests passed?",
+    "expected": "3053"
+  },
+  {
+    "id": "full-replay",
+    "source": "automatic-compaction-replay-fix-20261016",
+    "artifact": "docs/performance/automatic-compaction-replay-fix-20261016.json",
+    "section": "live_responses_regression",
+    "question": "What was the prompt token count with a live call ID after the fix?",
+    "expected": "204"
+  },
+  {
+    "id": "automatic-threshold",
+    "source": "automatic-history-compaction-20261016",
+    "artifact": "docs/performance/automatic-history-compaction-20261016.json",
+    "section": "",
+    "question": "What is the default automatic compaction threshold as an integer percentage?",
+    "expected": "80"
+  },
+  {
+    "id": "steering-regression",
+    "source": "clean-code-client-review-20261015",
+    "artifact": "docs/performance/clean-code-client-review-20261015.json",
+    "section": "validation/library",
+    "question": "How many library tests passed?",
+    "expected": "2928"
+  },
+  {
+    "id": "live-review-context",
+    "source": "clean-code-live-review-20261014",
+    "artifact": "docs/performance/clean-code-live-review-20261014.json",
+    "section": "configuration",
+    "question": "What was the context capacity?",
+    "expected": "26000"
+  },
+  {
+    "id": "client-file-edit",
+    "source": "client-xml-clean-review-20261012-mtp-wire",
+    "artifact": "docs/performance/client-xml-clean-review-20261012-mtp-wire.json",
+    "section": "cases/0",
+    "question": "How many seconds did the first case take?",
+    "expected": "39.951"
+  },
+  {
+    "id": "budget-review",
+    "source": "compaction-budget-clean-review-20261016",
+    "artifact": "docs/performance/compaction-budget-clean-review-20261016.json",
+    "section": "validation/frontend",
+    "question": "How many frontend tests passed?",
+    "expected": "1070"
+  },
+  {
+    "id": "catalog-overhead",
+    "source": "compaction-catalog-overhead-20261016",
+    "artifact": "docs/performance/compaction-catalog-overhead-20261016.json",
+    "section": "live_replay",
+    "question": "How many tokens did the compact catalog save?",
+    "expected": "3877"
+  },
+  {
+    "id": "summary-progress",
+    "source": "compaction-progress-retention-20261016",
+    "artifact": "docs/performance/compaction-progress-retention-20261016.json",
+    "section": "validation/live_budget_regression",
+    "question": "What was the original prompt token count before compaction?",
+    "expected": "44135"
+  },
+  {
+    "id": "merge-revision",
+    "source": "ds4-merge-acceptance-20261002",
+    "artifact": "docs/performance/ds4-merge-acceptance-20261002.json",
+    "section": "",
+    "question": "Was the pinned merge accepted? Answer PASS or FAIL.",
+    "expected": "PASS"
+  },
+  {
+    "id": "graph-browser",
+    "source": "graph-compaction-events-20261016",
+    "artifact": "docs/performance/graph-compaction-events-20261016.json",
+    "section": "validation/frontend_full_suite",
+    "question": "How many frontend tests passed?",
+    "expected": "1086"
+  },
+  {
+    "id": "memory-lifecycles",
+    "source": "inference-memory-audit-20261013",
+    "artifact": "docs/performance/inference-memory-audit-20261013.json",
+    "section": "memory",
+    "question": "How many session lifecycles were exercised?",
+    "expected": "4"
+  },
+  {
+    "id": "interactive-mask",
+    "source": "interactive-edit-file-qualification-20261009",
+    "artifact": "docs/performance/interactive-edit-file-qualification-20261009.json",
+    "section": "mask_comparison",
+    "question": "How many independent text oracle snapshots were used?",
+    "expected": "400"
+  },
+  {
+    "id": "native-suite-browser",
+    "source": "native-suite-agent-live-20261022",
+    "artifact": "docs/performance/native-suite-agent-live-20261022.json",
+    "section": "",
+    "question": "How many browser live tests passed?",
+    "expected": "1"
+  },
+  {
+    "id": "native-suite-sdk",
+    "source": "native-suite-refactor-review-20261022",
+    "artifact": "docs/performance/native-suite-refactor-review-20261022.json",
+    "section": "results/frontend_offline",
+    "question": "How many frontend offline tests passed?",
+    "expected": "1133"
+  },
+  {
+    "id": "snapshot-restored",
+    "source": "old-text-snapshot-chunks-20261012",
+    "artifact": "docs/performance/old-text-snapshot-chunks-20261012.json",
+    "section": "workload",
+    "question": "How many output tokens were restored?",
+    "expected": "42"
+  },
+  {
+    "id": "vision-cuda-version",
+    "source": "qwen27-vision-checkpoint-20261001",
+    "artifact": "docs/performance/qwen27-vision-checkpoint-20261001.json",
+    "section": "hardware",
+    "question": "Give the CUDA Toolkit version.",
+    "expected": "12.4"
+  },
+  {
+    "id": "flash-prefill-chunk",
+    "source": "qwen38-flash-pipeline-20261004",
+    "artifact": "docs/performance/qwen38-flash-pipeline-20261004.json",
+    "section": "hardware",
+    "question": "Give the chunk size.",
+    "expected": "256"
+  },
+  {
+    "id": "steering-cache-cases",
+    "source": "steering-cache-reproduction-20261014",
+    "artifact": "docs/performance/steering-cache-reproduction-20261014.json",
+    "section": "",
+    "question": "How many cache failures were reproduced?",
+    "expected": "7"
+  },
+  {
+    "id": "steering-completed-calls",
+    "source": "steering-completed-response-20261015",
+    "artifact": "docs/performance/steering-completed-response-20261015.json",
+    "section": "",
+    "question": "How many original tool calls were generated?",
+    "expected": "42"
+  }
+]

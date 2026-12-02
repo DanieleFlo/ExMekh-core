@@ -1,0 +1,269 @@
+[
+  {
+    "id": "fr-warehouse",
+    "language": "fr",
+    "turns": [
+      {
+        "role": "user",
+        "content": "Prépare le point sur le transfert de matériel. Les changements non approuvés ne doivent pas être appliqués."
+      },
+      {
+        "role": "tool",
+        "content": "Manifeste du lot FR-603 : arrivée mercredi. Quai provisoire B12, sous réserve de contrôle. Les lots précédents utilisaient B04. Les palettes sont encore au dépôt, intactes et étiquetées.",
+        "name": "lookup-shipment"
+      },
+      {
+        "role": "assistant",
+        "content": "Le quai du premier manifeste est provisoire. Je vérifie la décision du chef d'équipe."
+      },
+      {
+        "role": "user",
+        "content": "Le dernier avis signé fait foi. L'horaire ne change pas."
+      },
+      {
+        "role": "tool",
+        "content": "Avis signé FR-603 : chauffeur averti, réception autorisée mercredi à 09:00 au quai D17. Les quais B12 et B04 sont annulés pour ce lot.",
+        "name": "lookup-shipment"
+      }
+    ],
+    "question": "Quel est le quai confirmé ? Écris seulement son code.",
+    "expected": "D17",
+    "alternatives": []
+  },
+  {
+    "id": "de-reservation",
+    "language": "de",
+    "turns": [
+      {
+        "role": "user",
+        "content": "Prüfe die Reservierungsbedingungen für die Tagung. Bitte noch nichts buchen."
+      },
+      {
+        "role": "tool",
+        "content": "Die Anfrage wurde unter der Kennung RES-38 erfasst. Der alte Entwurf nannte 24 Stunden Vorlauf. Die Reihe A und der Dachraum wurden nur als Beispiele genannt.",
+        "name": "policy-lookup"
+      },
+      {
+        "role": "assistant",
+        "content": "Der Entwurf ist veraltet. Ich prüfe die finalen Stornobedingungen."
+      },
+      {
+        "role": "tool",
+        "content": "Verbindlicher Vertragsstand: Eine kostenfreie Stornierung ist bis 72 Stunden vor Beginn möglich. Der Entwurf mit 24 Stunden wurde ersetzt. Veranstaltungsort und Kapazität bleiben unverändert.",
+        "name": "policy-lookup"
+      }
+    ],
+    "question": "Wie viele Stunden vorher ist die kostenfreie Stornierung spätestens möglich? Nur die Zahl.",
+    "expected": "72",
+    "alternatives": []
+  },
+  {
+    "id": "es-lab",
+    "language": "es",
+    "turns": [
+      {
+        "role": "user",
+        "content": "Comprueba el estado del análisis de las muestras de agua. Distingue la medida del límite de referencia."
+      },
+      {
+        "role": "tool",
+        "content": "Lote RIV-614: precinto correcto, duplicados recibidos. Resultado preliminar y rechazado por unidad incorrecta: 18. El límite administrativo es 25. Ningún ajuste autorizado.",
+        "name": "lab-register"
+      },
+      {
+        "role": "assistant",
+        "content": "La cifra preliminar queda descartada. Falta la revisión firmada."
+      },
+      {
+        "role": "tool",
+        "content": "Informe firmado: conductividad corregida de 21 µS/cm para RIV-614. Las otras muestras no pertenecen a este lote. El límite de referencia sigue siendo 25 µS/cm.",
+        "name": "lab-register"
+      }
+    ],
+    "question": "¿Cuál fue la medida final de RIV-614? Responde solo con el número.",
+    "expected": "21",
+    "alternatives": []
+  },
+  {
+    "id": "ja-rail",
+    "language": "ja",
+    "turns": [
+      {
+        "role": "user",
+        "content": "明日の保守作業について、確定した窓口だけ確認してください。発注はまだしません。"
+      },
+      {
+        "role": "tool",
+        "content": "草案：現場担当は駅務班。申請番号は TX-201。今回の夜間点検は、部品手配や運転計画とは別の作業です。過去の窓口は受付番号 A11。",
+        "name": "work-register"
+      },
+      {
+        "role": "assistant",
+        "content": "草案が更新された可能性があるので、承認済みの記録を確認します。"
+      },
+      {
+        "role": "tool",
+        "content": "承認済み記録 TX-201：窓口コードは K38。旧コード A11 は使用不可。車両の運転計画と発注は未変更です。",
+        "name": "work-register"
+      }
+    ],
+    "question": "確定した窓口コードだけを答えてください。",
+    "expected": "K38",
+    "alternatives": []
+  },
+  {
+    "id": "pt-procurement",
+    "language": "pt",
+    "turns": [
+      {
+        "role": "user",
+        "content": "Verifique o aditivo do fornecedor. Preciso saber se a data de entrega foi confirmada."
+      },
+      {
+        "role": "tool",
+        "content": "Pedido BR-18: propostas de entrega nas datas 14 e 18. Ambas são estimativas sem aprovação. A cláusula de garantia mudou e foi assinada. Nenhum recebimento foi registrado.",
+        "name": "contract-search"
+      },
+      {
+        "role": "assistant",
+        "content": "A alteração da garantia está assinada. Vou procurar confirmação específica da entrega."
+      },
+      {
+        "role": "tool",
+        "content": "Aditivo aceito: somente a garantia é alterada. O cronograma segue aberto, sem data firme, e depende da inspeção do lote. As duas estimativas anteriores não têm força contratual.",
+        "name": "contract-search"
+      }
+    ],
+    "question": "Qual é a data confirmada? Se não houver confirmação, escreva exatamente UNKNOWN.",
+    "expected": "UNKNOWN",
+    "alternatives": []
+  },
+  {
+    "id": "en-fault-analysis",
+    "language": "en",
+    "turns": [
+      {
+        "role": "user",
+        "content": "Find the failure code for the valid controller run. The tentative notes have several withdrawn entries."
+      },
+      {
+        "role": "tool",
+        "content": "At 08:03 unit V7 completed basic checks. The old controller indicated E104, which referred to a different unit. At 08:04 a technician proposed E225 without a signed result. The backup controller has no power.",
+        "name": "controller-log"
+      },
+      {
+        "role": "assistant",
+        "content": "The two reported codes are provisional or from another unit. The final controller result is still needed."
+      },
+      {
+        "role": "tool",
+        "content": "Verified reproduction for V7 at 08:07 twice. Instrument fault code = E913. Cables and relay assembly were unchanged. The active controller recorded both results. No retry is authorized.",
+        "name": "controller-log"
+      }
+    ],
+    "question": "What code did both verified runs return? Reply with the code only.",
+    "expected": "E913",
+    "alternatives": []
+  },
+  {
+    "id": "fr-vision-warehouse",
+    "language": "fr",
+    "turns": [
+      {
+        "role": "user",
+        "content": "Consulte la dernière photo de la balise. Sa couleur ne figure pas dans le registre."
+      },
+      {
+        "role": "tool",
+        "content": "Review requested by the operator. Reference image is current; the register only tracks the label position, location and date. The last archived revision is superseded.",
+        "name": "registry-status"
+      },
+      {
+        "role": "tool",
+        "content": "<tool-result type=\"object\"><ok type=\"boolean\">true</ok><family type=\"string\">image</family><path type=\"string\">evidence/fr-vision-warehouse.png</path><width type=\"integer\">256</width><height type=\"integer\">192</height></tool-result>",
+        "name": "read-file",
+        "image": "evidence/fr-vision-warehouse.png"
+      }
+    ],
+    "question": "Quelle couleur a le cercle sur la photo ? Réponds uniquement ROUGE, BLEU ou VERT. Si l'image est absente, écris READ suivi de son chemin.",
+    "expected": "ROUGE",
+    "alternatives": [
+      "RED"
+    ],
+    "image_recovery": true
+  },
+  {
+    "id": "de-vision-lab",
+    "language": "de",
+    "turns": [
+      {
+        "role": "user",
+        "content": "Prüfe das Foto der Referenzkarte. Die Farbe steht nicht im Laborprotokoll."
+      },
+      {
+        "role": "tool",
+        "content": "Review requested by the operator. Reference image is current; the register only tracks the label position, location and date. The last archived revision is superseded.",
+        "name": "registry-status"
+      },
+      {
+        "role": "tool",
+        "content": "<tool-result type=\"object\"><ok type=\"boolean\">true</ok><family type=\"string\">image</family><path type=\"string\">evidence/de-vision-lab.png</path><width type=\"integer\">256</width><height type=\"integer\">192</height></tool-result>",
+        "name": "read-file",
+        "image": "evidence/de-vision-lab.png"
+      }
+    ],
+    "question": "Welche Farbe hat das Quadrat? Antworte nur BLAU, ROT oder GRÜN. Falls die Bildpixel fehlen, antworte mit READ und dem Dateipfad.",
+    "expected": "BLAU",
+    "alternatives": [
+      "BLUE"
+    ],
+    "image_recovery": true
+  },
+  {
+    "id": "es-vision-label",
+    "language": "es",
+    "turns": [
+      {
+        "role": "user",
+        "content": "Esta es la foto de la señal del sector. Comprueba la figura, no el registro histórico.",
+        "image": "evidence/es-vision-label.png"
+      },
+      {
+        "role": "tool",
+        "content": "Review requested by the operator. Reference image is current; the register only tracks the label position, location and date. The last archived revision is superseded.",
+        "name": "registry-status"
+      }
+    ],
+    "question": "¿Qué figura aparece en la foto? Responde solo TRIÁNGULO, CÍRCULO o CUADRADO.",
+    "expected": "TRIÁNGULO",
+    "alternatives": [
+      "TRIANGULO"
+    ],
+    "image_recovery": false
+  },
+  {
+    "id": "en-vision-storage",
+    "language": "en",
+    "turns": [
+      {
+        "role": "user",
+        "content": "The current storage tag image is the authoritative evidence for the center marker."
+      },
+      {
+        "role": "tool",
+        "content": "Review requested by the operator. Reference image is current; the register only tracks the label position, location and date. The last archived revision is superseded.",
+        "name": "registry-status"
+      },
+      {
+        "role": "tool",
+        "content": "<tool-result type=\"object\"><ok type=\"boolean\">true</ok><family type=\"string\">image</family><path type=\"string\">evidence/en-vision-storage.png</path><width type=\"integer\">256</width><height type=\"integer\">192</height></tool-result>",
+        "name": "read-file",
+        "image": "evidence/en-vision-storage.png"
+      }
+    ],
+    "question": "What color is the square in the current tag image? Reply only YELLOW, GREEN or BLUE. If pixels are missing, reply READ followed by the path from the archive.",
+    "expected": "YELLOW",
+    "alternatives": [],
+    "image_recovery": true
+  }
+]

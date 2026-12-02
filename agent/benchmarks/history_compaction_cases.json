@@ -1,0 +1,170 @@
+[
+  {
+    "id": "ci-failure",
+    "source": "CI output",
+    "evidence": "The compile completed. The failing test is test_checkpoint_roundtrip.",
+    "question": "Name the failing test.",
+    "expected": "test_checkpoint_roundtrip"
+  },
+  {
+    "id": "compiler-diagnostic",
+    "source": "compiler output",
+    "evidence": "First hard error: engine.c:417 reports an undeclared buffer_size.",
+    "question": "Which line has the first hard error?",
+    "expected": "417"
+  },
+  {
+    "id": "pytest-collection",
+    "source": "pytest report",
+    "evidence": "Collection failed for tests/test_state_restore.py. No tests ran.",
+    "question": "Which test file failed during collection?",
+    "expected": "tests/test_state_restore.py"
+  },
+  {
+    "id": "git-regression",
+    "source": "git bisect",
+    "evidence": "The first bad revision was 2c781d4. Revision 873a2fe passed.",
+    "question": "Give the first bad revision.",
+    "expected": "2c781d4"
+  },
+  {
+    "id": "release-rollback",
+    "source": "rollout event log",
+    "evidence": "v3.18.1 triggered rollback. The stable version now serving traffic is v3.17.6.",
+    "question": "Which version is serving traffic after the rollback?",
+    "expected": "v3.17.6"
+  },
+  {
+    "id": "db-migration",
+    "source": "migration dry-run",
+    "evidence": "Version 048 is blocked. The constraint preventing migration is orders_customer_id_fkey.",
+    "question": "Give the exact constraint blocking migration.",
+    "expected": "orders_customer_id_fkey"
+  },
+  {
+    "id": "http-upstream",
+    "source": "reverse proxy trace",
+    "evidence": "The client saw 503. The upstream response itself was 429.",
+    "question": "Give the upstream HTTP status.",
+    "expected": "429"
+  },
+  {
+    "id": "backup-restore",
+    "source": "restore drill",
+    "evidence": "A dry run passed. The restored snapshot identifier was daily-2026-11-18.",
+    "question": "Give the restored snapshot ID.",
+    "expected": "daily-2026-11-18"
+  },
+  {
+    "id": "metric-units",
+    "source": "load test measurements",
+    "evidence": "p95 latency was 812 ms in staging. Production was not tested.",
+    "question": "What p95 value was observed in staging, including units?",
+    "expected": "812 ms"
+  },
+  {
+    "id": "dependency-lock",
+    "source": "dependency resolution",
+    "evidence": "Resolved package version is pydantic 2.12.5. Version 2.11.9 was rejected.",
+    "question": "Give the resolved version number.",
+    "expected": "2.12.5"
+  },
+  {
+    "id": "kubernetes-readiness",
+    "source": "container events",
+    "evidence": "The readiness probe failed on /readyz. The liveness probe passed.",
+    "question": "Give the readiness probe path.",
+    "expected": "/readyz"
+  },
+  {
+    "id": "disk-quota",
+    "source": "filesystem inspection",
+    "evidence": "The workspace volume exceeded its quota. The full mount is /var/lib/runner-data.",
+    "question": "Give the full mount path.",
+    "expected": "/var/lib/runner-data"
+  },
+  {
+    "id": "csv-validation",
+    "source": "data validation",
+    "evidence": "Input has 241 accepted rows. Source line 62 has an empty account_id.",
+    "question": "Give the line number with the missing account_id.",
+    "expected": "62"
+  },
+  {
+    "id": "schema-change",
+    "source": "schema diff",
+    "evidence": "The rename changes account_status to billing_status. Retain the old name in the migration notes.",
+    "question": "Give the new column name.",
+    "expected": "billing_status"
+  },
+  {
+    "id": "file-offset",
+    "source": "log inspection",
+    "evidence": "Within service.log, the warning header begins at line 37. The relevant evidence starts at line 441.",
+    "question": "At which line does relevant evidence start?",
+    "expected": "441"
+  },
+  {
+    "id": "web-title",
+    "source": "public documentation excerpt",
+    "evidence": "The section documenting retries is named Backoff and Jitter. Circuit breakers are covered elsewhere.",
+    "question": "Name the retry section.",
+    "expected": "Backoff and Jitter"
+  },
+  {
+    "id": "incident-owner",
+    "source": "handoff notes",
+    "evidence": "Mira was suggested. The confirmed owner for follow-up is Giulia.",
+    "question": "Name the confirmed follow-up owner.",
+    "expected": "Giulia"
+  },
+  {
+    "id": "feature-flag",
+    "source": "configuration update",
+    "evidence": "Earlier, dark_launch was true. The final applied value is false.",
+    "question": "Give the current value of dark_launch.",
+    "expected": "false"
+  },
+  {
+    "id": "cache-invalidation",
+    "source": "cache diagnostics",
+    "evidence": "After invalidation the active generation ID was gen-714, replacing gen-709.",
+    "question": "What is the current generation ID?",
+    "expected": "gen-714"
+  },
+  {
+    "id": "reproduction-command",
+    "source": "local experiment journal",
+    "evidence": "The minimal reproduction is make test-transfer. The full build was not needed.",
+    "question": "Give the exact minimal reproduction command.",
+    "expected": "make test-transfer"
+  },
+  {
+    "id": "missing-value",
+    "source": "deployment record",
+    "evidence": "The staging deploy completed at 09:11 UTC. Its production owner was never provided.",
+    "question": "Give the production owner. Reply UNKNOWN if absent.",
+    "expected": "UNKNOWN"
+  },
+  {
+    "id": "unverified-action",
+    "source": "operator handoff",
+    "evidence": "The restart was proposed. No restart was executed and no completion was recorded.",
+    "question": "Was the restart executed? Answer NO or YES.",
+    "expected": "NO"
+  },
+  {
+    "id": "input-constraint",
+    "source": "code review summary",
+    "evidence": "The patch can alter formatting but must preserve the stable API symbol execute_turn.",
+    "question": "Name the API symbol that must stay stable.",
+    "expected": "execute_turn"
+  },
+  {
+    "id": "version-override",
+    "source": "configuration precedence report",
+    "evidence": "An environment override selected model-audit-v4. The project default is model-stable-v2.",
+    "question": "Give the model selected by the effective configuration.",
+    "expected": "model-audit-v4"
+  }
+]

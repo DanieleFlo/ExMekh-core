@@ -190,6 +190,8 @@ tests/test_qwen_image_input
 /tests/test_flash_metal_stream_graph
 
 /.exmekh_lib/generated-media/
+**/.exmekh_lib/compacted-text/
+**/.exmekh_lib/compacted-images/
 /tests/test_sha256
 /tests/test_sha256_portable
 

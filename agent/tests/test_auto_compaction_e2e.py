@@ -4,6 +4,7 @@ import asyncio
 import base64
 import re
 from io import BytesIO
+from xml.etree import ElementTree as ET
 
 import httpx
 import pytest
@@ -359,14 +360,31 @@ async def test_switch_during_compaction_and_reconnected_stream(compaction_server
             await page.locator(".sub-tabs-bar .q-tab:has-text('Raw History')").click()
             await page.request.post(compaction_server + "/test/resume-compaction")
             await wait_turn_completion(page)
+
+            async def wait_for_reconnected_context():
+                while True:
+                    message = (await state(compaction_server))["session"]["messages"][
+                        -1
+                    ]
+                    if not message["is_streaming"] and message["model_context"]:
+                        return message
+                    await asyncio.sleep(0.05)
+
+            message = await asyncio.wait_for(wait_for_reconnected_context(), 5)
+            assert "ORIGINAL_" in str(message["raw_history"])
+            assert "ORIGINAL_" not in str(message["model_context"]["history"])
             await expect(
-                page.locator("code:visible").filter(has_text="ORIGINAL_").first
+                page.locator("code:visible")
+                .filter(has_text=re.compile(r"ORIGINAL_\d+"))
+                .first
             ).to_be_visible()
             switch = page.get_by_role("switch", name="Show current model context")
             await switch.click()
             await expect(switch).to_have_attribute("aria-checked", "true")
             await expect(
-                page.locator("code:visible").filter(has_text="ORIGINAL_")
+                page.locator("code:visible").filter(
+                    has_text=re.compile(r"ORIGINAL_\d+")
+                )
             ).to_have_count(0)
             assert not errors
         finally:
@@ -393,10 +411,15 @@ def image_compaction_server(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("score", "reopen"), [(94, "path"), (94, "cache"), (95, "inline")]
+    ("choice", "reopen"),
+    [
+        ("detailed_summary", "path"),
+        ("detailed_summary", "cache"),
+        ("essential_context", "inline"),
+    ],
 )
 async def test_image_compaction_and_replay_reach_both_provider_protocols(
-    image_compaction_server, score, reopen
+    image_compaction_server, choice, reopen
 ):
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(
@@ -410,7 +433,7 @@ async def test_image_compaction_and_replay_reach_both_provider_protocols(
             ).first.click()
             assert (
                 await page.request.post(
-                    image_compaction_server + f"/test/prepare-image-compaction/{score}"
+                    image_compaction_server + f"/test/prepare-image-compaction/{choice}"
                 )
             ).ok
             await page.locator(".exmekh-file-picker").set_input_files(
@@ -436,7 +459,12 @@ async def test_image_compaction_and_replay_reach_both_provider_protocols(
                 if item["role"] == "tool" and "compact_history" in item["content"]
             )
             assert "compaction-photo.png" in compacted["content"]
-            assert bool(compacted.get("attachments")) is (score == 95)
+            assert bool(compacted.get("attachments")) is (choice == "essential_context")
+            body = ET.fromstring(XmlHeader.parse_content(compacted["content"]).body)
+            path = body.findtext("outputs/item/image_paths/item")
+            assert path
+            if reopen == "path":
+                assert path != "compaction-photo.png"
             original = next(
                 item
                 for item in saved["raw_history"]
@@ -450,7 +478,7 @@ async def test_image_compaction_and_replay_reach_both_provider_protocols(
             both = [*protected, ((16, 8), (255, 0, 0))]
             for protocol in ("responses", "chat_completions"):
                 assert image_signatures(wire[-1][protocol]) == (
-                    both if score == 95 else protected
+                    both if choice == "essential_context" else protected
                 )
 
             await page.reload(wait_until="networkidle")
@@ -458,7 +486,7 @@ async def test_image_compaction_and_replay_reach_both_provider_protocols(
                 await page.request.post(
                     image_compaction_server
                     + f"/test/follow-up-image-compaction/{reopen}",
-                    params={"output_id": output_id},
+                    params={"output_id": output_id, "path": path},
                 )
             ).ok
             await send_command(page, "Check the workspace image again")
@@ -470,8 +498,65 @@ async def test_image_compaction_and_replay_reach_both_provider_protocols(
             assert len(replay) == (1 if reopen == "inline" else 2)
             for protocol in ("responses", "chat_completions"):
                 assert image_signatures(replay[0][protocol]) == (
-                    both if score == 95 else protected
+                    both if choice == "essential_context" else protected
                 )
                 assert image_signatures(replay[-1][protocol]) == both
+        finally:
+            await browser.close()
+
+
+async def test_summarized_tool_original_can_be_read_by_path_after_reload(
+    image_compaction_server,
+):
+    server = image_compaction_server
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(
+            executable_path=get_edge_executable(), headless=True
+        )
+        try:
+            page = await browser.new_page(viewport={"width": 1360, "height": 920})
+            await page.goto(server, wait_until="networkidle")
+            await page.get_by_role(
+                "button", name="New project chat", exact=True
+            ).first.click()
+            assert (
+                await page.request.post(server + "/test/prepare-text-compaction")
+            ).ok
+            await send_command(page, "Verify the checkpoint")
+            await wait_turn_completion(page)
+            await expect(page.locator(".msg-assistant").last).to_contain_text(
+                "Text compaction finished"
+            )
+            saved = (await state(server))["session"]["messages"][-1]
+            compacted = next(
+                item
+                for item in saved["model_context"]["history"]
+                if item["role"] == "tool" and "compact_history" in item["content"]
+            )
+            root = ET.fromstring(XmlHeader.parse_content(compacted["content"]).body)
+            assert root.findtext("outputs/item/decision") == "one_sentence"
+            path = root.findtext("outputs/item/original_path")
+            assert path and path.endswith(".txt")
+            assert root.findtext("assistant_original_paths/item")
+            assert "CHECKPOINT-REREAD-204" not in compacted["content"]
+
+            await page.reload(wait_until="networkidle")
+            assert (
+                await page.request.post(
+                    server + "/test/read-compacted-original", params={"path": path}
+                )
+            ).ok
+            await send_command(page, "Read the original evidence")
+            await wait_turn_completion(page)
+            await expect(page.locator(".msg-assistant").last).to_contain_text(
+                "Original text reread finished"
+            )
+            data = await state(server)
+            reply = data["calls"][-1]
+            assert any(
+                message["role"] == "tool"
+                and "CHECKPOINT-REREAD-204" in message["content"]
+                for message in reply
+            )
         finally:
             await browser.close()

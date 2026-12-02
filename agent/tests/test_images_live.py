@@ -1,5 +1,6 @@
 import re
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 import pytest
 from exmekh_lib.core.cache.output_file_workspace import OutputFileWorkspace
@@ -92,8 +93,8 @@ def test_live_ds4_reads_multiple_images_and_pdf_pages(
 
 @pytest.mark.live
 @pytest.mark.parametrize("api", ["chat_completions", "responses"])
-@pytest.mark.parametrize("score", [94, 95])
-def test_live_ds4_reads_compacted_tool_image(tmp_path: Path, api: str, score: int):
+@pytest.mark.parametrize("choice", ["detailed_summary", "essential_context"])
+def test_live_ds4_reads_compacted_tool_image(tmp_path: Path, api: str, choice: str):
     provider = LocalProvider(
         model=config.default_model,
         base_url=config.base_url,
@@ -103,14 +104,14 @@ def test_live_ds4_reads_compacted_tool_image(tmp_path: Path, api: str, score: in
     )
     provider.client = provider.client.with_options(timeout=90, max_retries=0)
     scorer = CompactionProbeProvider()
-    scorer.score = score
+    scorer.decision = choice
     files = OutputFileWorkspace(
         lambda: provider.get_session().node("image-compaction"), tmp_path
     )
     photo = tmp_path / "workspace-photo.png"
 
-    def read_exchange(call_id: str):
-        result = read_file(tmp_path, photo.name, 0, 0)
+    def read_exchange(call_id: str, path: str):
+        result = read_file(tmp_path, path, 0, 0)
         return [
             AssistantMessage(
                 None,
@@ -120,7 +121,7 @@ def test_live_ds4_reads_compacted_tool_image(tmp_path: Path, api: str, score: in
                         FunctionCall(
                             "read-file",
                             {
-                                "path": photo.name,
+                                "path": path,
                                 "start_index": 0,
                                 "end_index": 0,
                             },
@@ -150,23 +151,34 @@ def test_live_ds4_reads_compacted_tool_image(tmp_path: Path, api: str, score: in
                     UserMessage(
                         "Read the workspace photo and name its dominant color."
                     ),
-                    *read_exchange(f"original-image-{index}"),
+                    *read_exchange(f"original-image-{index}", photo.name),
                 ]
             )
             result = HistoryCompactor(scorer, files=files).compact(history)
             retained = result.history.get_history()
             compacted = retained[-1]
             assert photo.name in compacted.get_message()
-            assert bool(compacted.get_attachments()) == (score == 95)
-            if score < 95:
-                retained = [*retained, *read_exchange(f"reopened-image-{index}")]
+            assert bool(compacted.get_attachments()) == (choice == "essential_context")
+            if choice != "essential_context":
+                body = ET.fromstring(
+                    XmlHeader.parse_content(compacted.get_message()).body
+                )
+                path = body.findtext("outputs/item/image_paths/item")
+                assert path and path != photo.name
+                photo.write_bytes(png_bytes("green", size=(64, 64)))
+                retained = [*retained, *read_exchange(f"reopened-image-{index}", path)]
             response = provider.call(
                 ProviderRequest(
-                    retained,
-                    extra={limit: 32, "temperature": 0},
+                    [
+                        *retained,
+                        UserMessage(
+                            "Reply with only the dominant color of the visible image."
+                        ),
+                    ],
+                    extra={limit: 64, "temperature": 0},
                     reasoning_effort_override="none",
                 )
             )
             answer = response.get_message().lower()
             colors = set(re.findall(r"\b(red|blue)\b", answer))
-            assert colors == {color}, (api, score, color, answer)
+            assert colors == {color}, (api, choice, color, answer)

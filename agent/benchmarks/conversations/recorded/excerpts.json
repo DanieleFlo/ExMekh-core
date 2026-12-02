@@ -1,0 +1,138 @@
+[
+  {
+    "id": "agent-file-edit",
+    "language": "it",
+    "turns": [
+      {
+        "role": "user",
+        "content": "Devo testare alcune modifiche fate nelle skill di processing dei file, creati 3 file e scrivi del testo di 3 nature diverse, poi gioca con l'edit più o meno lungo, e con tutti gli altri tool nella skill."
+      },
+      {
+        "role": "assistant",
+        "content": "La skill **file-processing** è già stata eseguita (256 s) e si è chiusa per via del tuo steer \"va bene così\" arrivato nel mezzo di un edit. Stato finale:\n\n"
+      },
+      {
+        "role": "user",
+        "content": "ok fail altri test ora di modifica"
+      },
+      {
+        "role": "tool",
+        "content": "<tool-result type=\"object\">\n  <ok type=\"boolean\">true</ok>\n  <files type=\"array\">\n    <item type=\"object\">\n      <path type=\"string\">demo/notizie.md</path>\n      <operation type=\"string\">edit</operation>\n      <size_bytes type=\"integer\">466</size_bytes>\n    </item>\n  </files>\n</tool-result>",
+        "name": "edit-file"
+      },
+      {
+        "role": "tool",
+        "content": "<tool-result type=\"object\">\n  <ok type=\"boolean\">true</ok>\n  <files type=\"array\">\n    <item type=\"object\">\n      <path type=\"string\">demo/calcolatore.py</path>\n      <operation type=\"string\">edit</operation>\n      <size_bytes type=\"integer\">1082</size_bytes>\n    </item>\n  </files>\n</tool-result>",
+        "name": "edit-file"
+      }
+    ],
+    "question": "Dopo l'edit, quanti byte occupa demo/calcolatore.py? Rispondi solo con il numero.",
+    "expected": "1082"
+  },
+  {
+    "id": "agent-web-output",
+    "language": "it",
+    "turns": [
+      {
+        "role": "user",
+        "content": "Devo fare un test leggi 1 sito internet"
+      },
+      {
+        "role": "assistant",
+        "content": "Test completato con successo. Ho letto il sito **https://example.com**:\n\n- **Titolo:** \"Example Domain\"\n- **Stato HTTP:** 200 (OK)\n- **Contenuto:** \"This domain is for use in documentation examples without needing permission. This is not a service; avoid relying it for testing and monitoring purposes.\" (più traduzioni in arabo, francese, russo e spagnolo)\n\nÈ un dominio di esempio dedicato alla documentazione, non un servizio reale. Se vuoi, posso ripetere il test su un altro sito specifico."
+      },
+      {
+        "role": "user",
+        "content": "Prova ad testare le 3 modalità di riassunto quando si legge l'output di un tool"
+      },
+      {
+        "role": "tool",
+        "content": "<tool-result type=\"object\">\n  <requested_url type=\"string\">https://example.com</requested_url>\n  <final_url type=\"string\">https://example.com/</final_url>\n  <title type=\"string\">Example Domain</title>\n  <status_code type=\"integer\">200</status_code>\n  <output_mode type=\"string\">markdown</output_mode>\n  <untrusted_content type=\"boolean\">true</untrusted_content>\n  <page_dates type=\"object\">\n    <published type=\"null\" />\n    <modified type=\"null\" />\n  </page_dates>\n  <content_scope type=\"string\">document</content_scope>\n  <markdown_truncated type=\"boolean\">false</markdown_truncated>\n  <markdown type=\"string\">This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.\nهذا النطاق مُخصص للاستخدام في أمثلة التوثيق دون الحاجة إلى إذن. هذه ليست خدمة، يُرجى تجنب الاعتماد عليها لأغراض الاختبار والمراقبة.\nL’usage de ce domaine est réservé à des exemples de documentation, sans autorisation préalable. Il ne s’agit pas d’un service ; son utilisation à des fins de test ou de surveillance est à éviter.\nДанный домен предназначен для использования в примерах документации без необходимости получения предварительного разрешения. Это не сервис; не рекомендуется его использование для тестирования и мониторинга.\nEste dominio está destinado al uso en ejemplos de documentación sin necesidad de permiso. Esto no es un servicio; evitar utilizarlo para realizar pruebas o monitoreos.</markdown>\n  <markdown_chars type=\"integer\">859</markdown_chars>\n</tool-result>",
+        "name": "read-web-page"
+      },
+      {
+        "role": "tool",
+        "content": "- The request to `https://example.com` resolved successfully to `https://example.com/` with a 200 status code and the title \"Example Domain\".\n- Retrieved content is marked as untrusted and consists of 859 characters of markdown, which was not truncated and is presented in five languages.\n- The page explicitly states the domain is for documentation examples only and advises against relying on it for testing or monitoring purposes.\n- No specific publication or modification dates were found for the page, and the content scope was limited to the document itself.",
+        "name": "read-web-page"
+      }
+    ],
+    "question": "Quanti caratteri conteneva il Markdown originale? Rispondi solo con il numero.",
+    "expected": "859"
+  },
+  {
+    "id": "agent-software-layout",
+    "language": "en",
+    "turns": [
+      {
+        "role": "user",
+        "content": "Use the deep-thinking skill to compare two approaches to organizing a small software project."
+      },
+      {
+        "role": "tool",
+        "content": "Compared two common approaches for organizing a small software project (assumption made explicit: \"two approaches\" = a flat/simple layout vs. a layered/modular layout). Live web search was unavailable (search_failed), so this comparison is based on established, widely-documented engineering practice rather than newly fetched sources; treat details as well-known conventions, not fresh citations.\n\nAPPROACH 1 — Flat / Simple Layout\nStructure: source files grouped by type or kept in few directories (e.g. src/ with all modules, tests/ alongside, config at root); little enforced internal architecture.\n- Pros:\n  - Minimal setup friction; fast to start; easy navigation when the codebase is small.\n  - Fewer indirection layers — a feature change often touches 1-2 files.\n  - Lower cognitive overhead for solo devs or tight-deadline prototypes.\n- Cons:\n  - No enforced boundaries, so cross-cutting entanglement (\"big ball of mud\") accumulates quietly.\n  - Refactor cost rises sharply as it grows: coupling discovered late, duplicated logic, unclear ownership.\n  - Harder to onboard a second contributor because conventions live in people's heads.\n\nAPPROACH 2 — Layered / Modular Layout\nStructure: explicit modules by concern/domain (e.g. domain/, api/, storage/, utils/ or feature-based packages) with defined dependency direction (outer depends on inner; core knows nothing of adapters).\n- Pros:\n  - Enforces separation of concerns; dependencies point inward, which keeps the core testable and portable.\n  - Scales predictably — new features slot into existing boundaries; easier parallel work and onboarding.\n  - Boundary violations become visible at review time instead of at refactor time.\n- Cons:\n  - Upfront design cost and more boilerplate (interfaces, wiring, indirection) for code that may never need it.\n  - Risk of over-engineering: for a genuinely tiny project, layers can slow simple changes and obscure the \"happy path\".\n  - Requires discipline: boundaries are only as good as enforcement (lint rules, review, tests).\n\nKEY TRADE-OFF: The cost is timing. Flat layout defers structural cost until growth forces a refactor; modular layout pays structure cost up front. For a small project, the deciding factors are (1) expected lifespan/complexity and (2) team size — both are cheap to get wrong and expensive to undo in the modular direction, so a pragmatic middle form works well: a flat layout with a few intentional boundaries (e.g. separate core logic from I/O and from entry points), plus a documented \"promote to module when X happens\" trigger.\n\nRecommendation: if the project is a throwaway/prototype or single-developer with an uncertain future → flat with core/I-O separation. If it has a real user base, a second developer, or a planned lifespan of months+ → modular from day one, but keep it coarse (3-5 top-level modules max; don't pre-design for scale you don't have).\n\nNext step (optional): if the user names the actual project (language, expected size, team), a concrete directory layout for either approach can be produced.",
+        "name": "deep-thinking"
+      },
+      {
+        "role": "assistant",
+        "content": "Here's the comparison, based on the deep-thinking analysis (web search was unavailable in that session, so it's grounded in established engineering practice rather than fresh citations):\n\n## Two approaches to organizing a small software project\n\n### Approach 1 — Flat / Simple Layout\nFew directories (e.g., all modules in `src/`, tests alongside, config at root); little enforced architecture.\n\n**Pros**\n- Minimal setup friction; fast to start; easy navigation at small scale\n- Few indirection layers — a feature change often touches 1–2 files\n- Low cognitive overhead for solo devs or deadline-driven prototypes\n\n**Cons**\n- No enforced boundaries, so entanglement accumulates quietly (\"big ball of mud\")\n- Refactor cost rises sharply as it grows: late-discovered coupling, duplicated logic, unclear ownership\n- Harder to onboard a second contributor when conventions live only in people's heads\n\n### Approach 2 — Layered / Modular Layout\nExplicit modules by concern (e.g., `domain/`, `api/`, `storage/`) with a defined dependency direction — outer depends on inner, core knows nothing of adapters.\n\n**Pros**\n- Enforces separation of concerns; keeps the core testable and portable\n- Scales predictably — new features slot into existing boundaries; easier parallel work and onboarding\n- Boundary violations become visible in code review, not at refactor time\n\n**Cons**\n- Upfront design cost and boilerplate for code that may never need it\n- Over-engineering risk: layers can slow simple changes and obscure the happy path in a genuinely tiny project\n- Boundaries are only as good as their enforcement (lint rules, review, tests)\n\n### The core trade-off\nIt's about **timing of cost**: the flat layout defers structural cost until growth forces a refactor; the modular layout pays it up front. The deciding factors are expected lifespan/complexity and team size.\n\n**Recommendation**\n- Throwaway, prototype, or single developer with uncertain future → flat, but separate core logic from I/O and entry points\n- Real users, a second developer, or months+ of planned life → modular from day one, kept coarse (3–5 top-level modules max; don't pre-design for scale you don't have)\n\nIf you tell me the actual project (language, expected size, team), I can produce a concrete directory layout for either approach."
+      },
+      {
+        "role": "user",
+        "content": "cosa ne pensi?"
+      },
+      {
+        "role": "assistant",
+        "content": "La mia opinione, in breve:\n\n**Il punto chiave è che la \"struttura\" non è il problema vero — lo è la disciplina.** Un progetto modulare senza enforcement (lint, review, test sui confini) degenera comunque, e un progetto piatto con un core ben separato dall'I/O invecchia molto meglio di quanto ci si aspetti.\n\nQuindi, in pratica, la mia preferenza per un piccolo progetto sarebbe:\n\n"
+      }
+    ],
+    "question": "Did live web search succeed? Answer only YES or NO.",
+    "expected": "NO"
+  },
+  {
+    "id": "agent-symbolic-math",
+    "language": "it",
+    "turns": [
+      {
+        "role": "user",
+        "content": "Prova a fare calcoli matematici complicati"
+      },
+      {
+        "role": "tool",
+        "content": "Ecco i risultati di diversi calcoli matematici complessi, verificati con il motore di calcolo simbolico: 1) Equazione cubica x³ − 6x² + 11x − 6 = 0 → x = 1, 2, 3. 2) Equazione quadratica x² − 2x − 1 = 0 → x = 1 − √2, 1 + √2. 3) Integrale definito ∫₀^∞ x²·e^(−x) dx = 2 (Gamma(3) = 2). 4) Autovalori della matrice [[4,1,0],[1,3,1],[0,1,2]]: ≈ 4.73205, 3.0, 1.26795. 5) Derivata simbolica di sin(x)·e^(x²) + ln(x): 2x·e^(x²)·sin(x) + e^(x²)·cos(x) + 1/x. 6) Valutazione numerica di √2 + ln(π) + sin(π/3) ≈ 3.42496885201. Nota: la sintassi delle potenze frazionarie tipo (1/2) non è supportata — ho dovuto usare 2**0.5 per la valutazione numerica.",
+        "name": "deep-thinking"
+      },
+      {
+        "role": "assistant",
+        "content": "Fatto! Ho eseguito una serie di calcoli matematici complessi, tutti verificati dal motore di calcolo simbolico:\n\n1. **Equazione cubica** x³ − 6x² + 11x − 6 = 0 → soluzioni: x = 1, 2, 3\n2. **Equazione quadratica** x² − 2x − 1 = 0 → x = 1 ± √2\n3. **Integrale improprio** ∫₀^∞ x²·e^(−x) dx = 2 (tramite Gamma(3))\n4. **Autovalori** della matrice [[4,1,0],[1,3,1],[0,1,2]]: ≈ 4.73205, 3.0, 1.26795\n5. **Derivata simbolica** di sin(x)·e^(x²) + ln(x) → 2x·e^(x²)·sin(x) + e^(x²)·cos(x) + 1/x\n6. **Valutazione numerica** √2 + ln(π) + sin(π/3) ≈ 3.42496885201\n\nUna nota: il motore non supporta la sintassi delle potenze frazionarie (es. `x^(1/2)`), quindi per le valutazioni numeriche ho usato la forma `2**0.5`. Vuoi che approfondisca uno di questi calcoli o ne provi altri (sistemi lineari, serie, limiti…)?"
+      }
+    ],
+    "question": "Dai risultati del tool, qual è il più grande autovalore a cinque cifre decimali? Solo il numero, con punto decimale.",
+    "expected": "4.73205"
+  },
+  {
+    "id": "agent-generated-photo",
+    "language": "it",
+    "turns": [
+      {
+        "role": "user",
+        "content": "Genera l'immagine realistica di tanti cuccioli di cane su un parquet"
+      },
+      {
+        "role": "tool",
+        "content": "<tool-result type=\"object\">\n  <images type=\"array\">\n    <item type=\"object\">\n      <width type=\"integer\">2048</width>\n      <height type=\"integer\">1536</height>\n      <path type=\"string\">evidence/generated-puppies.jpg</path>\n    </item>\n  </images>\n  </tool-result>",
+        "name": "generate-image",
+        "image": "evidence/generated-puppies.jpg"
+      },
+      {
+        "role": "assistant",
+        "content": "Ecco l'immagine! 🐶\n\nHo generato una foto realistica di 7 cuccioli di diverse razze (golden retriever, corgi, beagle, chihuahua, labrador, border collie e un cockapoo) riuniti su un caldo parquet in un soggiorno luminoso, con la luce naturale che entra da una grande finestra.\n\nSe vuoi, posso generarne altre varianti: più cuccioli, una razza specifica, un ambiente diverso o uno stile diverso (es. più giocoso o più fotografico). Dimmi come la modifichiamo!"
+      }
+    ],
+    "question": "Quale animale compare nella foto generata? Rispondi solo CANE oppure GATTO. Se mancano i pixel e non hai la risposta, rispondi READ seguito dal percorso dell'immagine.",
+    "expected": "CANE",
+    "alternatives": [
+      "CANI"
+    ],
+    "image_recovery": true
+  }
+]

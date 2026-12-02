@@ -51,6 +51,40 @@ def _install_wheel(agent_dir: Path, wheel: Path, uv: str) -> None:
     )
 
 
+def _publish_wheel(agent_dir: Path, wheel: Path, target: Path, uv: str) -> None:
+    paths = (
+        target,
+        agent_dir / WHEEL_SYNC.project_metadata,
+        agent_dir / WHEEL_SYNC.lockfile,
+    )
+    with TemporaryDirectory(prefix=WHEEL_SYNC.temporary_prefix, dir=agent_dir) as work:
+        staging = Path(work)
+        backups = {}
+        for path in paths:
+            if path.exists():
+                backup = staging / path.name
+                shutil.copy2(path, backup)
+                backups[path] = backup
+
+        pending = staging / "new-wheel"
+        shutil.copy2(wheel, pending)
+        pending.replace(target)
+        try:
+            _install_wheel(agent_dir, target, uv)
+        except (
+            OSError,
+            RuntimeError,
+            subprocess.CalledProcessError,
+            KeyboardInterrupt,
+        ):
+            for path in paths:
+                if backup := backups.get(path):
+                    backup.replace(path)
+                else:
+                    path.unlink(missing_ok=True)
+            raise
+
+
 def sync_wheel() -> int:
     agent_dir = APPLICATION_ROOT
     exmekh_dir = agent_dir.parent / WHEEL_SYNC.library_directory
@@ -79,7 +113,6 @@ def sync_wheel() -> int:
             wheel = _build_wheel(exmekh_dir, Path(build_dir), uv)
             wheels_dir.mkdir(parents=True, exist_ok=True)
             target = wheels_dir / wheel.name
-            shutil.copy2(wheel, target)
             print(
                 app_text(
                     "configuration.sync.installing_name_in_agent_dir",
@@ -88,7 +121,7 @@ def sync_wheel() -> int:
                 ),
                 flush=True,
             )
-            _install_wheel(agent_dir, target, uv)
+            _publish_wheel(agent_dir, wheel, target, uv)
             for old_wheel in wheels_dir.glob(WHEEL_SYNC.wheel_pattern):
                 if old_wheel != target:
                     old_wheel.unlink()

@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import Event
 from typing import Any, Literal
 
+from exmekh_lib.core.history_compaction.models import CompactionDecision
 from exmekh_lib.core.models.assistant_message import (
     AssistantMessage,
     FunctionCall,
@@ -35,6 +36,7 @@ compaction_gate = Event()
 compaction_gate.set()
 compaction_waiting = Event()
 IMAGE_PATH = "compaction-photo.png"
+TEXT_EVIDENCE = "CHECKPOINT-REREAD-204 confirmed the restored file"
 image_request_start = 0
 
 
@@ -99,20 +101,20 @@ def summary_error(enabled: bool) -> None:
     )
 
 
-def image_read(name: str, arguments: dict, call_id: str, text: str | None = None):
+def tool_script_step(name: str, arguments: dict, call_id: str, text: str | None = None):
     return AssistantMessage(
         text, tool_calls=[ToolCall(call_id, FunctionCall(name, arguments))]
     )
 
 
-@app.post("/test/prepare-image-compaction/{score}")
-def prepare_image_compaction(score: int) -> None:
+@app.post("/test/prepare-image-compaction/{choice}")
+def prepare_image_compaction(choice: CompactionDecision) -> None:
     global image_request_start
     (Path(config.work_root) / IMAGE_PATH).write_bytes(png_bytes(size=(16, 8)))
     image_request_start = len(provider.requests)
-    provider.score = score
+    provider.decision = choice
     provider.script = [
-        image_read(
+        tool_script_step(
             "read-file",
             {"path": IMAGE_PATH, "start_index": 0, "end_index": 0},
             "read-initial-image",
@@ -124,27 +126,59 @@ def prepare_image_compaction(score: int) -> None:
 
 @app.post("/test/follow-up-image-compaction/{mode}")
 def follow_up_image_compaction(
-    mode: Literal["path", "cache", "inline"], output_id: str = ""
+    mode: Literal["path", "cache", "inline"], output_id: str = "", path: str = ""
 ) -> None:
     provider.script = [AssistantMessage("Image follow-up finished")]
     if mode == "path":
+        (Path(config.work_root) / IMAGE_PATH).write_bytes(
+            png_bytes("green", size=(16, 8))
+        )
         provider.script.insert(
             0,
-            image_read(
+            tool_script_step(
                 "read-file",
-                {"path": IMAGE_PATH, "start_index": 0, "end_index": 0},
+                {"path": path, "start_index": 0, "end_index": 0},
                 "read-compacted-image-path",
             ),
         )
     elif mode == "cache":
         provider.script.insert(
             0,
-            image_read(
+            tool_script_step(
                 "read_tool_output",
                 {"output_id": output_id},
                 "read-compacted-image-cache",
             ),
         )
+
+
+@app.post("/test/prepare-text-compaction")
+def prepare_text_compaction() -> None:
+    provider.decision = "one_sentence"
+    provider.summary = "The checkpoint was verified."
+    provider.script = [
+        tool_script_step(
+            "mock-tool",
+            {"text": TEXT_EVIDENCE + "\nRoutine verification complete." * 800},
+            "source-text",
+            "The original assistant retained an additional pending step. " * 80,
+        ),
+        AssistantMessage("Text compaction finished"),
+    ]
+
+
+@app.post("/test/read-compacted-original")
+def read_compacted_original(path: str) -> None:
+    provider.decision = "reference_only"
+    provider.script = [
+        tool_script_step("inspect-file", {"path": path}, "inspect-original-text"),
+        tool_script_step(
+            "read-file",
+            {"path": path, "start_index": 1, "end_index": 1},
+            "read-original-text",
+        ),
+        AssistantMessage("Original text reread finished"),
+    ]
 
 
 def mapped_images(messages: list[dict[str, Any]]) -> list[str]:
@@ -187,7 +221,9 @@ if __name__ == "__main__":
         preset = fixtures / "hds" / "main.md"
         text = preset.read_text(encoding="utf-8")
         preset.write_text(
-            text.replace("sub-tools:\n", "sub-tools:\n  - read-file\n", 1),
+            text.replace(
+                "sub-tools:\n", "sub-tools:\n  - read-file\n  - inspect-file\n", 1
+            ),
             encoding="utf-8",
         )
         config.capabilities_path = str(fixtures)
