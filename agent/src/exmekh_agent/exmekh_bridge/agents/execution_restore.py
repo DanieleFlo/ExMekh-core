@@ -17,7 +17,10 @@ from exmekh_lib.core.tool_calls.execution_history import (
     ExecutionHistoryEntry,
 )
 
-from exmekh_agent.exmekh_bridge.history.image_input import deserialize_user_content
+from exmekh_agent.exmekh_bridge.history.image_input import (
+    deserialize_tool_attachments,
+    deserialize_user_content,
+)
 from exmekh_agent.exmekh_bridge.history.recorded_output import RecordedToolOutput
 from exmekh_agent.exmekh_bridge.history.skill_history import (
     inner_skill_history_messages,
@@ -47,6 +50,16 @@ class RecordedInvocation:
                 str(self.result.get("content") or "")
             )
         )
+
+    def attachment_record(self) -> dict[str, Any] | None:
+        payload = self.result.get("attachments") if self.result else None
+        if isinstance(payload, dict):
+            return payload
+        if payload:
+            attachment = deserialize_tool_attachments(payload)
+            if attachment is not None:
+                return serialize_user_message(attachment)
+        return None
 
     @property
     def output(self) -> RecordedToolOutput | None:
@@ -155,7 +168,8 @@ class ExecutionHistoryRestorer:
             output.source == "UserMessage"
             or (bool(output.name) and output.name != call.get_name())
         )
-        if is_reference and self._cache.has(output.id):
+        saved = self._cache.get(output.id)
+        if is_reference and saved is not None:
             entry.attach_output(output.id, self._cache.session_dir)
             return
         # A transcript of a read cannot recreate missing attachment bytes.
@@ -166,9 +180,13 @@ class ExecutionHistoryRestorer:
             if invocation.skill is not None or output.source == "DeepSkill"
             else "Tool"
         )
+        name = output.name if is_reference else call.get_name()
+        attachment = invocation.attachment_record()
+        if attachment is None and saved is not None and saved.name == name:
+            attachment = saved.user_message
         self._cache.store(
             ToolCallRecord(
-                name=output.name if is_reference else call.get_name(),
+                name=name,
                 id=output.id,
                 tool_call_id=None if is_reference else call.get_id(),
                 args={} if is_reference else call.get_arguments(),
@@ -176,6 +194,7 @@ class ExecutionHistoryRestorer:
                 skill_path=path,
                 source=source,
                 used_tools=output.used_tools,
+                user_message=attachment,
             )
         )
         entry.attach_output(output.id, self._cache.session_dir)

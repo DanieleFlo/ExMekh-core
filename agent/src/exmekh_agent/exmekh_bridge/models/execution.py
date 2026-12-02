@@ -485,6 +485,8 @@ class ProviderContextUsage(BaseModel):
     completion_estimate: int | None = None
     is_final: bool = False
     closure_tokens_ready: bool = False
+    origin: str | None = None
+    history_prefix: str | None = None
 
     @property
     def is_estimated(self) -> bool:

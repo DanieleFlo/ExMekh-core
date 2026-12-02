@@ -92743,3 +92743,13 @@ bool ds4_test_dspark_prefix_capture(ds4_engine *engine, const ds4_tokens *prompt
     return ok;
 }
 #endif
+
+uint32_t ds4_engine_qwen_image_max_tokens(ds4_engine *e) {
+#ifdef DS4_HAS_QWEN4_GPU
+    if (e && e->vision_ready && e->vision_kind == DS4_VISION_QWEN4)
+        return qwen4_vision_max_tokens();
+#else
+    (void)e;
+#endif
+    return 0;
+}

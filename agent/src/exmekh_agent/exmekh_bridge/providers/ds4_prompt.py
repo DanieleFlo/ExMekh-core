@@ -22,7 +22,7 @@ def _tool_calls(message: dict[str, Any]) -> list[dict[str, Any]]:
     calls = message.get("tool_calls") or []
     if isinstance(calls, str):
         calls = json.loads(calls)
-    return calls
+    return calls or []
 
 
 def _render_tool_calls(calls: list[dict[str, Any]]) -> str:
@@ -88,13 +88,20 @@ def render_ds4_qwen_prompt(
         (index for index, message in enumerate(messages) if message["role"] == "user"),
         default=-1,
     )
-    tool_context = bool(tools) or any(
-        message["role"] == "tool" or message.get("tool_calls") for message in messages
+    assistant_calls = {
+        index: _tool_calls(message)
+        for index, message in enumerate(messages)
+        if message["role"] == "assistant"
+    }
+    tool_context = (
+        bool(tools)
+        or any(assistant_calls.values())
+        or any(message["role"] in ("tool", "function") for message in messages)
     )
     tool_group = False
     pending_assistant = False
     for index, message in enumerate(messages):
-        role = message["role"]
+        role = "tool" if message["role"] == "function" else message["role"]
         content = content_text(message.get("content")).strip()
         if role != "tool" and tool_group:
             parts.append("<|im_end|>\n")
@@ -110,7 +117,7 @@ def render_ds4_qwen_prompt(
         else:
             parts.append(f"<|im_start|>{role}\n")
             if role == "assistant":
-                calls = _tool_calls(message)
+                calls = assistant_calls[index]
                 if (
                     calls or (thinking and (tool_context or index > last_user))
                 ) and not content.startswith(("<think>", "</think>")):

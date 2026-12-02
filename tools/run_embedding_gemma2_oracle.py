@@ -9,7 +9,28 @@ import argparse
 import hashlib
 import json
 import sys
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+
+
+@contextmanager
+def record_language_model_outputs(language_model, dump):
+    """Remove only the hooks installed by this capture, even if a run fails."""
+    modules = [
+        (language_model.embed_tokens, "embeddings", 0),
+        (language_model.ple, "ple", 0),
+        *((layer, "layer", index) for index, layer in enumerate(language_model.layers)),
+        (language_model.embedding_projection, "projected", 24),
+    ]
+    with ExitStack() as hooks:
+        for module, stage, index in modules:
+            handle = module.register_forward_hook(
+                lambda _module, _args, output, stage=stage, index=index: dump(
+                    stage, index, output
+                )
+            )
+            hooks.callback(handle.remove)
+        yield
 
 
 def main():
@@ -68,18 +89,12 @@ def main():
         path = a.output / f"item-{current['item']}-{stage}-{layer}.bf16"
         value.detach().cpu().contiguous().view(torch.uint16).numpy().tofile(path)
 
-    model.language_model.embed_tokens.register_forward_hook(
-        lambda m, args, o: dump("embeddings", 0, o)
-    )
-    model.language_model.ple.register_forward_hook(lambda m, args, o: dump("ple", 0, o))
-    for i, layer in enumerate(model.language_model.layers):
-        layer.register_forward_hook(lambda m, args, o, i=i: dump("layer", i, o))
-    model.language_model.embedding_projection.register_forward_hook(
-        lambda m, args, o: dump("projected", 24, o)
-    )
     vectors = []
     formatted = []
-    with torch.inference_mode():
+    with (
+        record_language_model_outputs(model.language_model, dump),
+        torch.inference_mode(),
+    ):
         for i, item in enumerate(items):
             current["item"] = i
             text = item["text"]
@@ -101,9 +116,6 @@ def main():
             )
     vectors = np.array(vectors)
     np.save(a.output / "vectors.npy", vectors)
-    # Remove recording hooks before the padded batch reference.
-    for module in model.modules():
-        module._forward_hooks.clear()
     padded = []
     with torch.inference_mode():
         for start in range(0, len(formatted), 8):

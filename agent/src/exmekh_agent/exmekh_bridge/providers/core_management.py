@@ -34,6 +34,7 @@ class ActiveProfile(BaseModel):
     available_features: list[str]
     runtime_id: str
     mtp: bool | None = None
+    qwen_vision_max_tokens: int | None = None
 
     def configuration(self, *, features: Iterable[str] | None = None) -> dict:
         return {
@@ -396,10 +397,13 @@ class CoreClient:
             return
         profile = connection.ready_profile
         if profile:
-            config.set_model_context_length(
-                profile.api_model, profile.context_tokens, base_url=self._url
+            config.record_provider_model(
+                profile.api_model,
+                self._url,
+                owner=profile.owned_by,
+                context_length=profile.context_tokens,
+                qwen_image_max_tokens=profile.qwen_vision_max_tokens,
             )
-            config.set_model_owner(profile.api_model, profile.owned_by, self._url)
             config.select_available_model([profile.api_model])
         elif connection.kind == "manual":
             config.select_available_model(connection.models)

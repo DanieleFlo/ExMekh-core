@@ -14,6 +14,11 @@ from exmekh_agent.config.agents import DEFAULTS as AGENT_DEFAULTS
 from exmekh_agent.config.catalogs import message as app_text
 from exmekh_agent.config.environment import ENVIRONMENT_FIELDS, PERSISTED_FIELDS
 from exmekh_agent.config.paths import DEFAULT_DATA_DIR, DEFAULT_ENV_PATH
+from exmekh_agent.config.provider import (
+    DEFAULT_QWEN_IMAGE_MAX_TOKENS,
+    QWEN_IMAGE_MAX_TOKEN_LIMIT,
+    QWEN_IMAGE_MIN_TOKENS,
+)
 from exmekh_agent.config.provider import DEFAULTS as PROVIDER_DEFAULTS
 from exmekh_agent.config.server import DEFAULTS as SERVER_DEFAULTS
 from exmekh_agent.utils.files import atomic_write_text
@@ -63,6 +68,9 @@ class AppConfig:
         )
     )
     model_owners: dict[tuple[str, str], str] = field(default_factory=dict)
+    _qwen_image_max_tokens: dict[tuple[str, str], int] = field(
+        default_factory=dict, init=False
+    )
     api_type: str = field(
         default_factory=lambda: os.getenv(
             ENVIRONMENT_FIELDS["api_type"], PROVIDER_DEFAULTS["api_type"]
@@ -184,8 +192,43 @@ class AppConfig:
     def _model_endpoint_key(model: str, base_url: str) -> tuple[str, str]:
         return base_url.rstrip("/"), model
 
+    def record_provider_model(
+        self,
+        model: str,
+        base_url: str,
+        *,
+        owner: str,
+        context_length: int | None,
+        qwen_image_max_tokens: object = None,
+    ) -> None:
+        """Replace metadata for one model from a successful discovery response."""
+        key = self._model_endpoint_key(model, base_url)
+        if type(context_length) is int and context_length > 0:
+            self.server_context_lengths[key] = context_length
+        else:
+            self.server_context_lengths.pop(key, None)
+        self.set_model_owner(model, owner, base_url)
+        self.set_qwen_image_max_tokens(model, base_url, qwen_image_max_tokens)
+
     def set_model_owner(self, model: str, owner: str, base_url: str) -> None:
         self.model_owners[self._model_endpoint_key(model, base_url)] = owner
+
+    def set_qwen_image_max_tokens(
+        self, model: str, base_url: str, tokens: object
+    ) -> None:
+        key = self._model_endpoint_key(model, base_url)
+        if (
+            type(tokens) is int
+            and QWEN_IMAGE_MIN_TOKENS <= tokens <= QWEN_IMAGE_MAX_TOKEN_LIMIT
+        ):
+            self._qwen_image_max_tokens[key] = tokens
+        else:
+            self._qwen_image_max_tokens.pop(key, None)
+
+    def get_qwen_image_max_tokens(self, model: str, base_url: str) -> int:
+        return self._qwen_image_max_tokens.get(
+            self._model_endpoint_key(model, base_url), DEFAULT_QWEN_IMAGE_MAX_TOKENS
+        )
 
     def uses_ds4_qwen_prompt(self, model: str, base_url: str) -> bool:
         return (

@@ -2,9 +2,23 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+from pathlib import Path
 from threading import Event
-from typing import Any
+from typing import Any, Literal
 
+from exmekh_lib.core.models.assistant_message import (
+    AssistantMessage,
+    FunctionCall,
+    ToolCall,
+)
+from exmekh_lib.core.providers.to_openai_chat_completion_request_mapper import (
+    ToOpenAIChatCompletionRequestMapper,
+)
+from exmekh_lib.core.providers.to_openai_response_request_mapper import (
+    ToOpenAIResponseRequestMapper,
+)
 from nicegui import app
 
 from exmekh_agent.config import config
@@ -14,11 +28,14 @@ from exmekh_agent.state.session_manager import session_manager
 from exmekh_agent.ui.graph.graph_data import build_graph_data_from_session
 from tests.capability_fixtures import TEST_CAPABILITIES
 from tests.compaction_probe import CompactionProbeProvider
+from tests.image_samples import png_bytes
 
 provider = CompactionProbeProvider(rounds=3)
 compaction_gate = Event()
 compaction_gate.set()
 compaction_waiting = Event()
+IMAGE_PATH = "compaction-photo.png"
+image_request_start = 0
 
 
 def pause_summary() -> None:
@@ -82,7 +99,98 @@ def summary_error(enabled: bool) -> None:
     )
 
 
+def image_read(name: str, arguments: dict, call_id: str, text: str | None = None):
+    return AssistantMessage(
+        text, tool_calls=[ToolCall(call_id, FunctionCall(name, arguments))]
+    )
+
+
+@app.post("/test/prepare-image-compaction/{score}")
+def prepare_image_compaction(score: int) -> None:
+    global image_request_start
+    (Path(config.work_root) / IMAGE_PATH).write_bytes(png_bytes(size=(16, 8)))
+    image_request_start = len(provider.requests)
+    provider.score = score
+    provider.script = [
+        image_read(
+            "read-file",
+            {"path": IMAGE_PATH, "start_index": 0, "end_index": 0},
+            "read-initial-image",
+            "Previous assistant evidence. " * 900,
+        ),
+        AssistantMessage("Image compaction finished"),
+    ]
+
+
+@app.post("/test/follow-up-image-compaction/{mode}")
+def follow_up_image_compaction(
+    mode: Literal["path", "cache", "inline"], output_id: str = ""
+) -> None:
+    provider.script = [AssistantMessage("Image follow-up finished")]
+    if mode == "path":
+        provider.script.insert(
+            0,
+            image_read(
+                "read-file",
+                {"path": IMAGE_PATH, "start_index": 0, "end_index": 0},
+                "read-compacted-image-path",
+            ),
+        )
+    elif mode == "cache":
+        provider.script.insert(
+            0,
+            image_read(
+                "read_tool_output",
+                {"output_id": output_id},
+                "read-compacted-image-cache",
+            ),
+        )
+
+
+def mapped_images(messages: list[dict[str, Any]]) -> list[str]:
+    images = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if part.get("type") == "image_url":
+                images.append(part["image_url"]["url"])
+            elif part.get("type") == "input_image":
+                images.append(part["image_url"])
+    return images
+
+
+@app.get("/test/image-compaction-requests")
+def image_compaction_requests() -> list[dict[str, Any]]:
+    requests = []
+    for request in provider.requests[image_request_start:]:
+        responses = ToOpenAIResponseRequestMapper.map_request(
+            request, model=config.default_model
+        )
+        chat = ToOpenAIChatCompletionRequestMapper.map_request(
+            request, model=config.default_model
+        )
+        requests.append(
+            {
+                "responses": mapped_images(responses["input"]),
+                "chat_completions": mapped_images(chat["messages"]),
+            }
+        )
+    return requests
+
+
 if __name__ == "__main__":
+    if os.getenv("EXMEKH_AGENT_TEST_COMPACTION_IMAGES") == "1":
+        fixtures = config.data_dir / "capabilities"
+        shutil.copytree(TEST_CAPABILITIES, fixtures, dirs_exist_ok=True)
+        preset = fixtures / "hds" / "main.md"
+        text = preset.read_text(encoding="utf-8")
+        preset.write_text(
+            text.replace("sub-tools:\n", "sub-tools:\n  - read-file\n", 1),
+            encoding="utf-8",
+        )
+        config.capabilities_path = str(fixtures)
     config.data_dir.joinpath("work").mkdir(parents=True, exist_ok=True)
     project = session_manager.create_project(config.work_root)
     session_manager.create_session(project_id=project.id)

@@ -16,9 +16,15 @@ from exmekh_lib.core.models.assistant_message import (
 )
 from exmekh_lib.core.models.provider_request import ProviderRequest
 from exmekh_lib.core.models.provider_response import ProviderResponse
+from exmekh_lib.core.models.request_budget import (
+    ContextBudgetExceededError,
+    RequestBudget,
+)
+from exmekh_lib.core.models.structured_provider_request import StructuredProviderRequest
 from exmekh_lib.core.models.system_message import SystemMessage
 from exmekh_lib.core.models.tool_message import ToolMessage
 from exmekh_lib.core.models.user_message import UserMessage
+from PIL import Image
 
 from exmekh_agent.config import AppConfig, config
 from exmekh_agent.exmekh_bridge.agents import agent_runner
@@ -36,6 +42,7 @@ from exmekh_agent.exmekh_bridge.history.converter import (
     convert_to_exmekh_messages,
     exmekh_message_to_raw_dict,
 )
+from exmekh_agent.exmekh_bridge.history.image_input import image_data_url, user_content
 from exmekh_agent.exmekh_bridge.history.recorded_output import RecordedToolOutput
 from exmekh_agent.exmekh_bridge.history.tool_calls import parse_tool_calls
 from exmekh_agent.exmekh_bridge.models import (
@@ -114,11 +121,24 @@ def run_turn(
     result = agent_runner.execute_agent_turn_sync(**options)
     session.messages.extend(
         [
-            ChatMessage(role="user", content=prompt),
+            ChatMessage(role="user", content=prompt, image_urls=image_urls or []),
             collector.build_message(fallback_content=result),
         ]
     )
     return collector
+
+
+def policy_tracker():
+    tracker = MagicMock()
+
+    def budget():
+        capacity = config.get_server_context_length("probe", config.base_url)
+        return (
+            RequestBudget(capacity, lambda request: 0) if capacity is not None else None
+        )
+
+    tracker.request_budget.side_effect = budget
+    return tracker
 
 
 @pytest.mark.parametrize(
@@ -129,9 +149,9 @@ def test_policy_boundary_and_no_repeated_attempts(monkeypatch, used, expected):
         config, "server_context_lengths", {(config.base_url.rstrip("/"), "probe"): 1000}
     )
     monkeypatch.setattr(config, "auto_compaction_threshold_percent", 80)
-    tracker = MagicMock()
+    tracker = policy_tracker()
     tracker.effective_context.return_value = ProviderContextUsage(prompt_tokens=used)
-    policy = AutoCompactionPolicy(tracker, model="probe", base_url=config.base_url)
+    policy = AutoCompactionPolicy(tracker)
     request = ProviderRequest([UserMessage("task")])
     assert policy.before_inference(request) is expected
     # An attempt that raises before applying history must remain retryable.
@@ -168,9 +188,9 @@ def test_policy_rearms_only_after_effective_compaction(monkeypatch):
         config, "server_context_lengths", {(config.base_url.rstrip("/"), "probe"): 1000}
     )
     monkeypatch.setattr(config, "auto_compaction_threshold_percent", 80)
-    tracker = MagicMock()
+    tracker = policy_tracker()
     tracker.effective_context.return_value = ProviderContextUsage(prompt_tokens=900)
-    policy = AutoCompactionPolicy(tracker, model="probe", base_url=config.base_url)
+    policy = AutoCompactionPolicy(tracker)
     request = ProviderRequest([UserMessage("task")])
     assert policy.before_inference(request)
     policy.after_compaction(request)
@@ -185,9 +205,9 @@ def test_policy_uses_content_to_rearm_after_restoration_or_edits(monkeypatch):
     monkeypatch.setattr(
         config, "server_context_lengths", {(config.base_url.rstrip("/"), "probe"): 1000}
     )
-    tracker = MagicMock()
+    tracker = policy_tracker()
     tracker.effective_context.return_value = ProviderContextUsage(prompt_tokens=900)
-    policy = AutoCompactionPolicy(tracker, model="probe", base_url=config.base_url)
+    policy = AutoCompactionPolicy(tracker)
     parts = ["original task"]
     request = ProviderRequest([UserMessage(parts)])
     policy.after_compaction(request)
@@ -204,10 +224,10 @@ def test_policy_uses_content_to_rearm_after_restoration_or_edits(monkeypatch):
 
 def test_unknown_endpoint_does_not_reuse_another_servers_limit(monkeypatch):
     monkeypatch.setattr(config, "server_context_lengths", {})
-    tracker = MagicMock()
-    assert not AutoCompactionPolicy(
-        tracker, model="unknown", base_url="http://other"
-    ).before_inference(ProviderRequest([UserMessage("task")]))
+    tracker = policy_tracker()
+    assert not AutoCompactionPolicy(tracker).before_inference(
+        ProviderRequest([UserMessage("task")])
+    )
     tracker.effective_context.assert_not_called()
 
 
@@ -293,18 +313,18 @@ def test_policy_rearms_for_new_history_even_when_last_compaction_stayed_over_thr
     monkeypatch.setattr(
         config, "server_context_lengths", {(config.base_url.rstrip("/"), "probe"): 1000}
     )
-    tracker = MagicMock()
+    tracker = policy_tracker()
     tracker.effective_context.return_value = ProviderContextUsage(prompt_tokens=900)
-    policy = AutoCompactionPolicy(tracker, model="probe", base_url=config.base_url)
+    policy = AutoCompactionPolicy(tracker)
     first = ProviderRequest([UserMessage("task")])
     policy.after_compaction(first)
     assert not policy.before_inference(first)
     assert policy.before_inference(
         ProviderRequest([*first.get_messages(), UserMessage("new constraint")])
     )
-    assert policy.request_budget().capacity == 1000
+    assert tracker.request_budget().capacity == 1000
     monkeypatch.setattr(config, "server_context_lengths", {})
-    assert policy.request_budget() is None
+    assert tracker.request_budget() is None
 
 
 def test_compaction_failure_keeps_original_and_stops_before_inference(probe, tmp_path):
@@ -497,7 +517,7 @@ def test_nonshrinking_compaction_preserves_the_short_previous_answer(probe, tmp_
     run_turn(tmp_path, session)
     previous_answer = session.messages[-1].content
     run_turn(tmp_path, session, "Next")
-    assert probe.summary_requests
+    assert not probe.summary_requests
     assert session.messages[-1].model_context is None
     assert any(
         message.get_message() == previous_answer
@@ -537,7 +557,7 @@ def test_compaction_uses_request_estimate_without_provider_totals(probe, tmp_pat
         if len(probe.requests) == 1:
             config.set_model_context_length(
                 "compaction-probe",
-                estimator.estimate_context(request).prompt_tokens + 100,
+                estimator.estimate_context(request).prompt_tokens + 2000,
             )
 
     probe.on_request = limit_after_first_request
@@ -853,7 +873,7 @@ def test_compaction_publishes_preflight_context_before_scoring(
         if len(probe.requests) == 1:
             config.set_model_context_length(
                 "compaction-probe",
-                estimator.estimate_context(request).prompt_tokens + 200,
+                estimator.estimate_context(request).prompt_tokens + 3700,
             )
 
     probe.on_request = tighten_limit
@@ -889,11 +909,14 @@ def test_policy_publishes_higher_last_context_total_and_clears_closure_flag(
         context_id="root",
         ds4_qwen=False,
         thinking=False,
+        request_capacity=lambda: config.get_server_context_length(
+            "probe", config.base_url
+        ),
     )
     tracker.restore_context_usage(
         "root", ProviderContextUsage(prompt_tokens=800, completion_tokens=50)
     )
-    policy = AutoCompactionPolicy(tracker, model="probe", base_url=config.base_url)
+    policy = AutoCompactionPolicy(tracker)
     request = ProviderRequest(
         [UserMessage("task")],
         extra={"agentic": {"agent_context_id": "root"}},
@@ -930,11 +953,14 @@ def test_skill_return_does_not_inherit_inner_skill_context_total(probe, monkeypa
         context_id="root",
         ds4_qwen=False,
         thinking=False,
+        request_capacity=lambda: config.get_server_context_length(
+            "probe", config.base_url
+        ),
     )
     tracker.restore_context_usage(
         "root", ProviderContextUsage(prompt_tokens=850, completion_tokens=50)
     )
-    policy = AutoCompactionPolicy(tracker, model="probe", base_url=config.base_url)
+    policy = AutoCompactionPolicy(tracker)
     returning = ProviderRequest(
         [UserMessage("short return")],
         extra={
@@ -962,3 +988,148 @@ def test_skill_return_does_not_inherit_inner_skill_context_total(probe, monkeypa
     )
     assert tracker.last_context_total(outer_next) == 0
     assert not policy.before_inference(outer_next)
+
+
+def test_optional_scoring_budget_failure_admits_original_prompt(
+    probe, tmp_path, monkeypatch
+):
+    original_count = ContextTrackingProvider.count_request_tokens
+
+    def count(tracker, request):
+        if isinstance(request, StructuredProviderRequest):
+            return 100000
+        return original_count(tracker, request)
+
+    monkeypatch.setattr(ContextTrackingProvider, "count_request_tokens", count)
+    probe.script = [
+        tool_call("mock-tool", {"text": "evidence " * 200}, "work"),
+        AssistantMessage("DONE"),
+    ]
+    session = ChatSession()
+    run_turn(tmp_path, session)
+    assert session.messages[-1].content == "DONE"
+    assert len(probe.requests) == 2
+    assert not probe.score_requests
+    assert session.messages[-1].model_context is None
+    assert any(
+        "evidence" in str(message.get_message())
+        for message in probe.requests[-1].get_messages()
+    )
+
+
+@pytest.mark.parametrize("change_during_scoring", [False, True])
+def test_capacity_drop_cannot_send_an_oversized_continuation(
+    probe, tmp_path, change_during_scoring
+):
+    probe.script = [
+        tool_call("mock-tool", {"text": "original evidence " * 1000}, "work"),
+        AssistantMessage("DONE"),
+    ]
+
+    def tighten():
+        config.set_model_context_length("compaction-probe", 5500)
+
+    if change_during_scoring:
+        probe.on_score = tighten
+    else:
+        probe.on_request = lambda request: (
+            tighten() if len(probe.requests) == 1 else None
+        )
+    session = ChatSession()
+    with pytest.raises(RuntimeError) as error:
+        run_turn(tmp_path, session)
+    assert isinstance(error.value, ContextBudgetExceededError) or isinstance(
+        error.value.__cause__, ContextBudgetExceededError
+    )
+    assert len(probe.requests) == 1
+    tracker = ContextTrackingProvider(
+        probe, on_context=None, context_id=None, ds4_qwen=False, thinking=False
+    )
+    budget = RequestBudget(5500, tracker.count_request_tokens)
+    assert all(budget.fits(request) for request in probe.summary_requests)
+
+
+def test_switching_model_does_not_restore_the_previous_usage(probe, tmp_path):
+    probe.script = [AssistantMessage("Long previous evidence. " * 80)]
+    session = ChatSession()
+    run_turn(tmp_path, session)
+    saved = ChatSession.model_validate_json(session.model_dump_json())
+    assert saved.messages[-1].context_usage.authoritative_total == 85020
+    config.set_model_context_length("other-model", 16384)
+    probe.usage_tokens = 100
+    probe.script = [AssistantMessage("DONE")]
+    run_turn(tmp_path, saved, "Continue", model="other-model")
+    assert not probe.summary_requests
+    assert saved.messages[-1].model_context is None
+
+
+def _provider_image_sizes(messages):
+    return [
+        part.size
+        for message in messages
+        if isinstance(message, UserMessage)
+        for part in message.iter_content_parts()
+        if isinstance(part, Image.Image)
+    ]
+
+
+def test_steering_image_replays_from_the_compaction_checkpoint(probe, tmp_path):
+    url = image_data_url(Image.new("RGB", (9, 17), "red"))
+    collector = TurnStreamCollector()
+    probe.script = [
+        tool_call("mock-tool", {"text": "original evidence " * 600}, "work"),
+        AssistantMessage("DONE"),
+    ]
+    accepted = []
+    probe.on_score = lambda: accepted.append(
+        collector.steering.send(QueuedMessage(text="Look at this", image_urls=[url]))
+    )
+    session = ChatSession()
+    run_turn(tmp_path, session, collector=collector)
+    restored = ChatSession.model_validate_json(session.model_dump_json())
+    saved = restored.messages[-1]
+    assert accepted == [True]
+    assert url in str(saved.model_context.history)
+    assert url in str(saved.raw_history)
+    assert _provider_image_sizes(probe.requests[-1].get_messages()) == [(9, 17)]
+    assert _provider_image_sizes(convert_to_exmekh_messages(restored.messages)) == [
+        (9, 17)
+    ]
+
+
+@pytest.mark.parametrize("legacy_checkpoint", [False, True])
+def test_same_rgb_bytes_replay_with_original_geometry(
+    probe, tmp_path, legacy_checkpoint
+):
+    pixels = bytes(range(192)) * 2
+    shapes = [(8, 16), (16, 8)]
+    urls = [image_data_url(Image.frombytes("RGB", shape, pixels)) for shape in shapes]
+    session = ChatSession()
+    for url in urls:
+        run_turn(tmp_path, session, "same", image_urls=[url])
+    assert _provider_image_sizes(probe.requests[-1].get_messages()) == shapes
+    checkpoint = session.messages[-1].model_context
+    if legacy_checkpoint:
+        checkpoint.format_version = 1
+        for item in checkpoint.history:
+            if item["role"] == "user":
+                item["content"] = [
+                    {"type": "text", "text": "same"},
+                    {"type": "image_url", "image_url": {"url": urls[-1]}},
+                ]
+    restored = ChatSession.model_validate_json(session.model_dump_json())
+    assert (
+        _provider_image_sizes(convert_to_exmekh_messages(restored.messages)) == shapes
+    )
+
+
+def test_different_image_geometries_have_distinct_compact_identities():
+    rgb_bytes = bytes(384)
+    urls = [
+        image_data_url(Image.frombytes("RGB", shape, rgb_bytes))
+        for shape in ((8, 16), (16, 8))
+    ]
+    identities = [
+        UserMessage(user_content("same", [url])).message_dump() for url in urls
+    ]
+    assert identities[0] != identities[1]

@@ -1,18 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import re
+from io import BytesIO
 
 import httpx
 import pytest
+from exmekh_lib.core.models.xml_header import XmlHeader
+from PIL import Image
 from playwright.async_api import async_playwright, expect
 
 from tests.browser_support import (
+    BrowserTestServer,
     get_edge_executable,
     send_command,
     start_mock_server,
     wait_turn_completion,
 )
+from tests.image_samples import png_bytes
 
 
 @pytest.fixture(scope="module")
@@ -365,4 +371,107 @@ async def test_switch_during_compaction_and_reconnected_stream(compaction_server
             assert not errors
         finally:
             await page.request.post(compaction_server + "/test/resume-compaction")
+            await browser.close()
+
+
+def image_signatures(urls):
+    signatures = []
+    for url in urls:
+        with Image.open(BytesIO(base64.b64decode(url.split(",", 1)[1]))) as image:
+            signatures.append((image.size, image.convert("RGB").getpixel((0, 0))))
+    return signatures
+
+
+@pytest.fixture
+def image_compaction_server(tmp_path):
+    with BrowserTestServer(
+        tmp_path,
+        module="tests.run_compaction_agent",
+        environment={"EXMEKH_AGENT_TEST_COMPACTION_IMAGES": "1"},
+    ) as url:
+        yield url
+
+
+@pytest.mark.parametrize(
+    ("score", "reopen"), [(94, "path"), (94, "cache"), (95, "inline")]
+)
+async def test_image_compaction_and_replay_reach_both_provider_protocols(
+    image_compaction_server, score, reopen
+):
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(
+            executable_path=get_edge_executable(), headless=True
+        )
+        try:
+            page = await browser.new_page(viewport={"width": 1360, "height": 920})
+            await page.goto(image_compaction_server, wait_until="networkidle")
+            await page.get_by_role(
+                "button", name="New project chat", exact=True
+            ).first.click()
+            assert (
+                await page.request.post(
+                    image_compaction_server + f"/test/prepare-image-compaction/{score}"
+                )
+            ).ok
+            await page.locator(".exmekh-file-picker").set_input_files(
+                {
+                    "name": "protected.png",
+                    "mimeType": "image/png",
+                    "buffer": png_bytes("blue", size=(8, 16)),
+                }
+            )
+            await expect(page.locator(".exmekh-attachment-chip")).to_have_count(1)
+            await send_command(
+                page, "Keep my attached input, and inspect the workspace image"
+            )
+            await wait_turn_completion(page)
+            await expect(page.locator(".msg-assistant").last).to_contain_text(
+                "Image compaction finished"
+            )
+            data = await state(image_compaction_server)
+            saved = data["session"]["messages"][-1]
+            compacted = next(
+                item
+                for item in saved["model_context"]["history"]
+                if item["role"] == "tool" and "compact_history" in item["content"]
+            )
+            assert "compaction-photo.png" in compacted["content"]
+            assert bool(compacted.get("attachments")) is (score == 95)
+            original = next(
+                item
+                for item in saved["raw_history"]
+                if item.get("tool_call_id") == "read-initial-image"
+            )
+            assert original.get("attachments")
+            output_id = XmlHeader.parse_content(original["content"]).field("id")
+            wire_url = image_compaction_server + "/test/image-compaction-requests"
+            wire = await (await page.request.get(wire_url)).json()
+            protected = [((8, 16), (0, 0, 255))]
+            both = [*protected, ((16, 8), (255, 0, 0))]
+            for protocol in ("responses", "chat_completions"):
+                assert image_signatures(wire[-1][protocol]) == (
+                    both if score == 95 else protected
+                )
+
+            await page.reload(wait_until="networkidle")
+            assert (
+                await page.request.post(
+                    image_compaction_server
+                    + f"/test/follow-up-image-compaction/{reopen}",
+                    params={"output_id": output_id},
+                )
+            ).ok
+            await send_command(page, "Check the workspace image again")
+            await wait_turn_completion(page)
+            await expect(page.locator(".msg-assistant").last).to_contain_text(
+                "Image follow-up finished"
+            )
+            replay = (await (await page.request.get(wire_url)).json())[len(wire) :]
+            assert len(replay) == (1 if reopen == "inline" else 2)
+            for protocol in ("responses", "chat_completions"):
+                assert image_signatures(replay[0][protocol]) == (
+                    both if score == 95 else protected
+                )
+                assert image_signatures(replay[-1][protocol]) == both
+        finally:
             await browser.close()

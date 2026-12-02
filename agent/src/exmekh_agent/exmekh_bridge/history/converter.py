@@ -4,8 +4,10 @@ import logging
 import re
 import time
 from collections.abc import Sequence
+from hashlib import sha256
 from typing import Any
 
+from exmekh_lib.config.model_text import MODEL_TEXT
 from exmekh_lib.core.agents.deep_skill.execution import DeepSkillExecution
 from exmekh_lib.core.agents.node import Node
 from exmekh_lib.core.cache.node_cache import NodeCache
@@ -20,6 +22,7 @@ from exmekh_lib.core.models.tool_message import ToolMessage
 from exmekh_lib.core.models.user_message import UserMessage
 from exmekh_lib.core.tool_calls.execution_history import ExecutionHistory
 from exmekh_lib.interfaces.message import Message
+from PIL import Image
 
 from exmekh_agent.config.catalogs import message as app_text
 from exmekh_agent.exmekh_bridge.agents.execution_restore import ExecutionHistoryRestorer
@@ -115,6 +118,7 @@ def convert_to_exmekh_messages(
     # checkpoint, then append only inputs recorded after that checkpoint.
     resumed = replay_model_context(items)
     if resumed is not None:
+        _restore_legacy_image_occurrences(items, resumed)
         items = resumed
 
     for item in items:
@@ -153,6 +157,70 @@ def convert_to_exmekh_messages(
         )
 
     return exmekh_messages
+
+
+def _legacy_image_signature(message: UserMessage) -> str:
+    return "\n".join(
+        part
+        if isinstance(part, str)
+        else MODEL_TEXT.image_hash.format(hash=sha256(part.tobytes()).hexdigest())
+        for part in message.iter_content_parts()
+        if isinstance(part, (str, Image.Image))
+    )
+
+
+def _restore_legacy_image_occurrences(original: list[Any], replay: list[Any]) -> None:
+    """Recover old image collisions when every saved user occurrence aligns."""
+    checkpoint_index = next(
+        (
+            index
+            for index in range(len(original) - 1, -1, -1)
+            if getattr(original[index], "model_context", None) is not None
+        ),
+        None,
+    )
+    if checkpoint_index is None:
+        return
+    checkpoint = original[checkpoint_index].model_context
+    if checkpoint.format_version >= 2:
+        return
+    turns = original[: checkpoint_index + 1]
+    if not all(isinstance(turn, ChatMessage) for turn in turns):
+        return
+
+    inputs = []
+    for turn in turns:
+        if turn.role == "user":
+            inputs.append((turn.content, turn.image_urls))
+        if turn.role == "assistant":
+            steering = {message.id: message for message in turn.steering_messages or ()}
+            for insertion in turn.steering_insertions or ():
+                guidance = steering.get(insertion.message_id)
+                if guidance is not None:
+                    inputs.append((guidance.text, guidance.image_urls))
+    if not any(urls for _, urls in inputs):
+        return
+    slots = [
+        item
+        for item in replay[: len(checkpoint.history)]
+        if isinstance(item, dict) and item.get("role") == "user"
+    ]
+    if len(slots) != len(inputs):
+        return
+
+    repaired = []
+    try:
+        for slot, (text, urls) in zip(slots, inputs, strict=True):
+            current = UserMessage(deserialize_user_content(slot.get("content")))
+            source = UserMessage(user_content(text, urls))
+            if _legacy_image_signature(current) != _legacy_image_signature(source):
+                return
+            if urls:
+                repaired.append((slot, serialize_user_content(source)))
+    except (KeyError, OSError, TypeError, ValueError):
+        return  # Keep the original checkpoint readable when an attachment is unavailable.
+    for slot, content in repaired:
+        slot["content"] = content
 
 
 def raw_dict_to_exmekh_message(

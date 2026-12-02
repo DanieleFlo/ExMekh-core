@@ -1,22 +1,28 @@
 # ExMekh Lib patches in the bundled wheel
 
 The current wheel is built from ExMekh Lib revision
-`e635fb23e28584ec8039d82c0ee91a0cef9db164` plus
-[`exmekh-lib-file-inspection-compaction.patch`](exmekh-lib-file-inspection-compaction.patch).
-The patch keeps file identity and inspection results in condensed tool output.
-It includes the SDK regression test. The wheel SHA-256 recorded in
-`agent/uv.lock` is
-`d529e871a1a1d38a75b5644e5257ed6bd0d257284130fddf7dabaa471d6b7950`.
+`55522672272e6296f830acc67355ff34ed764dd9` plus
+[`exmekh-lib-history-compaction-audit.patch`](exmekh-lib-history-compaction-audit.patch).
+That revision already includes the upstream file-inspection compaction work. The
+patch also preserves scored image outputs and their workspace references.
+The wheel SHA-256 recorded in `agent/uv.lock` is
+`f860977b02cff38ee11f445889e78aa67f6a28882b1e0132b9390b29f5984724`.
 
-To rebuild from the repository root, check out the pinned SDK revision under
-`exmekh_lib/`, apply the patch from that checkout and run the existing sync.
+From the repository root, use a clean SDK checkout at the pinned revision
+under `exmekh_lib/`, apply the patch, then run the wheel sync.
 
 ~~~sh
-git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-file-inspection-compaction.patch"
+git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-history-compaction-audit.patch"
 ./agent/sync_exmekh_lib.sh
 ~~~
 
 ## Earlier wheels
+
+The earlier file-inspection wheel used SDK revision
+`e635fb23e28584ec8039d82c0ee91a0cef9db164` plus
+[`exmekh-lib-file-inspection-compaction.patch`](exmekh-lib-file-inspection-compaction.patch).
+Its SHA-256 was
+`d529e871a1a1d38a75b5644e5257ed6bd0d257284130fddf7dabaa471d6b7950`.
 
 The archived `exmekh-lib-native-image-upload.patch` reproduces the earlier
 wheel built from `260bc59397872c391333c3f9fd00a2832ff90b46` plus PNG

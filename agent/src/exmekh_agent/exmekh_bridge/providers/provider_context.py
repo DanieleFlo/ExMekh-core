@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
+from hashlib import sha256
 
 from exmekh_lib.core.models.native_suite import NativeSuiteClient
 from exmekh_lib.core.models.provider_request import ProviderRequest
 from exmekh_lib.core.models.provider_response import ProviderResponse
+from exmekh_lib.core.models.request_budget import RequestBudget
 from exmekh_lib.core.models.structured_provider_request import StructuredProviderRequest
 from exmekh_lib.core.models.structured_provider_response import (
     StructuredProviderResponse,
 )
+from exmekh_lib.core.models.tool_message import ToolMessage
 from exmekh_lib.core.models.tools import Tools
+from exmekh_lib.core.models.user_message import UserMessage
 from exmekh_lib.core.providers.openai_chat_completion_tool_mapper import (
     OpenAIChatCompletionToolMapper,
 )
@@ -20,16 +24,33 @@ from exmekh_lib.core.providers.openai_json_schema_mapper import OpenAIJSONSchema
 from exmekh_lib.core.providers.openai_response_tool_mapper import (
     OpenAIResponseToolMapper,
 )
+from exmekh_lib.interfaces.message import Message
 from exmekh_lib.interfaces.provider import Provider
 from exmekh_lib.utils.json import serialize_json
 from pydantic import BaseModel
 
+from exmekh_agent.config import config
+from exmekh_agent.config.provider import DEFAULT_QWEN_IMAGE_MAX_TOKENS
 from exmekh_agent.exmekh_bridge.models import ProviderContextUsage
 from exmekh_agent.exmekh_bridge.providers.context_usage import (
     count_message_dict_tokens,
     count_text_tokens,
 )
 from exmekh_agent.exmekh_bridge.providers.ds4_context import Ds4ContextEstimator
+from exmekh_agent.exmekh_bridge.providers.vision_budget import estimated_user_content
+
+
+def _history_fingerprint(messages: Iterable[Message]) -> str:
+    """Identify the replayed conversation prefix of a saved token observation."""
+    digest = sha256()
+    for message in messages:
+        if message.get_role_name() not in ("system", "developer"):
+            snapshot = message.message_dump()
+            if isinstance(message, ToolMessage):
+                snapshot = {**snapshot, "tool_call_id": message.get_tool_call_id()}
+            digest.update(serialize_json(snapshot).encode())
+            digest.update(b"\0")
+    return digest.hexdigest()
 
 
 class ContextTrackingProvider(Provider):
@@ -46,6 +67,9 @@ class ContextTrackingProvider(Provider):
         api_type: str = "responses",
         on_request: Callable[[], None] | None = None,
         agentic_only: bool = False,
+        usage_origin: str | None = None,
+        request_capacity: Callable[[], int | None] | None = None,
+        qwen_image_max_tokens: int = DEFAULT_QWEN_IMAGE_MAX_TOKENS,
     ) -> None:
         super().__init__(provider.get_tokenizer())
         self._provider = provider
@@ -53,6 +77,9 @@ class ContextTrackingProvider(Provider):
         self._on_request = on_request
         self._context_id = context_id
         self._agentic_only = agentic_only
+        self._usage_origin = usage_origin
+        self._request_capacity = request_capacity
+        self._qwen_image_max_tokens = qwen_image_max_tokens if ds4_qwen else None
         self._tool_mapper = (
             OpenAIResponseToolMapper
             if api_type == "responses"
@@ -61,6 +88,58 @@ class ContextTrackingProvider(Provider):
         self._ds4_context = Ds4ContextEstimator(thinking=thinking) if ds4_qwen else None
         self._scope_estimators: dict[str, Ds4ContextEstimator] = {}
         self._last_totals: dict[str, int] = {}
+
+    @classmethod
+    def for_agent_turn(
+        cls,
+        provider: Provider,
+        *,
+        model: str,
+        base_url: str,
+        api_type: str,
+        reasoning_effort: str,
+        context_id: str,
+        agent_mode: str,
+        on_context: Callable[[ProviderContextUsage], None] | None,
+    ) -> ContextTrackingProvider:
+        ds4_qwen = config.uses_ds4_qwen_prompt(model, base_url)
+        image_limit = config.get_qwen_image_max_tokens(model, base_url)
+        effort = reasoning_effort.strip().lower()
+        origin = sha256(
+            serialize_json(
+                (
+                    "history-v2",
+                    base_url.rstrip("/"),
+                    model,
+                    api_type,
+                    effort,
+                    ds4_qwen,
+                    image_limit,
+                    context_id,
+                    agent_mode,
+                )
+            ).encode()
+        ).hexdigest()
+        return cls(
+            provider,
+            usage_origin=origin,
+            qwen_image_max_tokens=image_limit,
+            request_capacity=lambda: config.get_server_context_length(model, base_url),
+            on_context=on_context,
+            context_id=context_id,
+            agentic_only=True,
+            ds4_qwen=ds4_qwen,
+            thinking=effort != "none",
+            api_type=api_type,
+        )
+
+    def request_budget(self) -> RequestBudget | None:
+        capacity = self._request_capacity() if self._request_capacity else None
+        return (
+            RequestBudget(capacity, self.count_request_tokens)
+            if capacity is not None
+            else None
+        )
 
     def get_tools_text(self, tools: Tools | None) -> str:
         return self._provider.get_tools_text(tools)
@@ -75,10 +154,20 @@ class ContextTrackingProvider(Provider):
             self._ds4_context = Ds4ContextEstimator(thinking=self._ds4_context.thinking)
 
     def restore_context_usage(
-        self, context_id: str, usage: ProviderContextUsage
+        self,
+        context_id: str,
+        usage: ProviderContextUsage,
+        *,
+        history: Sequence[Message] = (),
     ) -> None:
-        if usage.authoritative_total is not None:
-            self._last_totals[context_id] = usage.authoritative_total
+        total = usage.authoritative_total
+        if total is None or usage.origin != self._usage_origin:
+            return
+        if self._usage_origin is not None:
+            prefix = ProviderRequest(list(history)).get_messages() if history else ()
+            if usage.history_prefix != _history_fingerprint(prefix):
+                return
+        self._last_totals[context_id] = total
 
     @staticmethod
     def _agentic(request: ProviderRequest) -> dict:
@@ -118,8 +207,8 @@ class ContextTrackingProvider(Provider):
             self._last_totals.pop(context_id, None)
         usage = response.usage
         if usage is not None and usage.prompt_tokens is not None:
-            self._last_totals[context_id] = (
-                usage.prompt_tokens + (usage.completion_tokens or 0)
+            self._last_totals[context_id] = usage.prompt_tokens + (
+                usage.completion_tokens or 0
             )
 
     def set_request_observer(self, observer: Callable[[], None] | None) -> None:
@@ -178,7 +267,7 @@ class ContextTrackingProvider(Provider):
             estimator.record_response(
                 response,
                 agentic,
-                messages=[message.message_dump() for message in request.get_messages()],
+                messages=self._prompt_messages(request)[0],
                 schemas=self._tool_schemas(request),
                 thinking=self._thinking_override(request),
             )
@@ -192,19 +281,56 @@ class ContextTrackingProvider(Provider):
             if response.thinking and response.thinking.thoughts:
                 final_context.streamed_reasoning = response.thinking.thoughts
         if self._observes(request) and self._on_context:
+            if (
+                isinstance(response, ProviderResponse)
+                and self._usage_origin is not None
+                and final_context.authoritative_total is not None
+            ):
+                final_context.origin = self._usage_origin
+                final_context.history_prefix = _history_fingerprint(
+                    [*request.get_messages(), *response.history_messages()]
+                )
             self._on_context(final_context)
+
+    def _require_current_budget(
+        self, request: ProviderRequest, context: ProviderContextUsage | None
+    ) -> None:
+        budget = self.request_budget()
+        if budget is None:
+            return
+        if context is None:
+            budget.require_fits(request)
+        else:
+            budget.require_count_fits(context.prompt_tokens)
 
     def call(self, request: ProviderRequest) -> ProviderResponse:
         context = self._begin_request(request)
+        self._require_current_budget(request, context)
         response = self._provider.call(request)
         self._remember_totals(request, response)
         self._record_response(context, request, response)
         return response
 
+    def _prompt_messages(self, request: ProviderRequest) -> tuple[list[dict], int]:
+        messages = []
+        image_tokens = 0
+        for message in request.get_messages():
+            if isinstance(message, UserMessage) and not isinstance(
+                message.get_message(), str
+            ):
+                text, tokens = estimated_user_content(
+                    message, qwen_max_tokens=self._qwen_image_max_tokens
+                )
+                messages.append({"role": "user", "content": text})
+                image_tokens += tokens
+            else:
+                messages.append(message.message_dump())
+        return messages, image_tokens
+
     def _estimate_request(
         self, request: ProviderRequest, agentic: dict
     ) -> ProviderContextUsage:
-        messages = [message.message_dump() for message in request.get_messages()]
+        messages, image_tokens = self._prompt_messages(request)
         schemas = self._tool_schemas(request)
         estimator = self._estimator(agentic)
         response_schema = (
@@ -222,7 +348,9 @@ class ContextTrackingProvider(Provider):
                 response_schema=response_schema,
                 thinking=self._thinking_override(request),
             )
-        prompt_tokens = sum(count_message_dict_tokens(message) for message in messages)
+        prompt_tokens = image_tokens + sum(
+            count_message_dict_tokens(message) for message in messages
+        )
         prompt_tokens += count_text_tokens(json.dumps(schemas, ensure_ascii=False))
         if response_schema is not None:
             prompt_tokens += count_text_tokens(serialize_json(response_schema))
@@ -254,6 +382,7 @@ class ContextTrackingProvider(Provider):
         self, request: StructuredProviderRequest[ResponseModel]
     ) -> StructuredProviderResponse[ResponseModel]:
         context = self._begin_request(request)
+        self._require_current_budget(request, context)
         response = self._provider.call_structured(request)
         self._remember_totals(request, response)
         self._record_response(context, request, response)

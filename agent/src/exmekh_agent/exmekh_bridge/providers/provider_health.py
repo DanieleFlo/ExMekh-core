@@ -69,12 +69,13 @@ async def check_provider_health(
                     m_id = m.get("id")
                     if isinstance(m_id, str) and m_id:
                         models.append(m_id)
-                        config.set_model_owner(
-                            m_id, str(m.get("owned_by") or ""), base_url=url
+                        config.record_provider_model(
+                            m_id,
+                            url,
+                            owner=str(m.get("owned_by") or ""),
+                            context_length=extract_model_context_length(m),
+                            qwen_image_max_tokens=m.get("qwen_vision_max_tokens"),
                         )
-                        ctx_len = extract_model_context_length(m)
-                        if ctx_len is not None:
-                            config.set_model_context_length(m_id, ctx_len, base_url=url)
                 return True, sorted(set(models))
             return False, []
     except Exception as e:  # noqa: BLE001 - health probe converts failures to status

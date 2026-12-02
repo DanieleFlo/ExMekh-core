@@ -6,10 +6,14 @@ from pathlib import Path
 
 import pytest
 from exmekh_lib.core.cache.session_cache import SessionCache
+from exmekh_lib.core.cache.tool_call_record import ToolCallRecord
+from exmekh_lib.core.cache.user_message_codec import serialize_user_message
 from exmekh_lib.core.models.tool_output_reference import ToolOutputReference
+from exmekh_lib.core.models.user_message import ImagesUserMessage, UserMessage
 from exmekh_lib.core.models.xml_header import XmlHeader
 from exmekh_lib.core.tool_calls.execution_history import ExecutionHistory
 from exmekh_lib.utils.xml import stringify_tool_result
+from PIL import Image
 
 from exmekh_agent.exmekh_bridge.history.converter import (
     reconstruct_execution_history_and_cache,
@@ -300,3 +304,35 @@ def test_invalid_encoded_metadata_does_not_become_a_literal_identifier(field):
         else '<header><id encoding="base64">???</id></header>body'
     )
     assert RecordedToolOutput.parse(text) is None
+
+
+def test_incomplete_legacy_snapshot_preserves_the_existing_output_attachment(tmp_path):
+    image = Image.new("RGB", (4, 8), "blue")
+    attachment = serialize_user_message(UserMessage(ImagesUserMessage([image])))
+    message = ChatMessage(
+        role="assistant",
+        raw_history=[
+            opening("read-file", "original-call"),
+            {
+                "role": "tool",
+                "tool_call_id": "original-call",
+                "content": XmlHeader("Tool", "read-file", "saved-output").prepend_to(
+                    "old result"
+                ),
+            },
+        ],
+    )
+    with SessionCache(tmp_path / "cache") as session:
+        cache = session.node("main")
+        cache.store(
+            ToolCallRecord(
+                name="read-file",
+                id="saved-output",
+                tool_call_id="original-call",
+                args={},
+                result="old result",
+                user_message=attachment,
+            )
+        )
+        reconstruct_execution_history_and_cache([message], ExecutionHistory(), cache)
+        assert cache.get("saved-output").user_message == attachment

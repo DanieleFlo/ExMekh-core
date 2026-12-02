@@ -64,6 +64,7 @@ class RecordedCompaction(BaseModel):
 
 
 class ModelContextCheckpoint(BaseModel):
+    format_version: int = 1
     history: list[dict[str, Any]] = Field(default_factory=list)
     replacements: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     turn_start: int | None = None
@@ -198,6 +199,7 @@ class HistoryArchive:
 
     def update(self, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
         self._checkpoint.history = deepcopy(history)
+        self._checkpoint.format_version = 2
         expanded = self.expand(history)
         user_indices = [
             index

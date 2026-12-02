@@ -25,13 +25,14 @@ from exmekh_lib.core.models.system_message import SystemMessage
 from exmekh_lib.core.models.tool import Tool
 from exmekh_lib.core.models.tool_message import ToolMessage
 from exmekh_lib.core.models.tools import Tools
-from exmekh_lib.core.models.user_message import UserMessage
+from exmekh_lib.core.models.user_message import ImagesUserMessage, UserMessage
 from exmekh_lib.core.providers.openai_json_schema_mapper import OpenAIJSONSchemaMapper
 from exmekh_lib.core.providers.openai_response_tool_mapper import (
     OpenAIResponseToolMapper,
 )
 from exmekh_lib.interfaces.provider import Provider
 from exmekh_lib.tokenizers.qwen import QwenTokenizer
+from PIL import Image
 from pydantic import BaseModel
 
 from exmekh_agent.config import config
@@ -873,3 +874,68 @@ def test_ds4_checkpoint_requires_completion_usage() -> None:
         )
     )
     assert not contexts[2].closure_tokens_ready
+
+
+@pytest.mark.parametrize(("size", "positions"), [(64, 64), (1024, 1024), (2048, 1024)])
+def test_ds4_image_budget_counts_visual_positions_and_wrappers(size, positions):
+    tracker = ContextTrackingProvider(
+        StubProvider(), on_context=None, context_id=None, ds4_qwen=True, thinking=False
+    )
+    text = "inspect"
+    image = Image.new("RGB", (size, size))
+    request = ProviderRequest([UserMessage([text, ImagesUserMessage([image, image])])])
+    plain = ProviderRequest([UserMessage(text)])
+    assert tracker.count_request_tokens(request) - tracker.count_request_tokens(
+        plain
+    ) == (2 * (positions + 2))
+
+
+def test_qwen_image_budget_uses_endpoint_limit():
+    tracker = ContextTrackingProvider(
+        StubProvider(),
+        on_context=None,
+        context_id=None,
+        ds4_qwen=True,
+        thinking=False,
+        qwen_image_max_tokens=4096,
+    )
+    image = Image.new("RGB", (2048, 2048))
+    request = ProviderRequest([UserMessage(["inspect", ImagesUserMessage([image])])])
+    plain = ProviderRequest([UserMessage("inspect")])
+    assert (
+        tracker.count_request_tokens(request) - tracker.count_request_tokens(plain)
+        == 4098
+    )
+
+
+def test_unknown_provider_estimates_images_without_counting_a_hash():
+    tracker = ContextTrackingProvider(
+        StubProvider(), on_context=None, context_id=None, ds4_qwen=False, thinking=False
+    )
+    image = Image.new("RGB", (64, 64))
+    request = ProviderRequest([UserMessage(["inspect", ImagesUserMessage([image])])])
+    plain = ProviderRequest([UserMessage("inspect")])
+    assert (
+        tracker.count_request_tokens(request) - tracker.count_request_tokens(plain)
+        == 1026
+    )
+
+
+def test_ds4_thinking_history_distinguishes_empty_calls_from_tool_context():
+    messages = [
+        UserMessage("one").message_dump(),
+        AssistantMessage("two").message_dump(),
+        UserMessage("three").message_dump(),
+    ]
+    plain = render_ds4_qwen_prompt(messages, [], thinking=True)
+    assert plain.count("<think>") == 1
+    messages[1]["tool_calls"] = []
+    assert render_ds4_qwen_prompt(messages, [], thinking=True) == plain
+
+    messages[1] = AssistantMessage(
+        "two", tool_calls=[ToolCall("call", FunctionCall("lookup", {}))]
+    ).message_dump()
+    messages.insert(2, ToolMessage("result", "call", "lookup").message_dump())
+    tool_prompt = render_ds4_qwen_prompt(messages, [], thinking=True)
+    assert tool_prompt.count("<think>") == 2
+    assert "<tool_response>" in tool_prompt

@@ -19,7 +19,7 @@ from exmekh_lib.core.models.provider_stream_event import (
 )
 from exmekh_lib.core.models.reasoning_effort import ReasoningEffortLMX
 
-from exmekh_agent.config import config
+from exmekh_agent.config import AppConfig, config
 from exmekh_agent.exmekh_bridge.agents.agent_runner import (
     check_provider_health,
     execute_agent_turn_sync,
@@ -52,6 +52,39 @@ async def test_check_provider_health_success() -> None:
         )
         assert is_alive is True
         assert models == ["model-alpha", "model-beta"]
+
+
+@pytest.mark.asyncio
+async def test_discovery_replaces_the_metadata_of_an_existing_model():
+    endpoint = "http://local.test/v1"
+    model = "qwen-shared"
+    settings = AppConfig(base_url=endpoint, default_model=model)
+    response = MagicMock(status_code=200)
+    response.json.side_effect = [
+        {
+            "data": [
+                {
+                    "id": model,
+                    "owned_by": "ds4.c",
+                    "context_length": 8192,
+                    "qwen_vision_max_tokens": 256,
+                }
+            ]
+        },
+        {"data": [{"id": model}]},
+    ]
+    with (
+        patch("exmekh_agent.exmekh_bridge.providers.provider_health.config", settings),
+        patch("httpx.AsyncClient.get", new_callable=AsyncMock, return_value=response),
+    ):
+        assert await check_provider_health(endpoint) == (True, [model])
+        assert settings.get_server_context_length(model, endpoint) == 8192
+        assert settings.get_qwen_image_max_tokens(model, endpoint) == 256
+        assert settings.uses_ds4_qwen_prompt(model, endpoint)
+        assert await check_provider_health(endpoint + "/") == (True, [model])
+    assert settings.get_server_context_length(model, endpoint) is None
+    assert settings.get_qwen_image_max_tokens(model, endpoint) == 1024
+    assert not settings.uses_ds4_qwen_prompt(model, endpoint)
 
 
 @pytest.mark.asyncio

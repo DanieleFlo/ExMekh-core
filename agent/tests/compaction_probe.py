@@ -31,6 +31,7 @@ class CompactionProbeProvider(MockProvider):
         super().__init__()
         self.rounds = rounds
         self.usage_tokens = usage_tokens
+        self.score = 30
         self.requests: list[Any] = []
         self.score_requests: list[Any] = []
         self.summary_requests: list[Any] = []
@@ -101,6 +102,6 @@ class CompactionProbeProvider(MockProvider):
         model = request.get_response_model()
         return StructuredProviderResponse(
             StructuredAssistantMessage(
-                model.model_validate({name: 30 for name in model.model_fields})
+                model.model_validate({name: self.score for name in model.model_fields})
             )
         )

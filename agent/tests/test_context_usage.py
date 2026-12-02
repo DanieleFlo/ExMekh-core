@@ -959,3 +959,14 @@ def test_skill_closure_tokens_computation_and_ui_rendering() -> None:
         raw_view._render_skill_compaction(
             session.messages[1].skill_history_tree[0], depth=1, is_live=False
         )
+
+
+def test_large_prompt_is_not_retained_as_a_token_cache_key():
+    count_text_tokens.cache_clear()
+    try:
+        assert count_text_tokens("alpha " * 10_000) > 0
+        assert count_text_tokens.cache_info().currsize == 0
+        assert count_text_tokens("small") > 0
+        assert count_text_tokens.cache_info().currsize == 1
+    finally:
+        count_text_tokens.cache_clear()

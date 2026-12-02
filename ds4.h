@@ -367,6 +367,8 @@ const ds4_execution_victim *ds4_engine_reclaim_victims(const ds4_engine_reclaim 
 const char *ds4_engine_reclaim_checkpoint(const ds4_engine_reclaim *, size_t index);
 ds4_status ds4_engine_reclaim_close(ds4_engine_reclaim *);
 bool ds4_engine_has_vision(ds4_engine *e);
+/* Returns zero when no Qwen vision projector is active. */
+uint32_t ds4_engine_qwen_image_max_tokens(ds4_engine *e);
 /* Serial with session work on this engine. Qwen27 temporarily stages each
  * live session's full payload, releases its graph, encodes to host embeddings,
  * unloads the vision GPU map and restores the text graphs before returning. */

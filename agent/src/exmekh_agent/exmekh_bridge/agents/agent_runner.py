@@ -231,8 +231,13 @@ def _run_agent_with_provider(request: AgentTurnRequest, provider: LocalProvider)
         or request.on_context
         or request.steering is not None
     ):
-        context_provider = ContextTrackingProvider(
+        context_provider = ContextTrackingProvider.for_agent_turn(
             provider,
+            model=request.model,
+            base_url=request.base_url,
+            api_type=request.api_type,
+            reasoning_effort=request.reasoning_effort_str,
+            agent_mode=request.agent_mode,
             on_context=request.on_context,
             context_id=request.agent_context_id
             or (
@@ -240,10 +245,6 @@ def _run_agent_with_provider(request: AgentTurnRequest, provider: LocalProvider)
                 if request.agent_mode == "quick_chat"
                 else request.name_hds or AGENT_DEFAULTS["name_hds"]
             ),
-            agentic_only=True,
-            ds4_qwen=config.uses_ds4_qwen_prompt(request.model, request.base_url),
-            thinking=request.reasoning_effort_str.strip().lower() != "none",
-            api_type=request.api_type,
         )
         provider = context_provider
 
@@ -417,10 +418,10 @@ def _run_agent_with_provider(request: AgentTurnRequest, provider: LocalProvider)
         raise ValueError(app_text("errors_tools.tool_feedback.image_edit_unavailable"))
     if context_provider is not None:
         for node in agent.capabilities_by_node:
-            policy = AutoCompactionPolicy(
-                context_provider, model=request.model, base_url=request.base_url
+            policy = AutoCompactionPolicy(context_provider)
+            node.set_history_compaction_policy(
+                policy, budget_factory=context_provider.request_budget
             )
-            node.set_history_compaction_policy(policy, budget=policy.request_budget())
 
     for child in children:
         if not child.persistent_history or not request.sub_agent_history:
@@ -446,7 +447,9 @@ def _run_agent_with_provider(request: AgentTurnRequest, provider: LocalProvider)
                 usage = getattr(message, "context_usage", None)
                 if usage is not None:
                     context_provider.restore_context_usage(
-                        root_node.agent_context_id, usage
+                        root_node.agent_context_id,
+                        usage,
+                        history=prior_exmekh,
                     )
                     break
 

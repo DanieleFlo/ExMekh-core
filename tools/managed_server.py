@@ -966,6 +966,11 @@ class Core:
             "owned_by": native.owner,
             "available_features": native.available_features(profile["features"]),
             "runtime_id": uuid.uuid4().hex,
+            **(
+                {"qwen_vision_max_tokens": native.qwen_vision_max_tokens}
+                if native.qwen_vision_max_tokens is not None
+                else {}
+            ),
         }
 
     def _stop_worker(self):

@@ -42,9 +42,21 @@ def get_qwen_tokenizer() -> QwenTokenizer:
     return _tokenizer_instance
 
 
-@lru_cache(maxsize=PROVIDER_DEFAULTS["token_cache_size"])
+# Large rendered prompts can each retain hundreds of KiB as cache keys.
+_MAX_CACHED_TEXT_BYTES = 4096
+
+
 def count_text_tokens(text: str) -> int:
-    """Count tokens in a string using the QwenTokenizer exposed by the exmekh_lib package."""
+    """Count tokens, caching only short text."""
+    if (
+        len(text) > _MAX_CACHED_TEXT_BYTES
+        or len(text.encode(errors="surrogatepass")) > _MAX_CACHED_TEXT_BYTES
+    ):
+        return _count_text_tokens(text)
+    return _count_cached_text_tokens(text)
+
+
+def _count_text_tokens(text: str) -> int:
     if not text:
         return 0
     try:
@@ -57,6 +69,13 @@ def count_text_tokens(text: str) -> int:
             error,
         )
         return max(1, len(text) // PROVIDER_DEFAULTS["fallback_characters_per_token"])
+
+
+_count_cached_text_tokens = lru_cache(maxsize=PROVIDER_DEFAULTS["token_cache_size"])(
+    _count_text_tokens
+)
+count_text_tokens.cache_clear = _count_cached_text_tokens.cache_clear
+count_text_tokens.cache_info = _count_cached_text_tokens.cache_info
 
 
 def _serialize_tool_calls_for_counting(tool_calls: Any) -> str:

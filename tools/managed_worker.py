@@ -83,6 +83,7 @@ class NativeModel:
     name: str
     owner: str
     _operations: frozenset[str]
+    qwen_vision_max_tokens: int | None = None
 
     @classmethod
     def from_catalog(cls, models):
@@ -104,7 +105,13 @@ class NativeModel:
                 )
             if accepting is True:
                 operations.update(metadata.get("operations", ()))
-        return cls(chat["id"], chat.get("owned_by", ""), frozenset(operations))
+        limit = chat.get("qwen_vision_max_tokens")
+        return cls(
+            chat["id"],
+            chat.get("owned_by", ""),
+            frozenset(operations),
+            limit if type(limit) is int else None,
+        )
 
     def available_features(self, configured):
         requirements = {
