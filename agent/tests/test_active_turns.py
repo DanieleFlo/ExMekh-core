@@ -37,7 +37,16 @@ async def test_active_turn_snapshot_and_queue_handoff() -> None:
     registry.set_timing("chat", other_task, timing)
     assert registry.snapshot("chat", after_revision=0).timing is None
     registry.set_timing("chat", task, timing)
+    registry.clear_tool_timing("chat", task)
     assert registry.snapshot("chat", after_revision=0).timing == timing
+    handoff = InferenceTiming("tool", None, awaiting_tool=True)
+    registry.set_timing("chat", task, handoff)
+    registry.clear_tool_timing("missing", task)
+    registry.clear_tool_timing("chat", other_task)
+    assert registry.snapshot("chat", after_revision=0).timing == handoff
+    registry.clear_tool_timing("chat", task)
+    registry.clear_tool_timing("chat", task)
+    assert registry.snapshot("chat", after_revision=0).timing is None
     registry.set_timing("chat", task, None)
     assert registry.snapshot("chat", after_revision=0).timing is None
 

@@ -1,0 +1,231 @@
+diff --git a/src/exmekh_lib/config/history_compaction.py b/src/exmekh_lib/config/history_compaction.py
+index ba28415..e73c44d 100644
+--- a/src/exmekh_lib/config/history_compaction.py
++++ b/src/exmekh_lib/config/history_compaction.py
+@@ -47,6 +47,17 @@ class HistoryCompactionSettings:
+     classification_excerpt_prompt: str = (
+         "Use these task excerpts and output previews to assess relevance."
+     )
++    classification_schema_description: str = "One retention decision for each tool output evaluated during context compaction."
++    decision_field_description: str = (
++        "Retention decision for {name} output {output_id}."
++    )
++    retention_decision_description: str = (
++        "reference_only keeps a reference to the original output. "
++        "one_sentence keeps a single sentence with the essential result or error. "
++        "short_summary keeps a few actionable facts. "
++        "detailed_summary keeps dependencies, constraints, or failures. "
++        "essential_context keeps exact evidence or image pixels needed for the next step."
++    )
+     summary_rules: str = (
+         "Write only the handoff in the source language. Keep actionable facts, exact "
+         "relevant IDs, paths, errors and values with units. Prefer confirmed current "
+diff --git a/src/exmekh_lib/core/agents/deep_agent/stream_event.py b/src/exmekh_lib/core/agents/deep_agent/stream_event.py
+index 76e0493..3f3fe23 100644
+--- a/src/exmekh_lib/core/agents/deep_agent/stream_event.py
++++ b/src/exmekh_lib/core/agents/deep_agent/stream_event.py
+@@ -71,10 +71,16 @@ class DeepAgentHistoryCompactionEvent:
+     history_tree: list[dict[str, Any]]
+     replaced_history: dict[str, list[dict[str, Any]]]
+     agent_context_id: str = ""
++    classification_batches: tuple[dict[str, Any], ...] = ()
+ 
+     def __post_init__(self) -> None:
+         _validate_position(self.depth, self.skill_path)
+-        for name in ("history", "history_tree", "replaced_history"):
++        for name in (
++            "history",
++            "history_tree",
++            "replaced_history",
++            "classification_batches",
++        ):
+             object.__setattr__(self, name, deepcopy(getattr(self, name)))
+ 
+ 
+diff --git a/src/exmekh_lib/core/agents/node/node_runtime.py b/src/exmekh_lib/core/agents/node/node_runtime.py
+index 45d44dc..dc9521b 100644
+--- a/src/exmekh_lib/core/agents/node/node_runtime.py
++++ b/src/exmekh_lib/core/agents/node/node_runtime.py
+@@ -389,6 +389,7 @@ class NodeRuntime(ProviderEventHandler):
+                 history_tree=snapshot.history_tree,
+                 replaced_history=result.replaced_history,
+                 agent_context_id=self.agent_context_id,
++                classification_batches=result.classification_batches,
+             )
+             try:
+                 self._config.emit_stream(event)
+diff --git a/src/exmekh_lib/core/history_compaction/classification.py b/src/exmekh_lib/core/history_compaction/classification.py
+index d52aea7..0ab7c72 100644
+--- a/src/exmekh_lib/core/history_compaction/classification.py
++++ b/src/exmekh_lib/core/history_compaction/classification.py
+@@ -1,5 +1,7 @@
+ """Classify exactly the output candidates supplied by a compaction plan."""
+ 
++from typing import Any
++
+ from pydantic import ValidationError
+ 
+ from exmekh_lib.config.history_compaction import HISTORY_COMPACTION
+@@ -32,9 +34,10 @@ class CompactionClassifier:
+         self,
+         context: CompactionContext,
+         tools: Tools | None,
+-    ) -> dict[str, CompactionDecision]:
++    ) -> tuple[dict[str, CompactionDecision], tuple[dict[str, Any], ...]]:
+         pending = [tuple(item.entry_id for item in context.entries())]
+         decisions: dict[str, CompactionDecision] = {}
++        batches: list[dict[str, Any]] = []
+         while pending:
+             entry_ids = pending.pop()
+             candidates = tuple(
+@@ -66,8 +69,36 @@ class CompactionClassifier:
+                     if self._budget.fits(request):
+                         break
+                 self._budget.require_fits(request)
+-            decisions.update(self._call(request, candidates))
+-        return decisions
++            result = self._call(request)
++            fields = result.model_dump()
++            decisions.update(
++                (item.entry_id, fields[decision_field(item.entry_id)])
++                for item in candidates
++            )
++            batches.append(self._describe_batch(request, candidates, fields))
++        return decisions, tuple(batches)
++
++    @staticmethod
++    def _describe_batch(
++        request: StructuredProviderRequest[CompactionDecisions],
++        candidates: tuple[OutputCandidate, ...],
++        fields: dict[str, Any],
++    ) -> dict[str, Any]:
++        # Annotate a fresh schema for inspection after inference.
++        schema = request.get_response_model().model_json_schema()
++        schema["description"] = HISTORY_COMPACTION.classification_schema_description
++        schema["$defs"][CompactionDecision.__name__]["description"] = (
++            HISTORY_COMPACTION.retention_decision_description
++        )
++        for item in candidates:
++            field = decision_field(item.entry_id)
++            schema["properties"][field].update(
++                description=HISTORY_COMPACTION.decision_field_description.format(
++                    name=item.name, output_id=item.output_id
++                ),
++                value=fields[field],
++            )
++        return schema
+ 
+     @staticmethod
+     def _classification_excerpt(
+@@ -146,18 +177,13 @@ class CompactionClassifier:
+     def _call(
+         self,
+         request: StructuredProviderRequest[CompactionDecisions],
+-        candidates: tuple[OutputCandidate, ...],
+-    ) -> dict[str, CompactionDecision]:
++    ) -> CompactionDecisions:
+         response = self._provider.call_structured(request)
+         if response.get_tool_calls():
+             raise ValueError(HISTORY_COMPACTION.unexpected_calls)
+         try:
+-            result = request.get_response_model().model_validate(
++            return request.get_response_model().model_validate(
+                 response.get_message().model_dump()
+             )
+         except ValidationError as error:
+             raise ValueError(HISTORY_COMPACTION.invalid_decisions) from error
+-        fields = result.model_dump()
+-        return {
+-            item.entry_id: fields[decision_field(item.entry_id)] for item in candidates
+-        }
+diff --git a/src/exmekh_lib/core/history_compaction/compactor.py b/src/exmekh_lib/core/history_compaction/compactor.py
+index 2297fa2..1b6eb0e 100644
+--- a/src/exmekh_lib/core/history_compaction/compactor.py
++++ b/src/exmekh_lib/core/history_compaction/compactor.py
+@@ -107,7 +107,9 @@ class HistoryCompactor:
+         }
+         context = CompactionContext(messages, candidates, self._tokenizer, self._files)
+         progress.start(len(context.entries()))
+-        decisions = self._classifier.classify(context, tools) if candidates else {}
++        decisions, classification_batches = (
++            self._classifier.classify(context, tools) if candidates else ({}, ())
++        )
+         messages = context.messages
+         planned = []
+         for span in spans:
+@@ -156,5 +158,9 @@ class HistoryCompactor:
+             for span, pair in replacements.values()
+         }
+         return CompactionResult(
+-            result, tuple(index_map), len(context.entries()), replaced_history
++            result,
++            tuple(index_map),
++            len(context.entries()),
++            replaced_history,
++            classification_batches,
+         )
+diff --git a/src/exmekh_lib/core/history_compaction/models.py b/src/exmekh_lib/core/history_compaction/models.py
+index 6dcb54a..6e98ca9 100644
+--- a/src/exmekh_lib/core/history_compaction/models.py
++++ b/src/exmekh_lib/core/history_compaction/models.py
+@@ -38,6 +38,7 @@ class CompactionResult:
+     index_map: tuple[int, ...]
+     output_count: int
+     replaced_history: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
++    classification_batches: tuple[dict[str, Any], ...] = ()
+ 
+     def replacement_for(
+         self, original: Sequence[HistoryMessage]
+diff --git a/tests/core/history_compaction/test_budget.py b/tests/core/history_compaction/test_budget.py
+index be758c2..d51b619 100644
+--- a/tests/core/history_compaction/test_budget.py
++++ b/tests/core/history_compaction/test_budget.py
+@@ -107,6 +107,13 @@ def test_large_score_catalog_is_split_without_losing_or_duplicating_entries():
+         for field in request.get_response_model().model_fields
+     ]
+     assert len(fields) == len(set(fields)) == result.output_count == 24
++    for batch, request in zip(
++        result.classification_batches, provider.score_requests, strict=True
++    ):
++        assert batch["required"] == list(request.get_response_model().model_fields)
++        assert all(
++            field["value"] == "reference_only" for field in batch["properties"].values()
++        )
+ 
+ 
+ def test_protected_input_cannot_be_discarded_to_fit_scoring():
+diff --git a/tests/core/history_compaction/test_compactor.py b/tests/core/history_compaction/test_compactor.py
+index 51b0ccc..44814ad 100644
+--- a/tests/core/history_compaction/test_compactor.py
++++ b/tests/core/history_compaction/test_compactor.py
+@@ -318,6 +318,22 @@ def test_reused_call_and_output_ids_have_independent_scores_per_message():
+     result = HistoryCompactor(provider).compact(history)
+     entries = provider.catalogs[0]["outputs"]
+     assert entries[0]["entry_id"] != entries[1]["entry_id"]
++    [batch] = result.classification_batches
++    schema = provider.score_requests[0].get_response_model().model_json_schema()
++    assert batch["required"] == schema["required"]
++    properties = batch["properties"]
++    for entry, decision in zip(
++        entries, ("reference_only", "short_summary"), strict=True
++    ):
++        field = entry["decision_field"]
++        assert properties[field]["value"] == decision
++        assert entry["output_id"] in properties[field]["description"]
++        assert properties[field]["$ref"] == schema["properties"][field]["$ref"]
++        assert "value" not in schema["properties"][field]
++    decision_schema = batch["$defs"]["CompactionDecision"]
++    assert all(
++        choice in decision_schema["description"] for choice in decision_schema["enum"]
++    )
+     outputs = compacted_payload(result.history.get_history()[-1])["outputs"]
+     assert [item["representation"] for item in outputs] == ["reference", "original"]
+ 
+@@ -530,6 +546,7 @@ def test_assistant_only_history_is_compacted_without_scoring(compaction_files):
+         == provider.summary
+     )
+     assert provider.score_requests == []
++    assert result.classification_batches == ()
+ 
+ 
+ def test_header_fields_round_trip_control_characters():

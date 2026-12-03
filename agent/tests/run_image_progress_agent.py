@@ -13,6 +13,7 @@ from nicegui import app
 from tests import run_native_media_preview_agent as fixture
 
 original_response = fixture.image_response
+start_progress = Event()
 advance_progress = Event()
 
 
@@ -22,12 +23,19 @@ def advance_image_progress():
     return {"advanced": True}
 
 
+@app.post("/test/start-image-progress")
+def start_image_progress():
+    start_progress.set()
+    return {"started": True}
+
+
 class ProgressStream(httpx2.SyncByteStream):
     def __init__(self, request):
         self.request = request
 
     def __iter__(self):
         fixture.generating = True
+        start_progress.wait(30)
         operation_id = uuid4().hex
         for seq, fraction in ((1, 0.1), (2, 0.42)):
             event = {

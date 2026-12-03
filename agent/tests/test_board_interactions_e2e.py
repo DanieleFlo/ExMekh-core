@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 from playwright.async_api import async_playwright, expect
 
-from tests.board_support import candidates, connect, open_board
+from tests.board_support import candidates, connect, open_board, select_node
 from tests.browser_support import get_edge_executable, start_mock_server
 
 
@@ -184,7 +184,7 @@ async def test_connect_options_change_with_selection_connections_and_undo(
                 board.locator('path[data-parent="root"][data-child="date-time"]')
             ).to_have_count(0)
             assert "TOOL · date-time" in await candidates(page, board)
-            await board.locator('[data-node="thinking"]').click()
+            await select_node(board, "thinking")
             options = await candidates(page, board)
             assert not any(option.startswith("HDS") for option in options)
             assert "TOOL · calculate" not in options
@@ -193,7 +193,7 @@ async def test_connect_options_change_with_selection_connections_and_undo(
             await expect(
                 board.locator('path[data-parent="thinking"][data-child="nested"]')
             ).to_have_count(1)
-            await board.locator('[data-node="nested"]').click()
+            await select_node(board, "nested")
             assert await candidates(page, board) == {
                 "TOOL · calculate",
                 "TOOL · date-time",
@@ -202,7 +202,7 @@ async def test_connect_options_change_with_selection_connections_and_undo(
             await expect(
                 board.locator('path[data-parent="thinking"][data-child="nested"]')
             ).to_have_count(0)
-            await board.locator('[data-node="calculate"]').click()
+            await select_node(board, "calculate")
             await expect(board.get_by_label("Connect to", exact=True)).to_have_count(0)
             await board.get_by_role(
                 "button", name="Remove from board", exact=True
@@ -213,7 +213,7 @@ async def test_connect_options_change_with_selection_connections_and_undo(
             await expect(
                 board.locator('path[data-parent="thinking"][data-child="calculate"]')
             ).to_have_count(1)
-            await board.locator('[data-node="root"]').click()
+            await select_node(board, "root")
             for label in (
                 "HDS · free-worker",
                 "SKILL · nested",

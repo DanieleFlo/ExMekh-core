@@ -16,6 +16,7 @@ def apply_sub_agent_event(
             path=event.path,
             persistent_history=event.persistent_history,
             user_message=event.user_message,
+            delegation_id=event.delegation_id,
         )
 
     conversation = session.find_sub_agent_conversation(event.id)

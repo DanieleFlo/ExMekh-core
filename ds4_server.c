@@ -9370,11 +9370,14 @@ static bool sse_headers(int fd, bool enable_cors) {
 }
 
 /* Opt-in SSE comments keep timing separate from the API's generation events. */
-static bool sse_timing(int fd, const char *phase, int tokens, double elapsed) {
+static bool sse_timing(int fd, const char *phase, int tokens, double elapsed, int total) {
     char line[128];
     long long milliseconds = elapsed > 0.0 ? (long long)(elapsed * 1000.0) : 0;
-    int len = snprintf(line, sizeof(line), ": ds4-timing %s %d %lld\n\n",
-                       phase, tokens, milliseconds);
+    int len = total > 0
+        ? snprintf(line, sizeof(line), ": ds4-timing %s %d %lld %d\n\n",
+                   phase, tokens, milliseconds, total)
+        : snprintf(line, sizeof(line), ": ds4-timing %s %d %lld\n\n",
+                   phase, tokens, milliseconds);
     return len > 0 && (size_t)len < sizeof(line) && send_all(fd, line, (size_t)len);
 }
 
@@ -9399,7 +9402,7 @@ static bool send_decode_timing(int fd, decode_stream_timing *timing,
         return true;
     }
     timing->last_sent = now;
-    return sse_timing(fd, phase, tokens - timing->start_tokens, now - timing->started_at);
+    return sse_timing(fd, phase, tokens - timing->start_tokens, now - timing->started_at, 0);
 }
 
 static bool sse_error_event(int fd, const request *r, const char *msg) {
@@ -14713,9 +14716,11 @@ typedef struct {
  * for visible-history matching, and retain their byte offsets so literal text
  * cannot impersonate an image. Full fingerprints are checked against live KV
  * before any prefix is reused. Normalization preserves all byte offsets. */
+enum { VISIBLE_IMAGE_MARKER_LIMIT = 16 };
+
 typedef struct {
     size_t count;
-    size_t offsets[16];
+    size_t offsets[VISIBLE_IMAGE_MARKER_LIMIT];
 } visible_image_key;
 
 static char *visible_prompt_key_for_markers(const char *text,
@@ -14723,7 +14728,7 @@ static char *visible_prompt_key_for_markers(const char *text,
                                             size_t count,
                                             visible_image_key *images) {
     memset(images, 0, sizeof(*images));
-    if (!text || count > 16 || (count && !markers)) return NULL;
+    if (!text || count > VISIBLE_IMAGE_MARKER_LIMIT || (count && !markers)) return NULL;
     char *key = xstrdup(text);
     const char *cursor = text;
     for (size_t i = 0; i < count; i++) {
@@ -14743,29 +14748,30 @@ static char *visible_prompt_key_for_markers(const char *text,
 
 static char *visible_prompt_key(const request *req, const char *text,
                                  visible_image_key *images) {
-    const char *markers[16];
+    const char *markers[VISIBLE_IMAGE_MARKER_LIMIT];
     memset(images, 0, sizeof(*images));
-    if (!req || req->image_count > 16 ||
+    if (!req || req->image_count > VISIBLE_IMAGE_MARKER_LIMIT ||
         (req->image_count && !req->image_markers)) return NULL;
     for (size_t i = 0; i < req->image_count; i++)
         markers[i] = req->image_markers[i];
-    return visible_prompt_key_for_markers(text, markers, req->image_count, images);
+    return visible_prompt_key_for_markers(
+        text, req->image_count ? markers : NULL, req->image_count, images);
 }
 
 /* Parsing already owns the nonce markers, before vision encoding populates
  * request.images. Prompt selection must use these original message markers. */
 static char *chat_msgs_visible_prompt_key(const chat_msgs *msgs, const char *text,
                                            visible_image_key *images) {
-    const char *markers[16];
+    const char *markers[VISIBLE_IMAGE_MARKER_LIMIT];
     size_t count = 0;
     memset(images, 0, sizeof(*images));
     for (int i = 0; i < msgs->len; i++) {
         for (size_t j = 0; j < msgs->v[i].images.len; j++) {
-            if (count == 16) return NULL;
+            if (count == VISIBLE_IMAGE_MARKER_LIMIT) return NULL;
             markers[count++] = msgs->v[i].images.v[j].marker;
         }
     }
-    return visible_prompt_key_for_markers(text, markers, count, images);
+    return visible_prompt_key_for_markers(text, count ? markers : NULL, count, images);
 }
 
 static bool visible_image_prefix_matches(const visible_image_key *incoming,
@@ -19510,7 +19516,7 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
     if (display_current < 0) display_current = 0;
     if (display_current > display_total) display_current = display_total;
     if (timing) {
-        if (!sse_timing(p->fd, "prefill", display_current, elapsed)) {
+        if (!sse_timing(p->fd, "prefill", display_current, elapsed, display_total)) {
             p->stream_failed = true;
             job_mark_cancelled(p->request_job);
             return;
@@ -26058,6 +26064,7 @@ static void test_opt_in_stream_timing(void) {
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
     if (sv[0] < 0 || sv[1] < 0) return;
     decode_stream_timing timing = {.started_at = 1.0, .start_tokens = 10};
+    TEST_ASSERT(sse_timing(sv[0], "prefill", 150, 0.5, 300));
     TEST_ASSERT(send_decode_timing(sv[0], &timing, "reasoning", 20, 1.5));
     TEST_ASSERT(send_decode_timing(sv[0], &timing, "reasoning", 23, 1.625));
     TEST_ASSERT(send_decode_timing(sv[0], &timing, "tool", 25, 1.75));
@@ -26065,6 +26072,7 @@ static void test_opt_in_stream_timing(void) {
     shutdown(sv[0], SHUT_WR);
     char *out = read_socket_text(sv[1]);
     TEST_ASSERT(!strcmp(out,
+        ": ds4-timing prefill 150 500 300\n\n"
         ": ds4-timing reasoning 10 500\n\n"
         ": ds4-timing tool 0 0\n\n"
         ": ds4-timing tool 4 500\n\n"));
@@ -34580,7 +34588,7 @@ static void test_visible_image_key(void) {
     free(b);
     req.image_count = 0;
     b = visible_prompt_key(&req, a, &next);
-    TEST_ASSERT(b && !strcmp(a, b));
+    TEST_ASSERT(b && !strcmp(a, b) && next.count == 0);
     TEST_ASSERT(!visible_image_prefix_matches(&next, &first, strlen(a)));
     free(b);
     req.image_count = 2;

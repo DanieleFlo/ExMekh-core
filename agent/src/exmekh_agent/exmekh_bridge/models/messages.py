@@ -140,6 +140,7 @@ class ChatMessage(MessageAttachments):
     reasoning_content: str = ""
     reasoning_blocks: list[ReasoningBlock] = Field(default_factory=list)
     content_blocks: list[ContentBlock] = Field(default_factory=list)
+    final_content_block_id: str | None = None
     tool_events: list[ToolEvent] = Field(default_factory=list)
     skills: list[SkillNode] = Field(default_factory=list)
     raw_history: list[dict[str, Any]] = Field(default_factory=list)
@@ -157,6 +158,7 @@ class ChatMessage(MessageAttachments):
     duration_seconds: float | None = None
     is_streaming: bool = False
     error: str | None = None
+    delegation_id: str | None = None
 
     @property
     def can_split(self) -> bool:
@@ -422,7 +424,9 @@ class ChatMessage(MessageAttachments):
         """Expose root invocations through the same timeline used for child skills."""
         return ordered_execution_activity(self.skills, self.tool_events, scope_path="/")
 
-    def execution_timeline(self, *, include_stream: bool = False) -> ExecutionTimeline:
+    def execution_timeline(
+        self, *, include_stream: bool = False, omit_answer: bool = False
+    ) -> ExecutionTimeline:
         """Expose execution order without requiring views to correlate confirmations."""
         blocks = None
         if include_stream:
@@ -435,7 +439,11 @@ class ChatMessage(MessageAttachments):
                         timestamp=0,
                     )
                 ]
-            blocks = [*reasoning, *self.content_blocks]
+            answer_id = self._answer_block_id() if omit_answer else None
+            blocks = [
+                *reasoning,
+                *(block for block in self.content_blocks if block.id != answer_id),
+            ]
         return ExecutionTimeline(
             self.ordered_activity(),
             self.confirmed_steering_insertions(),
@@ -443,6 +451,21 @@ class ChatMessage(MessageAttachments):
             compactions=self.model_context.compactions if self.model_context else None,
             active_compactions=self.compaction_progress,
         )
+
+    def _answer_block_id(self) -> str | None:
+        if self.final_content_block_id:
+            return self.final_content_block_id
+        if self.content_blocks and not self.error and not self.is_streaming:
+            last = self.content_blocks[-1]
+            if (
+                last.depth == 0
+                and last.content == self.content
+                and all(
+                    tool.timestamp <= last.timestamp for tool in self.iter_tool_events()
+                )
+            ):
+                return last.id
+        return None
 
     def turn_raw_history(
         self,
@@ -474,12 +497,18 @@ class ChatMessage(MessageAttachments):
         self, response: str, *, continues_stream: bool = False
     ) -> None:
         """Keep prior streamed blocks and reconcile the final assistant text."""
-        if not response or response == self.content:
+        if not response:
             return
-        if self._receiving_content or (continues_stream and self.content_blocks):
-            self.content_blocks[-1].content = response
-        elif not self.content_blocks or self.content_blocks[-1].content != response:
-            self.content_blocks.append(ContentBlock(content=response))
+        if self.content_blocks and (self._receiving_content or continues_stream):
+            answer = self.content_blocks[-1]
+            answer.content = response
+        elif self.content_blocks and self.content_blocks[-1].content == response:
+            self.content = response
+            return
+        else:
+            answer = ContentBlock(content=response)
+            self.content_blocks.append(answer)
+        self.final_content_block_id = answer.id
         self.content = response
 
     def append_reasoning(
@@ -565,6 +594,29 @@ class SubAgentConversation(BaseModel):
     def message_history(self) -> list[ChatMessage]:
         return list(self.messages)
 
+    def find_delegated_answer(self, delegation_id: str) -> ChatMessage | None:
+        return next(
+            (
+                message
+                for message in self.messages
+                if message.delegation_id == delegation_id
+            ),
+            None,
+        )
+
+    def legacy_answers(
+        self, prompt: str, started_at: float, ended_at: float
+    ) -> Iterator[ChatMessage]:
+        for request, answer in zip(self.messages, self.messages[1:]):
+            if (
+                request.role == "user"
+                and request.content == prompt
+                and answer.role == "assistant"
+                and answer.delegation_id is None
+                and started_at <= answer.timestamp <= ended_at
+            ):
+                yield answer
+
     def replay_history(self) -> list[dict[str, Any] | ChatMessage]:
         """Replay the retained ExMekh-Lib snapshot, with a safe fallback for legacy calls."""
         resumed = replay_model_context(self.messages)
@@ -591,7 +643,7 @@ class SubAgentConversation(BaseModel):
         self.status = "error" if last.error else "completed"
         return True
 
-    def start_call(self, user_message: str) -> None:
+    def start_call(self, user_message: str, delegation_id: str | None = None) -> None:
         if self.messages and self.messages[-1].is_streaming:
             raise ValueError(
                 app_text(
@@ -601,7 +653,11 @@ class SubAgentConversation(BaseModel):
             )
         self.status = "active"
         self.messages.append(ChatMessage(role="user", content=user_message))
-        self.messages.append(ChatMessage(role="assistant", is_streaming=True))
+        self.messages.append(
+            ChatMessage(
+                role="assistant", is_streaming=True, delegation_id=delegation_id
+            )
+        )
 
     def append_token(self, token: str, *, timestamp: float | None = None) -> None:
         self._active_assistant().append_token(token, timestamp=timestamp)

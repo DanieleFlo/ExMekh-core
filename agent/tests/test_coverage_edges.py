@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from exmekh_lib.core.agents.deep_agent import (
     DeepAgentExecutionEvent,
+    DeepAgentExecutionEventType,
     DeepAgentStreamEvent,
 )
 from exmekh_lib.core.agents.node import Node
@@ -295,7 +297,8 @@ def test_observed_child_reports_failure_and_resets_active_call() -> None:
             child.run("task")
     assert [event.action for event in observed] == ["started", "error"]
     assert router.route(MagicMock()) is False
-    assert child._active_call_id is None
+    child.forward_stream_event(MagicMock())
+    assert [event.action for event in observed] == ["started", "error"]
 
 
 def test_finalize_active_skill_preserves_live_timing() -> None:
@@ -396,7 +399,8 @@ def test_observed_child_restores_only_persistent_history() -> None:
         path="main/child",
         messages=[ChatMessage(role="user", content="Earlier")],
     )
-    router = SubAgentEventRouter(None)
+    observed = []
+    router = SubAgentEventRouter(observed.append)
     fresh = ObservedNode(
         name_hds="child",
         path="main/child",
@@ -419,8 +423,15 @@ def test_observed_child_restores_only_persistent_history() -> None:
     restore.assert_called_once_with(
         persistent, conversation.message_history(), prior_exmekh=prior_exmekh
     )
-    assert persistent._conversation_id == "prior"
-    assert fresh._conversation_id != "prior"
+    response = SimpleNamespace(history=[], get_message=lambda: "answer")
+    with patch.object(Node, "run", return_value=response):
+        persistent.run("task")
+        fresh.run("task")
+    persistent_start, fresh_start = [
+        event for event in observed if event.action == "started"
+    ]
+    assert persistent_start.id == "prior"
+    assert fresh_start.id != "prior"
 
 
 def test_observed_child_forwards_provider_and_tool_events() -> None:
@@ -440,32 +451,49 @@ def test_observed_child_forwards_provider_and_tool_events() -> None:
     )
     node.forward_stream_event(response)
     assert published == []
-    node._active_call_id = "call"
-    node.forward_stream_event(response)
-    node.forward_stream_event(
-        DeepAgentStreamEvent(
-            provider_event=ProviderStreamEvent(
-                type=ProviderStreamEventType.REASONING, content="thinking"
-            ),
-            depth=1,
-            skill_path="/child",
+
+    def run(_user_message):
+        node.forward_stream_event(response)
+        node.forward_stream_event(
+            DeepAgentStreamEvent(
+                provider_event=ProviderStreamEvent(
+                    type=ProviderStreamEventType.REASONING, content="thinking"
+                ),
+                depth=1,
+                skill_path="/child",
+            )
         )
-    )
-    other = MagicMock(spec=DeepAgentStreamEvent)
-    other.provider_event = ProviderStreamEvent(type=ProviderStreamEventType.END)
-    node.forward_stream_event(other)
-    tool = MagicMock(spec=DeepAgentExecutionEvent)
-    tool.type = "tool_start"
-    tool.tool_call_id = "tool-call"
-    tool.tool_name = "read"
-    tool.depth = 1
-    tool.skill_path = "/child"
-    node.forward_stream_event(tool)
-    node.forward_stream_event(object())
-    assert [event.action for event in published] == ["token", "reasoning", "tool"]
-    assert published[0].token == "answer"
-    assert published[1].token == "thinking"
-    assert published[2].tool_event.status == "running"
+        node.forward_stream_event(
+            DeepAgentStreamEvent(
+                ProviderStreamEvent(ProviderStreamEventType.END), 1, "/child"
+            )
+        )
+        node.forward_stream_event(
+            DeepAgentExecutionEvent(
+                DeepAgentExecutionEventType.TOOL_START,
+                1,
+                "/child",
+                [],
+                [],
+                "read",
+                "tool-call",
+            )
+        )
+        node.forward_stream_event(object())
+        return SimpleNamespace(history=[], get_message=lambda: "answer")
+
+    with patch.object(Node, "run", side_effect=run):
+        node.run("task")
+    assert [event.action for event in published] == [
+        "started",
+        "token",
+        "reasoning",
+        "tool",
+        "completed",
+    ]
+    assert published[1].token == "answer"
+    assert published[2].token == "thinking"
+    assert published[3].tool_event.status == "running"
 
 
 def test_router_without_callback_accepts_event() -> None:

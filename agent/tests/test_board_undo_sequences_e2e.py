@@ -250,9 +250,14 @@ async def test_dialog_focus_rejected_changes_navigation_and_reopening_do_not_cor
     await page.keyboard.press(undo_shortcut.replace("+z", "+Shift+z"))
     selected_root = dict(before_draft, selected="root")
     await expect_board_snapshot(board, selected_root)
+    previous_select = await board.get_by_label(
+        "Connect to", exact=True
+    ).element_handle()
     await page.keyboard.press(undo_shortcut)
     await expect_board_snapshot(board, initial)
     await expect(page.get_by_role("option")).to_have_count(0)
+    await page.wait_for_function("select => !select.isConnected", arg=previous_select)
+    await previous_select.dispose()
     assert (
         abs(await viewport.evaluate("element => element.scrollLeft") - expected_scroll)
         <= 1

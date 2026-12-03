@@ -21,7 +21,7 @@ class Chunks(httpx2.SyncByteStream):
 
 def test_timing_comments_are_observed_without_modifying_stream_bytes() -> None:
     chunk1 = b": ds4-timing prefill 50 "
-    chunk2 = b"500\r\n\ndata: " + b"x" * 150
+    chunk2 = b"500 200\r\n\ndata: " + b"x" * 150
     chunk3 = b": ds4-timing tool 70 100\n\n: ds4-timing reasoning 1 0\n\n"
     chunk4 = b": ds4-timing tool 90 1500\n\n: ds4-timing decode 100 2000\n\n"
     stream = Chunks(chunk1, chunk2, b"x" * 150, chunk3, chunk4, b"data: [DONE]\n\n")
@@ -40,7 +40,7 @@ def test_timing_comments_are_observed_without_modifying_stream_bytes() -> None:
             assert b"".join(response.iter_raw()) == b"".join(stream.chunks)
     assert stream.closed
     assert observations == [
-        InferenceTiming("prefill", 100.0),
+        InferenceTiming("prefill", 100.0, 25),
         InferenceTiming("reasoning", None),
         InferenceTiming("tool", 60.0),
         InferenceTiming("decode", 50.0),
@@ -71,6 +71,28 @@ def test_timing_does_not_overtake_an_earlier_event_in_the_same_chunk() -> None:
             assert next(chunks) == b"\n" + tool
             assert observed == [InferenceTiming("tool", None)]
     assert observed[-1] is None
+
+
+def test_finished_tool_arguments_keep_a_status_until_execution() -> None:
+    observed = []
+    wire = b": ds4-timing tool 50 1000\n\ndata: [DONE]\n\n"
+
+    def reply(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200, headers={"Content-Type": "text/event-stream"}, stream=Chunks(wire)
+        )
+
+    with timing_client(
+        observed.append, transport=httpx2.MockTransport(reply)
+    ) as client:
+        with client.stream("POST", "http://core/v1/chat/completions") as response:
+            chunks = response.iter_raw()
+            next(chunks)
+            assert next(chunks) == b"\ndata: [DONE]\n\n"
+    assert observed == [
+        InferenceTiming("tool", 50.0),
+        InferenceTiming("tool", None, awaiting_tool=True),
+    ]
 
 
 @pytest.mark.parametrize(

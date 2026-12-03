@@ -193,6 +193,7 @@ typedef struct {
     uint32_t count;
     bool opaque;
     const char *background;
+    bool exceeds_pixel_limit;
 } suite_image_request;
 static void suite_image_request_free(suite_image_request *r) {
     for (size_t i = 0; i < 64; i++) ds4_media_free(r->media[i]);
@@ -228,8 +229,12 @@ static ds4_status suite_prepare_image(suite_operation *o, sj *root, bool edit,
         height = strtoull(end + 1, &end, 10);
         if (errno || *end) return DS4_STATUS_INVALID;
     }
-    if (width < 32 || height < 32 || width > 2048 || height > 2048 || width % 32 || height % 32 ||
-        (uint64_t)n * width * height > 4194304) return DS4_STATUS_INVALID;
+    if (width < 32 || height < 32 || width > 2048 || height > 2048 || width % 32 || height % 32)
+        return DS4_STATUS_INVALID;
+    if (n * width * height > SUITE_IMAGE_TOTAL_PIXELS) {
+        r->exceeds_pixel_limit = true;
+        return DS4_STATUS_INVALID;
+    }
     r->native = (ds4_qwen_image_request){.prompt = prompt, .width = width, .height = height, .seed = seed};
     r->count = n;
     sj *images = suite_get(root, "images");
@@ -466,6 +471,11 @@ static void suite_worker(server *s, job *j) {
     if (status) {
         if (status == DS4_STATUS_NOT_READY) suite_error(s, j, 404, "media_not_found", DS4_SUITE_MEDIA, "file_id");
         else if (o->media_decode_error) suite_error(s, j, 400, "unsupported_media_format", DS4_SUITE_MEDIA, "file_id");
+        else if (image.exceeds_pixel_limit) {
+            char message[160];
+            snprintf(message, sizeof(message), DS4_SUITE_IMAGE_BATCH_LIMIT, SUITE_IMAGE_TOTAL_PIXELS);
+            suite_error(s, j, 400, "image_batch_pixel_limit", message, "size");
+        }
         else if (status == DS4_STATUS_UNSUPPORTED) suite_error(s, j, 400, "unsupported_parameter", DS4_SUITE_PARAMETER, NULL);
         else suite_status_error(s, j, status);
         goto cleanup;

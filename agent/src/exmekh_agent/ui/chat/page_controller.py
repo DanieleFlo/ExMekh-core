@@ -406,10 +406,8 @@ class ChatPageController:
         if not self._is_session_visible(active_session):
             return
         sub_agent = None
-        if self.chat_view and self.chat_view.selected_sub_agent_id:
-            sub_agent = active_session.find_sub_agent_conversation(
-                self.chat_view.selected_sub_agent_id
-            )
+        if self.chat_view:
+            sub_agent = self.chat_view.selected_sub_agent(active_session)
         if include_live and collector is None and sub_agent is None:
             snapshot = active_turns.snapshot(active_session.id, after_revision=-1)
             if snapshot and snapshot.message is not None:
@@ -1168,7 +1166,11 @@ class ChatPageController:
             def on_tool(event: ToolEvent) -> None:
                 if not accepts_events():
                     return
-                collector.append_tool(event)
+                started = collector.append_tool(event)
+                if turn_task is not None and started:
+                    loop.call_soon_threadsafe(
+                        active_turns.clear_tool_timing, session.id, turn_task
+                    )
                 mark_stream_changed()
                 snapshot = event.model_copy(deep=True)
                 show_stream_update(lambda view: view.add_tool_event(snapshot))
@@ -1404,20 +1406,11 @@ class ChatPageController:
             if (
                 self.sidebar
                 and self._is_session_visible(session)
-                and event.action
-                in {
-                    "started",
-                    "completed",
-                    "error",
-                }
+                and event.changes_status
             ):
                 self.sidebar.render_sessions()
-            if self.chat_view and self._is_session_visible(session):
-                if (
-                    self.chat_view.is_showing_sub_agent(event.id)
-                    or self.chat_view.active_tab == "graph"
-                ):
-                    self.chat_view.render_current_session()
+            if self.chat_view:
+                self.chat_view.update_sub_agent(session, event)
             if self._is_session_visible(session):
                 self.update_context_usage(session=session)
 

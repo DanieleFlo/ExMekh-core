@@ -213,6 +213,24 @@ def test_archive_keeps_compaction_order_when_wall_time_changes(monkeypatch):
     assert record.duration_seconds >= 10
 
 
+def test_archive_ignores_failure_of_an_earlier_attempt_in_the_same_scope(monkeypatch):
+    wall_time = 105.0
+    monkeypatch.setattr(compaction, "execution_timestamp", lambda: wall_time)
+    archive = HistoryArchive()
+    progress = CompactionProgress("compact", time.monotonic() - 10)
+    event = DeepAgentCompactionProgressEvent(0, "/", "session", progress)
+    archive.observe_compaction_progress(event)
+    wall_time = 110.0
+    archive.observe_compaction_progress(
+        replace(event, progress=replace(progress, operation_id="old", phase="failed"))
+    )
+    archive.observe_compaction_progress(
+        replace(event, progress=replace(progress, phase="completed"))
+    )
+    archive.record_compaction({"replacement": call("tool", "original")})
+    assert archive.checkpoint().compactions[0].timestamp == 105.0
+
+
 def test_live_compaction_preserves_tool_order_after_clock_moves_back(monkeypatch):
     wall_time, elapsed = 105.0, 5.0
     monkeypatch.setattr(time, "time", lambda: wall_time)

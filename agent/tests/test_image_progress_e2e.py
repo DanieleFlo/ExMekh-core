@@ -31,9 +31,13 @@ async def test_progress_refresh_batch_and_final_pixels(tmp_path, post_image_erro
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 await page.goto(url, wait_until="networkidle")
                 await send_command(page, "Generate two images")
+                status = page.locator(".msg-assistant .image-tool-status")
+                await expect(status).to_have_text("Preparing image generation…")
+                await page.request.post(url + "/test/start-image-progress")
                 labels = page.locator(".image-generation-progress-label")
                 await expect(labels.first).to_contain_text("42%")
                 await expect(labels.last).to_contain_text("42%")
+                await expect(status).to_have_text("Generating image…")
                 await expect(
                     page.locator(".generated-image-slot [role='progressbar']")
                 ).to_have_count(0)
@@ -65,6 +69,7 @@ async def test_progress_refresh_batch_and_final_pixels(tmp_path, post_image_erro
                 await expect(page.locator(".image-generation-progress")).to_have_count(
                     0
                 )
+                await expect(status).to_have_text("Image ready")
                 if post_image_error:
                     await expect(page.locator(".msg-assistant").last).to_contain_text(
                         "Controlled vision rejection"

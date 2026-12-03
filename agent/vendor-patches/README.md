@@ -2,20 +2,28 @@
 
 The current wheel is built from ExMekh Lib revision
 `55522672272e6296f830acc67355ff34ed764dd9` plus the patches
-[`exmekh-lib-history-compaction-audit.patch`](exmekh-lib-history-compaction-audit.patch)
-and [`exmekh-lib-compaction-decisions.patch`](exmekh-lib-compaction-decisions.patch).
+[`exmekh-lib-history-compaction-audit.patch`](exmekh-lib-history-compaction-audit.patch),
+[`exmekh-lib-compaction-decisions.patch`](exmekh-lib-compaction-decisions.patch),
+[`exmekh-lib-compaction-inspection.patch`](exmekh-lib-compaction-inspection.patch),
+and [`exmekh-lib-native-image-references.patch`](exmekh-lib-native-image-references.patch).
 The patches preserve workspace references for images, constrain retention decisions
 to five literals, and store summarized text in workspace files.
 Image references use snapshots of the original pixels for later reads.
+Applied compactions carry each classification batch with its output values
+and field descriptions for inspection in the chat timeline.
+Image editing prepares local files for the reference dimensions reported by
+the image server and uploads converted pixels through the existing media API.
 The wheel SHA-256 recorded in `agent/uv.lock` is
-`2fe07d78262592cfee74b2990a816bd9abbc1218482dbbaf28ac6d4f5c2bad6c`.
+`9cd99f47e790b10054b9dfebe06561092d7114d51fb9d164c8af5bb5ef1460d5`.
 
 From the repository root, use a clean SDK checkout at the pinned revision
-under `exmekh_lib/`, apply both patches in order, and run the wheel sync.
+under `exmekh_lib/`, apply the patches in order, and run the wheel sync.
 
 ~~~sh
 git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-history-compaction-audit.patch"
 git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-compaction-decisions.patch"
+git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-compaction-inspection.patch"
+git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-native-image-references.patch"
 ./agent/sync_exmekh_lib.sh
 ~~~
 

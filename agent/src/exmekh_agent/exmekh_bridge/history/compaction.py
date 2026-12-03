@@ -7,7 +7,10 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any
 
-from exmekh_lib.core.agents.deep_agent import DeepAgentCompactionProgressEvent
+from exmekh_lib.core.agents.deep_agent import (
+    DeepAgentCompactionProgressEvent,
+    DeepAgentHistoryCompactionEvent,
+)
 from pydantic import BaseModel, Field
 
 from exmekh_agent.exmekh_bridge.history.tool_calls import parse_tool_calls
@@ -61,6 +64,7 @@ class RecordedCompaction(BaseModel):
     timestamp: float | None = None
     duration_seconds: float | None = None
     completed_summaries: int | None = None
+    classification_batches: tuple[dict[str, Any], ...] = ()
 
 
 class ModelContextCheckpoint(BaseModel):
@@ -123,13 +127,11 @@ class HistoryArchive:
             checkpoint.model_copy(deep=True) if checkpoint else ModelContextCheckpoint()
         )
         self._prior_user_count = 0
-        self._completed_compactions: dict[str, DeepAgentCompactionProgressEvent] = {}
-        self._compaction_times: dict[str, float] = {}
+        self._progress: dict[str, tuple[float, DeepAgentCompactionProgressEvent]] = {}
 
     def begin_turn(self, history: list[dict[str, Any]] | None = None) -> None:
         self._checkpoint.compactions = []
-        self._completed_compactions.clear()
-        self._compaction_times.clear()
+        self._progress.clear()
         if history is not None:
             self._checkpoint.history = deepcopy(history)
         self._prior_user_count = sum(
@@ -140,19 +142,26 @@ class HistoryArchive:
     def observe_compaction_progress(
         self, event: DeepAgentCompactionProgressEvent
     ) -> None:
-        progress = event.progress
-        if progress.phase == "failed":
-            self._compaction_times.pop(progress.operation_id, None)
-        else:
-            # Use the same receipt time as the live timeline. The monotonic
-            # clock used for durations cannot be used to reconstruct wall time.
-            self._compaction_times.setdefault(
-                progress.operation_id, execution_timestamp()
-            )
-        if progress.phase == "completed":
-            self._completed_compactions[event.skill_path] = event
-        else:
-            self._completed_compactions.pop(event.skill_path, None)
+        scope = event.skill_path
+        previous = self._progress.get(scope)
+        same_operation = previous is not None and (
+            previous[1].progress.operation_id == event.progress.operation_id
+        )
+        if event.progress.phase == "failed":
+            if same_operation:
+                del self._progress[scope]
+            return
+        started = previous[0] if same_operation else execution_timestamp()
+        self._progress[scope] = (started, event)
+
+    def record_applied(self, event: DeepAgentHistoryCompactionEvent) -> None:
+        self.record_compaction(
+            event.replaced_history,
+            history=event.history,
+            skill_path=event.skill_path,
+            depth=event.depth,
+            classification_batches=event.classification_batches,
+        )
 
     def record_compaction(
         self,
@@ -161,6 +170,7 @@ class HistoryArchive:
         history: list[dict[str, Any]] | None = None,
         skill_path: str = "/",
         depth: int = 0,
+        classification_batches: tuple[dict[str, Any], ...] = (),
     ) -> None:
         self._checkpoint.replacements.update(deepcopy(replacements))
         if not replacements:
@@ -175,12 +185,12 @@ class HistoryArchive:
                 anchor = item["tool_call_id"]
                 break
             following_users += item.get("role") == "user"
-        completed = self._completed_compactions.pop(skill_path, None)
-        progress = completed.progress if completed is not None else None
-        duration = progress.elapsed_seconds() if progress is not None else None
-        timestamp = execution_timestamp()
-        if progress is not None:
-            timestamp = self._compaction_times.pop(progress.operation_id, timestamp)
+        observed = self._progress.pop(skill_path, None)
+        if observed and observed[1].progress.phase == "completed":
+            timestamp, completed = observed
+            progress = completed.progress
+        else:
+            timestamp, progress = execution_timestamp(), None
         self._checkpoint.compactions.append(
             RecordedCompaction(
                 id=operation_id,
@@ -190,10 +200,13 @@ class HistoryArchive:
                 skill_path=skill_path,
                 depth=depth,
                 timestamp=timestamp,
-                duration_seconds=duration,
+                duration_seconds=progress.elapsed_seconds()
+                if progress is not None
+                else None,
                 completed_summaries=progress.completed_summaries
                 if progress is not None
                 else None,
+                classification_batches=deepcopy(classification_batches),
             )
         )
 

@@ -150,8 +150,12 @@ def test_restored_stream_keeps_progress_until_compaction_or_turn_finishes():
             after = collector.append_token("After compaction.")
             view.restore_stream_snapshot(collector.snapshot_message())
             assert bar.is_deleted
-            record, text = view.current_activity_container.default_slot.children[-2:]
+            compaction_row, text = (
+                view.current_activity_container.default_slot.children[-2:]
+            )
+            record, panel = compaction_row.default_slot.children
             assert "compaction-marker" in record._classes
+            assert not panel.visible
             assert any(
                 item.text == "Elapsed 1s · 1 history block · 1 summary"
                 for item in record.descendants()

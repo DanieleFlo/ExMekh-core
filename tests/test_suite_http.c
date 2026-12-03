@@ -160,6 +160,7 @@ int main(void) {
         }
     a = schema_json_parse("{\"prompt\":\"red\",\"size\":\"2048x2048\",\"n\":2}");
     assert(suite_prepare_image(NULL, a, false, &image) == DS4_STATUS_INVALID);
+    assert(image.exceeds_pixel_limit);
     schema_json_free(a);
     uint8_t pixel = 0;
     ds4_qwen_image_reference reference = {&pixel, 64, 96, 3};

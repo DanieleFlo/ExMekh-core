@@ -3,6 +3,10 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import pytest
+from exmekh_lib.core.agents.deep_agent import (
+    DeepAgentExecutionEvent,
+    DeepAgentExecutionEventType,
+)
 from exmekh_lib.core.agents.node import Node
 from exmekh_lib.core.models.assistant_message import (
     AssistantMessage,
@@ -24,6 +28,7 @@ from exmekh_agent.exmekh_bridge.agents.sub_agents import (
 from exmekh_agent.exmekh_bridge.models import (
     ChatMessage,
     ChatSession,
+    ContentBlock,
     SubAgentConversation,
     ToolEvent,
 )
@@ -51,6 +56,38 @@ def test_out_of_order_sub_agent_exit_preserves_the_active_routing_stack() -> Non
     assert not router.route(event)
     with pytest.raises(RuntimeError, match="out of order"):
         router.leave(child)
+
+
+def test_repeated_and_nested_tool_ids_keep_their_own_delegations():
+    router = SubAgentEventRouter(None)
+    child = MagicMock(spec=ObservedNode)
+    start = DeepAgentExecutionEvent(
+        DeepAgentExecutionEventType.TOOL_START,
+        0,
+        "/",
+        [],
+        [],
+        "call_sub_agent",
+        "scope-id",
+    )
+    parent = router.observe_tool(start)
+    duplicate = router.observe_tool(start)
+    assert parent.delegation_id and duplicate.delegation_id == parent.delegation_id
+    assert router.enter(child) == parent.delegation_id
+    nested = router.observe_tool(start)
+    assert nested.delegation_id and nested.delegation_id != parent.delegation_id
+    router.leave(child)
+    end = DeepAgentExecutionEvent(
+        DeepAgentExecutionEventType.TOOL_END,
+        0,
+        "/",
+        [],
+        [],
+        "call_sub_agent",
+        "scope-id",
+    )
+    assert router.observe_tool(end).delegation_id == parent.delegation_id
+    assert router.observe_tool(end).delegation_id is None
 
 
 def test_persistent_and_fresh_calls_create_the_right_blocks() -> None:
@@ -172,6 +209,80 @@ def test_child_content_stays_between_tools_after_reload(
             for activity in activities
         ] == expected
     assert finished.content == (response or "Preparing. Between tools.")
+    before_answer = finished.execution_timeline(
+        include_stream=True, omit_answer=True
+    ).root_activity()
+    assert [
+        activity.tool_name if isinstance(activity, ToolEvent) else activity.content
+        for activity in before_answer
+    ] == ["Preparing. ", "read", "Between tools.", "write"]
+
+
+def test_delegation_resolution_requires_a_unique_legacy_match():
+    event = ToolEvent(
+        tool_name="call_sub_agent",
+        arguments={"sub_agent": "review", "text": "Check"},
+        timestamp=1,
+        end_time=3,
+    )
+    session = ChatSession()
+    child = session.start_sub_agent_conversation("child", "main/review", False, "Check")
+    child.complete_call("Done", [])
+    answer = child.message_history()[-1]
+    answer.timestamp = 2
+    assert session.delegated_call_for(event, None) == (child, answer)
+    assert (
+        session.delegated_call_for(event.model_copy(update={"tool_name": "read"}), None)
+        is None
+    )
+    assert list(child.legacy_answers("Another prompt", 1, 3)) == []
+    assert (
+        session.delegated_call_for(event.model_copy(update={"end_time": None}), None)
+        is None
+    )
+    malformed = event.model_copy(update={"arguments": {"sub_agent": "review"}})
+    assert session.delegated_call_for(malformed, None) is None
+    other = session.start_sub_agent_conversation(
+        "other", "other/review", False, "Check"
+    )
+    other.complete_call("Other", [])
+    other.message_history()[-1].timestamp = 2
+    assert session.delegated_call_for(event, None) is None
+    answer.delegation_id = "specific"
+    assert session.delegated_call_for(
+        event.model_copy(update={"delegation_id": "specific"}), None
+    ) == (child, answer)
+    assert (
+        session.delegated_call_for(
+            event.model_copy(update={"delegation_id": "missing"}), None
+        )
+        is None
+    )
+
+
+def test_legacy_answer_can_move_into_output_without_hiding_earlier_text():
+    message = ChatMessage(
+        role="assistant",
+        content="Done",
+        content_blocks=[
+            ContentBlock(content="Preparing", timestamp=1),
+            ContentBlock(content="Done", timestamp=3),
+        ],
+        tool_events=[ToolEvent(tool_name="read", timestamp=2)],
+    )
+    before_answer = message.execution_timeline(
+        include_stream=True, omit_answer=True
+    ).root_activity()
+    assert [
+        activity.content
+        for activity in before_answer
+        if isinstance(activity, ContentBlock)
+    ] == ["Preparing"]
+    empty = ChatMessage(role="assistant")
+    assert (
+        empty.execution_timeline(include_stream=True, omit_answer=True).root_activity()
+        == []
+    )
 
 
 def test_sub_agent_call_rejects_out_of_order_events() -> None:
@@ -320,6 +431,7 @@ def test_live_child_calls_follow_history_policy(
     """Exercise the real ExMekh-Lib node tree and call_sub_agent with a scripted provider."""
     provider = TwoCallProvider()
     events: list[SubAgentEvent] = []
+    tools: list[ToolEvent] = []
     with (
         patch(
             "exmekh_agent.exmekh_bridge.agents.agent_runner.LocalProvider",
@@ -342,7 +454,7 @@ def test_live_child_calls_follow_history_policy(
             name_hds="main",
             on_token=lambda _: None,
             on_reasoning=lambda _: None,
-            on_tool_event=lambda _: None,
+            on_tool_event=tools.append,
             on_sub_agent_event=events.append,
         )
 
@@ -352,6 +464,10 @@ def test_live_child_calls_follow_history_policy(
     assert len(started) == 2
     assert all(event.path == "main/coding-agent" for event in started)
     assert (started[0].id == started[1].id) is persistent
+    assert len({event.delegation_id for event in started}) == 2
+    assert [tool.delegation_id for tool in tools if tool.is_running] == [
+        event.delegation_id for event in started
+    ]
     assert len([event for event in events if event.action == "completed"]) == 2
     assert len([event for event in events if event.action == "token"]) == 2
 

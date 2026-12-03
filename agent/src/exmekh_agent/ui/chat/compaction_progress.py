@@ -19,7 +19,7 @@ def _render_compaction_heading(text: str) -> None:
         ui.label(text).classes(CHAT_PRESENTATION["execution_row.title"])
 
 
-def render_applied_compaction(record: RecordedCompaction) -> None:
+def render_applied_compaction(record: RecordedCompaction) -> ui.row:
     details = []
     duration = record.duration_seconds
     if duration is not None:
@@ -39,11 +39,12 @@ def render_applied_compaction(record: RecordedCompaction) -> None:
                 "chat.compaction.summary_count", count=record.completed_summaries
             )
         )
-    with ui.row().classes(PRESENTATION["applied"]):
+    with ui.row().classes(PRESENTATION["applied"]) as header:
         _render_compaction_heading(
             ui_text("chat.compaction.applied", scope=record.skill_path)
         )
         ui.label(" · ".join(details)).classes(PRESENTATION["applied_details"])
+    return header
 
 
 class CompactionProgressView(ui.column):

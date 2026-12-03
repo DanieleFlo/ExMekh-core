@@ -50,7 +50,13 @@ def _req(**overrides: Any) -> RequestTrace:
         "decode_tps": 28.5,
         "total_ms": 2300.0,
         "finish_reason": "stop",
-        "states": ("cache:none", "prefill", "frontier:vram", "decode", "response_published"),
+        "states": (
+            "cache:none",
+            "prefill",
+            "frontier:vram",
+            "decode",
+            "response_published",
+        ),
     }
     base.update(overrides)
     return RequestTrace(**base)
@@ -388,7 +394,9 @@ def test_server_subsystem_warning_fails_unless_explicitly_allowed() -> None:
     report = evaluate_trace(snap, snap, [], logs)
     assert [f.code for f in report.violations] == ["SERVER_SUBSYSTEM_WARNING"]
 
-    policy = AuditPolicy(allow_warning_substrings=["resident system frontier capture failed"])
+    policy = AuditPolicy(
+        allow_warning_substrings=["resident system frontier capture failed"]
+    )
     allowed_report = evaluate_trace(snap, snap, [], logs, policy)
     assert allowed_report.violations == []
 
@@ -471,7 +479,9 @@ def test_jsonl_reader_reads_incremental_records(tmp_path: Path) -> None:
     jsonl = tmp_path / "diag.jsonl"
     reader = JsonlDiagnosticsReader(jsonl)
     assert reader.current_offset() == 0
-    jsonl.write_text(json.dumps({"seq": 1, "prompt_tokens": 50}) + "\n", encoding="utf-8")
+    jsonl.write_text(
+        json.dumps({"seq": 1, "prompt_tokens": 50}) + "\n", encoding="utf-8"
+    )
     offset = reader.current_offset()
     with jsonl.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps({"seq": 2, "prompt_tokens": 80}) + "\n")
@@ -479,7 +489,9 @@ def test_jsonl_reader_reads_incremental_records(tmp_path: Path) -> None:
     assert [t.seq for t in traces] == [2]
 
 
-def test_mandatory_session_fails_when_diagnostics_unavailable_and_skips_cleanly() -> None:
+def test_mandatory_session_fails_when_diagnostics_unavailable_and_skips_cleanly() -> (
+    None
+):
     session = ServerAuditSession(
         base_url="http://127.0.0.1:1/v1",
         node_id="tests/test_example.py::test_live",

@@ -1,6 +1,9 @@
 #ifndef DS4_QWEN_IMAGE_REFERENCE_H
 #define DS4_QWEN_IMAGE_REFERENCE_H
 #include "ds4_qwen_image_input.h"
+#define DS4_QWEN_IMAGE_REFERENCE_MULTIPLE 32u
+#define DS4_QWEN_IMAGE_REFERENCE_MAX_EDGE 2048u
+#define DS4_QWEN_IMAGE_REFERENCE_MIN_TOKENS 64u
 /* Private deterministic reference preprocessing. A zero resolution requires
  * already aligned explicit pixels. Positive resolution follows the pinned
  * Diffusers area/aspect recipe and Pillow Lanczos RGBA arithmetic. */

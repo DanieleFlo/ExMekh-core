@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import re
 from io import BytesIO
 from xml.etree import ElementTree as ET
@@ -118,6 +119,15 @@ async def test_compaction_bar_is_in_response_and_survives_reload(
                     ".msg-assistant .tool-event-card, .msg-assistant .compaction-marker, "
                     ".msg-assistant .parsed-response-content"
                 )
+                snapshot = await state(compaction_server)
+                [batch] = snapshot["session"]["messages"][-1]["model_context"][
+                    "compactions"
+                ][0]["classification_batches"]
+                [field] = batch["properties"].values()
+                assert field["value"] == "one_sentence"
+                assert "mock-tool" in field["description"]
+                marker = markers.first
+                panel = marker.locator("+ .compaction-output-panel")
                 for reload in (False, True):
                     if reload:
                         await page.reload(wait_until="networkidle")
@@ -130,6 +140,19 @@ async def test_compaction_bar_is_in_response_and_survives_reload(
                     )
                     assert steps[:3] == ["tool", "compaction", "tool"]
                     assert steps[-1] == "text"
+                    await expect(panel).to_be_hidden()
+                    if reload:
+                        await marker.press("Space")
+                    else:
+                        await marker.click()
+                    await expect(marker).to_have_attribute("aria-expanded", "true")
+                    await expect(panel).to_be_visible()
+                    assert json.loads(
+                        await panel.locator(".output-text").text_content()
+                    ) == {"classifications": [batch]}
+                    await expect(
+                        panel.get_by_role("button", name="Copy output")
+                    ).to_be_visible()
             else:
                 assert (await state(compaction_server))["session"]["messages"][-1][
                     "error"

@@ -373,12 +373,7 @@ def _run_agent_with_provider(request: AgentTurnRequest, provider: LocalProvider)
             context_provider.invalidate_context(event.agent_context_id)
         if event.agent_context_id != root_node.agent_context_id:
             return
-        archive.record_compaction(
-            event.replaced_history,
-            history=event.history,
-            skill_path=event.skill_path,
-            depth=event.depth,
-        )
+        archive.record_applied(event)
         publish_multimodal_history(event.history, event.history_tree)
 
     def on_compaction_progress(event: DeepAgentCompactionProgressEvent) -> None:

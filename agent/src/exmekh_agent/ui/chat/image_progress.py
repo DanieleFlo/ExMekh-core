@@ -14,6 +14,32 @@ from exmekh_agent.utils.formatting import format_duration
 STYLE = presentation_config("controls/image_progress")
 
 
+def image_status_text(event: ToolEvent, *, has_preview: bool = False) -> str:
+    progress = event.image_progress
+    if has_preview or event.image_urls or event.image_state == "completed":
+        key = "image_ready"
+    elif (
+        event.execution_status == "error"
+        or (
+            event.image_state == "error"
+            and not (progress and progress.state == "completed")
+        )
+        or (progress and progress.state in {"failed", "cancelled"})
+    ):
+        key = "image_failed"
+    elif not event.is_generating_image:
+        key = "image_unavailable"
+    elif progress is None:
+        key = "image_preparing"
+    elif progress.state == "completed" or progress.phase in {"finalizing", "restoring"}:
+        key = "image_finalizing"
+    elif progress.phase in {"queued", "preparing"}:
+        key = "image_preparing"
+    else:
+        key = "image_generating"
+    return ui_text(f"chat.chat_view.{key}")
+
+
 class ImageProgressView(ui.column):
     def __init__(self, event: ToolEvent, item_index: int) -> None:
         super().__init__()
@@ -37,7 +63,7 @@ class ImageProgressView(ui.column):
         now = time.monotonic()
         self._elapsed = max(elapsed, self._elapsed_at(now))
         self._received = now
-        self._running = event.image_state == "running" and (
+        self._running = event.is_generating_image and (
             progress is None or progress.state == "running"
         )
         self.refresh()

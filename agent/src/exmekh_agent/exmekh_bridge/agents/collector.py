@@ -132,12 +132,16 @@ class TurnStreamCollector:
 
         return self.current_reasoning_block
 
-    def append_tool(self, ev: ToolEvent) -> None:
-        """Record a tool execution event and demarcate a generation step."""
+    def append_tool(self, ev: ToolEvent) -> bool:
+        """Record a tool event and report when execution starts."""
         count = len(self.tools)
         record_tool_event(self.tools, ev)
         if len(self.tools) != count:
             self.finish_stream_block()
+            if ev.is_running:
+                self._preparing_tool = False
+                return True
+        return False
 
     def turn_raw_history(self) -> list[dict[str, Any]]:
         return extract_turn_raw_history(

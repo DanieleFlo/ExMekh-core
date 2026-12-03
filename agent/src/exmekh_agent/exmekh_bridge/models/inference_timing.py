@@ -11,6 +11,8 @@ InferencePhase = Literal["prefill", "decode", "reasoning", "tool"]
 class InferenceTiming:
     phase: InferencePhase
     tokens_per_second: float | None
+    percent: int | None = None
+    awaiting_tool: bool = False
 
     @property
     def preparing_tool(self) -> bool:

@@ -25,7 +25,6 @@ from exmekh_agent.config.catalogs import message as app_text
 from exmekh_agent.exmekh_bridge.agents.steering import TurnSteering
 from exmekh_agent.exmekh_bridge.agents.sub_agents import SubAgentEventRouter
 from exmekh_agent.exmekh_bridge.models import SkillNode, TerminalStatus, ToolEvent
-from exmekh_agent.exmekh_bridge.tools.tool_events import tool_event_from_execution
 from exmekh_agent.utils.execution_clock import execution_timestamp
 
 logger = logging.getLogger(__name__)
@@ -215,7 +214,7 @@ class DeepAgentTurnEventHandler(DeepAgentEventHandler):
         event_type = str(event.type)
         call_id = event.tool_call_id
         now = execution_timestamp()
-        tool_event = tool_event_from_execution(event, now=now)
+        tool_event = self.event_router.observe_tool(event, now=now)
         if event_type == "tool_start":
             self.pending_skill_open_times[event.tool_name] = now
             self.pending_skill_call_ids[event.tool_name] = call_id

@@ -14,6 +14,7 @@ typedef enum {
 } suite_model_slot;
 #define SUITE_RECEIPTS 64
 #define SUITE_IMAGE_MAX 8
+#define SUITE_IMAGE_TOTAL_PIXELS 4194304u
 #define SUITE_UPLOAD_MAX (512ull * 1024 * 1024)
 #define SUITE_RECEIPT_MAX (64ull * 1024 * 1024)
 #define SUITE_PROGRESS_HEARTBEAT_SECONDS 10.0

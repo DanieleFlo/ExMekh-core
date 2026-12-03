@@ -1,6 +1,7 @@
 /* Native service boundary. Included after the server's queue primitives so all
  * operations, including file expiry and receipts, have one serialized owner. */
 #include "ds4_metal_memory.h"
+#include "ds4_qwen_image_reference.h"
 /* Catalog readers copy serialized data while holding this owner's lock; they
  * never borrow adapter state or keep the lock while sending HTTP responses. */
 static bool suite_catalog_init(suite_catalog *catalog) {
@@ -714,7 +715,7 @@ static void suite_append_model(buf *b, suite_state *q, suite_model_slot slot) {
         "\"operations\":%s,\"input_modalities\":%s,\"context_tokens\":%u,\"embedding_dimensions\":%s,"
         "\"limits\":{\"file_bytes\":536870912,\"storage_bytes\":%llu,\"files\":256,\"receipts\":64,\"max_inflight_requests\":8,"
         "\"receipt_bytes\":67108864,\"receipt_ttl_seconds\":600,\"media_ttl_seconds\":3600,"
-        "\"timeout_seconds\":%.0f,\"batch_items\":32,\"image_total_pixels\":4194304,\"reference_resolution\":0,\"output_formats\":[\"png\"]",
+        "\"timeout_seconds\":%.0f,\"batch_items\":32,\"image_total_pixels\":%u,\"reference_resolution\":0,\"output_formats\":[\"png\"]",
         resident ? "true" : "false", accepting_requests ? "true" : "false",
 #ifdef __APPLE__
         "false", /* Full Metal quality qualification is still open. */
@@ -726,8 +727,16 @@ static void suite_append_model(buf *b, suite_state *q, suite_model_slot slot) {
         embed ? "[\"embed\"]" : "[\"image_generate\",\"image_edit\"]",
         embed ? "[\"text\",\"image\",\"video\",\"audio\"]" : "[\"text\",\"image\"]",
         embed ? 8192 : 262144, embed ? "[768,512,256,128]" : "[]", (unsigned long long)q->quota,
-        embed || !q->image_timeout ? q->timeout : q->image_timeout
+        embed || !q->image_timeout ? q->timeout : q->image_timeout, SUITE_IMAGE_TOTAL_PIXELS
     );
+    if (!embed) {
+        const unsigned multiple = DS4_QWEN_IMAGE_REFERENCE_MULTIPLE;
+        buf_printf(b, ",\"image_reference\":{\"dimension_multiple\":%u,"
+            "\"max_dimension\":%u,\"min_pixels\":%u,\"max_pixels\":%u}",
+            multiple, DS4_QWEN_IMAGE_REFERENCE_MAX_EDGE,
+            DS4_QWEN_IMAGE_REFERENCE_MIN_TOKENS * multiple * multiple,
+            ds4_media_default_limits().pixels_per_frame);
+    }
 #ifdef __APPLE__
     buf_printf(b, ",\"admission_required\":true,\"memory_reserve_bytes\":%llu",
         (unsigned long long)ds4_metal_host_reserve_bytes());

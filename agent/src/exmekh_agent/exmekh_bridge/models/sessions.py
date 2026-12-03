@@ -7,11 +7,13 @@ import uuid
 from collections.abc import Iterator
 from typing import Any, Literal
 
+from exmekh_lib.config.runtime import RUNTIME
 from pydantic import BaseModel, Field
 
 from exmekh_agent.config.agents import DEFAULTS as AGENT_DEFAULTS
 from exmekh_agent.config.catalogs import message as app_text
 from exmekh_agent.config.provider import DEFAULTS as PROVIDER_DEFAULTS
+from exmekh_agent.exmekh_bridge.models.execution import ToolEvent
 from exmekh_agent.exmekh_bridge.models.messages import (
     ChatMessage,
     ImageAttachment,
@@ -236,6 +238,7 @@ class ChatSession(BaseModel):
         path: str,
         persistent_history: bool,
         user_message: str,
+        delegation_id: str | None = None,
     ) -> SubAgentConversation:
         conversation = self.find_sub_agent_conversation(conversation_id)
         if conversation is None:
@@ -257,8 +260,33 @@ class ChatSession(BaseModel):
                     value_1=conversation_id,
                 )
             )
-        conversation.start_call(user_message)
+        conversation.start_call(user_message, delegation_id)
         return conversation
+
+    def delegated_call_for(
+        self, event: ToolEvent, parent: ChatMessage | None
+    ) -> tuple[SubAgentConversation, ChatMessage] | None:
+        """Resolve the recorded invocation and fall back to unambiguous old records."""
+        if event.tool_name != RUNTIME.sub_agent_tool_name:
+            return None
+        if event.delegation_id:
+            for child in self.sub_agent_conversations:
+                if answer := child.find_delegated_answer(event.delegation_id):
+                    return child, answer
+            return None
+        if event.end_time is None:
+            return None
+        arguments = parent.arguments_for_tool(event) if parent else event.arguments
+        name, prompt = arguments.get("sub_agent"), arguments.get("text")
+        if not isinstance(name, str) or not isinstance(prompt, str):
+            return None
+        matches = [
+            (child, answer)
+            for child in self.sub_agent_conversations
+            if child.path.rsplit("/", 1)[-1] == name
+            for answer in child.legacy_answers(prompt, event.timestamp, event.end_time)
+        ]
+        return matches[0] if len(matches) == 1 else None
 
     def cleanup_active_sub_agents(self) -> None:
         """Close any unclosed sub-agent conversations after interruption or error."""

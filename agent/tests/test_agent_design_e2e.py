@@ -5,7 +5,10 @@ from pathlib import Path
 import pytest
 from playwright.async_api import async_playwright, expect
 
+from exmekh_agent.exmekh_bridge.models import ChatMessage, ChatSession, ToolEvent
+from exmekh_agent.ui.graph.graph_data import build_graph_data_from_session
 from tests.browser_support import (
+    BrowserTestServer,
     get_edge_executable,
     send_command,
     start_mock_server,
@@ -16,6 +19,82 @@ from tests.browser_support import (
 @pytest.fixture(scope="module")
 def design_server():
     yield from start_mock_server(0, "tests.run_message_edit_agent")
+
+
+async def test_nested_sub_agent_activity_and_output_survive_reload(tmp_path):
+    session = ChatSession(
+        title="Nested delegation",
+        messages=[
+            ChatMessage(role="user", content="Delegate"),
+            ChatMessage(
+                role="assistant",
+                tool_events=[
+                    ToolEvent(tool_name="call_sub_agent", delegation_id="outer"),
+                ],
+            ),
+        ],
+    )
+    parent = session.start_sub_agent_conversation(
+        "parent", "main/research", True, "Research", "outer"
+    )
+    parent.add_tool_event(ToolEvent(tool_name="call_sub_agent", delegation_id="inner"))
+    child = session.start_sub_agent_conversation(
+        "child", "main/research/check", False, "Check", "inner"
+    )
+    child.add_tool_event(ToolEvent(tool_name="lookup"))
+    child.complete_call("Checked result", [])
+    parent.complete_call("Research result", [])
+    graph = build_graph_data_from_session(session)
+    assert (
+        next(line for line in graph.histories if line.id == child.id).parent_history_id
+        == parent.id
+    )
+    assert any(
+        node.sub_agent_target_id == child.id
+        for line in graph.histories
+        if line.id == parent.id
+        for node in line.nodes
+    )
+
+    chats = tmp_path / "chats"
+    chats.mkdir()
+    (chats / f"{session.id}.json").write_text(
+        session.model_dump_json(), encoding="utf-8"
+    )
+    with BrowserTestServer(
+        tmp_path, environment={"EXMEKH_AGENT_TEST_BYPASS_CORE_HTTP": "1"}
+    ) as url:
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(
+                executable_path=get_edge_executable(), headless=True
+            )
+            try:
+                page = await browser.new_page()
+                await page.goto(url, wait_until="networkidle")
+                parent_header = page.get_by_role(
+                    "button", name="Sub-agent: research", exact=True
+                )
+                child_header = page.get_by_role(
+                    "button", name="Sub-agent: check", exact=True
+                )
+                await expect(child_header).to_be_hidden()
+                await parent_header.press("Enter")
+                await expect(child_header).to_be_visible()
+                await child_header.press("Space")
+                body = child_header.locator("+ .sub-agent-activity")
+                lookup = body.get_by_text("Tool: lookup", exact=True)
+                await expect(lookup).to_be_visible()
+                parent_box, child_box, tool_box = [
+                    await element.bounding_box()
+                    for element in (parent_header, child_header, lookup)
+                ]
+                assert parent_box["x"] < child_box["x"] < tool_box["x"]
+                await body.get_by_text("Sub-agent output", exact=True).click()
+                await expect(
+                    body.locator(".skill-output-panel .output-text")
+                ).to_contain_text("Checked result")
+            finally:
+                await browser.close()
 
 
 async def choose_agent(dialog, page, name: str):
@@ -225,6 +304,22 @@ async def test_project_profile_chat_override_and_custom_canvas_mock_request(
                 data["session"]["messages"][-1]["content"]
                 == "Reply: Delegate custom agent"
             )
+            header = page.get_by_role("button", name="Sub-agent: reviewer", exact=True)
+            for reload in (False, True):
+                if reload:
+                    await page.reload(wait_until="networkidle")
+                await expect(header).to_be_visible()
+                await header.click()
+                output = header.locator("+ .sub-agent-activity").get_by_text(
+                    "Sub-agent output", exact=True
+                )
+                await expect(output).to_be_visible()
+                await output.click()
+                await expect(
+                    header.locator(
+                        "+ .sub-agent-activity .skill-output-panel .output-text"
+                    )
+                ).to_contain_text("Reply:")
         finally:
             await browser.close()
 

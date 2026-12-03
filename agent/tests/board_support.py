@@ -29,18 +29,35 @@ async def open_board(page, server):
     return board
 
 
+async def open_connection_options(page: Page, board: Locator) -> Locator:
+    select = board.get_by_label("Connect to", exact=True)
+    await expect(select).to_be_enabled()
+    await select.press("ArrowDown")
+    options = page.get_by_role("option")
+    await expect(options.first).to_be_visible()
+    return options
+
+
 async def candidates(page, board):
-    await board.get_by_label("Connect to", exact=True).click()
-    await expect(page.get_by_role("option").first).to_be_visible()
-    labels = await page.get_by_role("option").all_text_contents()
+    options = await open_connection_options(page, board)
+    labels = await options.all_text_contents()
     await page.keyboard.press("Escape")
+    await expect(options).to_have_count(0)
     return {label.strip() for label in labels}
 
 
 async def connect(page, board, label):
-    await board.get_by_label("Connect to", exact=True).click()
+    await open_connection_options(page, board)
     await page.get_by_role("option", name=label, exact=True).click()
-    await board.get_by_role("button", name="Connect", exact=True).click()
+    button = board.get_by_role("button", name="Connect", exact=True)
+    previous_button = await button.element_handle()
+    try:
+        await button.click()
+        await page.wait_for_function(
+            "button => !button.isConnected", arg=previous_button
+        )
+    finally:
+        await previous_button.dispose()
 
 
 # Read rendered state only: no application mutation or private Python state.

@@ -97,8 +97,12 @@ ds4_status qi_reference_plan(const ds4_qwen_image_reference *r,
     *h = round32(width / ratio);
   }
   uint32_t planned_w, planned_h;
-  if (!*w || !*h || *w > 2048 || *h > 2048 || *w % 32 || *h % 32 ||
-      !ds4_image_qwen3vl_plan(*w, *h, 64, 16384, &planned_w, &planned_h))
+  if (!*w || !*h || *w > DS4_QWEN_IMAGE_REFERENCE_MAX_EDGE ||
+      *h > DS4_QWEN_IMAGE_REFERENCE_MAX_EDGE ||
+      *w % DS4_QWEN_IMAGE_REFERENCE_MULTIPLE ||
+      *h % DS4_QWEN_IMAGE_REFERENCE_MULTIPLE ||
+      !ds4_image_qwen3vl_plan(*w, *h, DS4_QWEN_IMAGE_REFERENCE_MIN_TOKENS,
+                              16384, &planned_w, &planned_h))
     return DS4_STATUS_INVALID;
   return planned_w == *w && planned_h == *h ? DS4_STATUS_OK
                                             : DS4_STATUS_UNSUPPORTED;

@@ -26,12 +26,12 @@ from exmekh_agent.config.agents import DEFAULTS as AGENT_DEFAULTS
 from exmekh_agent.config.catalogs import message as app_text
 from exmekh_agent.exmekh_bridge.agents.cancellation import raise_if_cancelled
 from exmekh_agent.exmekh_bridge.models import ToolEvent
+from exmekh_agent.exmekh_bridge.models.execution import ImageState
 
 logger = logging.getLogger(__name__)
 
 
 ApprovalState = Literal["pending", "approved", "denied"]
-ImageState = Literal["running", "completed", "error"]
 ToolCallback = Callable[[ToolEvent], None]
 
 
@@ -299,6 +299,6 @@ class ImagePreviews(AfterTool):
         self.feedback.update(
             context.call_id,
             image_urls=urls,
-            image_state="completed" if urls else "error",
+            image_state="completed" if urls else "unavailable",
         )
         return result

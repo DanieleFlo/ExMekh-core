@@ -77,6 +77,65 @@ def test_progress_updates_preserve_invocation_structure_and_results():
     assert message.has_same_execution_details(changed)
 
 
+@pytest.mark.parametrize(
+    ("fields", "has_preview", "text"),
+    [
+        ({"status": "running"}, False, "Preparing image generation…"),
+        (
+            {"image_state": "running", "image_progress": progress(phase="queued")},
+            False,
+            "Preparing image generation…",
+        ),
+        (
+            {"image_state": "running", "image_progress": progress(phase="restoring")},
+            False,
+            "Finalizing image…",
+        ),
+        (
+            {"image_state": "running", "image_progress": progress()},
+            False,
+            "Generating image…",
+        ),
+        (
+            {"image_state": "error"},
+            False,
+            "Image generation failed. Open the tool output for details.",
+        ),
+        (
+            {"image_state": "unavailable"},
+            False,
+            "Image generation finished without an image.",
+        ),
+        ({"image_state": "unavailable"}, True, "Image ready"),
+        ({"image_state": "completed"}, False, "Image ready"),
+        ({"image_urls": ["preview"]}, False, "Image ready"),
+        (
+            {"status": "error"},
+            False,
+            "Image generation failed. Open the tool output for details.",
+        ),
+        (
+            {"image_progress": progress(state="failed", type="operation.failed")},
+            False,
+            "Image generation failed. Open the tool output for details.",
+        ),
+        (
+            {
+                "image_state": "error",
+                "image_progress": progress(
+                    state="completed", type="operation.completed"
+                ),
+            },
+            False,
+            "Image generation finished without an image.",
+        ),
+    ],
+)
+def test_image_status_covers_service_and_preview_outcomes(fields, has_preview, text):
+    event = ToolEvent(tool_name="generate-image", **fields)
+    assert image_progress.image_status_text(event, has_preview=has_preview) == text
+
+
 def test_image_tool_respects_attachment_routes_and_edit_support(tmp_path):
     def routes():
         return {"llm.png": False, "reference.png": True}

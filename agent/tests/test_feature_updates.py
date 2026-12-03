@@ -275,9 +275,15 @@ def test_cancelled_or_failed_image_generation_does_not_leave_a_loading_box():
 
 def test_removed_generated_original_does_not_fail_a_successful_tool(tmp_path, caplog):
     feedback = ToolFeedback()
+    events = []
+    feedback.publish(
+        ToolEvent(tool_name="generate-image", tool_call_id="image"), events.append
+    )
     context = ToolContext({}, tmp_path, (), "image")
     result = {"images": [{"path": "removed.png"}]}
     assert ImagePreviews(feedback).handle(context, result) is result
+    assert events[-1].image_state == "unavailable"
+    assert events[-1].execution_status == "completed"
     assert "Unable to retain a generated image preview" in caplog.text
 
 

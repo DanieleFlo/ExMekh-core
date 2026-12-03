@@ -16,7 +16,7 @@ from exmekh_agent.exmekh_bridge.models.inference_timing import (
 _TIMING_HEADER = "X-DS4-Stream-Timing"
 _MAX_TIMING_LINE = 128
 _TIMING_LINE = re.compile(
-    rb": ds4-timing (prefill|decode|reasoning|tool) (\d{1,10}) (\d{1,12})\r?"
+    rb": ds4-timing (prefill|decode|reasoning|tool) (\d{1,10}) (\d{1,12})(?: (\d{1,10}))?\r?"
 )
 
 
@@ -26,23 +26,38 @@ class _TimingStream(SyncByteStream):
         self._observe = observe
         self._line = b""
         self._discard_line = False
-        self._reported = False
+        self._last: InferenceTiming | None = None
+        self._drained = False
 
-    def _read_timing(self, line: bytes) -> InferenceTiming | None:
-        if self._discard_line or len(self._line) + len(line) > _MAX_TIMING_LINE:
-            return None
-        match = _TIMING_LINE.fullmatch(self._line + line)
+    @staticmethod
+    def _read_timing(line: bytes) -> InferenceTiming | None:
+        match = _TIMING_LINE.fullmatch(line)
         if not match:
             return None
-        phase, tokens, milliseconds = match.groups()
+        phase, tokens, milliseconds, total_tokens = match.groups()
         count, elapsed = int(tokens), int(milliseconds)
         rate = count * 1000 / elapsed if count and elapsed else None
-        return InferenceTiming(cast(InferencePhase, phase.decode()), rate)
+        total = int(total_tokens or b"0")
+        percent = (
+            count * 100 // total if phase == b"prefill" and 0 < total >= count else None
+        )
+        return InferenceTiming(cast(InferencePhase, phase.decode()), rate, percent)
 
     def _consume(self, chunk: bytes) -> Iterator[bytes]:
         forwarded = start = 0
         while (end := chunk.find(b"\n", start)) != -1:
-            timing = self._read_timing(chunk[start:end])
+            timing = None
+            if (
+                not self._discard_line
+                and len(self._line) + end - start <= _MAX_TIMING_LINE
+            ):
+                line = self._line + chunk[start:end]
+                timing = self._read_timing(line)
+                if line.rstrip(b"\r") in (
+                    b"data: [DONE]",
+                    b"event: response.completed",
+                ):
+                    self._drained = True
             self._line = b""
             self._discard_line = False
             start = end + 1
@@ -50,7 +65,7 @@ class _TimingStream(SyncByteStream):
                 # Let the SSE consumer process earlier events before changing phase.
                 yield chunk[forwarded:start]
                 forwarded = start
-                self._reported = True
+                self._last = timing
                 self._observe(timing)
         if not self._discard_line:
             if len(self._line) + len(chunk) - start <= _MAX_TIMING_LINE:
@@ -64,14 +79,20 @@ class _TimingStream(SyncByteStream):
     def __iter__(self) -> Iterator[bytes]:
         for chunk in self._stream:
             yield from self._consume(chunk)
+        self._drained = True
 
     def close(self) -> None:
         try:
             self._stream.close()
         finally:
-            if self._reported:
-                self._reported = False
-                self._observe(None)
+            if self._last is not None:
+                waiting = self._drained and self._last.preparing_tool
+                self._last = None
+                self._observe(
+                    InferenceTiming("tool", None, awaiting_tool=True)
+                    if waiting
+                    else None
+                )
 
 
 def timing_client(

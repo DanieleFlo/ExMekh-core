@@ -1,0 +1,424 @@
+diff --git a/src/exmekh_lib/config/native_suite.py b/src/exmekh_lib/config/native_suite.py
+index e390b8e..e2eb073 100644
+--- a/src/exmekh_lib/config/native_suite.py
++++ b/src/exmekh_lib/config/native_suite.py
+@@ -81,14 +81,17 @@ class NativeSuiteSettings:
+     preview_scale: float = 1.0
+     timeout_seconds: float = 600
+     image_default_dimension: ImageDimension = 2048
+-    image_batch_pixels: int = 4_194_304
+     image_description: str = (
+         "Generate or edit images using the configured native image model. Supply an "
+-        "ordered list of reference paths for editing. Returns media IDs, local PNG "
++        "ordered list of image file paths inside the agent workspace for editing. "
++        "Use paths relative to that workspace. The tool reads the files, converts them "
++        "to PNG, and fits the references to the image server's requirements while "
++        "preserving their proportions. Returns media IDs, local PNG "
+         "paths, seeds, recipe and dimensions. include_image_in_result attaches "
+         "labeled previews to the next model request; preview_scale changes previews only. "
+         "Width and height are independent multiples of 32 from 32 through 2048, "
+-        "listed in their enums; n * width * height must not exceed 4194304 pixels. "
++        "listed in their enums. Use the pixel limit or smaller size reported by the "
++        "server if it rejects an output size. "
+         "Use 2K for fine detail unless the user requests a smaller image: "
+         "2048x2048 square, 2048x1536 landscape, 1536x2048 portrait, or 2048x1152 for 16:9. "
+         "Smaller dimensions reduce available detail; 1920x1080 and 2560x1440 are unsupported. "
+@@ -110,15 +113,26 @@ class NativeSuiteSettings:
+     invalid_path: str = "Media paths must stay inside the workspace."
+     invalid_dimensions: str = "Width and height must each be a supported integer multiple of 32 from 32 to 2048."
+     invalid_count: str = "n must be an integer from 1 to 8."
+-    invalid_image_batch: str = "n * width * height must not exceed 4194304 pixels."
+     invalid_image_format: str = "The native image service supports PNG output only."
+     invalid_image_background: str = "background must be auto, opaque or transparent."
+     invalid_image_seed: str = (
+         "seed must be a uint64 integer and leave room for all images in the batch."
+     )
+     invalid_reference: str = (
+-        "Every image reference must be an existing file inside the workspace."
++        "Image reference {path!r} must be an existing file inside the workspace."
+     )
++    unreadable_reference: str = "Cannot decode image reference {path!r}."
++    oversized_reference: str = (
++        "Image reference {path!r} is too large to decode locally."
++    )
++    oversized_reference_hint: str = (
++        "Export a smaller copy with the same proportions and use that file."
++    )
++    reference_hint: str = "Use the path of a readable raster image in the agent workspace, or attach the image."
++    invalid_reference_limits: str = (
++        "The image server reports incompatible reference dimensions."
++    )
++    reference_limits_hint: str = "Check the image model's limits on the server."
+ 
+ 
+ NATIVE_SUITE = NativeSuiteSettings()
+diff --git a/src/exmekh_lib/core/models/image_reference.py b/src/exmekh_lib/core/models/image_reference.py
+new file mode 100644
+index 0000000..2d627cc
+--- /dev/null
++++ b/src/exmekh_lib/core/models/image_reference.py
+@@ -0,0 +1,91 @@
++"""Prepare raster references using the receiving image model's geometry."""
++
++from math import ceil, sqrt
++from pathlib import Path
++
++from PIL import Image, ImageOps
++from pydantic import BaseModel, PositiveInt
++
++from exmekh_lib.config.native_suite import NATIVE_SUITE
++from exmekh_lib.utils.tool_errors import ToolInputError
++
++
++class ImageReferenceLimits(BaseModel):
++    dimension_multiple: PositiveInt
++    max_dimension: PositiveInt
++    min_pixels: PositiveInt
++    max_pixels: PositiveInt
++
++    def canvas_for(self, width: int, height: int) -> tuple[tuple[int, int], float]:
++        multiple = self.dimension_multiple
++        area = width * height
++        scale = min(
++            max(1.0, sqrt(self.min_pixels / area)),
++            self.max_dimension / max(width, height),
++            sqrt(self.max_pixels / area),
++        )
++        ideal_height = ceil(height * scale / multiple) * multiple
++        max_width = min(self.max_dimension, self.max_pixels // multiple)
++        best: tuple[float, int, int, int] | None = None
++        for canvas_width in range(multiple, max_width + 1, multiple):
++            low = ceil(self.min_pixels / (canvas_width * multiple)) * multiple
++            high = min(self.max_dimension, self.max_pixels // canvas_width)
++            high -= high % multiple
++            if low <= high:
++                canvas_height = min(high, max(low, ideal_height))
++                fit = min(scale, canvas_width / width, canvas_height / height)
++                # Prefer the largest content scale, then the least padding.
++                candidate = (
++                    fit,
++                    -canvas_width * canvas_height,
++                    canvas_width,
++                    canvas_height,
++                )
++                if best is None or candidate > best:
++                    best = candidate
++        if best is None:
++            raise ToolInputError(
++                NATIVE_SUITE.invalid_reference_limits,
++                code="invalid_image_reference_limits",
++                hint=NATIVE_SUITE.reference_limits_hint,
++                details=self.model_dump(),
++            )
++        fit, _, canvas_width, canvas_height = best
++        return (canvas_width, canvas_height), fit
++
++
++def read_raster(path: Path) -> Image.Image:
++    try:
++        with Image.open(path) as source:
++            image = ImageOps.exif_transpose(source)
++            return image.convert("RGBA" if image.has_transparency_data else "RGB")
++    except Image.DecompressionBombError as error:
++        raise ToolInputError(
++            NATIVE_SUITE.oversized_reference.format(path=path.name),
++            code="image_reference_too_large",
++            hint=NATIVE_SUITE.oversized_reference_hint,
++            details={"path": str(path)},
++        ) from error
++    except (OSError, ValueError) as error:
++        raise ToolInputError(
++            NATIVE_SUITE.unreadable_reference.format(path=path.name),
++            code="unreadable_image_reference",
++            hint=NATIVE_SUITE.reference_hint,
++            details={"path": str(path)},
++        ) from error
++
++
++def prepare_reference(path: Path, limits: ImageReferenceLimits | None) -> Image.Image:
++    image = read_raster(path)
++    if limits is None:
++        return image
++    (canvas_width, canvas_height), scale = limits.canvas_for(*image.size)
++    width = max(1, round(image.width * scale))
++    height = max(1, round(image.height * scale))
++    if image.size != (width, height):
++        image = image.resize((width, height), resample=Image.Resampling.LANCZOS)
++    if image.size == (canvas_width, canvas_height):
++        return image
++    canvas = Image.new(image.mode, (canvas_width, canvas_height))
++    canvas.paste(image, ((canvas_width - width) // 2, (canvas_height - height) // 2))
++    return canvas
+diff --git a/src/exmekh_lib/core/models/native_media_tools.py b/src/exmekh_lib/core/models/native_media_tools.py
+index 45fb6a4..58c4b17 100644
+--- a/src/exmekh_lib/core/models/native_media_tools.py
++++ b/src/exmekh_lib/core/models/native_media_tools.py
+@@ -10,6 +10,7 @@ from typing import Literal
+ from PIL import Image
+ 
+ from exmekh_lib.config.native_suite import NATIVE_SUITE, ImageCount, ImageDimension
++from exmekh_lib.core.models.image_reference import prepare_reference
+ from exmekh_lib.core.models.native_suite import (
+     ImageBatch,
+     NativeSuiteClient,
+@@ -18,6 +19,7 @@ from exmekh_lib.core.models.native_suite import (
+ from exmekh_lib.core.models.tool import AttachedToolResult
+ from exmekh_lib.core.models.user_message import ImagesUserMessage, UserMessage
+ from exmekh_lib.interfaces.operation_progress import operation_progress_observer
++from exmekh_lib.utils.tool_errors import ToolInputError
+ 
+ 
+ def workspace_media(work_root: Path, path: str) -> Path:
+@@ -52,14 +54,28 @@ def generate_images(
+     )
+     if not 0 < preview_scale <= 1:
+         raise ValueError(NATIVE_SUITE.invalid_scale)
+-    paths = [workspace_media(work_root, path) for path in images or []]
+-    if any(not path.is_file() for path in paths):
+-        raise ValueError(NATIVE_SUITE.invalid_reference)
++    paths = []
++    for path in images or []:
++        resolved = workspace_media(work_root, path)
++        if not resolved.is_file():
++            raise ToolInputError(
++                NATIVE_SUITE.invalid_reference.format(path=path),
++                code="invalid_image_reference_path",
++                hint=NATIVE_SUITE.reference_hint,
++                details={"path": path},
++            )
++        paths.append(resolved)
+     directory = workspace_media(
+         work_root, f".exmekh_lib/generated-media/{uuid.uuid4().hex}"
+     )
+     with native_suite_client() as suite:
+-        references = [suite.upload(path, kind="image") for path in paths]
++        limits = suite.image_reference_limits() if paths else None
++        references = [
++            suite.upload_image(
++                prepare_reference(path, limits), filename=path.with_suffix(".png").name
++            )
++            for path in paths
++        ]
+         response = suite.images(
+             prompt,
+             images=references,
+diff --git a/src/exmekh_lib/core/models/native_suite.py b/src/exmekh_lib/core/models/native_suite.py
+index f930b17..480f0e5 100644
+--- a/src/exmekh_lib/core/models/native_suite.py
++++ b/src/exmekh_lib/core/models/native_suite.py
+@@ -17,11 +17,12 @@ from typing import Any, Literal, get_args
+ from httpx2 import Request as HTTPRequest
+ from httpx2 import Response as HTTPResponse
+ from openai import APIStatusError, OpenAI, Stream
+-from PIL import Image, ImageOps
++from PIL import Image
+ from pydantic import BaseModel, Field
+ 
+ from exmekh_lib.config.native_suite import NATIVE_SUITE, ImageCount, ImageDimension
+ from exmekh_lib.config.provider import DEFAULT_PROVIDER_SETTINGS
++from exmekh_lib.core.models.image_reference import ImageReferenceLimits, read_raster
+ from exmekh_lib.interfaces.operation_progress import OperationProgress
+ 
+ _IMAGE_UPLOAD_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
+@@ -86,6 +87,10 @@ class ImageBatch(BaseModel):
+             raise ValueError(NATIVE_SUITE.invalid_response)
+ 
+ 
++class NativeLimits(BaseModel):
++    image_reference: ImageReferenceLimits | None = None
++
++
+ class NativeCapabilities(BaseModel):
+     version: Literal[1]
+     revision: str
+@@ -96,6 +101,7 @@ class NativeCapabilities(BaseModel):
+     resident: bool
+     ready: bool
+     image_progress_version: Literal[1] | None = None
++    limits: NativeLimits = Field(default_factory=NativeLimits)
+ 
+ 
+ class NativeModel(BaseModel):
+@@ -120,6 +126,16 @@ class NativeSuiteClient:
+             if item["id"] in (self._image_model, NATIVE_SUITE.embedding_model)
+         ]
+ 
++    def image_reference_limits(self) -> ImageReferenceLimits | None:
++        return next(
++            (
++                model.ds4.limits.image_reference
++                for model in self.models()
++                if model.id == self._image_model
++            ),
++            None,
++        )
++
+     def upload(
+         self, path: Path, *, kind: Literal["image", "video", "audio"]
+     ) -> MediaContent:
+@@ -130,12 +146,9 @@ class NativeSuiteClient:
+         if kind == "image" and mime not in _IMAGE_UPLOAD_MIME_TYPES:
+             # The suite accepts PNG, JPEG and WebP. Decode other raster inputs
+             # once and reuse the normal PNG upload path.
+-            with Image.open(path) as source:
+-                image = ImageOps.exif_transpose(source)
+-                mode = "RGBA" if image.has_transparency_data else "RGB"
+-                return self.upload_image(
+-                    image.convert(mode), filename=path.with_suffix(".png").name
+-                )
++            return self.upload_image(
++                read_raster(path), filename=path.with_suffix(".png").name
++            )
+         with path.open("rb") as source:
+             response = self._transport.files.create(
+                 file=(path.name, source, mime),
+@@ -211,8 +224,6 @@ class NativeSuiteClient:
+             raise ValueError(NATIVE_SUITE.invalid_dimensions)
+         if type(n) is not int or n not in get_args(ImageCount):
+             raise ValueError(NATIVE_SUITE.invalid_count)
+-        if n * width * height > NATIVE_SUITE.image_batch_pixels:
+-            raise ValueError(NATIVE_SUITE.invalid_image_batch)
+         if output_format != "png":
+             raise ValueError(NATIVE_SUITE.invalid_image_format)
+         if background not in ("auto", "opaque", "transparent"):
+diff --git a/tests/core/models/test_native_suite.py b/tests/core/models/test_native_suite.py
+index aa3034e..6e70dae 100644
+--- a/tests/core/models/test_native_suite.py
++++ b/tests/core/models/test_native_suite.py
+@@ -22,6 +22,7 @@ from exmekh_lib.core.agents.tools.deep_tools import DeepTools
+ from exmekh_lib.core.cache.user_message_codec import user_message_image_urls
+ from exmekh_lib.core.models import native_suite
+ from exmekh_lib.core.models.client import Client
++from exmekh_lib.core.models.image_reference import ImageReferenceLimits, read_raster
+ from exmekh_lib.core.models.native_media_tools import (
+     generate_images,
+     workspace_media,
+@@ -37,6 +38,7 @@ from exmekh_lib.core.models.native_suite import (
+ from exmekh_lib.core.models.system_message import SystemMessage
+ from exmekh_lib.core.models.tool import AttachedToolResult
+ from exmekh_lib.interfaces.provider import Provider
++from exmekh_lib.utils.tool_errors import ToolInputError
+ 
+ 
+ def transport(handler):
+@@ -49,6 +51,30 @@ def transport(handler):
+     )
+ 
+ 
++def test_image_reference_errors_distinguish_bad_pixels_and_bad_server_limits(
++    tmp_path, monkeypatch
++):
++    bad_image = tmp_path / "corrupt.png"
++    bad_image.write_text("invalid image", encoding="utf-8")
++    with pytest.raises(ToolInputError) as corrupt:
++        read_raster(bad_image)
++    assert corrupt.value.code == "unreadable_image_reference"
++    assert corrupt.value.details == {"path": str(bad_image)}
++
++    Image.new("RGB", (4, 4), "red").save(bad_image)
++    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1)
++    with pytest.raises(ToolInputError) as oversized:
++        read_raster(bad_image)
++    assert oversized.value.code == "image_reference_too_large"
++
++    limits = ImageReferenceLimits(
++        dimension_multiple=32, max_dimension=64, min_pixels=4096, max_pixels=1024
++    )
++    with pytest.raises(ToolInputError) as incompatible:
++        limits.canvas_for(100, 50)
++    assert incompatible.value.code == "invalid_image_reference_limits"
++
++
+ def image_response(width=32, height=32, *, n=1, raw=b""):
+     return {
+         "created": 1,
+@@ -328,7 +354,6 @@ def test_all_advertised_image_dimensions_reach_transport():
+         {"n": 0},
+         {"n": 9},
+         {"n": True},
+-        {"n": 2, "width": 2048, "height": 2048},
+         {"output_format": "jpeg"},
+         {"background": "invalid"},
+         {"seed": -1},
+@@ -391,7 +416,9 @@ def test_missing_or_directory_reference_is_rejected_before_any_upload(
+     )
+     with (
+         native_suite_context(lambda: suite),
+-        pytest.raises(ValueError, match=NATIVE_SUITE.invalid_reference),
++        pytest.raises(
++            ValueError, match=NATIVE_SUITE.invalid_reference.format(path=reference)
++        ),
+     ):
+         generate_images(tmp_path, "red", images=["reference.png", reference])
+     assert not (tmp_path / ".exmekh_lib").exists()
+@@ -456,13 +483,44 @@ def test_maximum_seed_leaves_room_for_the_entire_batch(n):
+     assert len(suite.images("red", width=32, height=32, n=n, seed=seed).data) == n
+ 
+ 
+-def test_generated_image_previews_can_be_reused_as_edit_references(tmp_path):
+-    path = tmp_path / "reference.png"
+-    path.write_bytes(png_payload())
++@pytest.mark.parametrize("extension", ["png", "bmp"])
++def test_generated_image_previews_can_be_reused_as_edit_references(tmp_path, extension):
++    path = tmp_path / f"reference.{extension}"
++    Image.new("RGB", (120, 61), "red").save(path)
++    original = path.read_bytes()
+     requests = []
+ 
+     def handler(request):
+         requests.append(request)
++        if request.url.path == "/v1/models":
++            return httpx2.Response(
++                200,
++                json={
++                    "data": [
++                        {
++                            "id": NATIVE_SUITE.image_model,
++                            "ds4": {
++                                "version": 1,
++                                "revision": "test",
++                                "profile": "bf16-native-v1",
++                                "operations": ["image_edit"],
++                                "input_modalities": ["image"],
++                                "configured": True,
++                                "resident": False,
++                                "ready": True,
++                                "limits": {
++                                    "image_reference": {
++                                        "dimension_multiple": 16,
++                                        "max_dimension": 64,
++                                        "min_pixels": 1024,
++                                        "max_pixels": 3072,
++                                    }
++                                },
++                            },
++                        }
++                    ]
++                },
++            )
+         if request.url.path == "/v1/files":
+             return httpx2.Response(
+                 200,
+@@ -485,7 +543,7 @@ def test_generated_image_previews_can_be_reused_as_edit_references(tmp_path):
+     assert suite.content("reference") == png_payload()
+     with native_suite_context(lambda: suite):
+         result = generate_images(
+-            tmp_path, "edit", images=["reference.png"], width=32, height=32
++            tmp_path, "edit", images=[path.name], width=32, height=32
+         )
+         assert isinstance(result, AttachedToolResult)
+         assert [
+@@ -494,6 +552,13 @@ def test_generated_image_previews_can_be_reused_as_edit_references(tmp_path):
+             if isinstance(part, Image.Image)
+         ] == [(32, 32)]
+     assert requests[-1].url.path == "/v1/images/edits"
++    multipart = requests[-2].read()
++    signature = b"\x89PNG\r\n\x1a\n"
++    with Image.open(io.BytesIO(multipart[multipart.index(signature) :])) as uploaded:
++        assert uploaded.size == (64, 48)
++        left, top, right, bottom = uploaded.getbbox()
++        assert (right - left, bottom - top) == (64, 33)
++    assert path.read_bytes() == original
+     with pytest.raises(ValueError, match=NATIVE_SUITE.invalid_scale):
+         generate_images(tmp_path, "invalid preview", preview_scale=0)
+ 

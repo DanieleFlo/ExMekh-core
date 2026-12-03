@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 from uuid import uuid4
 
+from exmekh_lib.config.runtime import RUNTIME
 from exmekh_lib.core.agents.deep_agent import (
     DeepAgentCompactionProgressEvent,
     DeepAgentEvent,
@@ -58,7 +59,18 @@ class SubAgentEvent:
     tool_event: ToolEvent | None = None
     model_context: ModelContextCheckpoint | None = None
     compaction_progress: DeepAgentCompactionProgressEvent | None = None
+    delegation_id: str | None = None
     timestamp: float = field(default_factory=execution_timestamp)
+
+    @property
+    def changes_status(self) -> bool:
+        return self.action in {"started", "completed", "error"}
+
+
+@dataclass(frozen=True, slots=True)
+class _Delegation:
+    call_id: str
+    id: str
 
 
 class SubAgentEventRouter:
@@ -73,9 +85,34 @@ class SubAgentEventRouter:
         self._on_event = on_event
         self._feedback = feedback
         self._active_nodes: list[ObservedNode] = []
+        self._delegations: dict[ObservedNode | None, _Delegation] = {}
 
-    def enter(self, node: ObservedNode) -> None:
+    @property
+    def _active_node(self) -> ObservedNode | None:
+        return self._active_nodes[-1] if self._active_nodes else None
+
+    def observe_tool(
+        self, event: DeepAgentExecutionEvent, *, now: float | None = None
+    ) -> ToolEvent:
+        tool = tool_event_from_execution(event, now=now)
+        if event.tool_name == RUNTIME.sub_agent_tool_name:
+            scope = self._active_node
+            delegation = self._delegations.get(scope)
+            if event.is_tool_running and (
+                delegation is None or delegation.call_id != event.tool_call_id
+            ):
+                delegation = _Delegation(event.tool_call_id, str(uuid4()))
+                self._delegations[scope] = delegation
+            if delegation and delegation.call_id == event.tool_call_id:
+                tool.delegation_id = delegation.id
+                if not event.is_tool_running:
+                    del self._delegations[scope]
+        return tool
+
+    def enter(self, node: ObservedNode) -> str | None:
+        delegation = self._delegations.get(self._active_node)
         self._active_nodes.append(node)
+        return delegation.id if delegation else None
 
     def leave(self, node: ObservedNode) -> None:
         if not self._active_nodes or self._active_nodes[-1] is not node:
@@ -85,6 +122,7 @@ class SubAgentEventRouter:
                 )
             )
         self._active_nodes.pop()
+        self._delegations.pop(node, None)
 
     def publish(self, event: SubAgentEvent) -> None:
         if self._feedback is not None and event.tool_event is not None:
@@ -120,7 +158,7 @@ class ObservedNode(Node):
         self.path = path
         self._event_router = event_router
         self._conversation_id = str(uuid4())
-        self._active_call_id: str | None = None
+        self._active_conversation_id: str | None = None
         self._archive = HistoryArchive()
 
     def restore_conversation(
@@ -139,20 +177,15 @@ class ObservedNode(Node):
             )
 
     def forward_stream_event(self, event: DeepAgentEvent) -> None:
-        if self._active_call_id is None:
+        if self._active_conversation_id is None:
             return
         shared = {
-            "id": self._active_call_id,
+            "id": self._active_conversation_id,
             "path": self.path,
             "persistent_history": self.persistent_history,
         }
         if isinstance(event, DeepAgentHistoryCompactionEvent):
-            self._archive.record_compaction(
-                event.replaced_history,
-                history=event.history,
-                skill_path=event.skill_path,
-                depth=event.depth,
-            )
+            self._archive.record_applied(event)
             self._event_router.publish(
                 SubAgentEvent(
                     action="history",
@@ -188,7 +221,7 @@ class ObservedNode(Node):
         elif isinstance(event, DeepAgentExecutionEvent):
             child_event = SubAgentEvent(
                 action="tool",
-                tool_event=tool_event_from_execution(event),
+                tool_event=self._event_router.observe_tool(event),
                 **shared,
             )
         else:
@@ -202,8 +235,8 @@ class ObservedNode(Node):
         conversation_id = (
             self._conversation_id if self.persistent_history else str(uuid4())
         )
-        self._active_call_id = conversation_id
-        self._event_router.enter(self)
+        self._active_conversation_id = conversation_id
+        delegation_id = self._event_router.enter(self)
         try:
             self._event_router.publish(
                 SubAgentEvent(
@@ -212,6 +245,7 @@ class ObservedNode(Node):
                     path=self.path,
                     persistent_history=self.persistent_history,
                     user_message=user_message,
+                    delegation_id=delegation_id,
                 )
             )
             response = super().run(user_message)
@@ -239,4 +273,4 @@ class ObservedNode(Node):
             raise
         finally:
             self._event_router.leave(self)
-            self._active_call_id = None
+            self._active_conversation_id = None

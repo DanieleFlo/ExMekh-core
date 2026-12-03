@@ -72,6 +72,7 @@ class GraphNode(BaseModel):
     skill_path: str = "/"
     skill_name: str | None = None
     sub_agent_target_id: str | None = None
+    delegation_id: str | None = None
     events: list[dict[str, Any]] = Field(default_factory=list)
     x: float = DRAWING_DEFAULTS["initial_center_x"]
     y: float = DRAWING_DEFAULTS["initial_center_y"]
@@ -326,6 +327,8 @@ def _append_tool_node(
     skill_name: str | None,
     kind: GraphNodeKind = "tool_bundle",
 ) -> None:
+    if event.tool_name == "call_sub_agent":
+        kind = "sub_agent_bundle"
     step_index = len(nodes)
     call_id = event.tool_call_id or f"call_{event.tool_name}_{step_index}"
     events = _build_tool_triplet_events(
@@ -357,6 +360,7 @@ def _append_tool_node(
             depth=depth,
             skill_path=skill_path,
             skill_name=skill_name,
+            delegation_id=event.delegation_id,
             events=events,
         )
     )
@@ -759,6 +763,7 @@ def _extract_nodes_from_raw_scope(
                         depth=scope_depth,
                         skill_path=norm_scope_path,
                         skill_name=skill_name,
+                        delegation_id=matched_ev.delegation_id if matched_ev else None,
                         events=triplet,
                     )
                 )
@@ -1184,6 +1189,14 @@ def _build_nodes_for_messages(
     return nodes
 
 
+def _link_delegations(
+    nodes: list[GraphNode], delegation_owners: dict[str, str]
+) -> None:
+    for node in nodes:
+        if node.delegation_id:
+            node.sub_agent_target_id = delegation_owners.get(node.delegation_id)
+
+
 def _ensure_interaction_nodes_on_main(
     main_nodes: list[GraphNode],
     sub_conversations: list[SubAgentConversation],
@@ -1191,12 +1204,28 @@ def _ensure_interaction_nodes_on_main(
     """Ensure every sub-agent conversation has an interaction node on its parent history
     where the two history lines intersect to form a constellation.
     """
-    existing_sub_nodes = [p for p in main_nodes if p.kind == "sub_agent_bundle"]
+    legacy_nodes = iter(
+        node
+        for node in main_nodes
+        if node.kind == "sub_agent_bundle" and not node.delegation_id
+    )
     interaction_map: dict[str, GraphNode] = {}
+    for node in main_nodes:
+        if node.sub_agent_target_id:
+            interaction_map.setdefault(node.sub_agent_target_id, node)
 
-    for idx, sub_conv in enumerate(sub_conversations):
-        if idx < len(existing_sub_nodes):
-            node = existing_sub_nodes[idx]
+    for sub_conv in sub_conversations:
+        if (
+            sub_conv.id in interaction_map
+            or len(sub_conv.path.strip("/").split("/")) > 2
+        ):
+            continue
+        node = (
+            next(legacy_nodes, None)
+            if not any(message.delegation_id for message in sub_conv.messages)
+            else None
+        )
+        if node is not None:
             node.sub_agent_target_id = sub_conv.id
             interaction_map[sub_conv.id] = node
             continue
@@ -1599,6 +1628,12 @@ def build_graph_data_from_session(
     sub_conversations: list[SubAgentConversation] = list(
         session.sub_agent_conversations
     )
+    delegation_owners = {
+        message.delegation_id: child.id
+        for child in sub_conversations
+        for message in child.messages
+        if message.delegation_id
+    }
 
     # 1. Build Main History nodes & ensure an interaction node exists for each sub-agent
     main_nodes = _build_nodes_for_messages(
@@ -1613,6 +1648,7 @@ def build_graph_data_from_session(
         name_hds=session.settings.name_hds or AGENT_DEFAULTS["name_hds"],
         is_sub_agent=False,
     )
+    _link_delegations(main_nodes, delegation_owners)
     interaction_map = _ensure_interaction_nodes_on_main(main_nodes, sub_conversations)
 
     main_line = GraphHistoryLine(
@@ -1635,6 +1671,7 @@ def build_graph_data_from_session(
     # so sub-agent histories fan out and mathematically NEVER cross each other unless they exchange data.
     ray_palette = GRAPH_PRESENTATION["sub_agent_palette"]
     history_by_path: dict[str, GraphHistoryLine] = {MAIN_HISTORY_ID: main_line}
+    history_by_id = {MAIN_HISTORY_ID: main_line}
 
     pending_subs: list[dict[str, Any]] = []
     for idx, sub_conv in enumerate(sub_conversations):
@@ -1651,6 +1688,7 @@ def build_graph_data_from_session(
             fallback_raw_history=list(sub_conv.raw_history),
             is_sub_agent=True,
         )
+        _link_delegations(sub_nodes, delegation_owners)
         inter_node = interaction_map.get(sub_conv.id)
         anchor_x = (
             inter_node.x
@@ -1704,10 +1742,16 @@ def build_graph_data_from_session(
         path_parts = [p for p in sub_conv.path.strip("/").split("/") if p]
         if len(path_parts) > 2:
             parent_prefix = "/".join(path_parts[:-1])
-            if parent_prefix in history_by_path:
-                parent_line = history_by_path[parent_prefix]
+            pivot = interaction_map.get(sub_conv.id)
+            parent_line = (
+                history_by_id.get(pivot.history_id)
+                if pivot
+                else history_by_path.get(parent_prefix)
+            )
+            if parent_line:
                 parent_id = parent_line.id
-                pivot = parent_line.nodes[min(1, len(parent_line.nodes) - 1)]
+                if pivot is None:
+                    pivot = parent_line.nodes[min(1, len(parent_line.nodes) - 1)]
                 anchor_x, anchor_y = pivot.x, pivot.y
                 angle_deg = (
                     min(
@@ -1739,6 +1783,10 @@ def build_graph_data_from_session(
         )
         histories.append(sub_line)
         history_by_path[sub_conv.path] = sub_line
+        history_by_id[sub_conv.id] = sub_line
+        for node in sub_line.nodes:
+            if node.sub_agent_target_id:
+                interaction_map.setdefault(node.sub_agent_target_id, node)
 
         first_sub_node = sub_line.nodes[0]
         interaction_links.append(

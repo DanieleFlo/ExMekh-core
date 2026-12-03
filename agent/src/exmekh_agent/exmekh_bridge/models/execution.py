@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from exmekh_agent.utils.execution_clock import execution_timestamp
 
 TerminalStatus = Literal["completed", "error"]
+ImageState = Literal["running", "completed", "error", "unavailable"]
 ToolInvocationKey = tuple[str | None, str, str, int]
 type SkillExecutionDetails = tuple[
     dict[str, Any], list[dict[str, Any]], list[SkillExecutionDetails]
@@ -25,11 +26,12 @@ class ToolEvent(BaseModel):
     event_type: str = "execution"  # tool_start, tool_end, execution
     status: Literal["running", "completed", "error"] = "completed"
     tool_name: str
+    delegation_id: str | None = None
     arguments: dict[str, Any] = Field(default_factory=dict)
     approval_state: Literal["pending", "approved", "denied"] | None = None
     image_urls: list[str] = Field(default_factory=list)
     images_in_context: bool | None = None
-    image_state: Literal["running", "completed", "error"] | None = None
+    image_state: ImageState | None = None
     image_progress: OperationProgress | None = None
     depth: int = 0
     skill_path: str = "/"
@@ -40,6 +42,14 @@ class ToolEvent(BaseModel):
     @property
     def is_running(self) -> bool:
         return self.execution_status == "running"
+
+    @property
+    def is_generating_image(self) -> bool:
+        return (
+            self.is_running
+            if self.image_state is None
+            else self.image_state == "running"
+        )
 
     @property
     def execution_status(self) -> Literal["running", "completed", "error"]:
@@ -114,11 +124,13 @@ class ToolEvent(BaseModel):
 
     def merge_update(self, incoming: ToolEvent) -> None:
         """Keep the first terminal result while accepting missing arguments later."""
+        if incoming.delegation_id is not None:
+            self.delegation_id = incoming.delegation_id
         if incoming.approval_state is not None:
             self.approval_state = incoming.approval_state
         if incoming.image_state is not None and (
             incoming.image_state != "running"
-            or self.image_state not in {"completed", "error"}
+            or self.image_state not in {"completed", "error", "unavailable"}
         ):
             self.image_state = incoming.image_state
         if incoming.image_progress is not None and incoming.image_progress.follows(

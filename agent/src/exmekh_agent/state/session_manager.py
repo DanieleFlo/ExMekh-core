@@ -512,7 +512,7 @@ class SessionManager:
             if not self.owns_session(session):
                 return False
             apply_sub_agent_event(session, event)
-            if event.action in {"started", "completed", "error"}:
+            if event.changes_status:
                 self.save_session(session)
             return True
 

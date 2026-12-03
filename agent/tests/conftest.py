@@ -111,7 +111,9 @@ def server_audit(
     if audit_dir_raw:
         artifact_dir: Path | None = Path(audit_dir_raw)
     else:
-        artifact_dir = Path(__file__).resolve().parents[1] / ".test-tmp" / "server-audit"
+        artifact_dir = (
+            Path(__file__).resolve().parents[1] / ".test-tmp" / "server-audit"
+        )
 
     session = ServerAuditSession(
         base_url=resolve_live_base_url(request.node, config.base_url),

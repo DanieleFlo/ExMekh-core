@@ -90,6 +90,16 @@ class ActiveTurnRegistry:
         if turn is not None and turn.task is task and not task.cancelling():
             turn.timing = timing
 
+    def clear_tool_timing(self, session_id: str, task: asyncio.Task[None]) -> None:
+        turn = self._turns.get(session_id)
+        if (
+            turn is not None
+            and turn.task is task
+            and turn.timing
+            and turn.timing.preparing_tool
+        ):
+            turn.timing = None
+
     def mark_changed(self, session_id: str, collector: TurnStreamCollector) -> None:
         turn = self._turns.get(session_id)
         if turn is not None and turn.collector is collector:

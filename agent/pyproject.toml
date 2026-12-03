@@ -52,7 +52,12 @@ markers = [
 
 [tool.coverage.run]
 branch = true
+patch = ["subprocess"]
+sigterm = true
 source = ["exmekh_agent"]
+
+[tool.coverage.report]
+# Apply the same exclusions to data from test workers and browser servers.
 omit = [
     "src/exmekh_agent/main.py",
     "src/exmekh_agent/sync.py",
@@ -75,8 +80,6 @@ omit = [
     "src/exmekh_agent/ui/agents/capability_editor.py",
     "src/exmekh_agent/ui/agents/agent_selector.py",
 ]
-
-[tool.coverage.report]
 fail_under = 100
 show_missing = true
 

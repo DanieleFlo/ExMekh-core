@@ -41,7 +41,7 @@ async def test_response_timer_shows_request_timing_only_while_inference_is_strea
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            self.wfile.write(b": ds4-timing prefill 150 500\n\n")
+            self.wfile.write(b": ds4-timing prefill 150 500 300\n\n")
             self.send_chunk({"role": "assistant"})
             self.send_chunk({"reasoning_content": "Consider using a tool"})
             assert advance.wait(25)
@@ -96,7 +96,7 @@ async def test_response_timer_shows_request_timing_only_while_inference_is_strea
                         await send_command(page, "Check live throughput")
                         timer = page.locator(".msg-assistant .live-turn-timing")
                         prefill = timer.filter(
-                            has_text=re.compile(r"^Prefill 300\.0 tok/s · \d+s$")
+                            has_text=re.compile(r"^Prefill 50% 300\.0 tok/s · \d+s$")
                         )
                         tool = timer.filter(
                             has_text=re.compile(r"^Tool arguments 20\.0 tok/s · \d+s$")
