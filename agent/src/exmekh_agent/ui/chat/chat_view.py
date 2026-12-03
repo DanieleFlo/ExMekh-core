@@ -985,7 +985,7 @@ class ChatViewComponent:
                         "render_message_body.classes.msg_assistant_w_full_gap_2_5"
                     ]
                 ):
-                    if msg.error == "cancelled":
+                    if msg.error in {"cancelled", "interrupted"}:
                         with ui.row().classes(
                             UI_PRESENTATION[
                                 "render_message_body.classes.generation_stopped_items_center_gap_1_5_text_"
@@ -996,7 +996,11 @@ class ChatViewComponent:
                                 size=UI_PRESENTATION["render_message_body.size.16px"],
                             )
                             ui.label(
-                                ui_text("chat.chat_view.generation_stopped_by_user")
+                                ui_text(
+                                    "chat.chat_view.steered_turn_recovered"
+                                    if msg.error == "interrupted"
+                                    else "chat.chat_view.generation_stopped_by_user"
+                                )
                             )
                     with ui.column().classes(
                         UI_PRESENTATION["render_message_body.classes.w_full_gap_2"]

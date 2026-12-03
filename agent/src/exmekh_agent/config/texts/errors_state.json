@@ -1,6 +1,7 @@
 {
   "session_manager.could_not_save_project_preferences": "Could not save project preferences",
   "session_manager.could_not_save_recovered_sub_agent_calls": "Could not save recovered sub-agent calls for %s",
+  "session_manager.recovered_steered_turn": "Recovered an interrupted turn for chat %s from revision %s",
   "session_manager.unable_to_create_conversation": "Could not save the new conversation.",
   "agent_design.coordinates_must_be_finite": "Board coordinates must be finite numbers",
   "sub_agent_conversations.unknown_sub_agent_conversation": "Unknown sub-agent conversation: {value_1}",

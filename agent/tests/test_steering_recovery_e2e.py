@@ -71,11 +71,20 @@ async def test_nested_steering_output_and_pdf_images_are_read_after_browser_relo
             await expect(page.locator(".msg-user-steering")).to_contain_text(
                 "Read the attached correction"
             )
+            await page.wait_for_function(
+                """async url => {
+                    const { session } = await (await fetch(url)).json();
+                    const checkpoint = session.steered_turn_checkpoint;
+                    return checkpoint?.response.steering_messages[0]?.text === 'Read the attached correction';
+                }""",
+                arg=f"{server}/test/steering-stats",
+            )
             await page.request.post(f"{server}/test/release-reply")
             await wait_turn_completion(page)
             stats = await (
                 await page.request.get(f"{server}/test/steering-stats")
             ).json()
+            assert stats["session"]["steered_turn_checkpoint"] is None
             queued = stats["session"]["messages"][1]["steering_messages"][0]
             assert len(queued["image_urls"]) == 3
             for _ in range(2):

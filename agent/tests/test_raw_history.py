@@ -585,6 +585,29 @@ def test_raw_history_expansion_persistence_across_renders(ui_context: Client) ->
         assert rh.expansions[0].value is True
 
 
+def test_raw_history_keeps_live_tools_and_skills_when_rebuilt(
+    ui_context: Client,
+) -> None:
+    with ui_context:
+        raw = RawHistoryComponent()
+        raw.build()
+        raw.start_live_turn(
+            ChatSession(messages=[ChatMessage(role="user", content="Start")])
+        )
+        raw.add_tool_event(
+            ToolEvent(tool_name="read-web-page", skill_path="/deep-thinking")
+        )
+        raw.handle_live_skill_event(
+            SkillNode(name="deep-thinking", path="/deep-thinking", status="active"),
+            "opened",
+        )
+        raw.stream_reasoning("Reviewing saved output")
+        raw._set_history_mode("context")
+        assert [event.tool_name for event in raw.live_tool_events] == ["read-web-page"]
+        assert "/deep-thinking" in raw.live_skill_nodes
+        assert raw.live_reasoning_text == "Reviewing saved output"
+
+
 def test_start_live_turn_renders_the_new_session_with_equal_history_length(
     ui_context: Client,
 ) -> None:

@@ -1,0 +1,664 @@
+diff --git a/docs/09-tool-call-cache.md b/docs/09-tool-call-cache.md
+index e7149cf..2d47e62 100644
+--- a/docs/09-tool-call-cache.md
++++ b/docs/09-tool-call-cache.md
+@@ -243,9 +243,9 @@ nei selettori e negli override di `DefaultCapabilities`.
+ 
+ | Parametro | Default | Comportamento |
+ | --- | --- | --- |
+-| `query` | `""` | Sottostringa senza distinzione fra maiuscole e minuscole nel JSON completo del record, inclusi metadati e thinking. Vuota seleziona tutti i record. |
++| `query` | `""` | Tutte le parole devono comparire nel record o nel testo dei file disponibili al nodo, senza distinzione fra maiuscole e minuscole. Vuota seleziona tutti i record. |
+ | `tool_name` | `None` | Corrispondenza esatta con il nome del tool o della skill. |
+-| `skill_path` | `None` | Corrispondenza esatta; `/review` non include `/review/details`. |
++| `skill_path` | `None` | Corrispondenza esatta. `/` seleziona il livello principale, `/review` seleziona una skill. Omettere il filtro per cercare in tutte le skill del nodo. |
+ | `offset` | `0` | Numero intero non negativo di risultati da saltare. |
+ | `limit` | `20` | Dimensione della pagina, intero fra 1 e 100. |
+ 
+diff --git a/docs/13-tool-executions.md b/docs/13-tool-executions.md
+index d2ab752..33ef913 100644
+--- a/docs/13-tool-executions.md
++++ b/docs/13-tool-executions.md
+@@ -483,6 +483,13 @@ indicava ancora `running` viene mostrato con stato `unavailable`, risposta
+ `failed` e un messaggio esplicito, senza presentarlo come risultato finale.
+ I risultati terminati già salvati conservano i propri metadati.
+ 
++Il client può abilitare gli snapshot persistenti degli output lunghi con
++`Node.set_output_archive()`, usando uno spazio di nomi stabile per conversazione
++e nodo. L'archivio rimane nella directory gestita dal workspace. Al ripristino,
++`Node.restore_output_files()` ricrea i file registrati per il nuovo runtime.
++Per gli output storici senza snapshot, il manifesto conserva i percorsi
++originali e indica `files_available=false`.
++
+ Gli eventi `TOOL_START` e `TOOL_END` descrivono il tentativo di chiamata: per un
+ lavoro in background, `TOOL_END` può accompagnare una risposta `running`.
+ La consegna automatica produce gli eventi della nuova lettura nel loop.
+diff --git a/src/exmekh_lib/capabilities/tools/search_tool_outputs/query.py b/src/exmekh_lib/capabilities/tools/search_tool_outputs/query.py
+index 43db9b0..baa6262 100644
+--- a/src/exmekh_lib/capabilities/tools/search_tool_outputs/query.py
++++ b/src/exmekh_lib/capabilities/tools/search_tool_outputs/query.py
+@@ -1,6 +1,7 @@
+ """Validated filters and pagination for a node's output search."""
+ 
+ import json
++from collections.abc import Callable
+ from dataclasses import dataclass
+ 
+ from exmekh_lib.config.runtime import RUNTIME
+@@ -21,18 +22,20 @@ class ToolOutputQuery:
+             raise ToolTypeError(
+                 RUNTIME.output_query_required, code="invalid_output_filter"
+             )
+-        if self.tool_name is not None and (
+-            not isinstance(self.tool_name, str) or not self.tool_name.strip()
+-        ):
++        if self.tool_name is not None and not isinstance(self.tool_name, str):
+             raise ToolInputError(
+                 RUNTIME.output_tool_name_required, code="invalid_output_filter"
+             )
+-        if self.skill_path is not None and (
+-            not isinstance(self.skill_path, str) or not self.skill_path.startswith("/")
+-        ):
++        if self.skill_path is not None and not isinstance(self.skill_path, str):
+             raise ToolInputError(
+                 RUNTIME.output_skill_path_required, code="invalid_output_filter"
+             )
++        tool = self._normalize_filter(self.tool_name)
++        path = self._normalize_filter(self.skill_path)
++        object.__setattr__(self, "tool_name", tool)
++        object.__setattr__(
++            self, "skill_path", None if path is None else "/" + path.lstrip("/")
++        )
+         if type(self.offset) is not int or self.offset < 0:
+             raise ToolInputError(
+                 RUNTIME.output_offset_required, code="invalid_output_filter"
+@@ -48,18 +51,36 @@ class ToolOutputQuery:
+                 code="invalid_output_filter",
+             )
+ 
+-    def matches(self, record: ToolCallRecord) -> bool:
+-        return (
+-            (self.tool_name is None or record.name == self.tool_name)
+-            and (self.skill_path is None or record.skill_path == self.skill_path)
+-            and self.query.casefold()
+-            in json.dumps(record.to_dict(), ensure_ascii=False).casefold()
+-        )
++    @staticmethod
++    def _normalize_filter(value: str | None) -> str | None:
++        value = value.strip() if value is not None else ""
++        return value if value and value.casefold() != "null" else None
++
++    def matches(
++        self,
++        record: ToolCallRecord,
++        file_content: Callable[[ToolCallRecord], str | None],
++    ) -> bool:
++        if self.tool_name is not None and record.name != self.tool_name:
++            return False
++        if self.skill_path is not None and record.skill_path != self.skill_path:
++            return False
++        terms = self.query.casefold().split()
++        if not terms:
++            return True
++        metadata = json.dumps(record.to_dict(), ensure_ascii=False).casefold()
++        missing = [term for term in terms if term not in metadata]
++        if not missing:
++            return True
++        content = (file_content(record) or "").casefold()
++        return all(term in content for term in missing)
+ 
+     def select(
+-        self, records: tuple[ToolCallRecord, ...]
++        self,
++        records: tuple[ToolCallRecord, ...],
++        file_content: Callable[[ToolCallRecord], str | None],
+     ) -> tuple[list[ToolCallRecord], int, int | None]:
+-        matches = [record for record in records if self.matches(record)]
++        matches = [record for record in records if self.matches(record, file_content)]
+         end = self.offset + self.limit
+         return (
+             matches[self.offset : end],
+diff --git a/src/exmekh_lib/capabilities/tools/search_tool_outputs/rendering.py b/src/exmekh_lib/capabilities/tools/search_tool_outputs/rendering.py
+index aa0ade0..2eef7c6 100644
+--- a/src/exmekh_lib/capabilities/tools/search_tool_outputs/rendering.py
++++ b/src/exmekh_lib/capabilities/tools/search_tool_outputs/rendering.py
+@@ -25,12 +25,14 @@ def render_search_results(
+         append_text_element(root, "next-offset", str(next_offset))
+     records_element = ET.SubElement(root, "records")
+     for record in records:
+-        _append_search_record(records_element, record, tokenizer)
++        _append_search_record(
++            records_element, record, tokenizer, search.file_content(record)
++        )
+     return PreformattedToolResult(render_xml(root))
+ 
+ 
+ def _append_search_record(
+-    root: ET.Element, record: ToolCallRecord, tokenizer: Tokenizer
++    root: ET.Element, record: ToolCallRecord, tokenizer: Tokenizer, content: str | None
+ ) -> None:
+     element = ET.SubElement(root, "record")
+     output = ToolOutputView(record)
+@@ -38,5 +40,7 @@ def _append_search_record(
+         if value is not None:
+             append_text_element(element, name, str(value))
+     append_text_element(
+-        element, "preview", output.preview(RUNTIME.memory_preview_tokens, tokenizer)
++        element,
++        "preview",
++        output.preview(RUNTIME.memory_preview_tokens, tokenizer, content=content),
+     )
+diff --git a/src/exmekh_lib/capabilities/tools/search_tool_outputs/tool_call_search.py b/src/exmekh_lib/capabilities/tools/search_tool_outputs/tool_call_search.py
+index ed7a0e0..49818b8 100644
+--- a/src/exmekh_lib/capabilities/tools/search_tool_outputs/tool_call_search.py
++++ b/src/exmekh_lib/capabilities/tools/search_tool_outputs/tool_call_search.py
+@@ -28,6 +28,7 @@ class ToolCallSearch:
+     ) -> None:
+         self._cache = cache
+         self._output_runtime = ToolOutputRuntime(execution_manager, output_preparer)
++        self._output_preparer = output_preparer
+ 
+     def as_tool(self) -> Tool:
+         return DeepTool(run_raw_search, Path.cwd(), self.search, cache_result=False)
+@@ -80,7 +81,20 @@ class ToolCallSearch:
+     def find(
+         self, query: ToolOutputQuery
+     ) -> tuple[list[ToolCallRecord], int, int | None]:
+-        return query.select(self._output_records())
++        return query.select(self._output_records(), self.file_content)
++
++    def file_content(self, record: ToolCallRecord) -> str | None:
++        reference = record.external_output
++        if (
++            self._output_preparer is not None
++            and reference is not None
++            and reference.files_available
++        ):
++            try:
++                return self._output_preparer.files.read_text(reference)
++            except (OSError, ValueError):
++                return None
++        return None
+ 
+     def _output_records(self) -> tuple[ToolCallRecord, ...]:
+         records = {
+diff --git a/src/exmekh_lib/config/runtime.py b/src/exmekh_lib/config/runtime.py
+index 865d39e..c218577 100644
+--- a/src/exmekh_lib/config/runtime.py
++++ b/src/exmekh_lib/config/runtime.py
+@@ -158,7 +158,8 @@ class RuntimeSettings:
+             "with attachments across scopes of this node; prefer canonical output IDs. "
+             "</if-tool>"
+             f'<if-tool name="{self.search_tool_name}">'
+-            f"{self.search_tool_name} locates saved/running outputs; previews are not full evidence."
++            f"{self.search_tool_name} locates saved/running outputs across this node. "
++            "Omit skill_path unless you know the exact path. Use the result's id with read_tool_output."
+             "</if-tool>\n"
+             "Tools exposing execution_mode accept 'wait' (default) or 'background' "
+             "(return immediately). wait_seconds defaults to "
+@@ -180,7 +181,8 @@ class RuntimeSettings:
+             "the original scope instance; after exit, read explicitly. "
+             "</if-tool>"
+             "Transient outputs expire with the runtime; jobs do not resume after restart.\n"
+-            "Large outputs return temporary file manifests, also on retrieval or in items. "
++            "Large output manifests list file paths. Use the paths from the latest read; "
++            "files_available=false identifies expired files. "
+             f'<if-tool name="{DEFAULT_CAPABILITIES.read_file}" scope="reachable">'
+             f"Enter a skill exposing {DEFAULT_CAPABILITIES.read_file} if needed; "
+             "inspect and read listed files in order. "
+@@ -230,8 +232,11 @@ class RuntimeSettings:
+         )
+ 
+     search_tool_outputs_description: str = (
+-        "Find this node's saved/running outputs and steering. Returns paginated previews, "
+-        "status and output IDs; optional text, tool-name and exact skill-path filters."
++        "Find saved/running outputs and steering across this node's skills. "
++        "query matches all keywords in arguments, metadata or available output text, ignoring case. "
++        "Omit skill_path to search all skills. Use '/' for root or '/deep-thinking' for one exact skill. "
++        "tool_name is optional and exact. Continue with next-offset. Pass a result's id as "
++        "output_id to read_tool_output for the full result or its file paths."
+     )
+ 
+ 
+diff --git a/src/exmekh_lib/config/tool_errors.py b/src/exmekh_lib/config/tool_errors.py
+index 90c3dca..50fb14f 100644
+--- a/src/exmekh_lib/config/tool_errors.py
++++ b/src/exmekh_lib/config/tool_errors.py
+@@ -102,7 +102,7 @@ ERROR_HINTS: Mapping[str, str] = MappingProxyType(
+         "invalid_summary_mode": "Choose summary_mode none, brief or detailed.",
+         "summary_provider_required": "Read with summary_mode='none', or configure a summary provider in the environment.",
+         "output_not_found": "Use search_tool_outputs or get_execution_history to find an output ID in this node. read_tool_output requires the saved output ID, not the original tool_call_id. Transient outputs do not survive a runtime restart.",
+-        "invalid_output_filter": "Use the tool name shown in history, an absolute skill path beginning with /, and valid offset/limit values; omit filters to broaden the search.",
++        "invalid_output_filter": "Omit optional filters to search the whole node. To filter, use the tool name from history or an exact skill path such as /deep-thinking. Use next-offset to page.",
+         "invalid_history_page": "Use a positive 1-based start_position or omit it for an overview, with limit inside the reported interval.",
+         "unknown_tool_call_id": "Use the original tool_call_id of work launched in this runtime, not its output ID or a later wait call's ID. Work is not resumed after restart.",
+         "ambiguous_tool_call_id": "Use read_tool_output with a specific saved output ID to inspect each result; this reused call ID cannot select a unique finished execution.",
+diff --git a/src/exmekh_lib/config/tool_output.py b/src/exmekh_lib/config/tool_output.py
+index c129691..1519cf3 100644
+--- a/src/exmekh_lib/config/tool_output.py
++++ b/src/exmekh_lib/config/tool_output.py
+@@ -43,6 +43,11 @@ class ToolOutputText:
+         "Inspect and read the listed files in order with the file tools. "
+         "read_tool_output returns this reference, not the original text."
+     )
++    archived_files_missing: str = (
++        "The original files have expired. The paths below identify the historical output. "
++        "Search saved read-file outputs using a path to recover excerpts already read."
++    )
++    archive_failed_log: str = "Could not save or restore the tool output archive"
+     failed: str = "Large output could not be exported: {error}. The original text was not delivered."
+     access_denied: str = (
+         "This temporary tool output is not available to this node/session."
+diff --git a/src/exmekh_lib/core/agents/node/node.py b/src/exmekh_lib/core/agents/node/node.py
+index 70b30bd..37bbe7f 100644
+--- a/src/exmekh_lib/core/agents/node/node.py
++++ b/src/exmekh_lib/core/agents/node/node.py
+@@ -18,6 +18,7 @@ from exmekh_lib.core.agents.deep_agent.agent_response import AgentResponse
+ from exmekh_lib.core.agents.hds.hds import HDS
+ from exmekh_lib.core.cache.node_cache import NodeCache
+ from exmekh_lib.core.history_compaction import HistoryCompactionPolicy
++from exmekh_lib.core.models.external_tool_output import ExternalToolOutput
+ from exmekh_lib.core.models.request_budget import RequestBudget
+ from exmekh_lib.core.models.tool import PreformattedToolResult, Tool
+ from exmekh_lib.core.tool_calls.execution_history import ExecutionHistory
+@@ -256,6 +257,22 @@ class Node:
+             )
+         return self._runtime.read_tool_output(output_id, cursor, summary_mode)
+ 
++    def set_output_archive(self, namespace: str) -> None:
++        """Enable persistent output snapshots for this node's conversation namespace."""
++        if self._runtime is None:
++            raise RuntimeError(
++                RUNTIME_TEXT.node_must_be_initialized_before_restoring_history
++            )
++        self._runtime.set_output_archive(namespace)
++
++    def restore_output_files(self, reference: ExternalToolOutput) -> ExternalToolOutput:
++        """Restore an archived output using the current session's file permissions."""
++        if self._runtime is None:
++            raise RuntimeError(
++                RUNTIME_TEXT.node_must_be_initialized_before_restoring_history
++            )
++        return self._runtime.restore_output_files(reference)
++
+     def restore_history(
+         self,
+         messages: Sequence[Message[Any]],
+diff --git a/src/exmekh_lib/core/agents/node/node_runtime.py b/src/exmekh_lib/core/agents/node/node_runtime.py
+index 8646a1f..2e00c1e 100644
+--- a/src/exmekh_lib/core/agents/node/node_runtime.py
++++ b/src/exmekh_lib/core/agents/node/node_runtime.py
+@@ -47,6 +47,7 @@ from exmekh_lib.core.history_compaction.projection import (
+ from exmekh_lib.core.models.assistant_message import FunctionCall, ToolCall
+ from exmekh_lib.core.models.client import Client
+ from exmekh_lib.core.models.client_request import ClientRequest
++from exmekh_lib.core.models.external_tool_output import ExternalToolOutput
+ from exmekh_lib.core.models.provider_request import ProviderRequest
+ from exmekh_lib.core.models.provider_response import ProviderResponse
+ from exmekh_lib.core.models.provider_stream_event import (
+@@ -483,6 +484,12 @@ class NodeRuntime(ProviderEventHandler):
+             skill_executions=self._executor.skill_executions,
+         )
+ 
++    def set_output_archive(self, namespace: str) -> None:
++        self._output_preparer.files.set_archive(namespace)
++
++    def restore_output_files(self, reference: ExternalToolOutput) -> ExternalToolOutput:
++        return self._output_preparer.files.restore(reference)
++
+     def restore_history(
+         self,
+         messages: Sequence[Message[Any]],
+diff --git a/src/exmekh_lib/core/cache/output_file_workspace.py b/src/exmekh_lib/core/cache/output_file_workspace.py
+index c801e11..2ab208e 100644
+--- a/src/exmekh_lib/core/cache/output_file_workspace.py
++++ b/src/exmekh_lib/core/cache/output_file_workspace.py
+@@ -11,7 +11,6 @@ from PIL import Image
+ from exmekh_lib.config.cache_text import CACHE_TEXT
+ from exmekh_lib.config.file_inspection import FILE_INSPECTION
+ from exmekh_lib.config.history_compaction import HISTORY_COMPACTION
+-from exmekh_lib.config.tool_output import ToolOutputSettings
+ from exmekh_lib.core.cache.node_cache import NodeCache
+ from exmekh_lib.core.cache.output_file_store import OutputFileSession
+ from exmekh_lib.core.file_inspection.decoding import decode_text
+@@ -24,6 +23,18 @@ class CompactionSourceUnavailable(ValueError):
+     """An original cannot be safely published as a workspace file."""
+ 
+ 
++import json
++import logging
++import re
++from dataclasses import replace
++
++from exmekh_lib.config.tool_output import TOOL_OUTPUT_TEXT, ToolOutputSettings
++from exmekh_lib.core.cache.paths import cache_component
++from exmekh_lib.utils.file import write_json_atomically
++
++logger = logging.getLogger(__name__)
++
++
+ class OutputFileWorkspace:
+     def __init__(
+         self,
+@@ -33,6 +44,7 @@ class OutputFileWorkspace:
+     ) -> None:
+         self._cache_provider = cache_provider
+         self._work_root = work_root.resolve()
++        self._archive: Path | None = None
+         self.settings = settings or ToolOutputSettings.from_environment()
+         self.root = self._work_root / self.settings.directory
+         if self.root.resolve() != self.root:
+@@ -137,8 +149,66 @@ class OutputFileWorkspace:
+         paths = self._cache_provider().write_output_files(self.root, key, parts)
+         return tuple(path.relative_to(self._work_root).as_posix() for path in paths)
+ 
++    def set_archive(self, namespace: str) -> None:
++        self._archive = self.root / "archives" / cache_component(namespace)
++
++    def archive_parts(self, parts: tuple[str, ...]) -> str | None:
++        if self._archive is None:
++            return None
++        key = self._snapshot_id(parts)
++        try:
++            path = self._archive_path(key)
++            if not path.is_file():
++                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
++                write_json_atomically(path, parts)
++        except (OSError, ValueError):
++            logger.warning(TOOL_OUTPUT_TEXT.archive_failed_log, exc_info=True)
++            return None
++        return key
++
++    def restore(self, reference: ExternalToolOutput) -> ExternalToolOutput:
++        """Re-export an archived snapshot into the current node's file session."""
++        key = reference.archive_id
++        if self._archive is not None and key is not None:
++            try:
++                payload = json.loads(
++                    self._archive_path(key).read_text(encoding="utf-8")
++                )
++                if (
++                    isinstance(payload, list)
++                    and len(payload) == len(reference.files)
++                    and all(isinstance(part, str) for part in payload)
++                    and self._snapshot_id(tuple(payload)) == key
++                ):
++                    paths = self.write(key, tuple(payload))
++                    files = tuple(
++                        replace(item, path=path)
++                        for item, path in zip(reference.files, paths, strict=True)
++                    )
++                    return replace(reference, files=files, files_available=True)
++            except FileNotFoundError:
++                pass
++            except (OSError, ValueError):
++                logger.warning(TOOL_OUTPUT_TEXT.archive_failed_log, exc_info=True)
++        return replace(reference, files_available=False)
++
++    def _archive_path(self, key: str) -> Path:
++        assert self._archive is not None
++        if re.fullmatch(r"[0-9a-f]{64}", key) is None:
++            raise ValueError(TOOL_OUTPUT_TEXT.access_denied)
++        path = self._archive / f"{key}.json"
++        if path.resolve() != path:
++            raise ValueError(TOOL_OUTPUT_TEXT.access_denied)
++        return path
++
++    @staticmethod
++    def _snapshot_id(parts: tuple[str, ...]) -> str:
++        return sha256(json.dumps(parts, ensure_ascii=True).encode("ascii")).hexdigest()
++
+     def read_text(self, reference: ExternalToolOutput) -> str:
+         """Read registered, unchanged output parts in their original order."""
++        if not reference.files_available:
++            raise ValueError(TOOL_OUTPUT_TEXT.access_denied)
+         cache = self._cache_provider()
+         return "".join(
+             cache.read_output_file(self.root, self._work_root / item.path)
+diff --git a/src/exmekh_lib/core/models/external_tool_output.py b/src/exmekh_lib/core/models/external_tool_output.py
+index 0132f1d..0d9b4d5 100644
+--- a/src/exmekh_lib/core/models/external_tool_output.py
++++ b/src/exmekh_lib/core/models/external_tool_output.py
+@@ -2,10 +2,11 @@
+ 
+ from dataclasses import dataclass
+ from typing import Any, Self
++from xml.etree import ElementTree as ET
+ 
+ from exmekh_lib.config.model_text import MODEL_TEXT
+ from exmekh_lib.config.tool_output import TOOL_OUTPUT_TEXT
+-from exmekh_lib.utils.xml import stringify_tool_result
++from exmekh_lib.utils.xml import read_text_element, stringify_tool_result
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+@@ -37,6 +38,8 @@ class ExternalToolOutput:
+     line_count: int
+     limit: int
+     files: tuple[OutputTextFile, ...]
++    archive_id: str | None = None
++    files_available: bool = True
+ 
+     def __post_init__(self) -> None:
+         if type(self.limit) is not int or self.limit < 1:
+@@ -53,11 +56,17 @@ class ExternalToolOutput:
+ 
+     def to_dict(self) -> dict[str, Any]:
+         return {
+-            "message": TOOL_OUTPUT_TEXT.exported.format(limit=self.limit),
++            "message": (
++                TOOL_OUTPUT_TEXT.exported.format(limit=self.limit)
++                if self.files_available
++                else TOOL_OUTPUT_TEXT.archived_files_missing
++            ),
+             "token_count": self.token_count,
+             "line_count": self.line_count,
+             "limit": self.limit,
+             "files": [item.to_dict() for item in self.files],
++            **({"archive_id": self.archive_id} if self.archive_id is not None else {}),
++            **({"files_available": False} if not self.files_available else {}),
+         }
+ 
+     def render(self) -> str:
+@@ -70,4 +79,43 @@ class ExternalToolOutput:
+             line_count=value["line_count"],
+             limit=value["limit"],
+             files=tuple(OutputTextFile(**item) for item in value["files"]),
++            archive_id=value.get("archive_id"),
++            files_available=value.get("files_available", True),
+         )
++
++    @classmethod
++    def parse_manifest(cls, body: str) -> Self | None:
++        """Restore the SDK's own manifest, including legacy references."""
++        if "<files" not in body:
++            return None
++        try:
++            root = ET.fromstring(body)
++
++            def field(element: ET.Element, name: str) -> str:
++                value = element.find(name)
++                return "" if value is None else read_text_element(value)
++
++            limit = field(root, "limit")
++            message = field(root, "message")
++            if root.tag != "tool-result" or message not in (
++                TOOL_OUTPUT_TEXT.exported.format(limit=limit),
++                TOOL_OUTPUT_TEXT.archived_files_missing,
++            ):
++                return None
++            return cls(
++                token_count=int(field(root, "token_count")),
++                line_count=int(field(root, "line_count")),
++                limit=int(limit),
++                files=tuple(
++                    OutputTextFile(
++                        field(item, "path"),
++                        int(field(item, "token_count")),
++                        int(field(item, "line_count")),
++                    )
++                    for item in root.findall("files/item")
++                ),
++                archive_id=field(root, "archive_id") or None,
++                files_available=field(root, "files_available") != "false",
++            )
++        except (ET.ParseError, ValueError):
++            return None
+diff --git a/src/exmekh_lib/core/tool_calls/output_preparer.py b/src/exmekh_lib/core/tool_calls/output_preparer.py
+index 9e098f9..e96a89c 100644
+--- a/src/exmekh_lib/core/tool_calls/output_preparer.py
++++ b/src/exmekh_lib/core/tool_calls/output_preparer.py
+@@ -139,6 +139,7 @@ class ToolOutputPreparer:
+             SourceLines(text).physical_count,
+             self.settings.max_tokens,
+             files,
++            archive_id=self.files.archive_parts(parts),
+         )
+ 
+     def _parts(self, text: str) -> tuple[str, ...]:
+diff --git a/src/exmekh_lib/core/tool_calls/output_view.py b/src/exmekh_lib/core/tool_calls/output_view.py
+index fffbeb3..c315ed2 100644
+--- a/src/exmekh_lib/core/tool_calls/output_view.py
++++ b/src/exmekh_lib/core/tool_calls/output_view.py
+@@ -53,11 +53,15 @@ class ToolOutputView:
+             RUNTIME.saved_attachment_message.format(output_id=record.id)
+         )
+ 
+-    def preview(self, limit: int, tokenizer: Tokenizer) -> str:
++    def preview(
++        self, limit: int, tokenizer: Tokenizer, *, content: str | None = None
++    ) -> str:
+         """Keep useful progress or diagnostics within a model-token budget."""
+         if type(limit) is not int or limit < 1:
+             raise ValueError(RUNTIME_TEXT.preview_limit_must_be_a_positive_integer)
+-        preview = " ".join(self._preview_content().split())
++        preview = " ".join(
++            (self._preview_content() if content is None else content).split()
++        )
+         return TokenTextBudget(tokenizer, limit).truncate(
+             preview, suffix=RUNTIME.preview_truncation_suffix
+         )
+@@ -109,6 +113,9 @@ class ToolOutputView:
+                 {
+                     "content-storage": "files",
+                     "file-count": len(record.external_output.files),
++                    "files-available": str(
++                        record.external_output.files_available
++                    ).lower(),
+                 }
+                 if record.external_output is not None
+                 else {}
+diff --git a/tests/core/cache/test_cache_regressions.py b/tests/core/cache/test_cache_regressions.py
+index 51212b3..ae9d513 100644
+--- a/tests/core/cache/test_cache_regressions.py
++++ b/tests/core/cache/test_cache_regressions.py
+@@ -301,8 +301,8 @@ def test_search_tool_is_scoped_and_supports_path_query_and_pagination(tmp_path):
+         {"limit": True},
+         {"limit": 101},
+         {"query": None},
+-        {"tool_name": ""},
+-        {"skill_path": "relative"},
++        {"tool_name": 1},
++        {"skill_path": 1},
+     ],
+ )
+ def test_search_rejects_invalid_parameters(tmp_path, kwargs):
+diff --git a/tests/core/tool_calls/test_external_output_reads.py b/tests/core/tool_calls/test_external_output_reads.py
+index 4a565b2..d62b853 100644
+--- a/tests/core/tool_calls/test_external_output_reads.py
++++ b/tests/core/tool_calls/test_external_output_reads.py
+@@ -372,7 +372,9 @@ def test_search_materializes_legacy_saved_records_with_or_without_runtime(
+     assert original not in str(result)
+     files = result["records"][0]["external_output"]["files"]
+     assert "".join((tmp_path / item["path"]).read_text() for item in files) == original
+-    assert search.search(query="private")["records"] == []
++    matches = search.search(query="private")["records"]
++    assert [record["id"] for record in matches] == ["id"]
++    assert original not in str(matches)
+     assert cache.get("id").result == original
+ 
+ 
+diff --git a/tests/core/tool_calls/test_tool_output_search.py b/tests/core/tool_calls/test_tool_output_search.py
+index 756e24c..9da5d37 100644
+--- a/tests/core/tool_calls/test_tool_output_search.py
++++ b/tests/core/tool_calls/test_tool_output_search.py
+@@ -5,6 +5,7 @@ from xml.etree import ElementTree as ET
+ import pytest
+ 
+ from exmekh_lib.core.cache import SessionCache
++from exmekh_lib.core.cache.output_file_workspace import OutputFileWorkspace
+ from exmekh_lib.core.cache.tool_call_record import ToolCallRecord
+ from exmekh_lib.core.models.tool import (
+     ExecutionOptions,
+@@ -12,9 +13,12 @@ from exmekh_lib.core.models.tool import (
+     Tool,
+     ToolExecutionOperation,
+ )
++from exmekh_lib.core.models.tool_output_presentation import ToolOutputPresentation
++from exmekh_lib.core.models.tool_output_reference import ToolOutputReference
+ from exmekh_lib.core.tool_calls.execution_history import ExecutionHistory
+ from exmekh_lib.core.tool_calls.execution_manager import ToolExecutionManager
+ from exmekh_lib.core.tool_calls.harness_memory_tools import HarnessMemoryTools
++from exmekh_lib.core.tool_calls.output_preparer import ToolOutputPreparer
+ from exmekh_lib.interfaces.tool_hook import AfterTool
+ from tests.core.agents.node.test_node import SequenceProvider
+ from tests.tokenizer_support import PairTokenizer, StubTokenizer
+@@ -35,6 +39,59 @@ def search_xml(memory, **arguments):
+     return ET.fromstring(memory.search_tool_outputs(**arguments).content)
+ 
+ 
++@pytest.mark.parametrize(
++    "skill_path", ["deep-thinking", "/deep-thinking", "", "null", None]
++)
++def test_search_accepts_optional_paths_and_matches_url_keywords(output_rig, skill_path):
++    cache, _, memory, _ = output_rig
++    cache.record(
++        "read-web-page",
++        "weather",
++        {"url": "https://wttr.in/Rende?format=j1"},
++        "weather",
++        skill_path="/deep-thinking",
++    )
++    cache.record("read-web-page", "other", {"url": "https://wttr.in/Rome"}, "weather")
++    root = search_xml(
++        memory, query="  wttr Rende  ", tool_name="read-web-page", skill_path=skill_path
++    )
++    assert root.findtext("total") == "1"
++    assert root.findtext("./records/record/id") == "weather"
++
++
++def test_search_matches_the_full_text_of_owned_output_files(output_rig, tmp_path):
++    cache, manager, _, _ = output_rig
++    tokenizer = PairTokenizer()
++    workspace = OutputFileWorkspace(lambda: cache, tmp_path)
++    workspace.set_archive("chat/main")
++    preparer = ToolOutputPreparer(tokenizer, workspace)
++    original = ToolCallRecord(
++        "read-web-page", "weather", {"url": "https://wttr.in/Rende"}, None
++    )
++    text = "Weather observations:\nunique-term"
++    exported = preparer.externalize(
++        ToolOutputPresentation(
++            ToolOutputReference(original.name, original.id),
++            PreformattedToolResult(text),
++        ),
++    ).external_output
++    assert exported is not None and exported.archive_id is not None
++    cache.store(original.externalized(exported))
++    memory = HarnessMemoryTools(
++        ExecutionHistory(),
++        lambda: cache,
++        manager,
++        output_preparer=preparer,
++        tokenizer=tokenizer,
++    )
++    root = search_xml(memory, query="Rende unique-term")
++    assert root.findtext("./records/record/id") == "weather"
++    assert root.findtext("./records/record/files-available") == "true"
++    assert (
++        root.findtext("./records/record/preview") == "Weather observations: unique-term"
++    )
++
++
+ @pytest.mark.parametrize("dependency", ["provider", "tokenizer"])
+ def test_search_uses_supplied_model_tokenizer_without_changing_saved_output(
+     tmp_path, dependency

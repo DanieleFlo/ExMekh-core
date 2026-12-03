@@ -28,6 +28,27 @@ SYS_HASH_B = "bbbbbbbbbbbbbbbb"
 IMG_HASH_1 = "1111111111111111"
 
 
+def test_final_diagnostics_error_keeps_the_original_test_failure():
+    class Client:
+        def wait_idle_snapshot(self, **kwargs):
+            return ServerSnapshot()
+
+        def wait_idle(self, **kwargs):
+            raise DiagnosticsUnavailableError("connection lost")
+
+    session = ServerAuditSession(
+        base_url=None, node_id="lost connection", active=True, client=Client()
+    )
+    session.begin()
+    with pytest.raises(AssertionError, match="test failure"):
+        with session.section("attempt"):
+            raise AssertionError("test failure")
+    failed = session.complete(test_failed=True)
+    assert failed.failure_message is None
+    assert "connection lost" in failed.summary_to_print
+    assert "connection lost" in session.complete().failure_message
+
+
 def _req(**overrides: Any) -> RequestTrace:
     base: dict[str, Any] = {
         "seq": 1,

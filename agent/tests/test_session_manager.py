@@ -3,13 +3,21 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Generator
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from exmekh_agent.exmekh_bridge.agents.collector import TurnStreamCollector
-from exmekh_agent.exmekh_bridge.models import ChatMessage, ChatSession, ChatSettings
-from exmekh_agent.state.active_turns import active_turns
+from exmekh_agent.exmekh_bridge.models import (
+    ChatMessage,
+    ChatSession,
+    ChatSettings,
+    QueuedMessage,
+    SteeringInsertion,
+    ToolEvent,
+)
+from exmekh_agent.exmekh_bridge.models.sessions import SteeredTurnCheckpoint
+from exmekh_agent.state.active_turns import ActiveTurnRegistry, active_turns
 from exmekh_agent.state.session_manager import CODE_WORK_ROOT, SessionManager
 
 
@@ -20,6 +28,96 @@ def isolated_session_manager(tmp_path: Path) -> Generator[SessionManager]:
         mock_cfg.default_model = "test-model"
         mock_cfg.agent_mode = "deep_agent"
         yield SessionManager()
+
+
+@pytest.mark.parametrize("finished", [False, True])
+def test_steered_turn_checkpoint_survives_reload_without_duplicate_responses(
+    tmp_path: Path, finished: bool
+) -> None:
+    store = SessionManager(tmp_path / "chats")
+    session = store.get_current_session()
+    user = ChatMessage(role="user", content="Look up a fact")
+    assert store.add_message(session, user)
+    guidance = QueuedMessage(text="Use the prior findings")
+    assert store.enqueue_message(session, guidance.to_chat_message())
+    partial = ChatMessage(
+        role="assistant",
+        content="I found a source",
+        tool_events=[ToolEvent(tool_name="search-web", status="completed")],
+        steering_messages=[guidance],
+        steering_insertions=[
+            SteeringInsertion(
+                message_id=guidance.id,
+                after_tool_call_id=None,
+                tool_name=None,
+                skill_path="/",
+            )
+        ],
+        is_streaming=True,
+    )
+    checkpoint = SteeredTurnCheckpoint(
+        user_message_id=user.id, revision=2, response=partial
+    )
+    assert store.save_steered_turn_checkpoint(session, checkpoint)
+    older = checkpoint.model_copy(
+        update={
+            "revision": 1,
+            "response": partial.model_copy(update={"content": "older"}),
+        }
+    )
+    assert store.save_steered_turn_checkpoint(session, older)
+    if finished:
+        assert store.save_turn_response(
+            session, partial.model_copy(update={"is_streaming": False})
+        )
+        assert store.save_steered_turn_checkpoint(session, checkpoint)
+
+    for _ in range(2):
+        reloaded = SessionManager(store.storage_dir).get_session(session.id)
+        assert len(reloaded.messages) == 2
+        response = reloaded.messages[-1]
+        assert response.content == partial.content
+        assert response.tool_events[0].tool_name == "search-web"
+        assert response.confirmed_steering_insertions()[0].message_id == guidance.id
+        assert not response.is_streaming
+        assert response.error == (None if finished else "interrupted")
+        assert not reloaded.queued_messages
+        assert reloaded.steered_turn_checkpoint is None
+
+
+@pytest.mark.asyncio
+async def test_active_turn_checkpoint_belongs_to_the_input_and_ignores_old_collectors():
+    registry = ActiveTurnRegistry()
+    first = Mock(spec=TurnStreamCollector)
+    current = Mock(spec=TurnStreamCollector)
+    current.snapshot_message.return_value = ChatMessage(
+        role="assistant", steering_messages=[QueuedMessage(text="guidance")]
+    )
+    task = asyncio.create_task(asyncio.Event().wait())
+    try:
+        registry.start("chat", task, current, started_at=0.0, user_message_id="input")
+        assert registry.steered_checkpoint("chat", first) is None
+        checkpoint = registry.steered_checkpoint("chat", current)
+        assert checkpoint is not None and checkpoint.user_message_id == "input"
+    finally:
+        await registry.stop_and_wait("chat")
+
+
+def test_replacing_history_discards_an_interrupted_steering_checkpoint():
+    user = ChatMessage(role="user", content="Before editing")
+    response = ChatMessage(
+        role="assistant", steering_messages=[QueuedMessage(text="go on")]
+    )
+    session = ChatSession(messages=[user])
+    session.steered_turn_checkpoint = SteeredTurnCheckpoint(
+        user_message_id=user.id, revision=1, response=response
+    )
+    replacement = user.model_copy(update={"content": "After editing"})
+    revised = session.revised_user_message(user.id, replacement)
+    assert revised is not None
+    session.apply_revision(revised)
+    assert session.steered_turn_checkpoint is None
+    assert session.interrupted_steered_response() is None
 
 
 def test_new_chat_reuses_empty_session_and_preserves_settings(

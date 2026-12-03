@@ -48,18 +48,22 @@ def test_generic_coding_agent_can_open_its_workspace_file_skill(tmp_path, paths)
     for name in ("inspect-file", "read-file", "edit-file", "new-file", "delete-file"):
         tool = next(entry for entry in inventory.entries if entry.name == name)
         assert tool.reachable
-        assert not tool.direct
+        assert tool.direct == (name in {"inspect-file", "read-file"})
 
 
 @pytest.mark.parametrize("profile", ["generic", "programmer", "creative", "custom"])
 def test_profiles_compile_real_library_hierarchy(tmp_path: Path, profile: str):
     with patch.object(config, "data_dir", tmp_path):
-        design = CapabilityRepository().default_design(profile)
+        repository = CapabilityRepository()
+        design = repository.default_design(profile)
+        assert not repository.dependency_warnings(design)
         root, children = build_designed_agent(design, SubAgentEventRouter(None), {})
         assert isinstance(root, Node)
         for node in [root, *children]:
             data = node.load_capabilities(work_root=tmp_path)
-            assert data.get_hds(node.name_hds).body
+            hds = data.get_hds(node.name_hds)
+            assert hds.body
+            assert {"inspect-file", "read-file"}.issubset(hds.get_sub_tool_names())
             assert (
                 "deep-thinking" in {skill.name for skill in data.deep_skills}
                 or node != root

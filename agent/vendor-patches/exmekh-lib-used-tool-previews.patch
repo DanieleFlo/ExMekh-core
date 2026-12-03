@@ -1,0 +1,481 @@
+diff --git a/src/exmekh_lib/config/model_text.py b/src/exmekh_lib/config/model_text.py
+index c3c2824..24a973e 100644
+--- a/src/exmekh_lib/config/model_text.py
++++ b/src/exmekh_lib/config/model_text.py
+@@ -239,8 +239,8 @@ class ModelText:
+     tool_output_reference_must_be_a_string: str = (
+         "Tool output reference {field_name} must be a string"
+     )
+-    tool_output_reference_must_contain_only_name_and_id: str = (
+-        "Tool output reference must contain only name and id"
++    tool_output_reference_fields: str = (
++        "Tool output reference requires name and id and accepts an optional preview"
+     )
+     tool_parameters_cannot_use_reserved_execution_names: str = (
+         "Tool parameters cannot use reserved execution names"
+diff --git a/src/exmekh_lib/config/runtime.py b/src/exmekh_lib/config/runtime.py
+index 1a37a80..865d39e 100644
+--- a/src/exmekh_lib/config/runtime.py
++++ b/src/exmekh_lib/config/runtime.py
+@@ -75,6 +75,7 @@ class RuntimeSettings:
+     sub_agent_argument_names: frozenset[str] = frozenset({"sub_agent", "text"})
+     memory_preview_tokens: int = 240
+     preview_truncation_suffix: str = "…"
++    skill_output_preview_edge_tokens: int = 10
+     memory_default_page_limit: int = 20
+     memory_max_page_limit: int = 100
+     history_min_page_limit: int = 2
+diff --git a/src/exmekh_lib/config/runtime_text.py b/src/exmekh_lib/config/runtime_text.py
+index 3eaff1a..40bc802 100644
+--- a/src/exmekh_lib/config/runtime_text.py
++++ b/src/exmekh_lib/config/runtime_text.py
+@@ -11,6 +11,7 @@ class RuntimeText:
+     timestamp_timezone_required: str = "Runtime timestamps must be timezone-aware"
+     invalid_duration: str = "Runtime durations must be finite nonnegative numbers"
+     search_previews_require_a_tokenizer: str = "Search previews require a tokenizer; supply provider or tokenizer to HarnessMemoryTools."
++    cannot_preview_skill_output: str = "Could not generate a skill output preview: %s"
+     execution_manager_required: str = (
+         "Publishing execution output requires an execution manager"
+     )
+diff --git a/src/exmekh_lib/core/agents/deep_skill/execution.py b/src/exmekh_lib/core/agents/deep_skill/execution.py
+index 1f57823..f4373b5 100644
+--- a/src/exmekh_lib/core/agents/deep_skill/execution.py
++++ b/src/exmekh_lib/core/agents/deep_skill/execution.py
+@@ -1,8 +1,9 @@
+ from __future__ import annotations
+ 
+ import logging
++from collections.abc import Callable
+ from copy import deepcopy
+-from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
+ from time import monotonic
+ from typing import Any
+ 
+@@ -61,6 +62,18 @@ class DeepSkillExecution:
+             raise RuntimeError(AGENT_TEXT.cannot_record_a_tool_output_in_a_closed_deep)
+         self._used_tools.append(reference)
+ 
++    def fill_tool_previews(
++        self, preview_for: Callable[[ToolOutputReference], str | None]
++    ) -> None:
++        if self.output is not None:
++            raise RuntimeError(AGENT_TEXT.cannot_record_a_tool_output_in_a_closed_deep)
++        for index, reference in enumerate(self._used_tools):
++            if (
++                reference.preview is None
++                and (preview := preview_for(reference)) is not None
++            ):
++                self._used_tools[index] = replace(reference, preview=preview)
++
+     def add_child(self, execution: DeepSkillExecution) -> None:
+         if self.output is not None:
+             raise RuntimeError(AGENT_TEXT.cannot_add_a_child_to_a_closed_deep_skill)
+@@ -170,9 +183,11 @@ class DeepSkillExecutionTracker:
+     def get_current_start_index(self) -> int:
+         return self.current.start_index
+ 
+-    def record_tool_output(self, name: str, output_id: str) -> None:
++    def record_tool_output(
++        self, name: str, output_id: str, preview: str | None = None
++    ) -> None:
+         """Keep output references after descendant histories are compacted."""
+-        reference = ToolOutputReference(name, output_id)
++        reference = ToolOutputReference(name, output_id, preview)
+         for execution in self._active:
+             execution.record_tool_output(reference)
+ 
+diff --git a/src/exmekh_lib/core/agents/node/node_runtime.py b/src/exmekh_lib/core/agents/node/node_runtime.py
+index 2a40be0..bca3fe1 100644
+--- a/src/exmekh_lib/core/agents/node/node_runtime.py
++++ b/src/exmekh_lib/core/agents/node/node_runtime.py
+@@ -535,7 +535,9 @@ class NodeRuntime(ProviderEventHandler):
+             self._client.add_user_message(message)
+             self._result_recorder.persist_steering(
+                 message,
+-                self._executor.record_runtime_output("interactive_call_interrupted"),
++                self._executor.record_runtime_output(
++                    "interactive_call_interrupted", message
++                ),
+                 self._executor.skill_path,
+                 name="interactive_call_interrupted",
+             )
+@@ -746,7 +748,7 @@ class NodeRuntime(ProviderEventHandler):
+             assert event.message is not None
+             self._result_recorder.persist_steering(
+                 event.message,
+-                self._executor.record_steering_output(),
++                self._executor.record_steering_output(event.message),
+                 self._executor.skill_path,
+             )
+         self._config.emit_stream(
+diff --git a/src/exmekh_lib/core/agents/node/tool_call_executor.py b/src/exmekh_lib/core/agents/node/tool_call_executor.py
+index fa7a8a3..06cfbb6 100644
+--- a/src/exmekh_lib/core/agents/node/tool_call_executor.py
++++ b/src/exmekh_lib/core/agents/node/tool_call_executor.py
+@@ -27,6 +27,7 @@ from exmekh_lib.core.file_inspection.runtime import FileToolRuntime
+ from exmekh_lib.core.file_inspection.tokenization import inspection_tokenizer_context
+ from exmekh_lib.core.models.assistant_message import ToolCall
+ from exmekh_lib.core.models.client import Client
++from exmekh_lib.core.models.external_tool_output import ExternalToolOutput
+ from exmekh_lib.core.models.message_snapshot import snapshot_message
+ from exmekh_lib.core.models.native_suite import native_suite_context
+ from exmekh_lib.core.models.tool import CalledTool, PreformattedToolResult
+@@ -34,6 +35,7 @@ from exmekh_lib.core.models.tool_message import ToolMessage
+ from exmekh_lib.core.models.tool_output_presentation import ToolOutputPresentation
+ from exmekh_lib.core.models.tool_output_reference import ToolOutputReference
+ from exmekh_lib.core.models.tool_result import ToolResult
++from exmekh_lib.core.models.user_message import UserMessage
+ from exmekh_lib.core.models.xml_header import XmlHeader
+ from exmekh_lib.core.tool_calls.execution_manager import (
+     ExecutionLaunch,
+@@ -46,6 +48,7 @@ from exmekh_lib.core.tool_calls.output_runtime import (
+     ToolOutputDelivery,
+     ToolOutputRuntime,
+ )
++from exmekh_lib.utils.json import serialize_json, to_json_value
+ from exmekh_lib.utils.tool_errors import (
+     ToolArgumentError,
+     tool_failure_result,
+@@ -186,13 +189,19 @@ class ToolCallExecutor:
+             call, batch_call_id=self._agentic_scope.pending_return_call_id
+         )
+ 
+-    def record_steering_output(self) -> str:
++    def record_steering_output(self, message: UserMessage) -> str:
+         """Expose saved guidance in every enclosing skill's output references."""
+-        return self.record_runtime_output(RUNTIME.steering_output_name)
++        return self.record_runtime_output(RUNTIME.steering_output_name, message)
+ 
+-    def record_runtime_output(self, name: str) -> str:
++    def record_runtime_output(self, name: str, message: UserMessage) -> str:
+         output_id = self._output_formatter.generate_output_id()
+-        self._skill_executions.record_tool_output(name, output_id)
++        if self._skill_executions.depth:
++            text = "\n".join(
++                part for part in message.iter_content_parts() if isinstance(part, str)
++            )
++            self._skill_executions.record_tool_output(
++                name, output_id, self._output_formatter.preview(text)
++            )
+         return output_id
+ 
+     def execute(
+@@ -223,12 +232,9 @@ class ToolCallExecutor:
+             return self._run_deep_skill(
+                 tool_call, thinking=thinking, history_position=history_position
+             )
+-        result = self._run_tool(
++        return self._run_tool(
+             tool_call, thinking_annotation_provider=thinking_annotation_provider
+         )
+-        if result.output_id is not None:
+-            self._skill_executions.record_tool_output(tool_call.name, result.output_id)
+-        return result
+ 
+     def _run_deep_skill(
+         self,
+@@ -431,8 +437,61 @@ class ToolCallExecutor:
+         self._file_tools.record_result(
+             called_tool.tool_call, result, execution_result.response
+         )
++        if self._skill_executions.depth and execution_result.output_id is not None:
++            source = (
++                execution_result.response if execution_result.failed else tool_response
++            )
++            value = (
++                execution_result.raw_result
++                if execution_result.failed
++                else output.value()
++            )
++            preview = None
++            if snapshot is None or snapshot.is_finished:
++                preview = self._output_formatter.preview(
++                    self._tool_output_body(
++                        source.get_message(), source.get_external_output(), value
++                    )
++                )
++            self._skill_executions.record_tool_output(
++                called_tool.name,
++                execution_result.output_id,
++                preview,
++            )
+         return execution_result
+ 
++    def _tool_output_body(
++        self, content: str, reference: ExternalToolOutput | None, value: object
++    ) -> str | None:
++        if reference is None:
++            if not isinstance(value, str):
++                # The XML serialization of a structured value would spend most
++                # of the preview on its outer opening and closing tags.
++                return serialize_json(to_json_value(value))
++            body = XmlHeader.body_from_content(content)
++            return content if body is None else body
++        if self._output_preparer is None:
++            return None
++        try:
++            return self._output_preparer.files.read_text(reference)
++        except (OSError, ValueError) as error:
++            logger.warning(RUNTIME_TEXT.cannot_preview_skill_output, error)
++            return None
++
++    def _finished_tool_preview(self, reference: ToolOutputReference) -> str | None:
++        manager = self._execution_manager
++        if manager is None or (snapshot := manager.by_output_id(reference.id)) is None:
++            return None
++        if not snapshot.is_finished:
++            return None
++        return self._output_formatter.preview(
++            self._tool_output_body(
++                snapshot.output_content(),
++                snapshot.external_output,
++                snapshot.record_result(),
++            )
++        )
++
+     def _prepare_result(
+         self, result: ToolExecutionResult, *, budget_text: str | None = None
+     ) -> ToolExecutionResult:
+@@ -539,14 +598,16 @@ class ToolCallExecutor:
+             )
+ 
+         if self._skill_executions.depth:
+-            elapsed_seconds = self._skill_executions.current.elapsed_seconds
++            skill = self._skill_executions.current
++            skill.fill_tool_previews(self._finished_tool_preview)
++            elapsed_seconds = skill.elapsed_seconds
+             content, output_id = self._output_formatter.format_skill_return(
+-                self._skill_executions.current.name,
++                skill.name,
+                 content,
+                 thinking=thinking,
+                 annotation_provider=thinking_annotation_provider,
+                 background_tools=self._running_tool_outputs(),
+-                used_tools=self._skill_executions.current.used_tools,
++                used_tools=skill.used_tools,
+                 elapsed_seconds=elapsed_seconds,
+             )
+             return self._close_deep_skill(
+diff --git a/src/exmekh_lib/core/models/tool_output_reference.py b/src/exmekh_lib/core/models/tool_output_reference.py
+index 9609e92..5196727 100644
+--- a/src/exmekh_lib/core/models/tool_output_reference.py
++++ b/src/exmekh_lib/core/models/tool_output_reference.py
+@@ -12,6 +12,7 @@ class ToolOutputReference:
+ 
+     name: str
+     id: str
++    preview: str | None = None
+ 
+     def __post_init__(self) -> None:
+         for field_name, value in (("name", self.name), ("id", self.id)):
+@@ -27,16 +28,23 @@ class ToolOutputReference:
+                         field_name=field_name
+                     )
+                 )
++        if self.preview is not None and not isinstance(self.preview, str):
++            raise TypeError(
++                MODEL_TEXT.tool_output_reference_must_be_a_string.format(
++                    field_name="preview"
++                )
++            )
+ 
+     def to_dict(self) -> dict[str, str]:
+-        return {"name": self.name, "id": self.id}
++        data = {"name": self.name, "id": self.id}
++        if self.preview is not None:
++            data["preview"] = self.preview
++        return data
+ 
+     @classmethod
+     def from_dict(cls, data: dict[str, Any]) -> ToolOutputReference:
+         if not isinstance(data, dict):
+             raise TypeError(MODEL_TEXT.tool_output_reference_must_be_a_dictionary)
+-        if set(data) != {"name", "id"}:
+-            raise ValueError(
+-                MODEL_TEXT.tool_output_reference_must_contain_only_name_and_id
+-            )
+-        return cls(name=data["name"], id=data["id"])
++        if set(data) not in ({"name", "id"}, {"name", "id", "preview"}):
++            raise ValueError(MODEL_TEXT.tool_output_reference_fields)
++        return cls(name=data["name"], id=data["id"], preview=data.get("preview"))
+diff --git a/src/exmekh_lib/core/tool_calls/output_formatter.py b/src/exmekh_lib/core/tool_calls/output_formatter.py
+index 25d3d99..c2cce52 100644
+--- a/src/exmekh_lib/core/tool_calls/output_formatter.py
++++ b/src/exmekh_lib/core/tool_calls/output_formatter.py
+@@ -5,6 +5,7 @@ from collections.abc import Callable, Sequence
+ from typing import Any, Literal
+ from uuid import uuid4
+ 
++from exmekh_lib.config.runtime import RUNTIME
+ from exmekh_lib.config.runtime_text import RUNTIME_TEXT
+ from exmekh_lib.config.tool_errors import ERROR_HINTS
+ from exmekh_lib.core.models.client import Client
+@@ -34,6 +35,22 @@ class ToolOutputFormatter:
+             logger.warning(RUNTIME_TEXT.output_id_unavailable_using_a_uuid, error)
+             return uuid4().hex
+ 
++    def preview(self, body: str | None) -> str | None:
++        """Keep the content at both ends of a result without carrying its metadata."""
++        if body is None or not body.strip():
++            return None
++        edge = RUNTIME.skill_output_preview_edge_tokens
++        try:
++            tokenizer = self._client.get_tokenizer()
++            if tokenizer.count_tokens(body) <= 2 * edge:
++                return body
++            start = tokenizer.truncate_text(body, edge)
++            end = tokenizer.truncate_text(body, 0, end_tokens=edge)
++        except Exception as error:
++            logger.warning(RUNTIME_TEXT.cannot_preview_skill_output, error)
++            return None
++        return f"{start}{RUNTIME.preview_truncation_suffix}{end}"
++
+     def format_tool_result(
+         self,
+         name: str,
+diff --git a/tests/core/agents/node/test_background_exit_metadata.py b/tests/core/agents/node/test_background_exit_metadata.py
+index fc41bf3..9cce182 100644
+--- a/tests/core/agents/node/test_background_exit_metadata.py
++++ b/tests/core/agents/node/test_background_exit_metadata.py
+@@ -206,9 +206,13 @@ def test_exit_excludes_terminal_work_even_when_final_output_has_not_been_read(
+         response = agent.run("start")
+         execution = response.skill_executions[0]
+         assert background_tools(execution.output) == []
+-        assert {"name": "mock-sub-tool", "id": "output-0"} in parse_used_tools(
+-            execution.output
++        work_result = next(
++            item
++            for item in parse_used_tools(execution.output)
++            if item["id"] == "output-0"
+         )
++        assert work_result["name"] == "mock-sub-tool"
++        assert work_result["preview"]
+         reads = [
+             message
+             for message in execution.history
+diff --git a/tests/core/agents/node/test_skill_tool_metadata.py b/tests/core/agents/node/test_skill_tool_metadata.py
+index 3d33327..3515591 100644
+--- a/tests/core/agents/node/test_skill_tool_metadata.py
++++ b/tests/core/agents/node/test_skill_tool_metadata.py
+@@ -6,6 +6,7 @@ from exmekh_lib.core.models.assistant_message import AssistantMessage
+ from exmekh_lib.core.models.tool import Tool
+ from tests.core.agents.node.steering_support import call, tool_reply
+ from tests.core.agents.node.test_node import SequenceProvider
++from tests.tokenizer_support import PairTokenizer
+ from tests.tool_result_support import parse_used_tools
+ 
+ 
+@@ -48,13 +49,20 @@ def test_skill_returns_list_own_and_descendant_tool_outputs(
+ 
+     parent = response.skill_executions[0]
+     first, second = parent.children
+-    assert parse_used_tools(first.output) == [{"name": "shared-tool", "id": "output-2"}]
++    assert parse_used_tools(first.output) == [
++        {"name": "shared-tool", "id": "output-2", "preview": "first child"}
++    ]
+     assert parse_used_tools(second.output) == [
+-        {"name": "shared-tool", "id": "output-5"}
++        {"name": "shared-tool", "id": "output-5", "preview": "second child"}
+     ]
+     expected = [
+-        {"name": "shared-tool", "id": identifier}
+-        for identifier in ("output-1", "output-2", "output-4", "output-5")
++        {"name": "shared-tool", "id": identifier, "preview": preview}
++        for identifier, preview in (
++            ("output-1", "before"),
++            ("output-2", "first child"),
++            ("output-4", "after"),
++            ("output-5", "second child"),
++        )
+     ]
+     assert parse_used_tools(parent.output) == expected
+     assert (
+@@ -71,6 +79,40 @@ def test_skill_returns_list_own_and_descendant_tool_outputs(
+     )
+ 
+ 
++@pytest.mark.parametrize("externalized", [False, True])
++def test_skill_preview_uses_token_edges_of_the_original_body(
++    make_agent, monkeypatch, externalized
++):
++    body = "head<&> and accents é" + "MIDDLE" * 10 + " 😀 last <&> content!"
++    expected = (
++        f"{body[:20]}…{body[-20:]}"  # PairTokenizer uses two characters per token.
++    )
++    monkeypatch.setenv(
++        "EXMEKH_LIB_TOOL_OUTPUT_MAX_TOKENS", "32" if externalized else "5000"
++    )
++    provider = SequenceProvider(
++        [
++            tool_reply(call("mock-skill", call_id="parent")),
++            tool_reply(call("shared-tool", {"text": body}, "work")),
++            tool_reply(exit_call("exit")),
++            AssistantMessage("final"),
++        ],
++        tokenizer=PairTokenizer(),
++    )
++    agent = make_agent(provider, Tool(lambda text: text, name="shared-tool"))
++    skill = agent.run("start").skill_executions[0]
++    original_response = skill.history[-2]
++    assert (original_response.get_external_output() is not None) == externalized
++    assert parse_used_tools(skill.output) == [
++        {"name": "shared-tool", "id": "output-0", "preview": expected}
++    ]
++    assert "&lt;&amp;&gt;" in skill.output
++    assert "MIDDLE" not in expected
++    assert parse_used_tools(
++        agent.root_node.read_tool_output("output-1").content
++    ) == parse_used_tools(skill.output)
++
++
+ def test_skill_with_no_tool_outputs_has_an_empty_list(make_agent):
+     provider = SequenceProvider(
+         [
+@@ -114,5 +156,5 @@ def test_output_reads_do_not_add_duplicate_or_ancestor_outputs(make_agent):
+     parent = response.skill_executions[0]
+     assert parse_used_tools(parent.children[0].output) == []
+     assert parse_used_tools(parent.output) == [
+-        {"name": "shared-tool", "id": "output-1"}
++        {"name": "shared-tool", "id": "output-1", "preview": '{"echo":"parent"}'}
+     ]
+diff --git a/tests/core/agents/node/test_tool_call_executor.py b/tests/core/agents/node/test_tool_call_executor.py
+index e603e05..153e27e 100644
+--- a/tests/core/agents/node/test_tool_call_executor.py
++++ b/tests/core/agents/node/test_tool_call_executor.py
+@@ -187,7 +187,11 @@ def test_skill_return_without_execution_manager_has_a_complete_header(tmp_path):
+     assert root.findtext("id") == result.output_id
+     assert root.find("background-tools") is None
+     assert parse_used_tools(result.response.get_message()) == [
+-        {"name": "mock-tool", "id": work_result.output_id}
++        {
++            "name": "mock-tool",
++            "id": work_result.output_id,
++            "preview": '{"echo":"hello"}',
++        }
+     ]
+     assert body == "done"
+     assert result.raw_result == {"text": "done", "items": []}
+diff --git a/tests/core/models/test_tool_output_reference.py b/tests/core/models/test_tool_output_reference.py
+index 97d848c..91dc2f7 100644
+--- a/tests/core/models/test_tool_output_reference.py
++++ b/tests/core/models/test_tool_output_reference.py
+@@ -17,12 +17,18 @@ def test_references_preserve_opaque_identifiers_and_are_immutable():
+         reference.id = "changed"
+ 
+ 
++def test_reference_round_trips_an_optional_preview():
++    data = {"name": "work", "id": "output", "preview": "<head>…<&tail>"}
++    assert ToolOutputReference.from_dict(data).to_dict() == data
++
++
+ @pytest.mark.parametrize(
+     ("data", "error"),
+     [
+         ([], TypeError),
+         ({"name": "work"}, ValueError),
+         ({"name": "work", "id": "output", "args": {}}, ValueError),
++        ({"name": "work", "id": "output", "preview": []}, TypeError),
+         ({"name": 1, "id": "output"}, TypeError),
+         ({"name": "work", "id": None}, TypeError),
+         ({"name": " ", "id": "output"}, ValueError),

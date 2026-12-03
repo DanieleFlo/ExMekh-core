@@ -43,6 +43,7 @@ from exmekh_agent.exmekh_bridge.models import (
 )
 from exmekh_agent.exmekh_bridge.models.inference_timing import InferenceTiming
 from exmekh_agent.exmekh_bridge.models.messages import ImageDestination
+from exmekh_agent.exmekh_bridge.models.sessions import SteeredTurnCheckpoint
 from exmekh_agent.exmekh_bridge.providers.context_usage import (
     ContextUsageSummary,
     populate_skill_closure_tokens,
@@ -201,6 +202,7 @@ class ChatPageController:
                 can_send=self._can_send,
                 take_staged_draft=self.sessions.take_draft_attachments,
                 stash_staged_draft=self.sessions.stash_draft_attachments,
+                on_return_to_main_chat=self.return_to_main_chat,
             )
             self.input_bar.build()
             self._client.on_delete(self._stash_input)
@@ -512,6 +514,7 @@ class ChatPageController:
             if self.chat_view:
                 self.chat_view.show_main()
             if self.input_bar:
+                self.input_bar.set_read_only(False)
                 self.input_bar.set_session_id(session.id)
                 self.input_bar.set_approval_mode(session.settings.tool_approval_mode)
                 self.input_bar.set_agent_mode(session.agent_mode)
@@ -572,6 +575,20 @@ class ChatPageController:
         with self._client:
             if self.chat_view:
                 self.chat_view.show_sub_agent(conversation_id)
+            if self.input_bar:
+                self.input_bar.set_read_only(True)
+            self.update_context_usage()
+
+    def return_to_main_chat(self) -> None:
+        with self._client:
+            if self.sidebar:
+                self.sidebar.show_main_selection()
+            if self.chat_view:
+                self.chat_view.show_main()
+                self.chat_view.switch_tab("chat")
+            if self.input_bar:
+                self.input_bar.set_read_only(False)
+                self.input_bar.focus()
             self.update_context_usage()
 
     async def open_chat_agent_settings(self) -> None:
@@ -1005,6 +1022,7 @@ class ChatPageController:
                 else:
                     self.sidebar.render_sessions()
             if self.input_bar and visible:
+                self.input_bar.set_read_only(False)
                 self.input_bar.set_busy(True)
             started_at = time.monotonic()
             if self.chat_view and visible:
@@ -1034,9 +1052,20 @@ class ChatPageController:
                 task,
                 collector,
                 started_at=started_at,
+                user_message_id=message.id,
             )
 
     def _release_active_task(self, session_id: str, task: asyncio.Task[None]) -> None:
+        if (
+            task.done()
+            and not task.cancelled()
+            and (error := task.exception()) is not None
+        ):
+            logger.error(
+                app_text("chat.page_controller.turn_ended_with_unhandled_error"),
+                session_id,
+                exc_info=error,
+            )
         if self._active_tasks.get(session_id) is task:
             self._active_tasks.pop(session_id, None)
 
@@ -1211,9 +1240,7 @@ class ChatPageController:
                 if not accepts_events():
                     return
                 collector.set_raw_history(raw_history, skill_tree)
-                mark_stream_changed()
-                snapshot = collector.snapshot_message()
-                show_stream_update(lambda view: view.update_stream_history(snapshot))
+                publish_stream_history()
                 populate_skill_closure_tokens(session, collector=collector)
                 self._schedule_live_context_update(
                     loop,
@@ -1241,9 +1268,16 @@ class ChatPageController:
                 if not accepts_events():
                     return
                 collector.finish_stream_block()
+                publish_stream_history()
+
+            def publish_stream_history() -> None:
                 mark_stream_changed()
                 snapshot = collector.snapshot_message()
                 show_stream_update(lambda view: view.update_stream_history(snapshot))
+                if snapshot.steering_messages:
+                    loop.call_soon_threadsafe(
+                        self._checkpoint_steered_turn, session, collector
+                    )
 
             def on_context(context: ProviderContextUsage) -> None:
                 if not accepts_events():
@@ -1303,6 +1337,7 @@ class ChatPageController:
                     on_compaction_progress=on_compaction_progress,
                     history=prior_history,
                     agent_context_id=session.id,
+                    output_archive_scope=session.output_archive_scope,
                     on_sub_agent_event=lambda event: loop.call_soon_threadsafe(
                         on_sub_agent, event
                     ),
@@ -1571,8 +1606,32 @@ class ChatPageController:
                     type="warning",
                 )
                 return
+            self._checkpoint_steered_turn(session)
             self._render_queue_ui(session)
             self._sync_active_turn()
+
+    def _checkpoint_steered_turn(
+        self, session: ChatSession, collector: TurnStreamCollector | None = None
+    ) -> None:
+        checkpoint = active_turns.steered_checkpoint(session.id, collector)
+        if checkpoint is None:
+            return
+        self._track_task(
+            asyncio.create_task(self._save_steered_turn(session, checkpoint))
+        )
+
+    async def _save_steered_turn(
+        self, session: ChatSession, checkpoint: SteeredTurnCheckpoint
+    ) -> None:
+        saved = await asyncio.get_running_loop().run_in_executor(
+            None, self.sessions.save_steered_turn_checkpoint, session, checkpoint
+        )
+        if not saved and not self._client.is_deleted:
+            with self._client:
+                ui.notify(
+                    ui_text("chat.page_controller.unable_to_save_steered_turn"),
+                    type="warning",
+                )
 
     def _notify_response_save_failed(self) -> None:
         ui.notify(

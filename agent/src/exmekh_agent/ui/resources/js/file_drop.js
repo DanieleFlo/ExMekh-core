@@ -25,7 +25,7 @@
     function isChatDropTarget(target) {
         return target instanceof Element && Boolean(
             target.closest('.chat-composer, .chat-scroll-container')
-        );
+        ) && !getDropZone()?.closest('[inert]');
     }
 
     function updateFileDrag(e) {
@@ -47,8 +47,10 @@
 
     window.__exmekhUploadFiles = async (files) => {
         if (!files?.length) return;
+        const dropZone = getDropZone();
+        if (!dropZone || dropZone.closest('[inert]')) return;
         const formData = new FormData();
-        const sessionId = getDropZone()?.dataset.sessionId;
+        const sessionId = dropZone.dataset.sessionId;
         if (!sessionId) return;
         formData.append('session_id', sessionId);
         for (let i = 0; i < files.length; i++) {

@@ -5,9 +5,17 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from exmekh_lib.capabilities.tools.read_tool_output.tool_output_reader import (
+    ToolOutputReader,
+)
+from exmekh_lib.core.cache.output_file_workspace import OutputFileWorkspace
 from exmekh_lib.core.cache.session_cache import SessionCache
 from exmekh_lib.core.cache.tool_call_record import ToolCallRecord
 from exmekh_lib.core.cache.user_message_codec import serialize_user_message
+from exmekh_lib.core.models.external_tool_output import (
+    ExternalToolOutput,
+    OutputTextFile,
+)
 from exmekh_lib.core.models.tool_output_reference import ToolOutputReference
 from exmekh_lib.core.models.user_message import ImagesUserMessage, UserMessage
 from exmekh_lib.core.models.xml_header import XmlHeader
@@ -42,6 +50,168 @@ def opening(name: str, call_id: str) -> dict:
             {"id": call_id, "function": {"name": name, "arguments": {}}},
         ],
     }
+
+
+def test_restored_calls_with_a_shared_output_id_keep_distinct_results(tmp_path: Path):
+    raw = []
+    for name in ("call_sub_agent", "search-web"):
+        raw.extend(
+            [
+                opening(name, name),
+                {
+                    "role": "tool",
+                    "tool_call_id": name,
+                    "content": f"<header><name>{name}</name><id>0_0_0</id></header>\n{name} result",
+                },
+            ]
+        )
+    cache_session = SessionCache(tmp_path)
+    try:
+        cache = cache_session.node("root")
+        history = ExecutionHistory()
+        reconstruct_execution_history_and_cache(
+            [ChatMessage(role="assistant", raw_history=raw)], history, cache
+        )
+        first, second = history.entries
+        assert first.saved_output_id != second.saved_output_id
+        assert first.read_output(cache).result == "call_sub_agent result"
+        assert second.read_output(cache).result == "search-web result"
+    finally:
+        cache_session.close()
+
+
+def test_reused_id_updates_the_earlier_skill_reference_and_keeps_its_preview(
+    tmp_path: Path,
+):
+    reference = ToolOutputReference("read-file", "0_0_0", preview="old evidence")
+    raw = []
+    for name, call_id, output_id, body, fields in (
+        ("read-file", "read-old", "0_0_0", "old evidence", {}),
+        (
+            "file-processing",
+            "skill",
+            "skill-output",
+            "done",
+            {"used-tools": [reference.to_dict()]},
+        ),
+        ("read-file", "read-new", "0_0_0", "new evidence", {}),
+    ):
+        source = "DeepSkill" if fields else "Tool"
+        raw.extend(
+            [
+                opening(name, call_id),
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": XmlHeader(
+                        source, name, output_id, fields=fields
+                    ).prepend_to(body),
+                },
+            ]
+        )
+    raw[1]["attachments"] = serialize_user_message(
+        UserMessage(ImagesUserMessage([Image.new("RGB", (1, 1))]))
+    )
+    with SessionCache(tmp_path) as session:
+        cache = session.node("root")
+        history = ExecutionHistory()
+        reconstruct_execution_history_and_cache(
+            [ChatMessage(role="assistant", raw_history=raw)], history, cache
+        )
+        archived_id = history.entries[0].saved_output_id
+        assert archived_id is not None and archived_id != reference.id
+        assert cache.get("skill-output").used_tools == (
+            ToolOutputReference("read-file", archived_id, preview="old evidence"),
+        )
+        assert cache.get(archived_id).result == "old evidence"
+        assert cache.get(archived_id).user_message is not None
+        assert cache.get(reference.id).result == "new evidence"
+        assert cache.get(reference.id).user_message is None
+
+
+def test_restored_temporary_manifest_reports_the_payload_unavailable(tmp_path: Path):
+    manifest = ExternalToolOutput(22, 2, 20, (OutputTextFile("tmp/result.txt", 22, 2),))
+    original = (
+        "<header><name>read-web-page</name><id>saved</id></header>\n"
+        + manifest.render()
+    )
+    message = ChatMessage(
+        role="assistant",
+        raw_history=[
+            opening("read-web-page", "web-call"),
+            {"role": "tool", "tool_call_id": "web-call", "content": original},
+        ],
+    )
+    session = SessionCache(tmp_path)
+    try:
+        cache = session.node("root")
+        history = ExecutionHistory()
+        reconstruct_execution_history_and_cache([message], history, cache)
+        recovered = history.entries[0].read_output(cache).external_output
+        assert recovered.files == manifest.files
+        assert not recovered.files_available
+        read = ToolOutputReader(lambda: cache).read("saved").content
+        assert "tmp/result.txt" in read
+        assert '<files_available type="boolean">false</files_available>' in read
+        assert message.raw_history[1]["content"] == original
+    finally:
+        session.close()
+
+
+def test_restored_archive_publishes_readable_paths_in_the_new_node(tmp_path: Path):
+    work_root = tmp_path / "work"
+    archive = "chat/main"
+    work_root.mkdir()
+    parts = ("first part", "\nsecond part")
+    with SessionCache(tmp_path / "cache") as session:
+        cache = session.node("original-node")
+        workspace = OutputFileWorkspace(lambda: cache, work_root)
+        workspace.set_archive(archive)
+        paths = workspace.write("original", parts)
+        reference = ExternalToolOutput(
+            22,
+            2,
+            20,
+            tuple(OutputTextFile(path, 11, 1) for path in paths),
+            archive_id=workspace.archive_parts(parts),
+        )
+    assert not (work_root / paths[0]).exists()
+    message = ChatMessage(
+        role="assistant",
+        raw_history=[
+            opening("read-web-page", "web-call"),
+            {
+                "role": "tool",
+                "tool_call_id": "web-call",
+                "content": XmlHeader("Tool", "read-web-page", "saved").prepend_to(
+                    reference.render()
+                ),
+            },
+        ],
+    )
+
+    with SessionCache(tmp_path / "cache") as session:
+        cache = session.node("new-node")
+        workspace = OutputFileWorkspace(lambda: cache, work_root)
+        workspace.set_archive(archive)
+        reconstruct_execution_history_and_cache(
+            [message],
+            ExecutionHistory(),
+            cache,
+            restore_files=workspace.restore,
+        )
+        recovered = ToolOutputReader(lambda: cache).read("saved").external_output
+        assert recovered is not None and recovered.files_available
+        assert recovered.files != reference.files
+        assert workspace.read_text(recovered) == "".join(parts)
+        for item, part in zip(recovered.files, parts, strict=True):
+            path = work_root / item.path
+            assert workspace.read_limit(path, 0) == len(part)
+        other = OutputFileWorkspace(lambda: session.node("other-node"), work_root)
+        other.set_archive("chat/other")
+        assert not other.restore(reference).files_available
+        with pytest.raises(ValueError, match="not available"):
+            other.read_text(recovered)
 
 
 def test_restore_keeps_undispatched_calls_out_of_execution_history():

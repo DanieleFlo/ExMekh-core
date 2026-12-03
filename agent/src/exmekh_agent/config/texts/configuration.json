@@ -1,5 +1,6 @@
 {
   "invalid_compaction_threshold": "Automatic compaction threshold must be an integer between 1 and 99.",
+  "invalid_shell_denylist": "The Bash denylist must be a JSON array of single-line strings.",
   "read_error": "Could not read existing settings from %s: %s",
   "persist_error": "Could not persist settings to %s: %s",
   "sync.building_exmekh_lib_from_exmekh_dir": "Building ExMekh-Lib from {exmekh_dir}...",

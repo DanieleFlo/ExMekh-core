@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -193,7 +194,6 @@ class CommandApprovalEvaluator:
         hds: HDS | None = None,
     ) -> None:
         self.hds = hds or load_command_approval_hds()
-        self.system_message = SystemMessage(self.hds.get_hds())
         self._history = build_approval_message_history(
             history, system_prompt=self.hds.get_hds()
         )
@@ -209,12 +209,21 @@ class CommandApprovalEvaluator:
     def approved_commands(self) -> list[str]:
         """Read command strings without exposing history storage to the hook."""
         commands: list[str] = []
-        for message in self._history.get_history():
-            if message.get_role_name() != "user":
+        history = self._history.get_history()
+        for request, reply in zip(history, history[1:], strict=False):
+            if request.get_role_name() != "user" or not isinstance(
+                reply, StructuredAssistantMessage
+            ):
                 continue
-            content = str(message.get_message())
+            decision = reply.get_message()
+            if (
+                not isinstance(decision, CommandApprovalDecision)
+                or not decision.approved
+            ):
+                continue
+            content = str(request.get_message())
             if "```bash\n" in content:
-                content = content.split("```bash\n", 1)[1].split("\n```", 1)[0]
+                content = content.split("```bash\n", 1)[1].removesuffix("\n```")
             commands.append(content)
         return commands
 
@@ -250,6 +259,10 @@ class CommandApprovalEvaluator:
         effective_api = self.api_type or config.api_type
         effective_base_url = self.base_url or config.base_url
         effective_api_key = self.api_key or config.api_key
+        system_message = SystemMessage(
+            f"{self.hds.get_hds()}\n\n"
+            f"Bash denylist (JSON array):\n{json.dumps(config.shell_denylist)}"
+        )
 
         try:
             provider = LocalProvider(
@@ -261,10 +274,16 @@ class CommandApprovalEvaluator:
 
             client = Client(
                 provider=provider,
-                system_message=self.system_message,
+                system_message=system_message,
             )
-
-            client.replace_history_from(0, self._history.get_history())
+            client.replace_history_from(
+                1,
+                [
+                    message
+                    for message in self._history.get_history()
+                    if message.get_role_name() != "system"
+                ],
+            )
 
             prompt_parts = [
                 app_text(
@@ -382,6 +401,9 @@ class CommandApprovalHook(BeforeTool):
             self.on_state(context.call_id, "pending")
 
         while True:
+            decision = self._denylist_decision(command_str)
+            if decision is not None:
+                break
             mode = self._current_mode()
             try:
                 decision = self._evaluate_command(command_str, context, mode)
@@ -389,14 +411,27 @@ class CommandApprovalHook(BeforeTool):
                 continue
             if self._current_mode() != mode:
                 continue
-            if self.on_state:
-                self.on_state(
-                    context.call_id, "approved" if decision.approved else "denied"
-                )
-            if not decision.approved:
-                return ToolResponse(result=decision.reason)
-            self._record_approval(command_str, reason=decision.reason)
-            return None
+            decision = self._denylist_decision(command_str) or decision
+            break
+
+        if self.on_state:
+            self.on_state(
+                context.call_id, "approved" if decision.approved else "denied"
+            )
+        if not decision.approved:
+            return ToolResponse(result=decision.reason)
+        self._record_approval(command_str, reason=decision.reason)
+        return None
+
+    @staticmethod
+    def _denylist_decision(command: str) -> CommandApprovalDecision | None:
+        command = command.casefold()
+        if any(fragment.casefold() in command for fragment in config.shell_denylist):
+            return CommandApprovalDecision(
+                approved=False,
+                reason=app_text("approvals.tool_approval.blocked_by_shell_denylist"),
+            )
+        return None
 
     def _evaluate_command(
         self, command: str, context: ToolContext, mode: str

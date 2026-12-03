@@ -12,6 +12,7 @@ from weakref import WeakValueDictionary
 from exmekh_agent.exmekh_bridge.agents.collector import TurnStreamCollector
 from exmekh_agent.exmekh_bridge.models import ChatMessage, QueuedMessage
 from exmekh_agent.exmekh_bridge.models.inference_timing import InferenceTiming
+from exmekh_agent.exmekh_bridge.models.sessions import SteeredTurnCheckpoint
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,7 @@ class _ActiveTurn:
     task: asyncio.Task[None]
     collector: TurnStreamCollector
     started_at: float
+    user_message_id: str | None = None
     revision: int = 0
     timing: InferenceTiming | None = None
     steering_ids: set[str] = field(default_factory=set)
@@ -60,9 +62,12 @@ class ActiveTurnRegistry:
         collector: TurnStreamCollector,
         *,
         started_at: float,
+        user_message_id: str | None = None,
     ) -> None:
         self._queue_handoffs.discard(session_id)
-        self._turns[session_id] = _ActiveTurn(task, collector, started_at)
+        self._turns[session_id] = _ActiveTurn(
+            task, collector, started_at, user_message_id
+        )
         task.add_done_callback(partial(self.finish, session_id))
 
     def is_running(self, session_id: str) -> bool:
@@ -89,6 +94,26 @@ class ActiveTurnRegistry:
         turn = self._turns.get(session_id)
         if turn is not None and turn.task is task and not task.cancelling():
             turn.timing = timing
+
+    def steered_checkpoint(
+        self, session_id: str, collector: TurnStreamCollector | None = None
+    ) -> SteeredTurnCheckpoint | None:
+        turn = self._turns.get(session_id)
+        if (
+            turn is None
+            or turn.user_message_id is None
+            or (collector is not None and turn.collector is not collector)
+        ):
+            return None
+        revision = turn.revision
+        response = turn.collector.snapshot_message()
+        if not response.steering_messages:
+            return None
+        return SteeredTurnCheckpoint(
+            user_message_id=turn.user_message_id,
+            revision=revision,
+            response=response,
+        )
 
     def clear_tool_timing(self, session_id: str, task: asyncio.Task[None]) -> None:
         turn = self._turns.get(session_id)

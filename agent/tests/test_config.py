@@ -8,6 +8,7 @@ import pytest
 from exmekh_lib.core.agents.node import DefaultCapabilities
 
 from exmekh_agent.config import AppConfig
+from exmekh_agent.config.approvals import DEFAULT_SHELL_DENYLIST
 
 
 def test_app_config_defaults() -> None:
@@ -20,6 +21,24 @@ def test_app_config_defaults() -> None:
     assert cfg.capabilities_path == str(DefaultCapabilities().capabilities_path)
     assert cfg.reasoning_effort == "xhigh"
     assert isinstance(cfg.data_dir, Path)
+
+
+async def test_shell_denylist_defaults_and_saved_overrides(tmp_path: Path) -> None:
+    cfg = AppConfig(data_dir=tmp_path)
+    assert cfg.shell_denylist == DEFAULT_SHELL_DENYLIST
+    assert await cfg.save_shell_denylist("  Send.Example  \n\nsend.example\n${TARGET}")
+    assert AppConfig(data_dir=tmp_path).shell_denylist == ("Send.Example", "${TARGET}")
+
+    with patch(
+        "exmekh_agent.config.application.atomic_write_text", side_effect=OSError
+    ):
+        assert not await cfg.save_shell_denylist("")
+    assert cfg.shell_denylist == ("Send.Example", "${TARGET}")
+
+    assert await cfg.save_shell_denylist("")
+    assert AppConfig(data_dir=tmp_path).shell_denylist == ()
+    (tmp_path / "bash-denylist.json").write_text("[1]", encoding="utf-8")
+    assert cfg.shell_denylist == DEFAULT_SHELL_DENYLIST
 
 
 def test_model_owner_is_scoped_to_provider_endpoint() -> None:

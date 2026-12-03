@@ -5,7 +5,10 @@ The current wheel is built from ExMekh Lib revision
 [`exmekh-lib-history-compaction-audit.patch`](exmekh-lib-history-compaction-audit.patch),
 [`exmekh-lib-compaction-decisions.patch`](exmekh-lib-compaction-decisions.patch),
 [`exmekh-lib-compaction-inspection.patch`](exmekh-lib-compaction-inspection.patch),
-and [`exmekh-lib-native-image-references.patch`](exmekh-lib-native-image-references.patch).
+[`exmekh-lib-native-image-references.patch`](exmekh-lib-native-image-references.patch),
+[`exmekh-lib-used-tool-previews.patch`](exmekh-lib-used-tool-previews.patch),
+[`exmekh-lib-output-archive.patch`](exmekh-lib-output-archive.patch),
+and [`exmekh-lib-hds-file-reading.patch`](exmekh-lib-hds-file-reading.patch).
 The patches preserve workspace references for images, constrain retention decisions
 to five literals, and store summarized text in workspace files.
 Image references use snapshots of the original pixels for later reads.
@@ -13,8 +16,18 @@ Applied compactions carry each classification batch with its output values
 and field descriptions for inspection in the chat timeline.
 Image editing prepares local files for the reference dimensions reported by
 the image server and uploads converted pixels through the existing media API.
+Skill returns include optional `used-tools` previews with the first and last
+ten model tokens of each available output body. Structured values use compact
+JSON and short bodies appear in full. The original XML result and output ID
+remain available through the normal tool-output API.
+Output search matches separate keywords across metadata and accessible output text.
+The client archives long outputs in the managed workspace directory by chat
+lineage and node. Reads after restore publish a fresh file manifest. Older
+manifests retain their original paths and report when their files have expired.
+The main HDS exposes `inspect-file` and `read-file` directly. Both bundled
+skills inherit those two tools through their parent scope.
 The wheel SHA-256 recorded in `agent/uv.lock` is
-`9cd99f47e790b10054b9dfebe06561092d7114d51fb9d164c8af5bb5ef1460d5`.
+`82749fe9226b422084855654f7696f718cbf84ec933b80cdaac26d9cee6f5396`.
 
 From the repository root, use a clean SDK checkout at the pinned revision
 under `exmekh_lib/`, apply the patches in order, and run the wheel sync.
@@ -24,6 +37,9 @@ git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-history-compaction
 git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-compaction-decisions.patch"
 git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-compaction-inspection.patch"
 git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-native-image-references.patch"
+git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-used-tool-previews.patch"
+git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-output-archive.patch"
+git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-hds-file-reading.patch"
 ./agent/sync_exmekh_lib.sh
 ~~~
 

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
@@ -11,6 +12,10 @@ from dotenv import load_dotenv
 from exmekh_lib.core.agents.node import DefaultCapabilities
 
 from exmekh_agent.config.agents import DEFAULTS as AGENT_DEFAULTS
+from exmekh_agent.config.approvals import (
+    DEFAULT_SHELL_DENYLIST,
+    normalize_shell_denylist,
+)
 from exmekh_agent.config.catalogs import message as app_text
 from exmekh_agent.config.environment import ENVIRONMENT_FIELDS, PERSISTED_FIELDS
 from exmekh_agent.config.paths import DEFAULT_DATA_DIR, DEFAULT_ENV_PATH
@@ -27,6 +32,7 @@ from exmekh_agent.utils.files import atomic_write_text
 load_dotenv()
 
 logger = logging.getLogger(__name__)
+SHELL_DENYLIST_FILENAME = "bash-denylist.json"
 
 
 @dataclass
@@ -179,6 +185,39 @@ class AppConfig:
             return False
         return True
 
+    @property
+    def shell_denylist(self) -> tuple[str, ...]:
+        path = self.data_dir / SHELL_DENYLIST_FILENAME
+        try:
+            entries = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(entries, list) or any(
+                not isinstance(entry, str) or len(entry.splitlines()) > 1
+                for entry in entries
+            ):
+                raise ValueError(app_text("configuration.invalid_shell_denylist"))
+        except FileNotFoundError:
+            return DEFAULT_SHELL_DENYLIST
+        except (OSError, ValueError) as error:
+            logger.warning(app_text("configuration.read_error"), path, error)
+            return DEFAULT_SHELL_DENYLIST
+        return normalize_shell_denylist(entries)
+
+    async def save_shell_denylist(self, text: str) -> bool:
+        path = self.data_dir / SHELL_DENYLIST_FILENAME
+        entries = normalize_shell_denylist(text.splitlines())
+
+        def persist() -> bool:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_text(path, json.dumps(entries, indent=2) + "\n")
+            except OSError as error:
+                logger.warning(app_text("configuration.persist_error"), path, error)
+                return False
+            return True
+
+        async with self._persistence_lock:
+            return await self._write_settings(persist)
+
     def set_model_context_length(
         self, model: str, length: int, *, base_url: str | None = None
     ) -> None:
@@ -275,15 +314,17 @@ class AppConfig:
         async with self._persistence_lock:
             self._apply_updates(kwargs)
             snapshot = replace(self)
-            write = asyncio.get_running_loop().run_in_executor(
-                None, snapshot.save_to_env
-            )
-            try:
-                return await asyncio.shield(write)
-            except asyncio.CancelledError:
-                # A cancelled page must not let the next save race the active write.
-                await write
-                raise
+            return await self._write_settings(snapshot.save_to_env)
+
+    @staticmethod
+    async def _write_settings(persist: Callable[[], bool]) -> bool:
+        write = asyncio.get_running_loop().run_in_executor(None, persist)
+        try:
+            return await asyncio.shield(write)
+        except asyncio.CancelledError:
+            # A cancelled page must not let the next save race the active write.
+            await write
+            raise
 
 
 config = AppConfig()

@@ -1,0 +1,470 @@
+diff --git a/docs/04-capabilities-and-catalog.md b/docs/04-capabilities-and-catalog.md
+index 41caa34..076445a 100644
+--- a/docs/04-capabilities-and-catalog.md
++++ b/docs/04-capabilities-and-catalog.md
+@@ -262,8 +262,9 @@ skill descriptions, tool descriptions and exit instructions:
+ in that scope. `reachable` also follows declared descendant skills, with cycle
+ protection. `selected` tests presence in the resolved node, without granting
+ permission to call it. Skill-entry rendering uses the actual inherited tool
+-scope, including `inherits-parent-tools`; reopening or nesting evaluates the
+-current path again. The selected exit tool becomes directly available inside
++scope. `inherits-parent-tools` accepts `false` (the default), `true` for all
++available parent tools, or a list of names to inherit selectively. Reopening or
++nesting evaluates the current path again. The selected exit tool becomes directly available inside
+ skills and at positive initial depth.
+ At the root, the exit tool is reachable through any reachable skill even when
+ it cannot be called directly there.
+diff --git a/docs/14-file-inspection.md b/docs/14-file-inspection.md
+index 551d829..f33c99e 100644
+--- a/docs/14-file-inspection.md
++++ b/docs/14-file-inspection.md
+@@ -9,14 +9,12 @@ and exposes immutable selected pages rather than a mutable region list.
+ 
+ ## Availability and calls
+ 
+-The `file-processing` skill and its `inspect-file` tool belong to
+-`DefaultCapabilities(harness=True)`, together with `read-file` and `edit-file`. The bundled main
+-HDS declares the skill
+-in `sub-skills`; `inspect-file` is available inside that skill, with parent
+-tools excluded. Custom HDSs must declare `file-processing` in `sub-skills`
+-to enter it. The skill provides inspection, text-line and PDF-page reads, direct image reads,
+-and [interactive text editing](15-interactive-file-editing.md). Individual
+-selection,
++The bundled `main` and `quick` HDS definitions expose `inspect-file` and
++`read-file` directly. `file-processing` and `deep-thinking` inherit those tools
++when they are available in their parent scope. To use the same setup, custom
++HDSs declare the file-reading tools and any skills they want to expose.
++`file-processing` also provides [interactive text editing](15-interactive-file-editing.md).
++Individual selection,
+ exclusion, named overrides and Before/After hooks follow the existing
+ default-capability API.
+ 
+diff --git a/docs/19-harness-workflows.md b/docs/19-harness-workflows.md
+index e4967db..566e5d5 100644
+--- a/docs/19-harness-workflows.md
++++ b/docs/19-harness-workflows.md
+@@ -87,11 +87,11 @@ availability; conditions neither load a resource nor grant permission.
+ Required/optional declarations, hook selection and automatic-call override
+ contracts are specified in [Capabilities](04-capabilities-and-catalog.md).
+ 
+-In the standard `main`, `deep-thinking` and `file-processing` are skill entry
+-points; their file/research tools become callable inside the appropriate skill.
++The standard `main` exposes `inspect-file` and `read-file` directly. Both
++`deep-thinking` and `file-processing` inherit those two tools. Research tools
++belong to `deep-thinking`, and file changes belong to `file-processing`.
+ Selected runtime tools such as `bash`, memory readers and execution control
+-remain available across skill scopes. Inherited ordinary tools depend on
+-`inherits-parent-tools`; the bundled file skill sets it to `false`.
++remain available across skill scopes.
+ By default, internal tool parameter descriptions arrive in the skill's generated
+ catalog. `parameter_descriptions_in_schema=True` on `DeepAgent` moves them back
+ to the provider schemas without changing execution.
+diff --git a/src/exmekh_lib/capabilities/deep-skill/deep-thinking.md b/src/exmekh_lib/capabilities/deep-skill/deep-thinking.md
+index 1849f5d..12e0d14 100644
+--- a/src/exmekh_lib/capabilities/deep-skill/deep-thinking.md
++++ b/src/exmekh_lib/capabilities/deep-skill/deep-thinking.md
+@@ -9,6 +9,7 @@ description: >-
+   <if-tool name="logic-check">Verify formal conclusions with Z3.</if-tool>
+   <if-tool name="logic-consistency">Check premise consistency.</if-tool>
+   <if-tool name="logic-counterexample">Find formal counterexamples.</if-tool>
++inherits-parent-tools: [inspect-file, read-file]
+ optional-sub-tools:
+   - search-web
+   - read-web-page
+@@ -18,8 +19,6 @@ optional-sub-tools:
+   - logic-check
+   - logic-consistency
+   - logic-counterexample
+-  - inspect-file
+-  - read-file
+ ---
+ # Deep Thinking
+ 
+diff --git a/src/exmekh_lib/capabilities/deep-skill/file-processing.md b/src/exmekh_lib/capabilities/deep-skill/file-processing.md
+index 04c7e43..4bf9060 100644
+--- a/src/exmekh_lib/capabilities/deep-skill/file-processing.md
++++ b/src/exmekh_lib/capabilities/deep-skill/file-processing.md
+@@ -6,10 +6,8 @@ description: >-
+   <if-tool name="edit-file">Edit.</if-tool>
+   <if-tool name="new-file">Create.</if-tool>
+   <if-tool name="delete-file">Delete.</if-tool>
+-inherits-parent-tools: false
++inherits-parent-tools: [inspect-file, read-file]
+ optional-sub-tools:
+-  - inspect-file
+-  - read-file
+   - edit-file
+   - new-file
+   - delete-file
+diff --git a/src/exmekh_lib/capabilities/hds/main.md b/src/exmekh_lib/capabilities/hds/main.md
+index 2f424ee..510cfaf 100644
+--- a/src/exmekh_lib/capabilities/hds/main.md
++++ b/src/exmekh_lib/capabilities/hds/main.md
+@@ -9,13 +9,21 @@ optional-sub-skills:
+   - deep-thinking
+   - file-processing
+ optional-sub-tools:
++  - inspect-file
++  - read-file
+   - generate-image
+ ---
+ You are a clear, concise, and collaborative assistant.
+ 
++<if-tool name="inspect-file" scope="direct">
++Use `inspect-file` for workspace file metadata and a read plan.
++</if-tool>
++<if-tool name="read-file" scope="direct">
++Use `read-file` to read selected lines or PDF pages after inspecting the file.
++</if-tool>
+ <if-skill name="deep-thinking" scope="direct">
+ Call {{!deep-thinking}} to open research and reasoning work.
+ </if-skill>
+ <if-skill name="file-processing" scope="direct">
+-Call {{!file-processing}} to open workspace file work.
++Call {{!file-processing}} to create, edit or delete workspace files.
+ </if-skill>
+diff --git a/src/exmekh_lib/config/agent_text.py b/src/exmekh_lib/config/agent_text.py
+index 4682a59..18f0ccf 100644
+--- a/src/exmekh_lib/config/agent_text.py
++++ b/src/exmekh_lib/config/agent_text.py
+@@ -198,6 +198,9 @@ class AgentText:
+     metadata_field_must_be_a_boolean: str = (
+         "Metadata field '{field_key}' must be a boolean."
+     )
++    metadata_field_must_be_a_boolean_or_a_list: str = (
++        "Metadata field '{field_key}' must be a boolean or a list of tool names."
++    )
+     metadata_field_must_be_a_string: str = (
+         "Metadata field '{field_key}' must be a string."
+     )
+diff --git a/src/exmekh_lib/config/runtime.py b/src/exmekh_lib/config/runtime.py
+index c218577..a52c9a5 100644
+--- a/src/exmekh_lib/config/runtime.py
++++ b/src/exmekh_lib/config/runtime.py
+@@ -184,8 +184,8 @@ class RuntimeSettings:
+             "Large output manifests list file paths. Use the paths from the latest read; "
+             "files_available=false identifies expired files. "
+             f'<if-tool name="{DEFAULT_CAPABILITIES.read_file}" scope="reachable">'
+-            f"Enter a skill exposing {DEFAULT_CAPABILITIES.read_file} if needed; "
+-            "inspect and read listed files in order. "
++            f"Inspect and read the listed files in order with {DEFAULT_CAPABILITIES.read_file} "
++            "in a scope where it is available. "
+             "</if-tool>"
+             "Check status and domain results separately: final does not mean success. "
+             "Before retrying failed or partially delivered work, check effects already applied."
+diff --git a/src/exmekh_lib/core/agents/deep_skill/deep_skill.py b/src/exmekh_lib/core/agents/deep_skill/deep_skill.py
+index 6296ec4..ac9a12e 100644
+--- a/src/exmekh_lib/core/agents/deep_skill/deep_skill.py
++++ b/src/exmekh_lib/core/agents/deep_skill/deep_skill.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++from collections.abc import Iterable
+ from pathlib import Path
+ from typing import TYPE_CHECKING, Any
+ 
+@@ -9,7 +10,10 @@ from exmekh_lib.core.agents.capabilities.resource_type import ResourceType
+ from exmekh_lib.core.agents.capability.conditions import CapabilityPromptContext
+ from exmekh_lib.core.agents.capability.markdown_capability import MarkdownCapability
+ from exmekh_lib.core.agents.deep_skill.catalog import SkillCatalog
+-from exmekh_lib.core.agents.deep_skill.metadata import DeepSkillMetadata
++from exmekh_lib.core.agents.deep_skill.metadata import (
++    DeepSkillMetadata,
++    select_inherited_tools,
++)
+ from exmekh_lib.core.models.assistant_message import ToolCall
+ from exmekh_lib.core.models.tool_message import ToolMessage
+ 
+@@ -53,6 +57,9 @@ class DeepSkill(MarkdownCapability[DeepSkillMetadata]):
+     def inherits_parent_tools(self) -> bool:
+         return self.metadata.get_inherits_parent_tools()
+ 
++    def get_inherited_tool_names(self, parent_tools: Iterable[str]) -> tuple[str, ...]:
++        return select_inherited_tools(parent_tools, self.metadata.inherits_parent_tools)
++
+     def _render_body(self) -> str:
+         return self._render_with_catalog(self.render_body())
+ 
+diff --git a/src/exmekh_lib/core/agents/deep_skill/metadata.py b/src/exmekh_lib/core/agents/deep_skill/metadata.py
+index de9f49d..beba989 100644
+--- a/src/exmekh_lib/core/agents/deep_skill/metadata.py
++++ b/src/exmekh_lib/core/agents/deep_skill/metadata.py
+@@ -1,8 +1,10 @@
+ from __future__ import annotations
+ 
++from collections.abc import Iterable
+ from dataclasses import dataclass
+ from typing import Any, cast
+ 
++from exmekh_lib.config.agent_text import AGENT_TEXT
+ from exmekh_lib.config.capabilities import CAPABILITY_FORMAT
+ from exmekh_lib.core.agents.capability.metadata import (
+     CapabilityMetadata,
+@@ -13,10 +15,20 @@ from exmekh_lib.core.agents.capability.metadata import (
+ 
+ @dataclass(frozen=True, slots=True)
+ class DeepSkillMetadata(CapabilityMetadata):
+-    inherits_parent_tools: bool
++    inherits_parent_tools: bool | tuple[str, ...]
+ 
+     def get_inherits_parent_tools(self) -> bool:
+-        return self.inherits_parent_tools
++        return bool(self.inherits_parent_tools)
++
++
++def select_inherited_tools(
++    parent_tools: Iterable[str], rule: bool | tuple[str, ...]
++) -> tuple[str, ...]:
++    if rule is True:
++        return tuple(parent_tools)
++    if rule is False:
++        return ()
++    return tuple(name for name in parent_tools if name in rule)
+ 
+ 
+ class DeepSkillMetadataParser(CapabilityMetadataParser):
+@@ -42,9 +54,18 @@ class DeepSkillMetadataParser(CapabilityMetadataParser):
+             sub_tools=common.get_sub_tool_names(),
+             optional_sub_tools=common.get_optional_sub_tool_names(),
+             optional_sub_skills=common.get_optional_sub_skill_names(),
+-            inherits_parent_tools=self._parse_boolean(
+-                data,
+-                self.INHERITS_PARENT_TOOLS_FIELD,
+-                default=False,
+-            ),
++            inherits_parent_tools=self.parse_parent_tools(data),
++        )
++
++    def parse_parent_tools(self, data: dict[str, Any]) -> bool | tuple[str, ...]:
++        field = self.INHERITS_PARENT_TOOLS_FIELD
++        value = data.get(field.key, False)
++        if isinstance(value, bool):
++            return value
++        if isinstance(value, list):
++            return self._normalize_string_collection(field, value)
++        raise TypeError(
++            AGENT_TEXT.metadata_field_must_be_a_boolean_or_a_list.format(
++                field_key=field.key
++            )
+         )
+diff --git a/src/exmekh_lib/core/agents/node/agentic_scope.py b/src/exmekh_lib/core/agents/node/agentic_scope.py
+index 2208580..129e2c6 100644
+--- a/src/exmekh_lib/core/agents/node/agentic_scope.py
++++ b/src/exmekh_lib/core/agents/node/agentic_scope.py
+@@ -105,10 +105,14 @@ class AgenticScope:
+     ) -> list[str]:
+         allowed_tools = list(self._hds.get_sub_tool_names())
+         for skill in active_skills:
+-            local_tools = list(skill.get_sub_tool_names())
+-            if skill.inherits_parent_tools():
+-                local_tools.extend(allowed_tools)
+-            allowed_tools = list(dict.fromkeys(local_tools))
++            allowed_tools = list(
++                dict.fromkeys(
++                    (
++                        *skill.get_sub_tool_names(),
++                        *skill.get_inherited_tool_names(allowed_tools),
++                    )
++                )
++            )
+         allowed_tools.extend(self._runtime_tool_names)
+         if depth > 0:
+             allowed_tools.append(self._exit_tool_name)
+diff --git a/tests/core/agents/capabilities/test_adaptive_capabilities.py b/tests/core/agents/capabilities/test_adaptive_capabilities.py
+index 1fa3913..002434e 100644
+--- a/tests/core/agents/capabilities/test_adaptive_capabilities.py
++++ b/tests/core/agents/capabilities/test_adaptive_capabilities.py
+@@ -175,8 +175,8 @@ def test_hds_conditions_distinguish_direct_reachable_and_selected(tmp_path):
+         "custom",
+         skills=(names.file_processing,),
+         body=(
+-            '<if-tool name="read-file">DIRECT</if-tool>'
+-            '<if-tool name="read-file" scope="reachable">REACHABLE</if-tool>'
++            '<if-tool name="edit-file">DIRECT</if-tool>'
++            '<if-tool name="edit-file" scope="reachable">REACHABLE</if-tool>'
+             '<if-tool name="calculate" scope="selected">SELECTED</if-tool>'
+             '<if-tool name="calculate" scope="reachable">UNREACHABLE</if-tool>'
+             '<if-skill name="file-processing">OPEN {{!file-processing}}</if-skill>'
+@@ -185,7 +185,7 @@ def test_hds_conditions_distinguish_direct_reachable_and_selected(tmp_path):
+     node, data, _ = initialize(tmp_path, True, paths=[path], name="custom")
+     assert data.get_hds("custom").get_hds() == "REACHABLESELECTEDOPEN file-processing"
+     entries = {entry.name: entry for entry in node.get_capability_inventory().entries}
+-    assert entries[names.read_file].reachable and not entries[names.read_file].direct
++    assert entries[names.edit_file].reachable and not entries[names.edit_file].direct
+     assert not entries[names.calculate].reachable
+ 
+ 
+diff --git a/tests/core/agents/capabilities/test_builtin_capabilities.py b/tests/core/agents/capabilities/test_builtin_capabilities.py
+index ce7139e..259a3e0 100644
+--- a/tests/core/agents/capabilities/test_builtin_capabilities.py
++++ b/tests/core/agents/capabilities/test_builtin_capabilities.py
+@@ -7,6 +7,7 @@ from exmekh_lib.config.storage import DEFAULT_STORAGE_SETTINGS
+ from exmekh_lib.config.web import WEB_NAVIGATION
+ from exmekh_lib.core.agents.capabilities.capabilities import Capabilities
+ from exmekh_lib.core.agents.node import DefaultCapabilities, Node
++from exmekh_lib.core.agents.node.agentic_scope import AgenticScope
+ from exmekh_lib.core.cache.cache_manager import CacheManager
+ from exmekh_lib.core.cache.session_cache import SessionCache
+ from exmekh_lib.core.models.assistant_message import AssistantMessage
+@@ -119,8 +120,19 @@ def test_loads_builtin_assistant_capabilities(tmp_path: Path) -> None:
+         "deep-thinking",
+         "file-processing",
+     )
+-    assert main_hds.get_sub_tool_names() == ("generate-image",)
++    assert main_hds.get_sub_tool_names() == (
++        "inspect-file",
++        "read-file",
++        "generate-image",
++    )
+     assert main_hds.get_exit_tool_name() == "exit_agent"
++    scope = AgenticScope(main_hds, main_hds.get_exit_tool_name())
++    for skill in capabilities.deep_skills:
++        file_tools = {"inspect-file", "read-file"}
++        assert file_tools.isdisjoint(skill.get_sub_tool_names())
++        allowed = scope.get_allowed_tool_names((skill,), depth=1)
++        assert file_tools.issubset(allowed)
++        assert "generate-image" not in allowed
+ 
+ 
+ def test_mock_tool_is_loaded_only_from_test_fixtures(tmp_path: Path) -> None:
+@@ -153,13 +165,10 @@ def test_builtin_client_receives_contextual_tool_descriptions(tmp_path: Path) ->
+     request_tools = provider.requests[0].get_tools()
+     assert request_tools is not None
+     descriptions = {tool.name: tool.description for tool in request_tools.get_tools()}
+-    assert (
+-        descriptions["inspect-file"]
+-        == "Requires an open skill: 'deep-thinking', 'file-processing'."
+-    )
++    for name in ("inspect-file", "read-file"):
++        assert name in provider.requests[0].get_extra()["agentic"]["allowed_tools"]
++        assert "Requires an open skill" not in descriptions[name]
+     scoped = {
+-        "inspect-file": "Requires an open skill: 'deep-thinking', 'file-processing'.",
+-        "read-file": "Requires an open skill: 'deep-thinking', 'file-processing'.",
+         "edit-file": "Requires open skill 'file-processing'.",
+         "new-file": "Requires open skill 'file-processing'.",
+         "delete-file": "Requires open skill 'file-processing'.",
+diff --git a/tests/core/agents/deep_agent/test_tools_text.py b/tests/core/agents/deep_agent/test_tools_text.py
+index af9c925..51f08bf 100644
+--- a/tests/core/agents/deep_agent/test_tools_text.py
++++ b/tests/core/agents/deep_agent/test_tools_text.py
+@@ -240,8 +240,10 @@ def test_parameter_documentation_setting_applies_to_bundled_capabilities(
+     definitions = json.loads(agent.get_tools_text())
+     functions = [item.get("function", item) for item in definitions]
+     inspect_file = next(item for item in functions if item["name"] == "inspect-file")
++    assert "description" in inspect_file["parameters"]["properties"]["execution_mode"]
++    search_web = next(item for item in functions if item["name"] == "search-web")
+     assert (
+-        "description" in inspect_file["parameters"]["properties"]["execution_mode"]
++        "description" in search_web["parameters"]["properties"]["execution_mode"]
+     ) is parameter_descriptions_in_schema
+ 
+ 
+diff --git a/tests/core/file_inspection/test_inspection.py b/tests/core/file_inspection/test_inspection.py
+index 51ef9de..f5a5b19 100644
+--- a/tests/core/file_inspection/test_inspection.py
++++ b/tests/core/file_inspection/test_inspection.py
+@@ -603,17 +603,15 @@ def test_file_processing_skill_inspects_exits_and_rereads_saved_xml(tmp_path):
+         skill for skill in loaded.deep_skills if skill.name == "file-processing"
+     )
+     assert skill.get_sub_tool_names() == (
+-        "inspect-file",
+-        "read-file",
+         "edit-file",
+         "new-file",
+         "delete-file",
+     )
+-    assert not skill.inherits_parent_tools()
++    assert skill.inherits_parent_tools()
+     assert node.run("inspect").get_message() == "done"
+     root_tools = set(provider.requests[0].get_extra()["agentic"]["allowed_tools"])
+     assert "mock-tool" in root_tools
+-    assert "inspect-file" not in root_tools
++    assert {"inspect-file", "read-file"} <= root_tools
+     skill_tools = set(provider.requests[1].get_extra()["agentic"]["allowed_tools"])
+     assert skill_tools == (root_tools - {"mock-tool"}) | {
+         "inspect-file",
+diff --git a/tests/core/file_inspection/test_runtime.py b/tests/core/file_inspection/test_runtime.py
+index cf9464e..0e29e7b 100644
+--- a/tests/core/file_inspection/test_runtime.py
++++ b/tests/core/file_inspection/test_runtime.py
+@@ -35,6 +35,21 @@ from tests.file_inspection_support import inspect_file
+ from tests.tool_result_support import parse_tool_result
+ 
+ 
++def test_root_can_inspect_and_read_a_workspace_file_without_opening_a_skill(tmp_path):
++    (tmp_path / "notes.txt").write_text("First line\nSecond line\n")
++    node, provider = make_node(
++        tmp_path,
++        [
++            batch(call("inspect-file", "inspect", path="notes.txt")),
++            batch(read_call()),
++            AssistantMessage("done"),
++        ],
++    )
++    result = node.run("read the first line")
++    assert not result.skill_executions
++    assert "First line" in result_for(provider.requests[-1], "read")["content"]
++
++
+ def test_read_recovery_does_not_escape_a_skill_closed_in_the_same_batch(tmp_path):
+     node, provider = make_node(
+         tmp_path,
+@@ -50,7 +65,7 @@ def test_read_recovery_does_not_escape_a_skill_closed_in_the_same_batch(tmp_path
+     )
+     assert (
+         "inspect-file"
+-        not in provider.requests[-1].get_extra()["agentic"]["allowed_tools"]
++        in provider.requests[-1].get_extra()["agentic"]["allowed_tools"]
+     )
+     transcript = result.skill_executions[0].history
+     failed_read = next(
+diff --git a/tests/file_reading_support.py b/tests/file_reading_support.py
+index 539d232..f5b9a2a 100644
+--- a/tests/file_reading_support.py
++++ b/tests/file_reading_support.py
+@@ -99,7 +99,7 @@ def initialize_reading_node(provider, directory: Path) -> Node:
+     hds.mkdir(parents=True)
+     (hds / "main.md").write_text(
+         "---\ndescription: Read workspace files.\nexit-tool: exit_agent\n"
+-        "sub-skills:\n  - file-processing\n---\n"
++        "sub-tools: [inspect-file, read-file]\nsub-skills: [file-processing]\n---\n"
+         "Use {{!file-processing}} for requested file reads. Follow the requested output format. "
+         "After the skill returns its answer, repeat that answer and stop; do not call more tools."
+     )
+diff --git a/tests/fixtures/capabilities/hds/main.md b/tests/fixtures/capabilities/hds/main.md
+index c68b69d..ded17f5 100644
+--- a/tests/fixtures/capabilities/hds/main.md
++++ b/tests/fixtures/capabilities/hds/main.md
+@@ -8,6 +8,9 @@ sub-skills:
+   - file-processing
+ sub-tools:
+   - mock-tool
++optional-sub-tools:
++  - inspect-file
++  - read-file
+ ---
+ You are a clear, concise, and collaborative assistant.
+ 
+@@ -16,4 +19,4 @@ Use {{!deep-thinking}} for research, mathematical or date/time analysis, or chec
+ Use {{!file-processing}} to inspect workspace files and find relevant metadata and navigation ranges.
+ Use {{!mock-tool}} when tool execution needs to be verified.
+ 
+-Respond concisely and clearly identify demonstration results.
+\ No newline at end of file
++Respond concisely and clearly identify demonstration results.
+diff --git a/tests/interactive_support.py b/tests/interactive_support.py
+index 04e5bfa..819a64b 100644
+--- a/tests/interactive_support.py
++++ b/tests/interactive_support.py
+@@ -178,7 +178,9 @@ def make_sdk_node(tmp_path, monkeypatch, steps, *, streaming=False, hooks=None):
+     hds = tmp_path / "capabilities" / "hds"
+     hds.mkdir(parents=True)
+     (hds / "main.md").write_text(
+-        "---\ndescription: Edit files.\nexit-tool: exit_agent\nsub-skills:\n  - file-processing\n---\nUse {{!file-processing}}."
++        "---\ndescription: Edit files.\nexit-tool: exit_agent\n"
++        "sub-tools: [inspect-file, read-file]\nsub-skills: [file-processing]\n"
++        "---\nUse {{!file-processing}}."
+     )
+     node = Node(
+         [hds.parent],

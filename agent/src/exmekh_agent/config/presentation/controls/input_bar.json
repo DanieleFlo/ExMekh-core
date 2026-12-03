@@ -1,5 +1,10 @@
 {
   "build.classes.chat_composer_w_full_max_w_4xl_mx_auto_mb_4_i": "chat-composer w-full max-w-4xl mx-auto mb-4 items-center gap-0 relative",
+  "build.classes.composer_controls": "chat-composer-controls w-full items-center gap-0",
+  "build.classes.read_only_overlay": "chat-composer-read-only-overlay",
+  "build.icon.back_to_main_chat": "arrow_back",
+  "build.props.back_to_main_chat": "unelevated no-caps",
+  "set_read_only.props.inert": "inert",
   "build_approval_prompt.classes.exmekh_approval_box_w_calc_100_1_25rem_mx_aut": "exmekh-approval-box w-[calc(100%-1.25rem)] mx-auto bg-zinc-900/95 backdrop-blur-md border border-b-0 border-amber-500/60 rounded-t-xl px-3 py-2 gap-2 shadow-2xl z-0 -mb-1",
   "build_approval_prompt.classes.exmekh_approval_command_text_xs_font_mono_tex": "exmekh-approval-command text-xs font-mono text-zinc-200 bg-zinc-950/80 px-2.5 py-1.5 rounded border border-zinc-800 break-all select-text max-h-32 overflow-y-auto w-full",
   "render_attachment_chip.classes.exmekh_attachment_chip_items_center_gap_1_5_p": "exmekh-attachment-chip items-center gap-1.5 px-2.5 py-1 bg-zinc-800/90 hover:bg-zinc-800 border border-zinc-700/70 rounded-lg shadow-sm select-none max-w-[320px] transition-all",

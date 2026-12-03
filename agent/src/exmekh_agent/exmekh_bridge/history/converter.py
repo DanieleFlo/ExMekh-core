@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from hashlib import sha256
 from typing import Any
 
@@ -17,6 +17,7 @@ from exmekh_lib.core.models.assistant_message import (
     FunctionCall,
     ToolCall,
 )
+from exmekh_lib.core.models.external_tool_output import ExternalToolOutput
 from exmekh_lib.core.models.system_message import SystemMessage
 from exmekh_lib.core.models.tool_message import ToolMessage
 from exmekh_lib.core.models.user_message import UserMessage
@@ -744,9 +745,13 @@ def reconstruct_execution_history_and_cache(
     messages: Sequence[ChatMessage],
     execution_history: ExecutionHistory,
     node_cache: NodeCache | None = None,
+    *,
+    restore_files: Callable[[ExternalToolOutput], ExternalToolOutput] | None = None,
 ) -> None:
     """Restore tool, skill and steering state from persisted frontend turns."""
-    ExecutionHistoryRestorer(execution_history, node_cache).restore(messages)
+    ExecutionHistoryRestorer(execution_history, node_cache, restore_files).restore(
+        messages
+    )
 
 
 def restore_node_history(
@@ -763,7 +768,10 @@ def restore_node_history(
     ) -> None:
         try:
             reconstruct_execution_history_and_cache(
-                history, execution_history, node_cache
+                history,
+                execution_history,
+                node_cache,
+                restore_files=node.restore_output_files,
             )
         except Exception as error:  # noqa: BLE001 - legacy history is best-effort
             logger.warning(

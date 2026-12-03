@@ -9,7 +9,41 @@ from playwright.async_api import async_playwright, expect
 from exmekh_agent.exmekh_bridge.history.compaction import ModelContextCheckpoint
 from exmekh_agent.exmekh_bridge.models import ChatMessage, SubAgentConversation
 from exmekh_agent.state.session_manager import SessionManager
-from tests.browser_support import BrowserTestServer
+from tests.browser_support import BrowserTestServer, send_command, wait_turn_completion
+
+
+async def test_client_bash_denylist_can_be_edited_and_cleared(tmp_path):
+    with BrowserTestServer(tmp_path, module="tests.run_approval_agent") as agent:
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch()
+            page = await browser.new_page()
+            try:
+                await page.goto(f"{agent}/settings/conversations")
+                entries = page.get_by_role("textbox", name="Blocked command fragments")
+                save = page.get_by_role("button", name="Save Bash denylist")
+                assert "--upload-file" in await entries.input_value()
+                await entries.fill("approval_probe\nprivate.example")
+                await expect(
+                    page.get_by_role("status").filter(has_text="Unsaved changes")
+                ).to_be_visible()
+                await save.click()
+                await expect(page.get_by_text("Bash denylist saved.")).to_be_visible()
+                await page.reload()
+                await expect(entries).to_have_value("approval_probe\nprivate.example")
+
+                await page.goto(agent, wait_until="networkidle")
+                await send_command(page, "Run the command")
+                await expect(page.locator(".tool-approval-denied")).to_have_count(1)
+                await wait_turn_completion(page)
+
+                await page.goto(f"{agent}/settings/conversations")
+                await entries.fill("")
+                await save.click()
+                await expect(page.get_by_text("Bash denylist saved.")).to_be_visible()
+                await page.reload()
+                await expect(entries).to_have_value("")
+            finally:
+                await browser.close()
 
 
 async def test_saved_data_separates_chat_history_and_keeps_history_default(tmp_path):
@@ -61,7 +95,7 @@ async def test_saved_data_separates_chat_history_and_keeps_history_default(tmp_p
                 before = await history.get_attribute("aria-checked")
                 await history.click()
                 await expect(
-                    page.get_by_text("Unsaved changes", exact=True)
+                    page.get_by_role("status").filter(has_text="Unsaved changes")
                 ).to_be_visible()
                 await page.get_by_role("button", name="Save preferences").click()
                 await expect(page.get_by_text("Preferences saved.")).to_be_visible()

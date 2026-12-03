@@ -15,7 +15,12 @@ from uuid import uuid4
 
 import yaml
 from exmekh_lib.config.capabilities import CAPABILITY_FORMAT
+from exmekh_lib.config.default_capabilities import DEFAULT_CAPABILITIES
 from exmekh_lib.config.runtime import RUNTIME
+from exmekh_lib.core.agents.deep_skill.metadata import (
+    DeepSkillMetadataParser,
+    select_inherited_tools,
+)
 from exmekh_lib.core.agents.node import DefaultCapabilities, ToolHooks
 
 from exmekh_agent.config import config
@@ -187,12 +192,13 @@ class CapabilityRepository:
                 BOARD_DEFAULTS["sub_agent_y"],
             )
             design.add_positioned_node(child, root.id)
-            bash = next(
-                node
-                for node in design.nodes
-                if node.name == AGENT_DEFAULTS["shell_tool"]
-            )
-            design.connect(child.id, bash.id)
+            for name in (
+                AGENT_DEFAULTS["shell_tool"],
+                DEFAULT_CAPABILITIES.inspect_file,
+                DEFAULT_CAPABILITIES.read_file,
+            ):
+                if tool := design.capability("tool", name):
+                    design.connect(child.id, tool.id)
         return self.expand_skill_connections(design)
 
     def refresh_from_disk(
@@ -551,29 +557,44 @@ class CapabilityRepository:
 
     def dependency_warnings(self, design: AgentDesign) -> list[str]:
         """Check dependencies in each execution scope, including nested skills."""
-        warnings = []
-        for parent in design.nodes:
-            if parent.kind == "tool":
-                continue
-            children = design.children(parent.id)
-            names = {child.name for child in children}
-            for child in children:
-                entry = DefaultCapabilities.catalog.get(child.name)
-                if entry is None or child.kind != "tool":
+        warnings: dict[str, None] = {}
+        parser = DeepSkillMetadataParser()
+
+        def check_scope(
+            parent: DesignNode, parent_tools: dict[str, DesignNode]
+        ) -> None:
+            tools = {
+                tool.name: tool for tool in design.children(parent.id, kind="tool")
+            }
+            if parent.kind == "skill":
+                metadata, _ = markdown_parts(parent.content)
+                try:
+                    rule = parser.parse_parent_tools(metadata)
+                except (TypeError, ValueError):
+                    rule = False
+                for name in select_inherited_tools(parent_tools, rule):
+                    tools.setdefault(name, parent_tools[name])
+            for tool in tools.values():
+                entry = DefaultCapabilities.catalog.get(tool.name)
+                if entry is None or (tool.source and not self._is_bundled(tool)):
                     continue
-                if child.source and not self._is_bundled(child):
-                    continue
-                missing = set(entry.dependencies) - names
+                missing = set(entry.dependencies) - tools.keys()
                 if missing:
-                    warnings.append(
+                    warnings[
                         app_text(
                             "agents.agent_designer.missing_dependencies",
                             parent=parent.name,
-                            tool=child.name,
+                            tool=tool.name,
                             dependencies=", ".join(sorted(missing)),
                         )
-                    )
-        return warnings
+                    ] = None
+            for skill in design.children(parent.id, kind="skill"):
+                check_scope(skill, tools)
+
+        for node in design.nodes:
+            if node.kind == "hds":
+                check_scope(node, {})
+        return list(warnings)
 
     def _write_hds(self, folder: Path, hds: DesignNode, design: AgentDesign) -> None:
         metadata, body = markdown_parts(hds.content)

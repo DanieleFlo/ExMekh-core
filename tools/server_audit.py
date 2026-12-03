@@ -14,7 +14,7 @@ import re
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -1650,16 +1650,17 @@ class AuditSession:
                 f"Mandatory server diagnostics unavailable for {self.label}: "
                 f"{self.setup_error}"
             )
-        end_snap, reqs, logs = self._ensure_client().wait_idle(
-            since_req=self.start_snapshot.latest_req_seq,
-            since_log=self.start_snapshot.latest_log_seq,
-            timeout_seconds=15.0,
-        )
-        report = evaluate_trace(
-            self.start_snapshot, end_snap, reqs, logs, self.policy
-        )
+        report = self._capture_since(self.start_snapshot)
         self.last_report = report
         return report
+
+    def _capture_since(self, start: ServerSnapshot) -> AuditReport:
+        end, requests, logs = self._ensure_client().wait_idle(
+            since_req=start.latest_req_seq,
+            since_log=start.latest_log_seq,
+            timeout_seconds=15.0,
+        )
+        return evaluate_trace(start, end, requests, logs, self.policy)
 
     @contextmanager
     def section(self, name: str) -> Iterator[AuditSection]:
@@ -1677,15 +1678,12 @@ class AuditSession:
         section.start_snapshot = start_snap
         try:
             yield section
-        finally:
-            end_snap, reqs, logs = client.wait_idle(
-                since_req=start_snap.latest_req_seq,
-                since_log=start_snap.latest_log_seq,
-                timeout_seconds=15.0,
-            )
-            section.report = evaluate_trace(
-                start_snap, end_snap, reqs, logs, self.policy
-            )
+        except BaseException:
+            with suppress(DiagnosticsUnavailableError):
+                section.report = self._capture_since(start_snap)
+            raise
+        else:
+            section.report = self._capture_since(start_snap)
 
     def complete(
         self,
@@ -1705,7 +1703,13 @@ class AuditSession:
                     "Rebuild/restart ds4-server so GET /v1/diagnostics is active."
                 )
             )
-        report = self.snapshot()
+        try:
+            report = self.snapshot()
+        except DiagnosticsUnavailableError as error:
+            message = f"Mandatory live server audit could not finish for {self.label}: {error}"
+            if test_failed:
+                return AuditOutcome(summary_to_print=message)
+            return AuditOutcome(failure_message=message)
         self._save_artifact(report)
         summary = report.format_summary(label=f"server-audit:{self.label}")
         if self.policy.should_fail(report):

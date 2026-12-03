@@ -24,6 +24,12 @@ from exmekh_agent.exmekh_bridge.models.messages import (
 from exmekh_agent.exmekh_bridge.models.settings import ChatSettings
 
 
+class SteeredTurnCheckpoint(BaseModel):
+    user_message_id: str
+    revision: int
+    response: ChatMessage
+
+
 class ChatSession(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     title: str = app_text("defaults.conversation_title")
@@ -33,6 +39,7 @@ class ChatSession(BaseModel):
     messages: list[ChatMessage] = Field(default_factory=list)
     sub_agent_conversations: list[SubAgentConversation] = Field(default_factory=list)
     queued_messages: list[QueuedMessage] = Field(default_factory=list)
+    steered_turn_checkpoint: SteeredTurnCheckpoint | None = None
     model: str = PROVIDER_DEFAULTS["default_model"]
     agent_mode: Literal["deep_agent", "quick_chat"] = AGENT_DEFAULTS["agent_mode"]
     system_prompt: str = ""
@@ -40,6 +47,10 @@ class ChatSession(BaseModel):
     split_origin_id: str | None = None
     split_base_title: str | None = None
     split_number: int = 0
+
+    @property
+    def output_archive_scope(self) -> str:
+        return self.split_origin_id or self.id
 
     def split_after(self, message_id: str, number: int) -> ChatSession:
         """Copy a completed turn boundary, retaining only its execution history."""
@@ -59,7 +70,7 @@ class ChatSession(BaseModel):
         branch = self.model_copy(deep=True)
         branch.id = str(uuid.uuid4())
         branch.created_at = branch.updated_at = time.time()
-        branch.split_origin_id = self.split_origin_id or self.id
+        branch.split_origin_id = self.output_archive_scope
         branch.split_base_title = self.split_base_title or self.title
         branch.split_number = number
         branch.title = f"{branch.split_base_title} ({number})"
@@ -80,6 +91,7 @@ class ChatSession(BaseModel):
             if child.discard_calls_from(timestamp)
         ]
         self.queued_messages = []
+        self.steered_turn_checkpoint = None
         self.settings.clear_command_approvals()
 
     def export_data(self, *, include_history: bool) -> dict[str, Any]:
@@ -149,6 +161,50 @@ class ChatSession(BaseModel):
         """Return a snapshot with an independent message list and one appended item."""
         return self.model_copy(update={"messages": [*self.messages, message]})
 
+    def with_steered_turn_checkpoint(
+        self, checkpoint: SteeredTurnCheckpoint
+    ) -> ChatSession | None:
+        """Snapshot a newer response to the pending input, when they still match."""
+        if self._input_for_checkpoint(checkpoint) is None:
+            return None
+        previous = self.steered_turn_checkpoint
+        if (
+            previous is not None
+            and previous.user_message_id == checkpoint.user_message_id
+            and previous.revision >= checkpoint.revision
+        ):
+            return None
+        return self.model_copy(update={"steered_turn_checkpoint": checkpoint})
+
+    def interrupted_steered_response(self) -> ChatMessage | None:
+        checkpoint = self.steered_turn_checkpoint
+        if (
+            checkpoint is None
+            or (user := self._input_for_checkpoint(checkpoint)) is None
+        ):
+            return None
+        response = checkpoint.response.model_copy(deep=True)
+        response.finish("error", now=response.timestamp)
+        response.duration_seconds = max(0.0, response.timestamp - user.timestamp)
+        response.error = "interrupted"
+        return response
+
+    def _input_for_checkpoint(
+        self, checkpoint: SteeredTurnCheckpoint
+    ) -> ChatMessage | None:
+        if (
+            not self.messages
+            or checkpoint.response.role != "assistant"
+            or not checkpoint.response.steering_messages
+        ):
+            return None
+        message = self.messages[-1]
+        return (
+            message
+            if message.role == "user" and message.id == checkpoint.user_message_id
+            else None
+        )
+
     def find_user_message(self, message_id: str) -> ChatMessage | None:
         for message in self.messages:
             found = message.find_user_message(message_id)
@@ -217,6 +273,7 @@ class ChatSession(BaseModel):
         self.messages = revised.messages
         self.sub_agent_conversations = revised.sub_agent_conversations
         self.queued_messages = revised.queued_messages
+        self.steered_turn_checkpoint = revised.steered_turn_checkpoint
         self.settings = revised.settings
         self.updated_at = revised.updated_at
 

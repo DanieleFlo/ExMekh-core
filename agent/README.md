@@ -117,6 +117,34 @@ set `UV_BIN=/path/to/uv` to choose another executable.
 
 ---
 
+## Bash denylist
+
+Open **Settings → Client → Conversations → Bash denylist** to add, edit, or
+remove one literal fragment per line. Save an empty list to clear all entries.
+ExMekh Agent stores the list in `data/bash-denylist.json`. The Bash hook checks
+the submitted text case-insensitively before manual or automatic approval.
+In **Approve via LLM**, the evaluator receives the current list in its system
+prompt alongside the general rules for command safety.
+
+The initial list covers common file-upload flags and documented API domains.
+Literal matches include arguments and quoted text. Network enforcement depends
+on the execution environment. The list applies to the Agent's Bash tool, while
+provider requests, other tools, and subprocess network access follow their own
+configuration. [curl options](https://curl.se/docs/manpage.html)
+[Wget options](https://www.gnu.org/software/wget/manual/html_node/Download-Options.html)
+[Model Studio endpoints](https://www.alibabacloud.com/help/en/model-studio/base-url)
+[QwenCloud endpoints](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/)
+
+Qwen documents running GGUF weights locally. A configured cloud endpoint
+receives model inputs for inference. If you also use the separate Qwen Code
+CLI, its default usage statistics go to Alibaba Cloud RUM and can be disabled
+with `QWEN_USAGE_STATISTICS_ENABLED=false`. Its built-in search can make
+separate requests to DashScope or Qwen's search service, depending on the
+configured provider. [Local Qwen inference](https://qwen.readthedocs.io/en/stable/run_locally/llama.cpp.html)
+[Model Studio data policy](https://www.alibabacloud.com/help/en/model-studio/data-retention-policy)
+[Qwen Code usage statistics](https://github.com/QwenLM/qwen-code/blob/main/docs/users/support/tos-privacy.md#usage-statistics-and-telemetry)
+[Qwen Code web search](https://github.com/QwenLM/qwen-code/blob/main/docs/developers/tools/web-search.md#built-in-web_search)
+
 ## Starting the Frontend
 
 ### Apple Silicon streamed Quick Chat

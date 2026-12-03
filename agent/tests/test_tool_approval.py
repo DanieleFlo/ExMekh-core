@@ -277,8 +277,12 @@ def test_evaluate_command_approval_llm_calls_client_structured() -> None:
         mock_client_cls.assert_called_once()
         args, kwargs = mock_client_cls.call_args
         assert (
-            kwargs["system_message"].get_message()
-            == load_command_approval_hds().get_hds()
+            kwargs["system_message"]
+            .get_message()
+            .startswith(
+                load_command_approval_hds().get_hds()
+                + "\n\nBash denylist (JSON array):\n"
+            )
         )
 
 
@@ -343,6 +347,19 @@ def test_load_command_approval_hds_and_history_building() -> None:
     ):
         fallback_hds = load_command_approval_hds()
         assert fallback_hds.name == "command-approval"
+
+
+def test_approval_memory_contains_only_confirmed_commands():
+    evaluator = CommandApprovalEvaluator(
+        history=[
+            {"role": "user", "content": "```bash\nls\n```"},
+            {"role": "assistant", "content": '{"approved": false}'},
+            {"role": "user", "content": "an unfinished request"},
+        ]
+    )
+    assert evaluator.approved_commands() == []
+    evaluator.record_approved_command("ls")
+    assert evaluator.approved_commands() == ["ls"]
 
 
 def test_chat_settings_approval_mode_defaults_and_persistence(tmp_path: Path) -> None:
@@ -564,8 +581,7 @@ def test_command_approval_hook_edge_cases() -> None:
         request_manual_approval=lambda cmd: True,
     )
 
-    # User message in history without code block markdown
-    assert "plain user text without code block" in hook.history
+    assert not hook.history
 
     # Context without command argument returns None
     no_cmd_ctx = ToolContext(

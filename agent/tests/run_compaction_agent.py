@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 from pathlib import Path
 from threading import Event
 from typing import Any, Literal
@@ -216,17 +215,7 @@ def image_compaction_requests() -> list[dict[str, Any]]:
 
 if __name__ == "__main__":
     if os.getenv("EXMEKH_AGENT_TEST_COMPACTION_IMAGES") == "1":
-        fixtures = config.data_dir / "capabilities"
-        shutil.copytree(TEST_CAPABILITIES, fixtures, dirs_exist_ok=True)
-        preset = fixtures / "hds" / "main.md"
-        text = preset.read_text(encoding="utf-8")
-        preset.write_text(
-            text.replace(
-                "sub-tools:\n", "sub-tools:\n  - read-file\n  - inspect-file\n", 1
-            ),
-            encoding="utf-8",
-        )
-        config.capabilities_path = str(fixtures)
+        config.capabilities_path = str(TEST_CAPABILITIES)
     config.data_dir.joinpath("work").mkdir(parents=True, exist_ok=True)
     project = session_manager.create_project(config.work_root)
     session_manager.create_session(project_id=project.id)

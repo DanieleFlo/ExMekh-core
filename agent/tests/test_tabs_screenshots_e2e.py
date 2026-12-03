@@ -142,7 +142,32 @@ async def test_sub_agent_cards_and_tabs_live(agent_tabs_server: str) -> None:
         assert "main/sub/sub-sub #2" in await cards.nth(2).inner_text()
         assert await page.locator(".sub-agent-tab").count() == 0
 
+        composer = page.locator(".chat-composer")
+        editor = composer.locator("textarea")
+        controls = composer.locator(".chat-composer-controls")
+        back_to_main = composer.get_by_role("button", name="Back to main chat")
+        await expect(back_to_main).to_be_hidden()
+        await editor.fill("Draft for the main chat")
+
         await cards.nth(0).click()
+        await expect(back_to_main).to_be_visible()
+        await expect(composer.locator(".chat-composer-read-only-overlay")).to_have_css(
+            "backdrop-filter", "grayscale(1)"
+        )
+        await expect(controls).to_have_js_property("inert", True)
+        await editor.evaluate("element => element.focus()")
+        await expect(editor).not_to_be_focused()
+        await editor.dispatch_event("keydown", {"key": "Enter"})
+        await composer.evaluate(
+            """element => {
+                const dataTransfer = new DataTransfer();
+                dataTransfer.items.add(new File(['test'], 'attachment.txt'));
+                element.dispatchEvent(new DragEvent('dragenter', { bubbles: true, dataTransfer }));
+            }"""
+        )
+        await expect(
+            composer.locator(".exmekh-drop-overlay.exmekh-active")
+        ).to_have_count(0)
         await page.locator(".sub-agent-card-selected").first.wait_for(state="visible")
         assert "sidebar-item-selected" in await cards.nth(0).get_attribute("class")
         child_selection_animation = await cards.nth(0).evaluate(
@@ -185,7 +210,11 @@ async def test_sub_agent_cards_and_tabs_live(agent_tabs_server: str) -> None:
             .wait_for(state="visible", timeout=5000)
         )
 
-        await page.locator(".lm-sidebar .q-card:not(.sub-agent-card)").first.click()
+        await back_to_main.click()
+        await expect(back_to_main).to_be_hidden()
+        await expect(controls).to_have_js_property("inert", False)
+        await expect(editor).to_be_focused()
+        await expect(editor).to_have_value("Draft for the main chat")
         await expect(page.locator(".sub-agent-card-selected")).to_have_count(0)
         main_selection_animation = await page.locator(
             ".lm-sidebar .q-card.sidebar-item-selected"
@@ -203,6 +232,15 @@ async def test_sub_agent_cards_and_tabs_live(agent_tabs_server: str) -> None:
         await page.locator(".sub-tabs-bar .q-tab:has-text('Graph')").click()
         await cards.nth(0).click()
         await page.get_by_text("Graph View").wait_for(state="visible", timeout=5000)
+        await back_to_main.press("Enter")
+        await expect(
+            page.locator(".sub-tabs-bar").get_by_role("tab", name="Chat")
+        ).to_have_attribute("aria-selected", "true")
+        await cards.nth(0).click()
+        await expect(back_to_main).to_be_visible()
+        await page.locator(".lm-sidebar .q-card:not(.sub-agent-card)").first.click()
+        await expect(back_to_main).to_be_hidden()
+        await expect(controls).to_have_js_property("inert", False)
         await browser.close()
 
 

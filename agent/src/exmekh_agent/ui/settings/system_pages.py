@@ -205,6 +205,54 @@ def settings_connection(
             retry = ui.timer(1.5, reconnect, immediate=False)
 
 
+def shell_denylist_settings() -> None:
+    view = ui.context.client
+    with ui.column().classes(STYLES["classes.section_surface"]):
+        subheading(ui_text("system_settings.shell_denylist_title"))
+        ui.label(ui_text("system_settings.shell_denylist_description")).classes(
+            STYLES["classes.item_detail"]
+        )
+        entries = (
+            ui.textarea(
+                ui_text("system_settings.shell_denylist_entries"),
+                value="\n".join(config.shell_denylist),
+            )
+            .props(STYLES["props.outlined"])
+            .classes(STYLES["classes.w_full_max_w_lg"])
+        )
+        dirty = DirtyTracker(lambda: entries.value or "")
+        dirty.bind(entries)
+
+        async def save() -> None:
+            if not save_button.enabled:
+                return
+            submitted = entries.value or ""
+            save_button.disable()
+            try:
+                saved = await config.save_shell_denylist(submitted)
+                if not view.is_deleted:
+                    with view:
+                        if saved:
+                            dirty.mark_saved(submitted)
+                        ui.notify(
+                            ui_text(
+                                "system_settings.shell_denylist_saved"
+                                if saved
+                                else "system_settings.shell_denylist_save_failed"
+                            ),
+                            type="positive" if saved else "negative",
+                        )
+            finally:
+                if not view.is_deleted:
+                    save_button.enable()
+
+        with ui.row().classes(STYLES["classes.items_center_gap_2"]):
+            save_button = primary_button(
+                ui_text("system_settings.save_shell_denylist"), on_click=save
+            )
+            dirty.build_badge()
+
+
 def client_preferences(destination: str, *, startup_job: str | None) -> None:
     view = ui.context.client
     repository = CapabilityRepository()
@@ -374,6 +422,8 @@ def client_preferences(destination: str, *, startup_job: str | None) -> None:
                 )
                 dirty.build_badge()
             sync_preset_states()
+
+        shell_denylist_settings()
 
         with ui.column().classes(STYLES["classes.section_surface"]):
             subheading(ui_text("system_settings.client_agent_files_title"))

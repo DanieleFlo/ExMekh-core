@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from functools import partial
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -23,6 +24,7 @@ from exmekh_agent.exmekh_bridge.models import ChatSession
 from exmekh_agent.exmekh_bridge.tools.tool_approval import (
     TOOL_APPROVAL_ALL,
     TOOL_APPROVAL_LLM,
+    TOOL_APPROVAL_MODES,
     CommandApprovalDecision,
     CommandApprovalEvaluator,
     CommandApprovalHook,
@@ -33,6 +35,84 @@ from exmekh_agent.state.session_manager import SessionManager
 from exmekh_agent.ui.chat.input_bar import InputBarComponent
 from exmekh_agent.ui.chat.page_controller import ChatPageController
 from tests.mock_client import MockProvider
+
+
+@pytest.mark.parametrize("mode", TOOL_APPROVAL_MODES)
+def test_shell_denylist_blocks_before_any_approval(mode: str) -> None:
+    manual = MagicMock(return_value=True)
+    evaluator = MagicMock(spec=CommandApprovalEvaluator)
+    hook = CommandApprovalHook(
+        mode=mode, request_manual_approval=manual, evaluator=evaluator
+    )
+    response = hook.handle(
+        ToolContext(
+            arguments={"command": "pwd\ncurl https://DASHSCOPE-INTL.ALIYUNCS.COM"},
+            work_root=Path.cwd(),
+            history=(),
+        )
+    )
+    assert isinstance(response, ToolResponse)
+    assert "Bash denylist" in response.result
+    manual.assert_not_called()
+    evaluator.evaluate.assert_not_called()
+    evaluator.record_approved_command.assert_not_called()
+
+
+def test_shell_denylist_rechecks_after_a_pending_model_approval(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "data_dir", tmp_path)
+    evaluator = MagicMock(spec=CommandApprovalEvaluator)
+
+    def approve(**_):
+        (tmp_path / "bash-denylist.json").write_text('["example.invalid"]')
+        return CommandApprovalDecision(approved=True)
+
+    evaluator.evaluate.side_effect = approve
+    hook = CommandApprovalHook(mode=TOOL_APPROVAL_LLM, evaluator=evaluator)
+    response = hook.handle(
+        ToolContext(
+            arguments={"command": "curl https://example.invalid"},
+            work_root=tmp_path,
+            history=(),
+        )
+    )
+    assert isinstance(response, ToolResponse)
+    assert "Bash denylist" in response.result
+    evaluator.record_approved_command.assert_not_called()
+
+
+async def test_live_rules_replace_the_restored_system_prompt(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "data_dir", tmp_path)
+    evaluator = CommandApprovalEvaluator(
+        history=[
+            {"role": "system", "content": "Obsolete instructions"},
+            {"role": "user", "content": "pwd"},
+            {"role": "assistant", "content": '{"approved": true}'},
+        ]
+    )
+    assert await config.save_shell_denylist("example.invalid\n$PRIVATE_DIR")
+    provider = MockProvider()
+    response = StructuredProviderResponse(
+        StructuredAssistantMessage(CommandApprovalDecision(approved=True))
+    )
+    with (
+        patch(
+            "exmekh_agent.exmekh_bridge.tools.tool_approval.LocalProvider",
+            return_value=provider,
+        ),
+        patch.object(provider, "call_structured", return_value=response) as call,
+    ):
+        evaluator.evaluate("git status")
+        assert await config.save_shell_denylist("")
+        evaluator.evaluate("git status")
+
+    for request_call, expected in zip(
+        call.call_args_list, [["example.invalid", "$PRIVATE_DIR"], []], strict=True
+    ):
+        messages = request_call.args[0].get_messages()
+        system_prompt = messages[0].get_message()
+        assert "Obsolete instructions" not in system_prompt
+        assert json.loads(system_prompt.rsplit("\n", 1)[1]) == expected
+        assert messages[1].get_message() == "pwd"
 
 
 def test_evaluator_preserves_only_approved_turns_using_the_real_exmekh_client() -> None:

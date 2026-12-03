@@ -5,6 +5,7 @@ import json
 from threading import Event
 from unittest.mock import patch, sentinel
 
+import httpx
 import pytest
 from exmekh_lib.core.models.assistant_message import (
     AssistantMessage,
@@ -46,6 +47,7 @@ from exmekh_agent.exmekh_bridge.models import (
     SkillNode,
     SubAgentConversation,
 )
+from exmekh_agent.exmekh_bridge.providers.agent_turn_provider import AgentTurnProvider
 from exmekh_agent.exmekh_bridge.providers.context_usage import (
     compute_session_context_usage,
     count_text_tokens,
@@ -61,6 +63,75 @@ from exmekh_agent.exmekh_bridge.providers.provider_context import (
 
 class StructuredAnswer(BaseModel):
     text: str
+
+
+def test_wire_context_depends_on_tools_and_instructions_not_history():
+    payloads = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "test-model"}]})
+        payloads.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "test",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"text":"ok"}',
+                        },
+                    }
+                ],
+            },
+        )
+
+    scope = {"agent_context_id": "chat", "allowed_tools": ["search"]}
+    schemas = Tools([Tool(search, description="Read the result")])
+    first = ProviderRequest(
+        [SystemMessage("instructions"), UserMessage("first")],
+        extra={"agentic": scope},
+        tools=schemas,
+    )
+    second = first.with_messages([SystemMessage("instructions"), UserMessage("second")])
+    changed = ProviderRequest(
+        first.get_messages(),
+        extra=first.get_extra(),
+        tools=Tools([Tool(search, description="A different tool description")]),
+    )
+    structured = StructuredProviderRequest(
+        [UserMessage("plain")], response_model=StructuredAnswer
+    )
+    with (
+        httpx.Client(transport=httpx.MockTransport(handle)) as client,
+        AgentTurnProvider(
+            "test-model",
+            api="chat_completions",
+            api_key="test",
+            base_url="http://provider.test/v1",
+            http_client=client,
+        ) as provider,
+    ):
+        for request in (
+            first,
+            second,
+            changed,
+            first.with_system_message("new instructions"),
+        ):
+            provider.call(request)
+        provider.call_structured(structured)
+    ids = [payload["agentic"]["agent_context_id"] for payload in payloads[:4]]
+    assert ids[0] == ids[1]
+    assert len(set(ids)) == 3
+    assert all(identifier.startswith("chat:") for identifier in ids)
+    assert first.get_extra() == {"agentic": scope}
+    assert "agentic" not in payloads[-1]
 
 
 @pytest.mark.parametrize("cancellation_outermost", [False, True])

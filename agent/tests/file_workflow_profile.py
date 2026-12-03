@@ -64,7 +64,15 @@ def file_workflow_design() -> AgentDesign:
         nodes=[root, skill, *tools],
         links=[
             DesignLink(parent=root.id, child=skill.id),
-            *(DesignLink(parent=skill.id, child=tool.id) for tool in tools),
+            *(
+                DesignLink(
+                    parent=root.id
+                    if tool.name in {"inspect-file", "read-file"}
+                    else skill.id,
+                    child=tool.id,
+                )
+                for tool in tools
+            ),
         ],
         root_id=root.id,
         skill_connections_explicit=True,

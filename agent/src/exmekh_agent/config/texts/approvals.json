@@ -5,6 +5,7 @@
   "tool_approval.approved_in_session": "Approved in session",
   "tool_approval.please_evaluate_whether_this_bash_command_should_be_approved_for_execu": "Please evaluate whether this bash command should be approved for execution:\n\n```bash\n{command}\n```",
   "tool_approval.command_was_not_approved_by_the_evaluation_model": "Command was not approved by the evaluation model.",
+  "tool_approval.blocked_by_shell_denylist": "Command blocked by the client Bash denylist.",
   "tool_approval.approval_request_was_not_handled": "Approval request was not handled.",
   "tool_approval.evaluate_proposed_command_bash_cmd_str": "Evaluate proposed command:\n```bash\n{cmd_str}\n```",
   "tool_approval.evaluate_proposed_command_bash_command": "Evaluate proposed command:\n```bash\n{command}\n```",

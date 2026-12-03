@@ -17,7 +17,6 @@ from exmekh_lib.core.models.client_request import ClientRequest
 from exmekh_lib.core.models.system_message import SystemMessage
 from exmekh_lib.core.models.tool_hooks import ToolHooks
 from exmekh_lib.core.models.user_message import UserMessage
-from exmekh_lib.providers.local import LocalProvider
 
 from exmekh_agent.config import config
 from exmekh_agent.config.agents import DEFAULTS as AGENT_DEFAULTS
@@ -35,6 +34,7 @@ from exmekh_agent.exmekh_bridge.agents.event_handlers import (
 )
 from exmekh_agent.exmekh_bridge.agents.steering import TurnSteering
 from exmekh_agent.exmekh_bridge.agents.sub_agents import (
+    ObservedNode,
     SubAgentEvent,
     SubAgentEventRouter,
 )
@@ -72,6 +72,9 @@ from exmekh_agent.exmekh_bridge.models import (
     ToolEvent,
 )
 from exmekh_agent.exmekh_bridge.models.inference_timing import TimingObserver
+from exmekh_agent.exmekh_bridge.providers.agent_turn_provider import (
+    AgentTurnProvider as LocalProvider,
+)
 from exmekh_agent.exmekh_bridge.providers.provider_context import (
     ContextTrackingProvider,
 )
@@ -147,6 +150,7 @@ def execute_agent_turn_sync(
     on_model_context: Callable[[ModelContextCheckpoint], None] | None = None,
     on_compaction_progress: Callable[[DeepAgentCompactionProgressEvent], None]
     | None = None,
+    output_archive_scope: str | None = None,
 ) -> str:
     """Run one complete provider request without overlapping another request."""
     with _provider_request_lock:
@@ -193,6 +197,7 @@ def execute_agent_turn_sync(
                 parameter_descriptions_in_schema=parameter_descriptions_in_schema,
                 on_model_context=on_model_context,
                 on_compaction_progress=on_compaction_progress,
+                output_archive_scope=output_archive_scope,
             )
         )
 
@@ -405,6 +410,13 @@ def _run_agent_with_provider(request: AgentTurnRequest, provider: LocalProvider)
         on_stream=event_handler,
         parameter_descriptions_in_schema=request.parameter_descriptions_in_schema,
     )
+    archive_scope = request.output_archive_scope or request.agent_context_id
+    if archive_scope:
+        for node in agent.capabilities_by_node:
+            if node is root_node:
+                node.set_output_archive(f"{archive_scope}/main")
+            elif isinstance(node, ObservedNode) and node.persistent_history:
+                node.set_output_archive(f"{archive_scope}/child/{node.path}")
     if any((request.image_routes or {}).values()) and not any(
         tool.get_name() == AGENT_DEFAULTS["image_tool"]
         for capabilities in agent.capabilities_by_node.values()
@@ -503,6 +515,7 @@ async def run_agent_turn(
     on_model_context: Callable[[ModelContextCheckpoint], None] | None = None,
     on_compaction_progress: Callable[[DeepAgentCompactionProgressEvent], None]
     | None = None,
+    output_archive_scope: str | None = None,
 ) -> str:
     """Asynchronously runs the agent turn in a background worker thread."""
     loop = asyncio.get_running_loop()
@@ -556,6 +569,7 @@ async def run_agent_turn(
             on_timing=on_timing,
             on_model_context=on_model_context,
             on_compaction_progress=on_compaction_progress,
+            output_archive_scope=output_archive_scope,
             on_request_manual_approval=partial(
                 request_manual_approval, on_request_manual_approval
             )

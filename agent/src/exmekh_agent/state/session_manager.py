@@ -22,6 +22,7 @@ from exmekh_agent.exmekh_bridge.models import (
     ProjectSettings,
     QueuedMessage,
 )
+from exmekh_agent.exmekh_bridge.models.sessions import SteeredTurnCheckpoint
 from exmekh_agent.state.active_turns import active_turns
 from exmekh_agent.state.agent_design import AgentDesign, AgentProfile
 from exmekh_agent.state.input_drafts import AttachmentSource, InputDraftStore
@@ -404,6 +405,8 @@ class SessionManager:
             if from_queue and self.queued_message(session, message.id) is None:
                 return False
             delivered = {guidance.id for guidance in message.steering_messages}
+            if message.role == "assistant":
+                updated.steered_turn_checkpoint = None
             if from_queue:
                 delivered.add(message.id)
             if delivered:
@@ -417,6 +420,7 @@ class SessionManager:
             session.add_message(message)
             session.model = updated.model
             session.title = updated.title
+            session.steered_turn_checkpoint = updated.steered_turn_checkpoint
             if delivered:
                 session.queued_messages = updated.queued_messages
             session.updated_at = updated.updated_at
@@ -431,12 +435,45 @@ class SessionManager:
                 active_turns.retain_response(session.id, message)
             return False
 
+    def save_steered_turn_checkpoint(
+        self, session: ChatSession, checkpoint: SteeredTurnCheckpoint
+    ) -> bool:
+        """Keep the newest uncommitted steering snapshot beside its actual input."""
+        with self._session_lock:
+            if not self.owns_session(session):
+                return True
+            updated = session.with_steered_turn_checkpoint(checkpoint)
+            if updated is None:
+                return True
+            if not self.save_session(updated):
+                return False
+            session.steered_turn_checkpoint = checkpoint
+            session.updated_at = updated.updated_at
+            return True
+
+    def _recover_steered_turn(self, session: ChatSession) -> bool | None:
+        if active_turns.is_running(session.id):
+            return None
+        response = session.interrupted_steered_response()
+        if response is None:
+            return None
+        checkpoint = session.steered_turn_checkpoint
+        assert checkpoint is not None
+        recovered = self.add_message(session, response)
+        if recovered:
+            logger.info(
+                app_text("errors_state.session_manager.recovered_steered_turn"),
+                session.id,
+                checkpoint.revision,
+            )
+        return recovered
+
     def retry_turn_response(self, session: ChatSession) -> bool | None:
         """Return None if the conversation has no response awaiting a save."""
         with self._session_lock:
             pending = active_turns.pending_response(session.id)
             if pending is None:
-                return None
+                return self._recover_steered_turn(session)
             if not self.add_message(session, pending):
                 return False
             active_turns.discard_pending_response(session.id)
@@ -725,6 +762,7 @@ class SessionManager:
                         ),
                         session.id,
                     )
+            self._recover_steered_turn(session)
         sessions = self.list_sessions_sorted()
         self.current_session_id = sessions[0].id if sessions else None
 

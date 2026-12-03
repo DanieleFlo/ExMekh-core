@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 from exmekh_lib.config.runtime import RUNTIME
@@ -11,6 +11,7 @@ from exmekh_lib.core.cache.node_cache import NodeCache
 from exmekh_lib.core.cache.tool_call_record import ToolCallRecord
 from exmekh_lib.core.cache.user_message_codec import serialize_user_message
 from exmekh_lib.core.models.assistant_message import ToolCall
+from exmekh_lib.core.models.external_tool_output import ExternalToolOutput
 from exmekh_lib.core.models.user_message import UserMessage
 from exmekh_lib.core.tool_calls.execution_history import (
     ExecutionHistory,
@@ -98,10 +99,16 @@ class ExecutionHistoryRestorer:
     """Own chronological restoration; conversion never accesses ExMekh-Lib internals."""
 
     def __init__(
-        self, history: ExecutionHistory, cache: NodeCache | None = None
+        self,
+        history: ExecutionHistory,
+        cache: NodeCache | None = None,
+        restore_files: Callable[[ExternalToolOutput], ExternalToolOutput] | None = None,
     ) -> None:
         self._history = history
         self._cache = cache
+        self._restore_files = restore_files
+        self._entries_by_output_id: dict[str, list[ExecutionHistoryEntry]] = {}
+        self._reference_owners: dict[tuple[str, str], set[str]] = {}
 
     def restore(self, messages: Sequence[ChatMessage]) -> None:
         previous_raw: list[dict[str, Any]] = []
@@ -169,8 +176,8 @@ class ExecutionHistoryRestorer:
             or (bool(output.name) and output.name != call.get_name())
         )
         saved = self._cache.get(output.id)
-        if is_reference and saved is not None:
-            entry.attach_output(output.id, self._cache.session_dir)
+        if is_reference and saved is not None and saved.name == output.name:
+            self._attach_output(entry, output.id, self._cache)
             return
         # A transcript of a read cannot recreate missing attachment bytes.
         if output.source == "UserMessage":
@@ -182,22 +189,46 @@ class ExecutionHistoryRestorer:
         )
         name = output.name if is_reference else call.get_name()
         attachment = invocation.attachment_record()
-        if attachment is None and saved is not None and saved.name == name:
+        if (
+            attachment is None
+            and saved is not None
+            and saved.name == name
+            and saved.tool_call_id == call.get_id()
+        ):
             attachment = saved.user_message
-        self._cache.store(
+        result: Any = {"text": output.body} if source == "DeepSkill" else output.body
+        external = ExternalToolOutput.parse_manifest(output.body)
+        if external is not None:
+            if (
+                saved is not None
+                and saved.tool_call_id == call.get_id()
+                and saved.external_output is not None
+                and saved.external_output.files_available
+            ):
+                self._attach_output(entry, output.id, self._cache)
+                return
+            external = (
+                self._restore_files(external)
+                if self._restore_files is not None
+                else replace(external, files_available=False)
+            )
+            result = None
+        self._store_output(
+            entry,
             ToolCallRecord(
                 name=name,
                 id=output.id,
                 tool_call_id=None if is_reference else call.get_id(),
                 args={} if is_reference else call.get_arguments(),
-                result={"text": output.body} if source == "DeepSkill" else output.body,
+                result=result,
                 skill_path=path,
                 source=source,
                 used_tools=output.used_tools,
                 user_message=attachment,
-            )
+                external_output=external,
+            ),
+            self._cache,
         )
-        entry.attach_output(output.id, self._cache.session_dir)
 
     def _restore_steering(
         self, item: dict[str, Any], output_id: str, path: str
@@ -206,7 +237,8 @@ class ExecutionHistoryRestorer:
         if self._cache is None:
             return
         message = UserMessage(deserialize_user_content(item.get("content")))
-        self._cache.store(
+        self._store_output(
+            entry,
             ToolCallRecord(
                 name=RUNTIME.steering_output_name,
                 id=output_id,
@@ -215,9 +247,61 @@ class ExecutionHistoryRestorer:
                 skill_path=path,
                 source="UserMessage",
                 user_message=serialize_user_message(message),
-            )
+            ),
+            self._cache,
         )
-        entry.attach_output(output_id, self._cache.session_dir)
+
+    def _attach_output(
+        self, entry: ExecutionHistoryEntry, output_id: str, cache: NodeCache
+    ) -> None:
+        entry.attach_output(output_id, cache.session_dir)
+        self._entries_by_output_id.setdefault(output_id, []).append(entry)
+
+    def _store_output(
+        self, entry: ExecutionHistoryEntry, record: ToolCallRecord, cache: NodeCache
+    ) -> None:
+        existing_entries = self._entries_by_output_id.get(record.id)
+        if (
+            existing_entries
+            and (previous := cache.get(record.id)) is not None
+            and previous != record
+        ):
+            self._archive_previous_output(cache, previous, existing_entries)
+        self._save_record(cache, record)
+        self._attach_output(entry, record.id, cache)
+
+    def _archive_previous_output(
+        self,
+        cache: NodeCache,
+        previous: ToolCallRecord,
+        entries: list[ExecutionHistoryEntry],
+    ) -> None:
+        """Keep old call links and skill references together when legacy IDs collide."""
+        archived_id = f"restored-{entries[0].position}-{previous.id}"
+        owners = self._reference_owners.pop((previous.name, previous.id), set())
+        self._save_record(cache, replace(previous, id=archived_id))
+        for owner_id in owners:
+            owner = cache.get(archived_id if owner_id == previous.id else owner_id)
+            if owner is None or owner.used_tools is None:
+                continue
+            references = tuple(
+                replace(reference, id=archived_id)
+                if (reference.name, reference.id) == (previous.name, previous.id)
+                else reference
+                for reference in owner.used_tools
+            )
+            if references != owner.used_tools:
+                self._save_record(cache, replace(owner, used_tools=references))
+        self._entries_by_output_id.pop(previous.id)
+        for entry in entries:
+            self._attach_output(entry, archived_id, cache)
+
+    def _save_record(self, cache: NodeCache, record: ToolCallRecord) -> None:
+        cache.store(record)
+        for reference in record.used_tools or ():
+            self._reference_owners.setdefault(
+                (reference.name, reference.id), set()
+            ).add(record.id)
 
     def _restore_legacy_events(self, message: ChatMessage) -> None:
         seen_call_ids: set[str] = set()

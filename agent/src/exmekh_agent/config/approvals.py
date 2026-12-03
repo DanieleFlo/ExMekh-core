@@ -1,4 +1,6 @@
-"""Approval mode identifiers and compatibility with saved legacy settings."""
+"""Approval modes and defaults for the client Bash policy."""
+
+from collections.abc import Sequence
 
 TOOL_APPROVAL_MANUAL = "Manual"
 
@@ -18,6 +20,30 @@ LEGACY_TOOL_APPROVAL_MODES: dict[str, str] = {
     "Approva tutto": TOOL_APPROVAL_ALL,
     "Approva da un LLM": TOOL_APPROVAL_LLM,
 }
+
+DEFAULT_SHELL_DENYLIST = (
+    "--upload-file",
+    "--post-file",
+    "--data-binary @",
+    "git push --mirror",
+    # Published DashScope, Model Studio, and QwenCloud endpoints.
+    "dashscope.aliyuncs.com",
+    "dashscope-intl.aliyuncs.com",
+    "dashscope-us.aliyuncs.com",
+    "maas.aliyuncs.com",
+    "maas.qwencloudapi.com",
+    "maas.qianwenaiapi.com",
+)
+
+
+def normalize_shell_denylist(entries: Sequence[str]) -> tuple[str, ...]:
+    """Trim blank lines and keep the first spelling of each literal fragment."""
+    unique: dict[str, str] = {}
+    for entry in entries:
+        fragment = entry.strip()
+        if fragment:
+            unique.setdefault(fragment.casefold(), fragment)
+    return tuple(unique.values())
 
 
 def normalize_tool_approval_mode(mode: str | None) -> str:

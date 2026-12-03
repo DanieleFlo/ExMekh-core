@@ -71,6 +71,7 @@ class InputBarComponent:
         can_send: Callable[[list[StagedAttachment]], bool] | None = None,
         take_staged_draft: Callable[[str], list[StagedAttachment]] | None = None,
         stash_staged_draft: Callable[[str, list[StagedAttachment]], None] | None = None,
+        on_return_to_main_chat: Callable[[], None] | None = None,
     ) -> None:
         self.on_send = on_send
         self.on_send_with_attachments = on_send_with_attachments
@@ -87,8 +88,12 @@ class InputBarComponent:
         self.can_send = can_send
         self.take_staged_draft = take_staged_draft
         self.stash_staged_draft = stash_staged_draft
+        self.on_return_to_main_chat = on_return_to_main_chat
         self._sending: dict[str | None, list[StagedAttachment]] = {}
         self._pending_response = False
+        self._read_only = False
+        self._controls: ui.column | None = None
+        self._read_only_overlay: ui.element | None = None
 
         self.root_container: ui.column | None = None
         self.queue_container: ui.column | None = None
@@ -136,12 +141,18 @@ class InputBarComponent:
         ui.on("exmekh_files_dropped", self._handle_files_dropped)
         ui.on("exmekh_files_dropped_error", self._handle_files_dropped_error)
 
-        with ui.column().classes(
-            UI_PRESENTATION[
-                "build.classes.chat_composer_w_full_max_w_4xl_mx_auto_mb_4_i"
-            ]
-        ) as root:
+        with (
+            ui.column().classes(
+                UI_PRESENTATION[
+                    "build.classes.chat_composer_w_full_max_w_4xl_mx_auto_mb_4_i"
+                ]
+            ) as root,
+            ui.column().classes(
+                UI_PRESENTATION["build.classes.composer_controls"]
+            ) as controls,
+        ):
             self.root_container = root
+            self._controls = controls
 
             # -------------------------------------------------------------
             # Queue Box (peeks out partially above the input box)
@@ -430,7 +441,32 @@ class InputBarComponent:
 
             self.progress_container.set_visibility(False)
 
+        if self.on_return_to_main_chat:
+            with (
+                root,
+                ui.element("div").classes(
+                    UI_PRESENTATION["build.classes.read_only_overlay"]
+                ) as overlay,
+            ):
+                ui.button(
+                    ui_text("chat.input_bar.back_to_main_chat"),
+                    icon=UI_PRESENTATION["build.icon.back_to_main_chat"],
+                    on_click=self.on_return_to_main_chat,
+                ).props(UI_PRESENTATION["build.props.back_to_main_chat"])
+            self._read_only_overlay = overlay
+        self.set_read_only(self._read_only)
         return root
+
+    def set_read_only(self, read_only: bool) -> None:
+        self._read_only = read_only
+        if self._controls:
+            inert = UI_PRESENTATION["set_read_only.props.inert"]
+            if read_only:
+                self._controls.props(inert)
+            else:
+                self._controls.props(remove=inert)
+        if self._read_only_overlay:
+            self._read_only_overlay.set_visibility(read_only)
 
     def _build_approval_prompt(self) -> None:
         with ui.column().classes(
@@ -1281,6 +1317,8 @@ class InputBarComponent:
         self.render_attachments()
 
     async def _handle_paste(self, e: object) -> None:
+        if self._read_only:
+            return
         args = getattr(e, "args", {})
         pasted_text = args.get("text") if isinstance(args, dict) else None
         if not isinstance(pasted_text, str) or not pasted_text:
@@ -1343,7 +1381,7 @@ class InputBarComponent:
                     attachment.delete_file()
 
     def _trigger_send(self) -> None:
-        if not self.textarea or self.session_id in self._sending:
+        if self._read_only or not self.textarea or self.session_id in self._sending:
             return
 
         original_text = self.textarea.value or ""
@@ -1499,5 +1537,5 @@ class InputBarComponent:
             self.textarea.value = text
 
     def focus(self) -> None:
-        if self.textarea:
+        if self.textarea and not self._read_only:
             self.textarea.run_method("focus")

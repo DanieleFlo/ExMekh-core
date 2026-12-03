@@ -320,10 +320,34 @@ class RawHistoryComponent:
     def _render_preserving_stream(self, session: ChatSession) -> None:
         streaming = self.is_streaming
         content, reasoning = self.live_response_text, self.live_reasoning_text
+        tool_events = list(self.live_tool_events)
+        skills = list(self.live_skill_nodes.values())
         self.render_session(session)
         if streaming:
             self.start_live_turn()
             self._set_live_output(content, reasoning)
+            recorded_call_ids = {
+                item.get("tool_call_id")
+                for scope in RecordedHistory(
+                    self.raw_json_data, self.skill_tree_data
+                ).scopes()
+                for item in scope
+                if item.get("role") == "tool" and item.get("tool_call_id")
+            }
+            for event in tool_events:
+                if event.is_running or event.tool_call_id not in recorded_call_ids:
+                    self.add_tool_event(event)
+            recorded_skills = list(self.skill_tree_data)
+            for skill in recorded_skills:
+                recorded_skills.extend(skill.get("children") or [])
+            recorded_skill_ids = {
+                call_id
+                for skill in recorded_skills
+                if (call_id := skill_opening_call_id(skill)) is not None
+            }
+            for node in skills:
+                if node.opening_tool_call_id not in recorded_skill_ids:
+                    self.handle_live_skill_event(node, "opened")
 
     def update_context_snapshot(
         self, session: ChatSession, message: ChatMessage

@@ -71,3 +71,4 @@ class AgentTurnRequest:
     on_compaction_progress: (
         Callable[[DeepAgentCompactionProgressEvent], None] | None
     ) = None
+    output_archive_scope: str | None = None

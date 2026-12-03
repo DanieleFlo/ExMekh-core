@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from dotenv import load_dotenv
@@ -333,6 +334,66 @@ async def test_live_e2e_full_session_persistence(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_live_e2e_reads_a_file_at_the_hds_root(tmp_path: Path) -> None:
+    marker = "coastal-pine-714"
+    (tmp_path / "probe.txt").write_text(f"{marker}\n", encoding="utf-8")
+    events: list[ToolEvent] = []
+    snapshots: list[ChatMessage] = []
+    context_id = uuid4().hex
+    prompt = (
+        "At the root, use inspect-file on probe.txt and then read-file for line 1. "
+        "Reply with the exact contents of that line and stop."
+    )
+    response = await run_agent_turn(
+        user_prompt=prompt,
+        model=config.default_model,
+        on_token=lambda _: None,
+        on_reasoning=lambda *_: None,
+        on_tool_event=events.append,
+        on_raw_history=lambda raw, tree: snapshots.append(
+            ChatMessage(role="assistant", raw_history=raw, skill_history_tree=tree)
+        ),
+        agent_mode="deep_agent",
+        agent_context_id=context_id,
+        settings=ChatSettings(work_root=str(tmp_path)),
+    )
+    assert {
+        event.tool_name
+        for event in events
+        if event.skill_path == "/" and event.status == "completed"
+    } >= {"inspect-file", "read-file"}
+    assert marker in response
+    history = [
+        ChatMessage(role="user", content=prompt),
+        snapshots[-1].model_copy(update={"content": response}),
+    ]
+    snapshots.clear()
+    await run_agent_turn(
+        user_prompt="Call get_execution_history once, then list the tools used in the previous turn and stop.",
+        model=config.default_model,
+        on_token=lambda _: None,
+        on_reasoning=lambda *_: None,
+        on_tool_event=lambda _: None,
+        on_raw_history=lambda raw, tree: snapshots.append(
+            ChatMessage(role="assistant", raw_history=raw, skill_history_tree=tree)
+        ),
+        agent_mode="deep_agent",
+        agent_context_id=context_id,
+        history=history,
+        settings=ChatSettings(
+            work_root=str(tmp_path), parameter_descriptions_in_schema=True
+        ),
+    )
+    receipt = next(
+        message["content"]
+        for message in reversed(snapshots[-1].raw_history)
+        if message["role"] == "tool" and "<execution-history>" in message["content"]
+    )
+    assert "<name>inspect-file</name>" in receipt
+    assert "<name>read-file</name>" in receipt
+
+
+@pytest.mark.asyncio
 async def test_live_e2e_multi_turn_execution_history_preserves_prior_tools() -> None:
     """Live E2E test verifying that after Turn 1 completes (executing skills/tools),
 
@@ -340,11 +401,16 @@ async def test_live_e2e_multi_turn_execution_history_preserves_prior_tools() -> 
     shows all tools/skills used in Turn 1 (not <total>1</total>).
     """
     session_messages: list[ChatMessage] = []
+    context_id = uuid4().hex
 
     # =========================================================================
     # TURN 1: Execute mock-skill / tools and wait for full completion
     # =========================================================================
-    prompt_1 = "Usa la skill mock-skill e invoca al suo interno i sotto-tool per dimostrare l'annidamento."
+    prompt_1 = (
+        "Open mock-skill once. Call mock-sub-tool once with text='history probe', "
+        "then close the skill with exit_agent and items=[]. "
+        "At the root, reply 'history probe completed' and finish."
+    )
     user_msg_1 = ChatMessage(role="user", content=prompt_1)
     session_messages.append(user_msg_1)
 
@@ -378,6 +444,7 @@ async def test_live_e2e_multi_turn_execution_history_preserves_prior_tools() -> 
         on_skill_event=on_skill_t1,
         on_raw_history=on_raw_t1,
         agent_mode="deep_agent",
+        agent_context_id=context_id,
         history=[],
     )
 
@@ -407,8 +474,8 @@ async def test_live_e2e_multi_turn_execution_history_preserves_prior_tools() -> 
     # =========================================================================
     prior_history = list(session_messages)
     prompt_2 = (
-        "Utilizza ora il tool get_execution_history per verificare la history di esecuzione "
-        "e fai un confronto con i tool eseguiti nel turno precedente."
+        "Call get_execution_history once. Report which tools ran in the previous turn, "
+        "then finish without opening a skill."
     )
     user_msg_2 = ChatMessage(role="user", content=prompt_2)
     session_messages.append(user_msg_2)
@@ -433,6 +500,7 @@ async def test_live_e2e_multi_turn_execution_history_preserves_prior_tools() -> 
         on_tool_event=lambda ev: t2_tools.append(ev),
         on_raw_history=on_raw_t2,
         agent_mode="deep_agent",
+        agent_context_id=context_id,
         history=prior_history,
     )
 
@@ -489,6 +557,7 @@ async def _verify_file_edit_and_delete(
     else:
         path.write_text(initial)
     expected = initial + "APPENDED"
+    context_id = uuid4().hex
     events: list[ToolEvent] = []
     snapshots: list[ChatMessage] = []
     response = await run_agent_turn(
@@ -502,6 +571,7 @@ async def _verify_file_edit_and_delete(
         ),
         model=config.default_model,
         agent_mode="deep_agent",
+        agent_context_id=context_id,
         settings=settings,
         on_token=lambda _: None,
         on_reasoning=lambda *_: None,
@@ -540,6 +610,7 @@ async def _verify_file_edit_and_delete(
         ),
         model=config.default_model,
         agent_mode="deep_agent",
+        agent_context_id=context_id,
         settings=settings,
         on_token=lambda _: None,
         on_reasoning=lambda *_: None,

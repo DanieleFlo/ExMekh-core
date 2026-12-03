@@ -57,6 +57,7 @@ def build_generic_agent(
             default_capabilities=defaults,
             name_hds=child_name,
             path=f"{root_name}/{child_name}",
+            agent_context_id=f"{agent_context_id or root_name}/{child_name}",
             event_router=router,
             persistent_history=coding_persistent_history,
         )
@@ -103,7 +104,12 @@ def build_designed_agent(
         )
         if node_id == design.root_id:
             return Node(**options, agent_context_id=agent_context_id)
-        child = ObservedNode(**options, path=path, event_router=router)
+        child = ObservedNode(
+            **options,
+            path=path,
+            event_router=router,
+            agent_context_id=f"{agent_context_id or design.root_id}/{path}",
+        )
         observed.append(child)
         return child
 
