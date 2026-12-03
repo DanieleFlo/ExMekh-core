@@ -68,6 +68,7 @@ async def test_live_provider_health_check() -> None:
     safe_print(f"\n[LIVE] Detected models: {models}")
 
 
+@pytest.mark.no_server_audit
 def test_live_web_ui_components_init() -> None:
     """Verifies that all ExMekh Agent UI components instantiate and wire callbacks cleanly."""
     header = HeaderComponent(

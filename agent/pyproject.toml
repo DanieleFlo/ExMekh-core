@@ -47,6 +47,7 @@ markers = [
     "live: contacts a real model provider and runs only with explicit opt-in",
     "mock: live tests using the mock provider",
     "serial: requires exclusive execution after all parallel workers finish",
+    "no_server_audit: exempts a non-inference live test from mandatory ds4-server diagnostics",
 ]
 
 [tool.coverage.run]

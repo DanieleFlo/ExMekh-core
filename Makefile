@@ -1131,7 +1131,7 @@ endif
 ds4_server_test: ds4_server_test.o ds4_help.o ds4_kvstore.o rax.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-AGENTIC_HEADERS = ds4_agentic_settings.h ds4_prompt_settings.h ds4_server_text.h
+AGENTIC_HEADERS = ds4_agentic_settings.h ds4_prompt_settings.h ds4_server_text.h ds4_server_diagnostics.h
 INTERACTIVE_HEADERS = $(AGENTIC_HEADERS) ds4_interactive_checkpoint.h ds4_interactive_settings.h ds4_edit_constraint.h ds4_edit_document.h ds4_interactive_edit.h ds4_interactive_config.h ds4_interactive_grammar.h ds4_interactive_runtime.h
 ds4_server.o ds4_server_cpu.o ds4_server_test.o: $(INTERACTIVE_HEADERS)
 ds4_test.o tests/test_server_agentic_payload.o tests/test_server_resident_frontier.o: $(INTERACTIVE_HEADERS)
@@ -1575,7 +1575,7 @@ libds4-suite-cuda.a: $(SUITE_OBJS) ds4_numeric_cuda.o ds4_numeric_cudnn.o
 	$(AR) rcs $@ $^
 
 # Serial native service, linked to the platform accelerator.
-SUITE_SERVER_HEADERS = ds4_server_suite_types.h ds4_server_suite.inc ds4_server_suite_http.inc ds4_server_suite_operations.inc ds4_suite_text.h ds4_qwen_image_pipeline.h ds4_qwen_image_dit.h ds4_qwen_image_observer.h ds4_operation_progress.h ds4_metal_memory.h $(DS4_API_HEADERS)
+SUITE_SERVER_HEADERS = ds4_server_suite_types.h ds4_server_suite.inc ds4_server_suite_http.inc ds4_server_suite_operations.inc ds4_suite_text.h ds4_server_diagnostics.h ds4_qwen_image_pipeline.h ds4_qwen_image_dit.h ds4_qwen_image_observer.h ds4_operation_progress.h ds4_metal_memory.h $(DS4_API_HEADERS)
 ds4_server_suite.o: ds4_server.c $(SUITE_SERVER_HEADERS)
 	$(CC) $(SUITE_CFLAGS) -DDS4_NATIVE_SUITE -c -o $@ $<
 ifeq ($(UNAME_S),Darwin)

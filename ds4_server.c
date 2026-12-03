@@ -2061,8 +2061,19 @@ static void random_tool_id(char *dst, size_t dstlen, api_style api) {
 typedef struct server server;
 static void server_inference_lock(server *s);
 static void server_inference_unlock(server *s);
+static uint64_t server_fnv1a_update(uint64_t h, const void *data, size_t len) {
+    if (h == 0) h = UINT64_C(14695981039346656037);
+    const unsigned char *p = (const unsigned char *)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
 static bool server_encode_image(server *s, const server_image_input *input,
                                 ds4_vision_embedding *out,
+                                bool *cache_hit_out,
                                 char *err, size_t errlen);
 
 typedef struct {
@@ -2256,6 +2267,10 @@ typedef struct {
     ds4_vision_span *images;
     char (*image_markers)[SERVER_IMAGE_MARKER_BYTES];
     size_t image_count;
+    uint64_t images_hash;
+    int vision_cache_hits;
+    int vision_cache_misses;
+    double vision_encode_ms;
     char *model;
     bool model_from_request;
     stop_list stops;
@@ -5713,14 +5728,27 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
     }
 
     bool ok = true;
+    uint64_t img_hash = 0;
+    const double vision_t0 = now_sec();
     server_inference_lock(s);
     for (size_t i = 0; i < count; i++) {
-        if (!server_encode_image(s, inputs[i], &embeddings[i], err, errlen)) {
+        if (inputs[i] && inputs[i]->encoded && inputs[i]->encoded_len > 0) {
+            img_hash = server_fnv1a_update(img_hash, inputs[i]->encoded,
+                                           inputs[i]->encoded_len);
+            img_hash = server_fnv1a_update(img_hash, &inputs[i]->encoded_len,
+                                           sizeof(inputs[i]->encoded_len));
+        }
+        bool hit = false;
+        if (!server_encode_image(s, inputs[i], &embeddings[i], &hit, err, errlen)) {
             ok = false;
             break;
         }
+        if (hit) r->vision_cache_hits++;
+        else r->vision_cache_misses++;
     }
     server_inference_unlock(s);
+    r->vision_encode_ms = (now_sec() - vision_t0) * 1000.0;
+    r->images_hash = count > 0 ? img_hash : 0;
     if (!ok) goto done;
 
     r->images = xmalloc(count * sizeof(r->images[0]));
@@ -14599,6 +14627,8 @@ static bool server_phase_profile_enabled(void) {
     return ds4_env_flag_enabled("DS4_SERVER_PHASE_PROFILE", 0);
 }
 
+#include "ds4_server_diagnostics.h"
+
 static pthread_mutex_t server_log_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void server_log(ds4_log_type type, const char *fmt, ...) {
@@ -14618,10 +14648,12 @@ static void server_log(ds4_log_type type, const char *fmt, ...) {
     pthread_mutex_lock(&server_log_mu);
     fprintf(stderr, "%s ", ts);
     if (n < 0) {
+        server_diag_log_record_locked(type, ts, fmt);
         ds4_log(stderr, type, "%s", fmt);
     } else {
         char *line = xmalloc((size_t)n + 1);
         vsnprintf(line, (size_t)n + 1, fmt, ap);
+        server_diag_log_record_locked(type, ts, line);
         ds4_log(stderr, type, "%s", line);
         free(line);
     }
@@ -15021,6 +15053,8 @@ struct server {
     uint64_t skill_checkpoint_peak_bytes;
     uint64_t agent_context_checkpoint_count;
     uint64_t agent_context_restore_count;
+    const char *backend_name;
+    server_diag_store diag;
 };
 
 typedef struct {
@@ -15546,6 +15580,9 @@ static bool skill_frame_save(server *s, server_slot *slot,
                (unsigned long long)s->skill_checkpoint_count,
                (unsigned long long)s->skill_checkpoint_live_bytes,
                (unsigned long long)s->skill_checkpoint_peak_bytes);
+    server_diag_record_skill_checkpoint_active(
+        f->call_id, f->frontier.len, f->checkpoint_bytes, f->stage_ms,
+        f->write_ms);
     return true;
 }
 
@@ -15622,8 +15659,11 @@ static bool skill_frames_consume_through_locked(server *s, server_slot *slot,
 /* The caller holds inference_mu across cache lookup and encoder execution. */
 static bool server_encode_image(server *s, const server_image_input *input,
                                 ds4_vision_embedding *out,
+                                bool *cache_hit_out,
                                 char *err, size_t errlen) {
+    if (cache_hit_out) *cache_hit_out = false;
     if (server_image_cache_get(&s->image_cache, input, out)) {
+        if (cache_hit_out) *cache_hit_out = true;
         server_log(DS4_LOG_KVCACHE, DS4_SERVER_TEXT_VISION_EMBEDDING_CACHE_HIT);
         return true;
     }
@@ -15658,6 +15698,7 @@ struct job {
     pthread_cond_t cv;
     job *next;
     server_qwen_request_tiers qwen_tiers;
+    server_diag_request diag;
 };
 
 typedef struct {
@@ -17174,6 +17215,7 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
         return false;
     }
     pthread_mutex_lock(&s->kv_mu);
+    const double store_t0 = now_sec();
     bool ok = ds4_kvstore_store_live_prefix_text(&s->kv, s->engine,
                                                   slot->session,
                                                   tokens, store_len, reason,
@@ -17181,12 +17223,14 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
                                                   cache_text_ext,
                                                   cache_text_key,
                                                   &hooks, err, sizeof(err));
+    const double store_ms = (now_sec() - store_t0) * 1000.0;
     if (ok && ds4_kvstore_reason_code(reason) == DS4_KVSTORE_REASON_AGENT_SYSTEM)
         kv_cache_prune_agent_entries(s);
     if (ok && reserved > 0)
         ds4_kvstore_evict(&s->kv, tokens, reserved, NULL);
     pthread_mutex_unlock(&s->kv_mu);
     server_inference_unlock(s);
+    if (ok) server_diag_record_kv_store_active(store_len, reason, store_ms);
     return ok;
 }
 
@@ -18508,13 +18552,15 @@ static bool ensure_resident_system_frontier(
                                           err, errlen)) {
         return false;
     }
+    const double capture_ms = (now_sec() - t0) * 1000.0;
     server_log(DS4_LOG_KVCACHE,
                DS4_SERVER_TEXT_RESIDENT_SYSTEM_FRONTIER_CAPTURED_TOKENS_D_BYTES_F_MIB,
                system->len,
                (double)resident_kv_frontier_bytes(&slot->system_frontier) /
                    (1024.0 * 1024.0),
                resident_kv_frontier_location(&slot->system_frontier),
-               (now_sec() - t0) * 1000.0);
+               capture_ms);
+    server_diag_record_resident_system_capture_active(system->len, capture_ms);
     return true;
 
 }
@@ -19837,6 +19883,11 @@ static bool canonicalize_tool_checkpoint(server *s, server_slot *slot,
          build_responses_visible_assistant_suffix(&j->req, content, NULL, calls) :
          build_tool_checkpoint_suffix(&j->req, content, reasoning, calls));
     bool canonicalized = false;
+    const double canon_t0 = now_sec();
+    const char *canon_source = "failed";
+    int canon_cached = 0;
+    int canon_replay = 0;
+    int canon_target = 0;
     buf rendered = {0};
     ds4_tokens canonical = {0};
     char *rollback_suffix = NULL;
@@ -19874,6 +19925,10 @@ static bool canonicalize_tool_checkpoint(server *s, server_slot *slot,
                                                    request_err,
                                                    sizeof(request_err))) {
             canonicalized = true;
+            canon_source = "memory-request";
+            canon_cached = response_frontier->tokens.len;
+            canon_replay = appended;
+            canon_target = ds4_session_pos(slot->session);
             server_log(DS4_LOG_KVCACHE,
                        DS4_SERVER_TEXT_POST_RESPONSE_CHECKPOINT_REBUILT_SOURCE_MEMORY_REQUEST_CACHED_D,
                        response_frontier->tokens.len, appended,
@@ -19894,6 +19949,9 @@ static bool canonicalize_tool_checkpoint(server *s, server_slot *slot,
     const int common = ds4_session_common_prefix(slot->session, &canonical);
     if (common == live_len && canonical.len == live_len) {
         canonicalized = true;
+        canon_source = "exact";
+        canon_cached = live_len;
+        canon_target = live_len;
         goto done;
     }
 
@@ -19911,6 +19969,9 @@ static bool canonicalize_tool_checkpoint(server *s, server_slot *slot,
          * history with a different BPE spelling of the same transcript. */
         free(live_text);
         canonicalized = true;
+        canon_source = "exact-text";
+        canon_cached = live_len;
+        canon_target = live_len;
         goto done;
     }
     free(live_text);
@@ -19919,6 +19980,7 @@ static bool canonicalize_tool_checkpoint(server *s, server_slot *slot,
         /* Rebuilding through the text-only disk cache would either lose the
          * vision embeddings or restore rows for an unverified image. Keep the
          * correctly conditioned sampled frontier instead. */
+        canon_source = "skipped-multimodal";
         server_log(DS4_LOG_WARNING,
                    DS4_SERVER_TEXT_MULTIMODAL_TOOL_CHECKPOINT_CANONICALIZATION_SKIPPED_CTX_S_COMMON_D,
                    ctx, common, live_len, canonical.len);
@@ -19929,6 +19991,7 @@ static bool canonicalize_tool_checkpoint(server *s, server_slot *slot,
     }
 
     if (!safe_prompt_prefix) {
+        canon_source = "skipped-prefix";
         trace_event(s, trace_id,
                     DS4_SERVER_TEXT_TOOL_CHECKPOINT_CANONICALIZATION_SKIPPED_COMMON_D_PROMPT_D_LIVE,
                     common, j->req.prompt.len, live_len, canonical.len);
@@ -19948,6 +20011,10 @@ static bool canonicalize_tool_checkpoint(server *s, server_slot *slot,
     server_inference_unlock(s);
     if (rr == DS4_SESSION_REWRITE_OK) {
         canonicalized = true;
+        canon_source = "in-place";
+        canon_cached = common;
+        canon_replay = canonical.len > common ? canonical.len - common : 0;
+        canon_target = canonical.len;
         server_log(DS4_LOG_KVCACHE,
                    DS4_SERVER_TEXT_TOOL_CHECKPOINT_CANONICALIZED_CTX_S_COMMON_D_LIVE_D,
                    ctx, common, live_len, canonical.len);
@@ -20036,6 +20103,10 @@ static bool canonicalize_tool_checkpoint(server *s, server_slot *slot,
         if (server_session_sync(s, slot, sync_prompt,
                                 sync_err, sizeof(sync_err)) == 0) {
             canonicalized = true;
+            canon_source = source;
+            canon_cached = loaded;
+            canon_replay = replay_tokens;
+            canon_target = canonical.len;
             ds4_session_set_progress(slot->session, NULL, NULL);
             ds4_session_set_display_progress(slot->session, NULL, NULL);
             const double rebuild_sec = now_sec() - rebuild_t0;
@@ -20081,6 +20152,9 @@ static bool canonicalize_tool_checkpoint(server *s, server_slot *slot,
     }
 
 done:
+    server_diag_record_post_canonicalize_active(
+        canonicalized, canon_source, canon_cached, canon_replay, canon_target,
+        (now_sec() - canon_t0) * 1000.0);
     ds4_tokens_free(&canonical);
     buf_free(&rendered);
     free(rollback_suffix);
@@ -20508,6 +20582,7 @@ static bool agent_context_checkpoint_save(server *s, server_slot *slot,
                cp->system_prefix.len, cp->checkpoint_path,
                (unsigned long long)cp->checkpoint_bytes, cp->write_ms,
                (unsigned long long)count);
+    server_diag_record_agent_context_save_active(cp->frontier.len, cp->write_ms);
     return true;
 }
 
@@ -20560,11 +20635,30 @@ static bool agent_context_has_pending_tool_call(server *s,
 static void generate_job_inner(server *s, server_slot *slot, job *j) {
     char err[160];
     err[0] = '\0';
+    server_diag_request *diag = &j->diag;
+    server_diag_record_request_meta(
+        diag, slot->id,
+        j->req.api == API_RESPONSES ? "responses" :
+        j->req.api == API_ANTHROPIC ? "messages" :
+        (j->req.kind == REQ_CHAT ? "chat_completions" : "completions"),
+        j->req.api == API_RESPONSES ? "/v1/responses" :
+        j->req.api == API_ANTHROPIC ? "/v1/messages" :
+        (j->req.kind == REQ_CHAT ? "/v1/chat/completions" : "/v1/completions"),
+        j->req.agent_context_id, j->req.agentic_return,
+        j->req.agentic_skill_call_id, j->req.agentic_present,
+        j->req.has_tools, j->req.stream, j->req.image_count != 0,
+        j->req.response_schema != NULL,
+        ds4_think_mode_enabled(j->req.think_mode));
+    server_diag_record_vision(diag, (int)j->req.image_count, j->req.images_hash,
+                              j->req.vision_cache_hits,
+                              j->req.vision_cache_misses,
+                              j->req.vision_encode_ms);
     /* Agent contexts are opaque ownership keys. Suspended contexts survive
      * unrelated requests; DS4 never infers a hierarchy from tool names,
      * prompts, or context switches. */
     ds4_tokens incoming_system = {0};
     request_system_prefix_tokens(s, &j->req, &incoming_system);
+    server_diag_record_system_prefix(diag, &incoming_system);
     agent_context_checkpoint *restored_context = NULL;
     int agent_context_discarded_tokens = 0;
     double agent_context_read_ms = 0.0;
@@ -20912,9 +21006,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             cached = slot->system_frontier.tokens.len;
             cache_source = "memory-system";
             prompt_for_sync = &j->req.prompt;
+            const double restore_ms = (now_sec() - restore_t0) * 1000.0;
+            server_diag_record_resident_system_restore(diag, restore_ms);
             server_log(DS4_LOG_KVCACHE,
                        DS4_SERVER_TEXT_RESIDENT_SYSTEM_FRONTIER_RESTORED_TOKENS_D_FMS,
-                       cached, (now_sec() - restore_t0) * 1000.0);
+                       cached, restore_ms);
         } else if (!job_cancelled(j)) {
             server_log(DS4_LOG_WARNING,
                        DS4_SERVER_TEXT_RESIDENT_SYSTEM_FRONTIER_RESTORE_FAILED_S,
@@ -20922,7 +21018,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             resident_kv_frontier_clear(&slot->system_frontier);
         }
     }
-    if (cached == 0 && old_pos > 0) {
+    const bool live_kv_miss_logged = cached == 0 && old_pos > 0;
+    if (live_kv_miss_logged) {
         server_log(DS4_LOG_WARNING,
                    DS4_SERVER_TEXT_LIVE_KV_CACHE_MISS_S_LIVE_D_PROMPT_D,
                    responses_protocol ? DS4_SERVER_DIAGNOSTIC_RESPPROTO : "",
@@ -20943,11 +21040,14 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
          * would silently discard the newer conversation state. */
         kv_cache_store_current(s, slot, "evict");
     }
+    double disk_load_ms = 0.0;
     if (!multimodal && cached == 0) {
+        const double disk_t0 = now_sec();
         disk_cached = kv_cache_try_load(s, slot, &j->req, &effective_prompt,
                                         &disk_cache_path,
                                         &disk_cache_ext_flags);
         if (disk_cached > 0) {
+            disk_load_ms = (now_sec() - disk_t0) * 1000.0;
             cached = disk_cached;
             cache_source = "disk-text";
             prompt_for_sync = &effective_prompt;
@@ -20973,6 +21073,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     }
 
     const double t0 = now_sec();
+    server_diag_record_cache_resolution(
+        diag, cache_source,
+        live_kv_miss_logged ? trace_cache_miss_reason(&cache_diag) : NULL,
+        live_kv_miss_logged, old_pos, common, live_vision_match,
+        prompt_tokens, cached, disk_cached, disk_load_ms);
     uint64_t trace_id = trace_begin(s, j, cached, prompt_tokens, &cache_diag,
                                     cache_source, disk_cached, disk_cache_path);
     char ctx_span[48];
@@ -21167,6 +21272,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                    checkpoint_deleted ? DS4_SERVER_DIAGNOSTIC_TRUE : DS4_SERVER_DIAGNOSTIC_FALSE,
                    (unsigned long long)return_count,
                    (unsigned long long)live_bytes);
+        server_diag_record_skill_return(diag, restored_tokens,
+                                        return_discarded_tokens,
+                                        return_metrics.read_ms,
+                                        return_metrics.restore_ms,
+                                        checkpoint_deleted);
         free(returned_call_id);
         return_frame = NULL;
     }
@@ -21192,6 +21302,9 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                    agent_context_read_ms,
                    checkpoint_deleted ? DS4_SERVER_DIAGNOSTIC_TRUE : DS4_SERVER_DIAGNOSTIC_FALSE,
                    (unsigned long long)restore_count);
+        server_diag_record_agent_context_restore(diag, restored_tokens,
+                                                 agent_context_read_ms,
+                                                 checkpoint_deleted);
         free(restored_context_id);
         restored_context = NULL;
     }
@@ -21203,13 +21316,15 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     ds4_session_set_progress(slot->session, NULL, NULL);
     ds4_session_set_display_progress(slot->session, NULL, NULL);
     if (!multimodal) kv_cache_maybe_store_continued(s, slot);
+    const double prefill_sec = now_sec() - t0;
+    server_diag_record_prefill_done(diag, prefill_sec);
     server_log(DS4_LOG_PREFILL,
                DS4_SERVER_TEXT_S_CTX_S_S_S_PROMPT_DONE_FS,
                j->req.kind == REQ_CHAT ? DS4_SERVER_DIAGNOSTIC_CHAT : DS4_SERVER_DIAGNOSTIC_COMPLETION,
                ctx_span,
                req_flags[0] ? " " : "",
                req_flags,
-               now_sec() - t0);
+               prefill_sec);
     if (cold_store_len == prompt_for_sync->len) {
         const char *cold_reason = kv_cache_cold_reason(cold_store_is_system);
         if (!multimodal && kv_cache_store_live_prefix(s, slot, prompt_for_sync,
@@ -21236,15 +21351,19 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                                              true,
                                              frontier_err,
                                              sizeof(frontier_err))) {
+            const double frontier_ms = (now_sec() - frontier_t0) * 1000.0;
+            const char *frontier_loc =
+                resident_kv_frontier_location(&j->response_frontier);
+            server_diag_record_frontier_capture(
+                diag, j->response_frontier.tokens.len, frontier_loc, frontier_ms);
             server_log(DS4_LOG_KVCACHE,
                        DS4_SERVER_TEXT_RESPONSE_FRONTIER_CAPTURED_TOKENS_D_BYTES_F_MIB_LOCATION,
                        j->response_frontier.tokens.len,
                        (double)resident_kv_frontier_bytes(
                            &j->response_frontier) /
                            (1024.0 * 1024.0),
-                       resident_kv_frontier_location(
-                           &j->response_frontier),
-                       (now_sec() - frontier_t0) * 1000.0);
+                       frontier_loc,
+                       frontier_ms);
         } else if (!job_cancelled(j)) {
             server_log(DS4_LOG_WARNING,
                        DS4_SERVER_TEXT_RESPONSE_FRONTIER_CAPTURE_FAILED_S,
@@ -21370,6 +21489,7 @@ decode_again:
     int stop_token = -1;
     trace_event(s, trace_id, DS4_SERVER_TEXT_PREFILL_DONE_DECODE_MAX_D_CTX_ROOM_D, max_tokens, room);
     const double decode_t0 = now_sec();
+    server_diag_record_decode_start(diag, recovery_completion);
     const bool phase_profile = server_phase_profile_enabled();
     const server_constraint_mode constraint_mode =
         server_constraint_mode_from_env();
@@ -22542,11 +22662,13 @@ decode_again:
                         agentic_ok = false;
                         break;
                     }
-                    if (is_skill &&
-                        !skill_frame_save(s, slot, call, &j->req,
-                                          err, sizeof(err))) {
-                        agentic_ok = false;
-                        break;
+                    if (is_skill) {
+                        server_diag_record_skill_call(diag);
+                        if (!skill_frame_save(s, slot, call, &j->req,
+                                              err, sizeof(err))) {
+                            agentic_ok = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -22561,6 +22683,7 @@ decode_again:
                     skill_frame_free(failed, true);
                 }
                 pthread_mutex_unlock(&s->tool_mu);
+                server_diag_reset_skill_checkpoints(diag);
                 final_finish = "error";
                 tool_calls_free(&parsed_calls);
             }
@@ -22585,6 +22708,8 @@ decode_again:
                            responses_protocol);
 
     completion += recovery_completion;
+    server_diag_record_decode_done(diag, completion, now_sec() - decode_t0,
+                                   dsml_recovery_attempted, parsed_calls.len);
     trace_finish(s, trace_id, &j->req, final_finish, completion,
                  saw_tool_start, saw_tool_end,
                  parsed_content ? parsed_content : (text.ptr ? text.ptr : ""),
@@ -22709,6 +22834,7 @@ decode_again:
          * a normal client close after receiving it must not cancel the resident
          * KV canonicalization that follows. */
         job_mark_response_published(j);
+        server_diag_record_published(diag);
     }
     if (!response_ok) {
         job_mark_cancelled(j);
@@ -22722,6 +22848,7 @@ decode_again:
                    req_flags[0] ? " " : "",
                    req_flags);
     }
+    server_diag_record_finish(diag, final_finish, err, job_cancelled(j));
     if (j->req.kind == REQ_CHAT && j->req.has_tools) {
         char flags[80];
         log_flags(flags, sizeof(flags),
@@ -22855,10 +22982,27 @@ decode_again:
     ds4_tokens_free(&effective_prompt);
 }
 
+static void server_count_active_checkpoints_locked(const server *s,
+                                                   int *skill_frames_out,
+                                                   int *agent_contexts_out) {
+    int skills = 0;
+    int contexts = 0;
+    if (s && s->slots) {
+        for (int i = 0; i < s->slot_count; i++) {
+            for (const skill_frame *f = s->slots[i].skills; f; f = f->next) skills++;
+            for (const agent_context_checkpoint *cp = s->slots[i].agent_contexts;
+                 cp; cp = cp->next) contexts++;
+        }
+    }
+    if (skill_frames_out) *skill_frames_out = skills;
+    if (agent_contexts_out) *agent_contexts_out = contexts;
+}
+
 /* Keep cancellation installed for the entire request, including every early
  * return in the large protocol/generation path. The callback is cleared before
  * the client thread can destroy its stack-owned job. */
 static void generate_job(server *s, server_slot *slot, job *j) {
+    server_diag_begin_job(&s->diag, &j->diag);
     bool interactive_allowed;
     interactive_entry *interactive = interactive_job_begin(s, slot, j, &interactive_allowed);
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
@@ -22877,6 +23021,23 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         http_error(j->fd, s->enable_cors, 409, DS4_INTERACTIVE_TEXT_INTERACTIVE_OPERATION_WAS_CANCELLED_BEFORE_DISPATCH);
     ds4_session_set_cancel(slot->session, NULL, NULL);
     interactive_job_end(s, j, interactive);
+
+    int live_pos_after = 0;
+    if (slot->session) {
+        server_inference_lock(s);
+        live_pos_after = ds4_session_pos(slot->session);
+        server_inference_unlock(s);
+    }
+    int active_skills = 0, active_contexts = 0;
+    pthread_mutex_lock(&s->tool_mu);
+    const uint64_t live_bytes = s->skill_checkpoint_live_bytes;
+    const uint64_t peak_bytes = s->skill_checkpoint_peak_bytes;
+    server_count_active_checkpoints_locked(s, &active_skills, &active_contexts);
+    pthread_mutex_unlock(&s->tool_mu);
+    server_diag_record_end_snapshot(&j->diag, live_pos_after, live_bytes,
+                                    peak_bytes, active_skills, active_contexts,
+                                    job_cancelled(j));
+    server_diag_commit_job(&s->diag, &j->diag);
 
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     server_qwen_active_request = NULL;
@@ -23201,6 +23362,7 @@ static void *slot_worker_main(void *arg) {
 typedef struct {
     char method[8];
     char path[256];
+    char query[256];
     char *body;
     size_t body_len;
     bool stream_timing;
@@ -23295,7 +23457,10 @@ static bool read_http_request(int fd, http_request *r) {
     line[i] = '\0';
     if (sscanf(line, "%7s %255s", r->method, r->path) != 2) goto fail;
     char *q = strchr(r->path, '?');
-    if (q) *q = '\0';
+    if (q) {
+        snprintf(r->query, sizeof(r->query), "%s", q + 1);
+        *q = '\0';
+    }
 
     long clen = content_length(b.ptr, (size_t)hend);
     r->stream_timing = wants_stream_timing(b.ptr, (size_t)hend);
@@ -23578,6 +23743,36 @@ static void wait_for_job_or_disconnect(server *s, job *j) {
 #ifdef DS4_NATIVE_SUITE
 #include "ds4_server_suite_http.inc"
 #endif
+static void send_diagnostics(server *s, int fd, const char *query) {
+    if (s->diag.disabled) {
+        http_error(fd, s->enable_cors, 404, DS4_SERVER_TEXT_UNKNOWN_ENDPOINT);
+        return;
+    }
+    server_diag_query q;
+    server_diag_parse_query(query, &q);
+    server_diag_snapshot snap = {0};
+    snap.model_id = s->engine ? server_model_id_from_engine(s->engine) : "";
+    snap.backend = s->backend_name ? s->backend_name : "";
+    snap.ctx_size = s->ctx_size;
+    snap.slot_count = s->slot_count;
+    snap.kv_disk_enabled = s->kv.enabled;
+    snap.qwen_session_cache = s->qwen_session_cache;
+    pthread_mutex_lock(&s->tool_mu);
+    snap.skill_checkpoint_count = s->skill_checkpoint_count;
+    snap.skill_return_count = s->skill_return_count;
+    snap.skill_checkpoint_live_bytes = s->skill_checkpoint_live_bytes;
+    snap.skill_checkpoint_peak_bytes = s->skill_checkpoint_peak_bytes;
+    snap.agent_context_checkpoint_count = s->agent_context_checkpoint_count;
+    snap.agent_context_restore_count = s->agent_context_restore_count;
+    server_count_active_checkpoints_locked(s, &snap.active_skill_frames,
+                                           &snap.active_agent_contexts);
+    pthread_mutex_unlock(&s->tool_mu);
+    char *body = server_diag_build_json(&s->diag, &server_log_mu, &snap, &q);
+    http_response(fd, s->enable_cors, 200, "application/json",
+                  body ? body : "{}");
+    free(body);
+}
+
 static void *client_main(void *arg) {
     client_arg *ca = arg;
     server *s = ca->srv;
@@ -23632,6 +23827,11 @@ static void *client_main(void *arg) {
     }
     if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/models")) {
         send_models(s, fd);
+        http_request_free(&hr);
+        goto done;
+    }
+    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/diagnostics")) {
+        send_diagnostics(s, fd, hr.query);
         http_request_free(&hr);
         goto done;
     }
@@ -23800,6 +24000,8 @@ typedef struct {
     int default_tokens;
     const char *chdir_path;
     const char *trace_path;
+    const char *diagnostics_jsonl_path;
+    bool disable_diagnostics;
     const char *kv_disk_dir;
     uint64_t kv_disk_space_mb;
     kv_cache_options kv_cache;
@@ -23893,6 +24095,7 @@ static void server_close_resources(server *s) {
         fclose(s->trace);
         s->trace = NULL;
     }
+    server_diag_store_close(&s->diag);
     kv_cache_close(&s->kv);
     tool_memory_free(&s->tool_mem);
     server_image_cache_clear(&s->image_cache);
@@ -24105,6 +24308,10 @@ static server_config parse_options(int argc, char **argv) {
             c.enable_cors = true;
         } else if (!strcmp(arg, "--trace")) {
             c.trace_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--diagnostics-jsonl")) {
+            c.diagnostics_jsonl_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--no-diagnostics")) {
+            c.disable_diagnostics = true;
         } else if (!strcmp(arg, "--batched-session")) {
             c.batched_sessions = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--mixed-prefill-quantum")) {
@@ -24457,6 +24664,21 @@ int main(int argc, char **argv) {
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     s.enable_cors = cfg.enable_cors;
     s.managed_listener = managed_listener >= 0;
+    s.backend_name = ds4_backend_name(cfg.engine.backend);
+    server_diag_store_init(
+        &s.diag,
+        cfg.disable_diagnostics || !ds4_env_flag_enabled("DS4_SERVER_DIAGNOSTICS", 1));
+    const char *diag_jsonl_path = cfg.diagnostics_jsonl_path;
+    if (!diag_jsonl_path || !diag_jsonl_path[0]) {
+        diag_jsonl_path = getenv("DS4_SERVER_DIAGNOSTICS_JSONL");
+    }
+    char diag_err[128] = {0};
+    if (!server_diag_store_open_jsonl(&s.diag, diag_jsonl_path,
+                                      diag_err, sizeof(diag_err))) {
+        server_log(DS4_LOG_WARNING,
+                   "ds4-server: failed to open diagnostics jsonl %s: %s",
+                   diag_jsonl_path, diag_err);
+    }
     s.slots = xmalloc((size_t)slot_count * sizeof(*s.slots));
     memset(s.slots, 0, (size_t)slot_count * sizeof(*s.slots));
     if (s.batched_mode) {
@@ -34699,7 +34921,94 @@ static void test_qwen_request_tier_attribution(void) {
     TEST_ASSERT(a.invalid && a.exclusive_spans == 2 && a.exclusive.expert_h2d_bytes == 11);
 }
 
-static void ds4_server_unit_tests_run(void) {
+static void test_server_diagnostics_ring_and_json(void) {
+    server_diag_store ds;
+    server_diag_store_init(&ds, false);
+
+    server_diag_query q;
+    server_diag_parse_query("since_req=12&since_log=34&include_logs=0&snapshot_only=1", &q);
+    TEST_ASSERT(q.since_req == 12);
+    TEST_ASSERT(q.since_log == 34);
+    TEST_ASSERT(!q.include_logs);
+    TEST_ASSERT(q.snapshot_only);
+
+    server_diag_parse_query("", &q);
+    TEST_ASSERT(q.since_req == 0);
+    TEST_ASSERT(q.since_log == 0);
+    TEST_ASSERT(q.include_logs);
+    TEST_ASSERT(!q.snapshot_only);
+
+    uint64_t log_before = g_diag_logs.next_seq;
+    server_diag_request d1;
+    uint64_t seq1 = server_diag_begin_job(&ds, &d1);
+    TEST_ASSERT(seq1 == 1);
+    TEST_ASSERT(ds.in_flight == 1);
+    server_diag_record_request_meta(&d1, 0, "responses", "/v1/responses",
+                                    "ctx-1", false, NULL, true, true,
+                                    false, false, false, false);
+    server_diag_record_cache_resolution(&d1, "memory-system", NULL, false,
+                                        0, 0, true, 200, 120, 0, 0.0);
+    server_diag_record_decode_start(&d1, 0);
+    server_diag_record_skill_call(&d1);
+    server_diag_record_skill_checkpoint_active("call_skill_abc", 225, 4096, 1.5, 2.5);
+    server_diag_record_decode_done(&d1, 25, 0.5, false, 1);
+    server_diag_record_published(&d1);
+    server_diag_record_finish(&d1, "tool_calls", NULL, false);
+    pthread_mutex_lock(&server_log_mu);
+    server_diag_log_record_locked(DS4_LOG_WARNING, "1203 12:00:00",
+                                  "synthetic warning");
+    pthread_mutex_unlock(&server_log_mu);
+    TEST_ASSERT(d1.warnings_count == 1);
+    server_diag_commit_job(&ds, &d1);
+    TEST_ASSERT(ds.in_flight == 0);
+    TEST_ASSERT(tl_diag_active == NULL);
+
+    server_diag_request d2;
+    uint64_t seq2 = server_diag_begin_job(&ds, &d2);
+    TEST_ASSERT(seq2 == 2);
+    server_diag_record_request_meta(&d2, 0, "responses", "/v1/responses",
+                                    "ctx-1", false, NULL, true, false,
+                                    false, false, false, false);
+    server_diag_record_finish(&d2, "stop", NULL, false);
+    server_diag_commit_job(&ds, &d2);
+
+    server_diag_snapshot snap = {0};
+    snap.model_id = "test-model";
+    snap.backend = "cpu";
+    snap.ctx_size = 4096;
+    snap.slot_count = 1;
+    server_diag_query q_all = {0, log_before, true, false};
+    char *json_all = server_diag_build_json(&ds, &server_log_mu, &snap, &q_all);
+    TEST_ASSERT(json_all != NULL);
+    TEST_ASSERT(strstr(json_all, "\"latest_req_seq\":2") != NULL);
+    TEST_ASSERT(strstr(json_all, "\"in_flight_jobs\":0") != NULL);
+    TEST_ASSERT(strstr(json_all, "\"cache_source\":\"memory-system\"") != NULL);
+    TEST_ASSERT(strstr(json_all, "\"skill_checkpoint_call_id\":\"call_skill_abc\"") != NULL);
+    TEST_ASSERT(strstr(json_all, "\"states\":[\"cache:memory-system\",\"prefill\",\"decode\",\"skill_checkpoint\",\"response_published\"]") != NULL);
+    TEST_ASSERT(strstr(json_all, "\"synthetic warning\"") != NULL);
+    TEST_ASSERT(strstr(json_all, "\"req_seq\":1") != NULL);
+    free(json_all);
+
+    server_diag_query q_delta = {1, g_diag_logs.next_seq, true, false};
+    char *json_delta = server_diag_build_json(&ds, &server_log_mu, &snap, &q_delta);
+    TEST_ASSERT(json_delta != NULL);
+    TEST_ASSERT(strstr(json_delta, "\"seq\":2") != NULL);
+    TEST_ASSERT(strstr(json_delta, "\"call_skill_abc\"") == NULL);
+    TEST_ASSERT(strstr(json_delta, "\"logs\":[]") != NULL);
+    free(json_delta);
+
+    server_diag_query q_snap = {0, 0, true, true};
+    char *json_snap = server_diag_build_json(&ds, &server_log_mu, &snap, &q_snap);
+    TEST_ASSERT(json_snap != NULL);
+    TEST_ASSERT(strstr(json_snap, "\"latest_req_seq\":2") != NULL);
+    TEST_ASSERT(strstr(json_snap, "\"requests\":[]") != NULL);
+    TEST_ASSERT(strstr(json_snap, "\"logs\":[]") != NULL);
+    free(json_snap);
+
+    server_diag_store_close(&ds);
+}
+
+void ds4_server_unit_tests_run(void) {
     test_qwen_request_tier_attribution();
     test_agentic_parser_and_registry_validation();
     test_agentic_name_filter_rejects_forbidden_capability();
@@ -34939,6 +35248,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_eviction_score_decays_stale_hits();
     test_kv_cache_eviction_decayed_hits_tie_break_by_age();
     test_kv_cache_eviction_keeps_aligned_continued_frontiers();
+    test_server_diagnostics_ring_and_json();
 }
 
 #ifndef DS4_SERVER_TEST_NO_MAIN

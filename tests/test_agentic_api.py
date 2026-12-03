@@ -9,13 +9,29 @@ parent when exercising SSD lifecycle/corruption cases.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import sys
 import time
 import unittest
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+
+
+def _load_server_audit():
+    module_path = Path(__file__).resolve().parents[1] / "tools" / "server_audit.py"
+    spec = importlib.util.spec_from_file_location("ds4_server_audit_core", module_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("ds4_server_audit_core", module)
+    spec.loader.exec_module(module)
+    return module
+
+
+_server_audit = _load_server_audit()
+AuditSession = _server_audit.AuditSession
 
 BASE_URL = os.environ.get("DS4_AGENTIC_BASE_URL", "").rstrip("/")
 CHECKPOINT_ROOT = os.environ.get("DS4_AGENTIC_TEST_CHECKPOINT_ROOT", "")
@@ -179,6 +195,27 @@ def model_report() -> dict:
 
 @unittest.skipUnless(BASE_URL, "set DS4_AGENTIC_BASE_URL for live API tests")
 class AgenticResponsesApiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        active = self._testMethodName != "test_engine_model_backed_extreme_report"
+        self._audit = AuditSession(
+            base_url=BASE_URL if active else None,
+            label=self.id(),
+            active=active,
+        )
+        self._audit.begin()
+
+    def tearDown(self) -> None:
+        outcome_result = getattr(self, "_outcome", None)
+        test_failed = bool(
+            outcome_result is not None
+            and any(err is not None for _, err in getattr(outcome_result, "errors", ()))
+        )
+        outcome = self._audit.complete(test_skipped=False, test_failed=test_failed)
+        if outcome.summary_to_print:
+            print("\n" + outcome.summary_to_print, file=sys.stderr, flush=True)
+        if outcome.failure_message:
+            self.fail(outcome.failure_message)
+
     def test_engine_model_backed_extreme_report(self) -> None:
         report = model_report()
         self.assertEqual(report["parent_tokens"], 10000)
@@ -582,6 +619,8 @@ class AgenticResponsesApiTests(unittest.TestCase):
     def test_z_missing_checkpoint_is_rejected(self) -> None:
         if not CHECKPOINT_ROOT:
             self.skipTest("set DS4_AGENTIC_TEST_CHECKPOINT_ROOT for SSD assertions")
+        self._audit.allow_unclosed_skills()
+        self._audit.allow_warning("failed to delete skill checkpoint")
         before = checkpoint_files()
         opened = post_response(
             response_payload(
@@ -607,6 +646,8 @@ class AgenticResponsesApiTests(unittest.TestCase):
     def test_z_corrupt_checkpoint_is_rejected_without_consuming_it(self) -> None:
         if not CHECKPOINT_ROOT:
             self.skipTest("set DS4_AGENTIC_TEST_CHECKPOINT_ROOT for corruption test")
+        self._audit.allow_unclosed_skills()
+        self._audit.allow_warning("failed to delete skill checkpoint")
         before = checkpoint_files()
         opened = post_response(
             response_payload(
