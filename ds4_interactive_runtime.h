@@ -38,6 +38,9 @@ struct interactive_entry {
     size_t behavior_bytes;
     uint64_t checkpoint_bytes;
     interactive_rollback rollback;
+    resident_kv_frontier response_frontier;
+    ds4_tokens paused_frontier;
+    bool live_on_slot;
     char *text;
     uint64_t rng;
     int generated, prompt_tokens;
@@ -169,6 +172,9 @@ static char *interactive_interrupted_body(const interactive_entry *e,
 
 static void interactive_release_payload(interactive_entry *e) {
     interactive_rollback_clear(&e->rollback);
+    resident_kv_frontier_clear(&e->response_frontier);
+    ds4_tokens_free(&e->paused_frontier);
+    e->live_on_slot = false;
     if (e->owns_request) request_free(&e->paused);
     e->owns_request = false;
     free(e->text); e->text = NULL;
@@ -496,11 +502,14 @@ static bool interactive_suspend(server *s, server_slot *slot, job *j,
         int prompt_tokens, thinking_state thinking, responses_stream *stream,
         char *err, size_t errlen) {
     interactive_entry *e = j->req.interactive.entry;
-    interactive_checkpoint_operation checkpoint = {
-        .owner = s, .slot = slot, .entry = e, .error = err, .error_capacity = errlen,
-    };
-    if (!e || !agent_context_checkpoint_save(s, slot, e->context_id, err, errlen) ||
-        !interactive_stage_rollback(&checkpoint)) return false;
+    const ds4_tokens *live = (slot && slot->session) ? ds4_session_tokens(slot->session) : NULL;
+    if (!e || !live || live->len <= 0) {
+        snprintf(err, errlen, "%s", agentic_invalid_checkpoint_frontier);
+        return false;
+    }
+    /* Keep the paused generation live on this slot (0 ms SSD I/O). Disk
+     * serialization of both the paused frontier and rollback snapshot happens
+     * lazily only if another context evicts this slot before resume. */
     buf b = {0};
     buf_printf(&b, "{\"type\":\"interactive.await_input\",\"version\":" INTERACTIVE_VERSION_TEXT ",\"status\":\"awaiting_input\",\"continuation_id\":\"%s\",\"exchange_id\":\"%s\",\"call_id\":\"%s\",\"tool_name\":",
                e->id, call->exchange_id, call->call_id);
@@ -533,6 +542,11 @@ static bool interactive_suspend(server *s, server_slot *slot, job *j,
     id_list_free(&e->paused.responses_live_call_ids);
     free(e->paused.responses_live_suffix_text); e->paused.responses_live_suffix_text = NULL;
     e->owns_request = true;
+    ds4_tokens_copy(&e->paused_frontier, live);
+    resident_kv_frontier_clear(&e->response_frontier);
+    e->response_frontier = j->response_frontier;
+    memset(&j->response_frontier, 0, sizeof(j->response_frontier));
+    e->live_on_slot = true;
     free(e->text);
     e->text = buf_take(text);
     e->rng = rng; e->generated = generated; e->prompt_tokens = prompt_tokens;

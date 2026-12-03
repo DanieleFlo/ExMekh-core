@@ -31,6 +31,9 @@ static bool interactive_checkpoint_reserve_locked(server *s, int slot_id,
 
 static void interactive_drop_checkpoint_locked(server *s, interactive_entry *e) {
     e->checkpoint_bytes = 0;
+    e->live_on_slot = false;
+    ds4_tokens_free(&e->paused_frontier);
+    resident_kv_frontier_clear(&e->response_frontier);
     if (e->slot_id < 0 || e->slot_id >= s->slot_count) return;
     server_slot *slot = &s->slots[e->slot_id];
     agent_context_checkpoint *cp = agent_context_checkpoint_find_locked(slot, e->context_id);
@@ -51,6 +54,21 @@ static void interactive_publish_rollback_locked(server *s, interactive_entry *en
         entry->slot_id < s->slot_count &&
         agent_context_checkpoint_restore_pending_locked(
             &s->slots[entry->slot_id], entry->context_id)) return;
+    if (!entry->rollback.checkpoint && entry->live_on_slot &&
+        entry->rollback.resident.valid &&
+        entry->slot_id >= 0 && entry->slot_id < s->slot_count) {
+        server_slot *slot = &s->slots[entry->slot_id];
+        slot_pending_rollback_clear(&slot->pending_rollback);
+        slot->pending_rollback.valid = true;
+        slot->pending_rollback.context_id = xstrdup(entry->context_id);
+        slot->pending_rollback.resident = entry->rollback.resident;
+        memset(&entry->rollback.resident, 0, sizeof(entry->rollback.resident));
+        slot->pending_rollback.binding = entry->rollback.binding;
+        memset(&entry->rollback.binding, 0, sizeof(entry->rollback.binding));
+        entry->rollback.reserved_bytes = 0;
+        interactive_drop_checkpoint_locked(s, entry);
+        return;
+    }
     interactive_drop_checkpoint_locked(s, entry);
     if (!entry->rollback.checkpoint) return;
     server_slot *slot = &s->slots[entry->slot_id];
@@ -82,7 +100,8 @@ static bool interactive_capture_rollback(const interactive_checkpoint_operation 
     return true;
 }
 
-static bool interactive_stage_rollback(const interactive_checkpoint_operation *operation) {
+static bool interactive_stage_rollback_ex(const interactive_checkpoint_operation *operation,
+        bool restore_paused) {
     server *s = operation->owner;
     server_slot *slot = operation->slot;
     interactive_entry *entry = operation->entry;
@@ -113,14 +132,100 @@ static bool interactive_stage_rollback(const interactive_checkpoint_operation *o
     entry->checkpoint_bytes = paused->checkpoint_bytes;
     pthread_mutex_unlock(&s->tool_mu);
 
-    /* Resume always keeps the paused generation. Cancellation instead publishes
-     * the completed-turn payload, so no half-written invocation enters history. */
-    char restore_error[INTERACTIVE_ERROR_BYTES] = {0};
-    bool restored = agent_context_checkpoint_restore(s, slot, paused, NULL, restore_error, sizeof(restore_error));
+    bool restored = true;
+    if (restore_paused) {
+        char restore_error[INTERACTIVE_ERROR_BYTES] = {0};
+        restored = agent_context_checkpoint_restore(s, slot, paused, NULL, restore_error, sizeof(restore_error));
+        if (!restored) snprintf(err, errlen, "%s", restore_error);
+    }
     resident_kv_frontier_clear(&rollback->resident);
     live_tool_state_free(&rollback->binding);
-    if (!restored) snprintf(err, errlen, "%s", restore_error);
     return saved && restored;
+}
+
+/* Spill a live paused interactive entry on this slot to SSD only when another
+ * context is about to evict the slot. The common pause->resume path never pays
+ * for disk I/O at all. */
+static bool interactive_spill_live_slot_if_needed(server *s, server_slot *slot,
+        const char *incoming_context_id, bool *spilled_out,
+        char *err, size_t errlen) {
+    if (spilled_out) *spilled_out = false;
+    if (!s || !slot) return true;
+    pthread_mutex_lock(&s->tool_mu);
+    interactive_entry *entry = NULL;
+    for (interactive_entry *e = s->interactive_entries; e; e = e->next) {
+        if (e->slot_id == slot->id && e->live_on_slot && interactive_active(e)) {
+            entry = e;
+            break;
+        }
+    }
+    if (!entry || (incoming_context_id && !strcmp(entry->context_id, incoming_context_id))) {
+        pthread_mutex_unlock(&s->tool_mu);
+        return true;
+    }
+    char *context_id = xstrdup(entry->context_id);
+    pthread_mutex_unlock(&s->tool_mu);
+
+    interactive_checkpoint_operation op = {
+        .owner = s, .slot = slot, .entry = entry, .error = err, .error_capacity = errlen,
+    };
+    bool ok = agent_context_checkpoint_save(s, slot, context_id, err, errlen);
+    if (ok) ok = interactive_stage_rollback_ex(&op, false);
+    pthread_mutex_lock(&s->tool_mu);
+    if (ok) {
+        entry->live_on_slot = false;
+        ds4_tokens_free(&entry->paused_frontier);
+        /* A later disk restore will advance skill_state_session_id, so this
+         * compact device frontier cannot be reused after eviction. */
+        resident_kv_frontier_clear(&entry->response_frontier);
+    }
+    pthread_mutex_unlock(&s->tool_mu);
+    free(context_id);
+    if (ok && spilled_out) *spilled_out = true;
+    return ok;
+}
+
+static bool interactive_resume_live_frontier(server *s, server_slot *slot,
+        interactive_entry *entry, ds4_tokens *prompt_out) {
+    if (!s || !slot || !slot->session || !entry || !prompt_out) return false;
+    pthread_mutex_lock(&s->tool_mu);
+    const bool candidate = entry->live_on_slot && entry->slot_id == slot->id &&
+        entry->paused_frontier.len > 0;
+    ds4_tokens frontier = {0};
+    if (candidate) ds4_tokens_copy(&frontier, &entry->paused_frontier);
+    pthread_mutex_unlock(&s->tool_mu);
+    if (!candidate) return false;
+
+    server_inference_lock(s);
+    const int live_pos = ds4_session_pos(slot->session);
+    const int common = ds4_session_common_prefix(slot->session, &frontier);
+    server_inference_unlock(s);
+    if (live_pos != frontier.len || common != frontier.len) {
+        ds4_tokens_free(&frontier);
+        return false;
+    }
+
+    ds4_tokens_copy(prompt_out, &frontier);
+    ds4_tokens_free(&frontier);
+    pthread_mutex_lock(&s->tool_mu);
+    entry->live_on_slot = false;
+    ds4_tokens_free(&entry->paused_frontier);
+    pthread_mutex_unlock(&s->tool_mu);
+    return true;
+}
+
+static bool interactive_take_response_frontier(server *s, interactive_entry *entry,
+        resident_kv_frontier *out) {
+    if (!s || !entry || !out) return false;
+    pthread_mutex_lock(&s->tool_mu);
+    const bool valid = entry->response_frontier.valid;
+    if (valid) {
+        resident_kv_frontier_clear(out);
+        *out = entry->response_frontier;
+        memset(&entry->response_frontier, 0, sizeof(entry->response_frontier));
+    }
+    pthread_mutex_unlock(&s->tool_mu);
+    return valid;
 }
 
 #endif

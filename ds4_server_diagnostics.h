@@ -31,6 +31,7 @@ typedef struct {
     bool multimodal;
     bool structured_output;
     bool thinking_enabled;
+    bool interactive_resumed;
     uint64_t system_prefix_hash;
     int system_prefix_tokens;
 
@@ -255,6 +256,13 @@ static void server_diag_record_request_meta(server_diag_request *d,
     d->multimodal = multimodal;
     d->structured_output = structured_output;
     d->thinking_enabled = thinking_enabled;
+}
+
+static void server_diag_record_interactive_resumed(server_diag_request *d,
+                                                   bool resumed) {
+    if (!d) return;
+    d->interactive_resumed = resumed;
+    if (resumed) server_diag_state_add(d, "interactive_resume");
 }
 
 static void server_diag_record_vision(server_diag_request *d, int image_count,
@@ -599,13 +607,15 @@ static void server_diag_append_request_json(buf *b,
     buf_puts(b, ",\"agentic_operation\":"); json_escape(b, r->agentic_operation);
     buf_puts(b, ",\"agentic_skill_call_id\":"); json_escape(b, r->agentic_skill_call_id);
     buf_printf(b, ",\"agentic_present\":%s,\"has_tools\":%s,\"stream\":%s,"
-                  "\"multimodal\":%s,\"structured_output\":%s,\"thinking_enabled\":%s,",
+                  "\"multimodal\":%s,\"structured_output\":%s,\"thinking_enabled\":%s,"
+                  "\"interactive_resumed\":%s,",
                r->agentic_present ? "true" : "false",
                r->has_tools ? "true" : "false",
                r->stream ? "true" : "false",
                r->multimodal ? "true" : "false",
                r->structured_output ? "true" : "false",
-               r->thinking_enabled ? "true" : "false");
+               r->thinking_enabled ? "true" : "false",
+               r->interactive_resumed ? "true" : "false");
     buf_printf(b, "\"system_prefix_hash\":\"%016llx\",\"system_prefix_tokens\":%d,",
                (unsigned long long)r->system_prefix_hash,
                r->system_prefix_tokens);

@@ -158,6 +158,7 @@ class RequestTrace:
     multimodal: bool = False
     structured_output: bool = False
     thinking_enabled: bool = False
+    interactive_resumed: bool = False
     system_prefix_hash: str = _ZERO_HASH
     system_prefix_tokens: int = 0
     cache_source: str = "none"
@@ -255,6 +256,7 @@ class RequestTrace:
             multimodal=bool(data.get("multimodal", False)),
             structured_output=bool(data.get("structured_output", False)),
             thinking_enabled=bool(data.get("thinking_enabled", False)),
+            interactive_resumed=bool(data.get("interactive_resumed", False)),
             system_prefix_hash=str(data.get("system_prefix_hash", _ZERO_HASH)),
             system_prefix_tokens=int(data.get("system_prefix_tokens", 0)),
             cache_source=str(data.get("cache_source", "none")),
@@ -464,6 +466,8 @@ class RequestTrace:
             parts.append(f"ctx_id={self.agent_context_id[:24]}")
         if self.agentic_operation:
             parts.append(f"op={self.agentic_operation}")
+        if self.interactive_resumed:
+            parts.append("interactive=resume")
         if self.kv_store_count:
             parts.append(
                 f"kv_save={self.kv_store_count}({self.kv_store_total_ms:.0f}ms:{self.kv_store_last_reason})"

@@ -790,8 +790,47 @@ static void test_rollback_checkpoint_ownership_and_budget(void) {
     pthread_mutex_destroy(&s.tool_mu);
 }
 
+static void test_live_pause_rollback_handoff_and_frontier_preservation(void) {
+    server s = {0}; server_slot slot = {0}; s.slots = &slot; s.slot_count = 1;
+    pthread_mutex_init(&s.tool_mu, NULL);
+    interactive_entry entry = {.slot_id = 0, .context_id = "owner", .status = INTERACTIVE_AWAITING};
+    entry.live_on_slot = true;
+    ds4_tokens_push(&entry.paused_frontier, 42);
+    ds4_tokens_push(&entry.paused_frontier, 99);
+    entry.response_frontier.valid = true;
+    ds4_tokens_push(&entry.response_frontier.tokens, 11);
+    entry.rollback.resident.valid = true;
+    ds4_tokens_push(&entry.rollback.resident.tokens, 7);
+    entry.rollback.binding.valid = true;
+    id_list_push_unique(&entry.rollback.binding.call_ids, "prev-call");
+    s.interactive_entries = &entry;
+
+    /* 1. Resume recovers the original pre-thinking frontier by move. */
+    resident_kv_frontier resumed_frontier = {0};
+    CHECK(interactive_take_response_frontier(&s, &entry, &resumed_frontier));
+    CHECK(resumed_frontier.valid && resumed_frontier.tokens.len == 1 && resumed_frontier.tokens.v[0] == 11);
+    CHECK(!entry.response_frontier.valid && entry.response_frontier.tokens.len == 0);
+    resident_kv_frontier_clear(&resumed_frontier);
+
+    /* 2. Cancellation/expiry of a live un-spilled pause hands off the compact
+     * resident rollback to slot.pending_rollback without mutating slot.session. */
+    interactive_publish_rollback_locked(&s, &entry);
+    CHECK(!entry.live_on_slot && entry.paused_frontier.len == 0);
+    CHECK(!entry.rollback.resident.valid && !entry.rollback.reserved_bytes);
+    CHECK(slot.pending_rollback.valid && !strcmp(slot.pending_rollback.context_id, "owner"));
+    CHECK(slot.pending_rollback.resident.valid && slot.pending_rollback.resident.tokens.len == 1 &&
+          slot.pending_rollback.resident.tokens.v[0] == 7);
+    CHECK(slot.pending_rollback.binding.valid &&
+          id_list_contains(&slot.pending_rollback.binding.call_ids, "prev-call"));
+
+    slot_pending_rollback_clear(&slot.pending_rollback);
+    interactive_release_payload(&entry);
+    pthread_mutex_destroy(&s.tool_mu);
+}
+
 int main(void) {
     test_rollback_checkpoint_ownership_and_budget();
+    test_live_pause_rollback_handoff_and_frontier_preservation();
     test_rejected_snapshot_preserves_authorization(); test_completion_uses_configured_property();
     test_text_oracle(); test_literal_contract(); test_empty_and_missing_id();
     test_ids_and_multiple_edits(); test_literal_incremental_and_drafts(); test_native_literal_escape(); test_all_native_syntaxes(); test_separator_literal_and_phase_integrity();

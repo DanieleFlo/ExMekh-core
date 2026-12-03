@@ -14856,6 +14856,20 @@ struct agent_context_checkpoint {
     agent_context_checkpoint *next;
 };
 
+typedef struct {
+    bool valid;
+    char *context_id;
+    resident_kv_frontier resident;
+    live_tool_state binding;
+} slot_pending_rollback;
+
+typedef struct {
+    bool valid;
+    resident_kv_frontier frontier;
+    char *suffix_text;
+    int expected_live_tokens;
+} slot_deferred_canon;
+
 struct server_slot {
     server *srv;
     int id;
@@ -14864,6 +14878,8 @@ struct server_slot {
     live_tool_state anthropic_live;
     visible_live_state thinking_live;
     resident_kv_frontier system_frontier;
+    slot_pending_rollback pending_rollback;
+    slot_deferred_canon deferred_canon;
     agent_context_checkpoint *agent_contexts;
     char *active_agent_context_id;
     ds4_tokens active_system_prefix;
@@ -16309,10 +16325,26 @@ static void anthropic_live_clear(server *s, server_slot *slot) {
     pthread_mutex_unlock(&s->tool_mu);
 }
 
+static void slot_pending_rollback_clear(slot_pending_rollback *pr) {
+    if (!pr) return;
+    free(pr->context_id);
+    resident_kv_frontier_clear(&pr->resident);
+    live_tool_state_free(&pr->binding);
+    memset(pr, 0, sizeof(*pr));
+}
+
+static void slot_deferred_canon_clear(slot_deferred_canon *dc) {
+    if (!dc) return;
+    resident_kv_frontier_clear(&dc->frontier);
+    free(dc->suffix_text);
+    memset(dc, 0, sizeof(*dc));
+}
+
 static void request_live_state_clear(server *s, server_slot *slot) {
     responses_live_clear(s, slot);
     anthropic_live_clear(s, slot);
     thinking_live_clear(s, slot);
+    if (slot) slot_deferred_canon_clear(&slot->deferred_canon);
 }
 
 static bool responses_live_has_call_id(server *s, const char *id) {
@@ -20634,6 +20666,130 @@ static bool agent_context_has_pending_tool_call(server *s,
     return pending;
 }
 
+static bool agent_context_checkpoint_matches_live_session(
+        server *s, server_slot *slot, const agent_context_checkpoint *cp,
+        bool same_context) {
+    if (!s || !slot || !slot->session || !cp || !same_context ||
+        cp->restore_pending || cp->frontier.len <= 0) {
+        return false;
+    }
+    server_inference_lock(s);
+    const int live_pos = ds4_session_pos(slot->session);
+    const int common = ds4_session_common_prefix(slot->session, &cp->frontier);
+    server_inference_unlock(s);
+    return live_pos == cp->frontier.len && common == cp->frontier.len;
+}
+
+/* Apply a resident rollback handed off by a control thread (cancel/expire of a
+ * live paused interactive entry). Runs strictly on the slot worker thread. */
+static void slot_pending_rollback_apply(server *s, server_slot *slot) {
+    if (!s || !slot) return;
+    slot_pending_rollback pr = {0};
+    pthread_mutex_lock(&s->tool_mu);
+    if (slot->pending_rollback.valid) {
+        pr = slot->pending_rollback;
+        memset(&slot->pending_rollback, 0, sizeof(slot->pending_rollback));
+    }
+    pthread_mutex_unlock(&s->tool_mu);
+    if (!pr.valid) return;
+    slot_deferred_canon_clear(&slot->deferred_canon);
+    char rb_err[160] = {0};
+    if (server_resident_frontier_restore(s, slot, &pr.resident, rb_err, sizeof(rb_err))) {
+        pthread_mutex_lock(&s->tool_mu);
+        live_tool_state_copy_locked(&slot->responses_live, &pr.binding);
+        pthread_mutex_unlock(&s->tool_mu);
+    } else {
+        server_inference_lock(s);
+        if (slot->session) ds4_session_invalidate(slot->session);
+        server_inference_unlock(s);
+        request_live_state_clear(s, slot);
+        server_log(DS4_LOG_WARNING,
+                   DS4_SERVER_TEXT_RESIDENT_REQUEST_FRONTIER_RESTORE_FAILED_CTX_S_ERROR_S,
+                   pr.context_id ? pr.context_id : "interactive",
+                   rb_err[0] ? rb_err : DS4_SERVER_TEXT_UNKNOWN_ERROR);
+    }
+    slot_pending_rollback_clear(&pr);
+}
+
+static void slot_deferred_canon_stage(server_slot *slot,
+                                      resident_kv_frontier *frontier,
+                                      const char *suffix_text,
+                                      int expected_live_tokens) {
+    if (!slot || !frontier || !frontier->valid || !suffix_text || !suffix_text[0]) return;
+    slot_deferred_canon_clear(&slot->deferred_canon);
+    slot->deferred_canon.frontier = *frontier;
+    memset(frontier, 0, sizeof(*frontier));
+    slot->deferred_canon.suffix_text = xstrdup(suffix_text);
+    slot->deferred_canon.expected_live_tokens = expected_live_tokens;
+    slot->deferred_canon.valid = true;
+}
+
+/* Materialize a deferred Responses canonicalization in-place before an
+ * operation that requires the canonical live KV state (disk eviction or
+ * interactive rollback capture). */
+static bool slot_deferred_canon_materialize(server *s, server_slot *slot,
+                                            char *err, size_t errlen) {
+    if (!s || !slot || !slot->deferred_canon.valid) return true;
+    slot_deferred_canon dc = slot->deferred_canon;
+    memset(&slot->deferred_canon, 0, sizeof(slot->deferred_canon));
+    const int live_pos = slot->session ? ds4_session_pos(slot->session) : 0;
+    if (live_pos != dc.expected_live_tokens || !dc.frontier.valid || !dc.suffix_text) {
+        slot_deferred_canon_clear(&dc);
+        return true;
+    }
+    const double t0 = now_sec();
+    int appended = 0;
+    bool ok = server_resident_frontier_restore(s, slot, &dc.frontier, err, errlen) &&
+              append_rendered_suffix_to_live_session(s, slot, dc.suffix_text,
+                                                     &appended, err, errlen);
+    if (ok) {
+        const int new_pos = ds4_session_pos(slot->session);
+        pthread_mutex_lock(&s->tool_mu);
+        if (slot->responses_live.valid) slot->responses_live.live_tokens = new_pos;
+        pthread_mutex_unlock(&s->tool_mu);
+        server_log(DS4_LOG_KVCACHE,
+                   DS4_SERVER_TEXT_POST_RESPONSE_CHECKPOINT_REBUILT_SOURCE_MEMORY_REQUEST_CACHED_D,
+                   dc.frontier.tokens.len, appended, new_pos,
+                   resident_kv_frontier_location(&dc.frontier),
+                   (now_sec() - t0) * 1000.0);
+    }
+    slot_deferred_canon_clear(&dc);
+    return ok;
+}
+
+/* Fuse deferred visible-assistant canonicalization with the next continuation's
+ * suffix into a single batched prefill. Falls back cleanly to the sampled live
+ * frontier if resident restore fails. */
+static bool slot_deferred_canon_fuse_continuation(server *s, server_slot *slot,
+                                                  const request *req,
+                                                  const char *next_suffix,
+                                                  ds4_tokens *effective_prompt,
+                                                  int *cached_tokens_out) {
+    if (!s || !slot || !req || !next_suffix || !effective_prompt) return false;
+    if (slot->deferred_canon.valid) {
+        slot_deferred_canon dc = slot->deferred_canon;
+        memset(&slot->deferred_canon, 0, sizeof(slot->deferred_canon));
+        const int live_pos = slot->session ? ds4_session_pos(slot->session) : 0;
+        char restore_err[160] = {0};
+        if (live_pos == dc.expected_live_tokens && dc.frontier.valid && dc.suffix_text &&
+            server_resident_frontier_restore(s, slot, &dc.frontier,
+                                             restore_err, sizeof(restore_err))) {
+            buf combined = {0};
+            buf_puts(&combined, dc.suffix_text);
+            buf_puts(&combined, next_suffix);
+            const bool ok = build_live_prompt_suffix(s, slot, req,
+                                                     combined.ptr ? combined.ptr : "",
+                                                     effective_prompt);
+            buf_free(&combined);
+            if (ok && cached_tokens_out) *cached_tokens_out = dc.frontier.tokens.len;
+            slot_deferred_canon_clear(&dc);
+            return ok;
+        }
+        slot_deferred_canon_clear(&dc);
+    }
+    return build_live_prompt_suffix(s, slot, req, next_suffix, effective_prompt);
+}
+
 
 
 #include "ds4_interactive_runtime.h"
@@ -20655,10 +20811,15 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         j->req.has_tools, j->req.stream, j->req.image_count != 0,
         j->req.response_schema != NULL,
         ds4_think_mode_enabled(j->req.think_mode));
+    server_diag_record_interactive_resumed(diag, j->req.interactive.resumed);
     server_diag_record_vision(diag, (int)j->req.image_count, j->req.images_hash,
                               j->req.vision_cache_hits,
                               j->req.vision_cache_misses,
                               j->req.vision_encode_ms);
+    /* Apply any resident rollback handed off by a control thread (cancel/expire
+     * of a live interactive pause) before inspecting or evicting slot state. */
+    slot_pending_rollback_apply(s, slot);
+
     /* Agent contexts are opaque ownership keys. Suspended contexts survive
      * unrelated requests; DS4 never infers a hierarchy from tool names,
      * prompts, or context switches. */
@@ -20666,27 +20827,42 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     request_system_prefix_tokens(s, &j->req, &incoming_system);
     server_diag_record_system_prefix(diag, &incoming_system);
     agent_context_checkpoint *restored_context = NULL;
+    agent_context_checkpoint *stale_context_to_drop = NULL;
     int agent_context_discarded_tokens = 0;
     double agent_context_read_ms = 0.0;
+    skill_frame *return_frame = NULL;
+    bool restore_skill = false;
 
     const bool same_context = j->req.agentic_present && slot->active_agent_context_id &&
         !strcmp(slot->active_agent_context_id, j->req.agent_context_id);
-    /* A stateless auxiliary request evicts an agent just like another context.
-     * Save the bound frontier before clearing its owner, so both paths restore
-     * the exact payload and call IDs when the agent continues. */
-    if (!same_context && slot->active_agent_context_id &&
-        agent_context_has_pending_tool_call(s, slot) &&
-        !agent_context_checkpoint_save(s, slot, slot->active_agent_context_id,
-                                       err, sizeof(err))) {
+    bool spilled_interactive = false;
+    if (!interactive_spill_live_slot_if_needed(
+            s, slot, j->req.agentic_present ? j->req.agent_context_id : NULL,
+            &spilled_interactive, err, sizeof(err))) {
         ds4_tokens_free(&incoming_system);
         http_error(j->fd, s->enable_cors, 500, err);
         return;
+    }
+    /* A stateless auxiliary request evicts an agent just like another context.
+     * Save the bound frontier before clearing its owner, so both paths restore
+     * the exact payload and call IDs when the agent continues. */
+    if (!same_context && !spilled_interactive && slot->active_agent_context_id &&
+        agent_context_has_pending_tool_call(s, slot)) {
+        char canon_err[160] = {0};
+        (void)slot_deferred_canon_materialize(s, slot, canon_err, sizeof(canon_err));
+        if (!agent_context_checkpoint_save(s, slot, slot->active_agent_context_id,
+                                           err, sizeof(err))) {
+            ds4_tokens_free(&incoming_system);
+            http_error(j->fd, s->enable_cors, 500, err);
+            return;
+        }
     }
     if (!j->req.agentic_present) {
         free(slot->active_agent_context_id);
         slot->active_agent_context_id = NULL;
         slot->agentic_registry_bound = false;
         slot->agentic_registry_sha[0] = '\0';
+        slot_deferred_canon_clear(&slot->deferred_canon);
     } else {
         pthread_mutex_lock(&s->tool_mu);
         agent_context_checkpoint *saved =
@@ -20703,33 +20879,78 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             return;
         }
 
-        if (j->req.interactive.resumed) {
-            if (!saved) {
-                ds4_tokens_free(&incoming_system);
-                http_error(j->fd, s->enable_cors, 409, DS4_INTERACTIVE_TEXT_INTERACTIVE_CHECKPOINT_IS_UNAVAILABLE);
-                return;
-            }
-            ds4_tokens_copy(&j->req.prompt, &saved->frontier);
-        }
-
-
-        if (saved) {
-            const int previous_pos = ds4_session_pos(slot->session);
-            agent_context_discarded_tokens =
-                previous_pos > saved->frontier.len ?
-                previous_pos - saved->frontier.len : 0;
-            if (!agent_context_checkpoint_restore(
-                    s, slot, saved, &agent_context_read_ms,
-                    err, sizeof(err))) {
+        /* Resolve skill-return target before reading any saved agent-context
+         * checkpoint from SSD: a matching skill frame will completely overwrite
+         * slot->session, so loading the evicted context first is pure waste. */
+        if (j->req.agentic_return) {
+            pthread_mutex_lock(&s->tool_mu);
+            return_frame = skill_frame_find_locked(
+                slot, j->req.agentic_skill_call_id);
+            pthread_mutex_unlock(&s->tool_mu);
+            if (!return_frame) {
                 ds4_tokens_free(&incoming_system);
                 http_error(j->fd, s->enable_cors, 409,
-                           err[0] ? err :
-                           DS4_AGENT_TEXT_AGENT_CONTEXT_CHECKPOINT_RESTORE_FAILED);
+                           DS4_AGENT_TEXT_AGENTIC_SKILL_CHECKPOINT_IS_NOT_AVAILABLE_FOR_THIS_CALL_ID);
                 return;
             }
-            ds4_tokens_copy(&slot->active_system_prefix,
-                            &saved->system_prefix);
-            restored_context = saved;
+            restore_skill = skill_frame_matches_request(return_frame, &j->req);
+        }
+
+        bool resumed_live = false;
+        if (j->req.interactive.resumed) {
+            resumed_live = interactive_resume_live_frontier(
+                s, slot, j->req.interactive.entry, &j->req.prompt);
+            if (!resumed_live) {
+                if (!saved) {
+                    ds4_tokens_free(&incoming_system);
+                    http_error(j->fd, s->enable_cors, 409,
+                               DS4_INTERACTIVE_TEXT_INTERACTIVE_CHECKPOINT_IS_UNAVAILABLE);
+                    return;
+                }
+                ds4_tokens_copy(&j->req.prompt, &saved->frontier);
+            }
+        }
+
+        if (saved) {
+            if (restore_skill) {
+                /* Skip the redundant SSD payload read; keep system_prefix and
+                 * drop the stale checkpoint file once skill_frame_restore
+                 * + sync succeed. */
+                ds4_tokens_copy(&slot->active_system_prefix,
+                                &saved->system_prefix);
+                stale_context_to_drop = saved;
+            } else if (resumed_live ||
+                       agent_context_checkpoint_matches_live_session(
+                           s, slot, saved, same_context)) {
+                /* Live session already holds the exact saved frontier; avoid
+                 * re-reading the checkpoint payload from SSD. */
+                pthread_mutex_lock(&s->tool_mu);
+                live_tool_state_copy_locked(&slot->responses_live,
+                                            &saved->responses_live);
+                saved->restore_pending = false;
+                pthread_mutex_unlock(&s->tool_mu);
+                ds4_tokens_copy(&slot->active_system_prefix,
+                                &saved->system_prefix);
+                stale_context_to_drop = saved;
+            } else {
+                const int previous_pos = ds4_session_pos(slot->session);
+                agent_context_discarded_tokens =
+                    previous_pos > saved->frontier.len ?
+                    previous_pos - saved->frontier.len : 0;
+                slot_deferred_canon_clear(&slot->deferred_canon);
+                if (!agent_context_checkpoint_restore(
+                        s, slot, saved, &agent_context_read_ms,
+                        err, sizeof(err))) {
+                    ds4_tokens_free(&incoming_system);
+                    http_error(j->fd, s->enable_cors, 409,
+                               err[0] ? err :
+                               DS4_AGENT_TEXT_AGENT_CONTEXT_CHECKPOINT_RESTORE_FAILED);
+                    return;
+                }
+                ds4_tokens_copy(&slot->active_system_prefix,
+                                &saved->system_prefix);
+                restored_context = saved;
+            }
         } else {
             if (same_context && slot->agentic_registry_bound &&
                 strcmp(slot->agentic_registry_sha,
@@ -20757,6 +20978,15 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         slot->agentic_registry_bound = true;
     }
     ds4_tokens_free(&incoming_system);
+    /* Materialize any deferred canonicalization before capturing an interactive
+     * rollback so a cancelled interactive turn always rolls back to canonical
+     * post-turn state without hidden reasoning. Skip when this request is a
+     * skill return that will overwrite slot->session anyway. */
+    if (j->req.interactive.count > 0 && !j->req.interactive.resumed &&
+        !restore_skill && slot->deferred_canon.valid) {
+        char canon_err[160] = {0};
+        (void)slot_deferred_canon_materialize(s, slot, canon_err, sizeof(canon_err));
+    }
     interactive_checkpoint_operation checkpoint = {
         .owner = s, .slot = slot, .entry = j->req.interactive.entry,
         .error = err, .error_capacity = sizeof(err),
@@ -20785,7 +21015,6 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     const char *responses_live_match = NULL;
     int responses_live_match_ids = 0;
     int anthropic_live_match_ids = 0;
-    skill_frame *return_frame = NULL;
     int return_discarded_tokens = 0;
     ds4_skill_state_metrics return_metrics = {0};
     /* Responses gets the first chance to continue from live state.  This is
@@ -20798,21 +21027,24 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     const char *cache_source = "none";
     bool live_materialized = false;
     if (j->req.agentic_return) {
-        pthread_mutex_lock(&s->tool_mu);
-        return_frame = skill_frame_find_locked(
-            slot, j->req.agentic_skill_call_id);
-        pthread_mutex_unlock(&s->tool_mu);
         if (!return_frame) {
-            ds4_tokens_free(&effective_prompt);
-            http_error(j->fd, s->enable_cors, 409,
-                       DS4_AGENT_TEXT_AGENTIC_SKILL_CHECKPOINT_IS_NOT_AVAILABLE_FOR_THIS_CALL_ID);
-            return;
+            pthread_mutex_lock(&s->tool_mu);
+            return_frame = skill_frame_find_locked(
+                slot, j->req.agentic_skill_call_id);
+            pthread_mutex_unlock(&s->tool_mu);
+            if (!return_frame) {
+                ds4_tokens_free(&effective_prompt);
+                http_error(j->fd, s->enable_cors, 409,
+                           DS4_AGENT_TEXT_AGENTIC_SKILL_CHECKPOINT_IS_NOT_AVAILABLE_FOR_THIS_CALL_ID);
+                return;
+            }
+            restore_skill = skill_frame_matches_request(return_frame, &j->req);
         }
         return_discarded_tokens = old_pos > return_frame->frontier.len ?
                                   old_pos - return_frame->frontier.len : 0;
     }
-    const bool restore_skill = skill_frame_matches_request(return_frame, &j->req);
     if (restore_skill) {
+        slot_deferred_canon_clear(&slot->deferred_canon);
         if (!skill_frame_restore(slot, return_frame, &return_metrics,
                                  err, sizeof(err))) {
             ds4_tokens_free(&effective_prompt);
@@ -20869,8 +21101,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
 
     switch (reuse.kind) {
     case REUSE_RESPONSES_VISIBLE:
-        if (!build_live_prompt_suffix(s, slot, &j->req,
-            j->req.prompt_text + reuse.suffix_off, &effective_prompt)) {
+        if (!slot_deferred_canon_fuse_continuation(
+                s, slot, &j->req,
+                j->req.prompt_text + reuse.suffix_off,
+                &effective_prompt, &cached)) {
             cached = 0;
             cache_source = "none";
             break;
@@ -20888,8 +21122,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         prompt_for_sync = &effective_prompt;
         break;
     case REUSE_RESPONSES_TOOL_OUTPUT:
-        if (!build_live_prompt_suffix(s, slot, &j->req,
-            j->req.responses_live_suffix_text, &effective_prompt)) {
+        if (!slot_deferred_canon_fuse_continuation(
+                s, slot, &j->req,
+                j->req.responses_live_suffix_text,
+                &effective_prompt, &cached)) {
             cached = 0;
             cache_source = "none";
             break;
@@ -20977,6 +21213,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         cached = 0;
         break;
     }
+    slot_deferred_canon_clear(&slot->deferred_canon);
     if (live_continuation_unavailable(&j->req, live_materialized)) {
         ds4_tokens_free(&effective_prompt);
         if (j->req.api == API_ANTHROPIC) {
@@ -21069,7 +21306,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         responses_protocol &&
         j->req.responses_requires_live_reasoning &&
         !responses_reasoning_state_preserved;
-    const int prompt_tokens = interactive_prompt_tokens(&j->req, prompt_for_sync->len);
+    const int sync_prompt_tokens = prompt_for_sync->len;
+    const int prompt_tokens = interactive_prompt_tokens(&j->req, sync_prompt_tokens);
     /* OpenAI usage details: the reusable prefix is a cache read, while the
      * effective prompt suffix evaluated by ds4_session_sync() is written into
      * the live KV cache and can be reused by the next request. */
@@ -21083,16 +21321,16 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         diag, cache_source,
         live_kv_miss_logged ? trace_cache_miss_reason(&cache_diag) : NULL,
         live_kv_miss_logged, old_pos, common, live_vision_match,
-        prompt_tokens, cached, disk_cached, disk_load_ms);
-    uint64_t trace_id = trace_begin(s, j, cached, prompt_tokens, &cache_diag,
+        sync_prompt_tokens, cached, disk_cached, disk_load_ms);
+    uint64_t trace_id = trace_begin(s, j, cached, sync_prompt_tokens, &cache_diag,
                                     cache_source, disk_cached, disk_cache_path);
     char ctx_span[48];
-    request_ctx_span(ctx_span, sizeof(ctx_span), cached, prompt_tokens);
+    request_ctx_span(ctx_span, sizeof(ctx_span), cached, sync_prompt_tokens);
     server_prefill_progress progress = {
         .srv = s,
         .slot = slot,
         .kind = j->req.kind,
-        .prompt_tokens = prompt_tokens,
+        .prompt_tokens = sync_prompt_tokens,
         .cached_tokens = cached,
         .has_tools = j->req.has_tools,
         .responses_protocol = responses_protocol,
@@ -21314,6 +21552,14 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         free(restored_context_id);
         restored_context = NULL;
     }
+    if (stale_context_to_drop) {
+        (void)skill_checkpoint_unlink(stale_context_to_drop->checkpoint_path);
+        pthread_mutex_lock(&s->tool_mu);
+        agent_context_checkpoint_remove_locked(
+            slot, stale_context_to_drop, false);
+        pthread_mutex_unlock(&s->tool_mu);
+        stale_context_to_drop = NULL;
+    }
     /* Once a non-live request wins, old protocol live bindings are stale. Keep
      * a binding only when this request explicitly continued from it. */
     if (!responses_live_continuation) responses_live_clear(s, slot);
@@ -21345,11 +21591,16 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
 
     /* This is the pre-thinking rollback point only. Keep its recurrent Gated
      * DeltaNet state in VRAM; system, skill, and agent-context checkpoints retain
-     * their independent storage policies. */
+     * their independent storage policies. On interactive resume, recover the
+     * original pre-thinking frontier preserved across the pause; never capture
+     * a mid-generation frontier that already contains reasoning/partial calls. */
     const bool needs_post_response_frontier =
         server_model_uses_resident_frontiers(j->req.model_syntax) &&
         request_uses_prethinking_frontier(&j->req);
-    if (needs_post_response_frontier) {
+    if (needs_post_response_frontier && j->req.interactive.resumed) {
+        (void)interactive_take_response_frontier(
+            s, j->req.interactive.entry, &j->response_frontier);
+    } else if (needs_post_response_frontier) {
         char frontier_err[160] = {0};
         const double frontier_t0 = now_sec();
         if (server_resident_frontier_capture(s, slot,
@@ -22272,6 +22523,14 @@ decode_again:
             interactive_fail_job(s, j, interactive_pause, "checkpoint_failed", err,
                                  prompt_tokens, completion);
         }
+        server_diag_record_decode_done(diag, completion, now_sec() - decode_t0,
+                                       false, 0);
+        if (suspended) {
+            server_diag_record_published(diag);
+            server_diag_record_finish(diag, "interactive_pause", NULL, false);
+        } else {
+            server_diag_record_finish(diag, "error", err, job_cancelled(j));
+        }
         anthropic_stream_free(&anthropic_live);
         openai_stream_free(&openai_live);
         responses_stream_free(&responses_live);
@@ -22915,28 +23174,44 @@ decode_again:
         }
     }
 
-    /* The response is already complete on the wire.  Only now rewrite hidden
-     * reasoning/generated tails into the transcript the next request will
-     * render.  On Qwen the request's pre-thinking device frontier is preferred;
-     * the resident host-RAM system frontier is only a fallback.  This path never
-     * delays response.completed and normally performs no SSD read. */
+    /* The response is already complete on the wire.  When a resident
+     * pre-thinking frontier is available for API_RESPONSES, defer the visible
+     * canonicalization onto the slot at 0 ms cost: a following SKILL_RETURN or
+     * unrelated request discards it immediately with zero wasted prefill, while
+     * a following responses-visible/tool-output continuation fuses the visible
+     * suffix and next turn suffix into a single batched prefill.  Non-resident
+     * backends (or evicted interactive turns) keep eager canonicalization. */
     if (response_ok && post_canonicalize_responses) {
-        bool canonicalized = canonicalize_tool_checkpoint(
-            s, slot, j, ctx_span, trace_id,
-            parsed_content ? parsed_content : "", NULL, &parsed_calls, NULL,
-            &j->response_frontier);
-        if (canonicalized) {
-            responses_live_remember(s, slot,
-                                    responses_visible.ptr ?
-                                        responses_visible.ptr : "",
-                                    parsed_calls.len ? &parsed_calls : NULL, &j->req);
-        } else {
-            /* Keep the provisional sampled binding.  It is safe for a live
-             * continuation and is preferable to rejecting a tool result after
-             * the client has already received its call_id. */
-            server_log(DS4_LOG_WARNING,
-                       DS4_SERVER_TEXT_RESPONSES_POST_RESPONSE_VISIBLE_CHECKPOINT_CANONICALIZATION_FAILED_CTX_S,
-                       ctx_span);
+        bool deferred = false;
+        if (j->response_frontier.valid && j->req.prompt_text) {
+            char *deferred_suffix = build_responses_visible_assistant_suffix(
+                &j->req, parsed_content ? parsed_content : "", NULL, &parsed_calls);
+            if (deferred_suffix && deferred_suffix[0]) {
+                slot_deferred_canon_stage(slot, &j->response_frontier,
+                                          deferred_suffix,
+                                          ds4_session_pos(slot->session));
+                deferred = true;
+            }
+            free(deferred_suffix);
+        }
+        if (!deferred) {
+            bool canonicalized = canonicalize_tool_checkpoint(
+                s, slot, j, ctx_span, trace_id,
+                parsed_content ? parsed_content : "", NULL, &parsed_calls, NULL,
+                &j->response_frontier);
+            if (canonicalized) {
+                responses_live_remember(s, slot,
+                                        responses_visible.ptr ?
+                                            responses_visible.ptr : "",
+                                        parsed_calls.len ? &parsed_calls : NULL, &j->req);
+            } else {
+                /* Keep the provisional sampled binding.  It is safe for a live
+                 * continuation and is preferable to rejecting a tool result after
+                 * the client has already received its call_id. */
+                server_log(DS4_LOG_WARNING,
+                           DS4_SERVER_TEXT_RESPONSES_POST_RESPONSE_VISIBLE_CHECKPOINT_CANONICALIZATION_FAILED_CTX_S,
+                           ctx_span);
+            }
         }
     }
     if (response_ok && post_canonicalize_chat_tools) {
@@ -24111,6 +24386,8 @@ static void server_close_resources(server *s) {
         live_tool_state_free(&slot->anthropic_live);
         visible_live_free(&slot->thinking_live);
         resident_kv_frontier_clear(&slot->system_frontier);
+        slot_pending_rollback_clear(&slot->pending_rollback);
+        slot_deferred_canon_clear(&slot->deferred_canon);
         agent_context_checkpoints_clear(slot, true);
         free(slot->active_agent_context_id);
         slot->active_agent_context_id = NULL;
@@ -35016,6 +35293,36 @@ static void test_server_diagnostics_ring_and_json(void) {
     server_diag_store_close(&ds);
 }
 
+static void test_slot_deferred_canon_and_interactive_diag(void) {
+    server_slot slot = {0};
+    resident_kv_frontier frontier = {0};
+    frontier.valid = true;
+    ds4_tokens_push(&frontier.tokens, 101);
+    ds4_tokens_push(&frontier.tokens, 202);
+    slot_deferred_canon_stage(&slot, &frontier, "\n</think>\n\nDone<|im_end|>", 250);
+    TEST_ASSERT(!frontier.valid && frontier.tokens.len == 0);
+    TEST_ASSERT(slot.deferred_canon.valid);
+    TEST_ASSERT(slot.deferred_canon.frontier.valid &&
+                slot.deferred_canon.frontier.tokens.len == 2);
+    TEST_ASSERT(slot.deferred_canon.expected_live_tokens == 250);
+    TEST_ASSERT(slot.deferred_canon.suffix_text &&
+                !strcmp(slot.deferred_canon.suffix_text, "\n</think>\n\nDone<|im_end|>"));
+    slot_deferred_canon_clear(&slot.deferred_canon);
+    TEST_ASSERT(!slot.deferred_canon.valid && !slot.deferred_canon.suffix_text);
+
+    server_diag_request d = {0};
+    server_diag_record_interactive_resumed(&d, true);
+    server_diag_record_finish(&d, "interactive_pause", NULL, false);
+    TEST_ASSERT(d.interactive_resumed);
+    TEST_ASSERT(!strcmp(d.finish_reason, "interactive_pause"));
+    TEST_ASSERT(strstr(d.states, "interactive_resume") != NULL);
+    buf json = {0};
+    server_diag_append_request_json(&json, &d);
+    TEST_ASSERT(json.ptr && strstr(json.ptr, "\"interactive_resumed\":true"));
+    TEST_ASSERT(json.ptr && strstr(json.ptr, "\"finish_reason\":\"interactive_pause\""));
+    buf_free(&json);
+}
+
 void ds4_server_unit_tests_run(void) {
     test_qwen_request_tier_attribution();
     test_agentic_parser_and_registry_validation();
@@ -35257,6 +35564,7 @@ void ds4_server_unit_tests_run(void) {
     test_kv_cache_eviction_decayed_hits_tie_break_by_age();
     test_kv_cache_eviction_keeps_aligned_continued_frontiers();
     test_server_diagnostics_ring_and_json();
+    test_slot_deferred_canon_and_interactive_diag();
 }
 
 #ifndef DS4_SERVER_TEST_NO_MAIN

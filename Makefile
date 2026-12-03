@@ -1575,7 +1575,7 @@ libds4-suite-cuda.a: $(SUITE_OBJS) ds4_numeric_cuda.o ds4_numeric_cudnn.o
 	$(AR) rcs $@ $^
 
 # Serial native service, linked to the platform accelerator.
-SUITE_SERVER_HEADERS = ds4_server_suite_types.h ds4_server_suite.inc ds4_server_suite_http.inc ds4_server_suite_operations.inc ds4_suite_text.h ds4_server_diagnostics.h ds4_qwen_image_pipeline.h ds4_qwen_image_dit.h ds4_qwen_image_observer.h ds4_operation_progress.h ds4_metal_memory.h $(DS4_API_HEADERS)
+SUITE_SERVER_HEADERS = $(INTERACTIVE_HEADERS) ds4_server_suite_types.h ds4_server_suite.inc ds4_server_suite_http.inc ds4_server_suite_operations.inc ds4_suite_text.h ds4_qwen_image_pipeline.h ds4_qwen_image_dit.h ds4_qwen_image_observer.h ds4_operation_progress.h ds4_metal_memory.h $(DS4_API_HEADERS)
 ds4_server_suite.o: ds4_server.c $(SUITE_SERVER_HEADERS)
 	$(CC) $(SUITE_CFLAGS) -DDS4_NATIVE_SUITE -c -o $@ $<
 ifeq ($(UNAME_S),Darwin)

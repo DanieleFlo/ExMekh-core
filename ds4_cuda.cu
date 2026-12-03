@@ -37104,12 +37104,13 @@ static int qwen35_quant_k_matmul(
      * one matrix at a time keeps the model itself quantized/resident and
      * bounds transient VRAM by the largest projection.  Decode deliberately
      * stays on the established reduction-order-preserving matvec below. */
-    /* Even at the 128-row physical chunk used by the long-context matrix,
-     * one dequantization plus a real GEMM is substantially cheaper than
-     * re-reading every Q4_K row once per token.  Keep smaller prompts on the
-     * calibrated token-exact path selected by the graph scheduler. */
+    /* Align the Q4/Q5/Q6_K GEMM crossover with qwen38_ud_matmul (n_tok >= 8):
+     * one dequantization plus cublasGemmEx avoids re-reading weights once per
+     * token on short prefill suffixes and cold prompts. Keep F16 gate/up
+     * enabled from 128 rows upward (matching qwen38_ud_matmul's F32/TF32 below
+     * 128 policy) unless explicitly forced via DS4_CUDA_QWEN_PREFILL_F16. */
     const bool external_drafts = context.stage == DS4_QWEN_STAGE_DRAFT_VERIFY;
-    if ((n_tok >= 128u || (external_drafts && n_tok >= 5u)) && g_cublas_ready &&
+    if ((n_tok >= 8u || (external_drafts && n_tok >= 5u)) && g_cublas_ready &&
         !ds4_env_flag_enabled("DS4_CUDA_QWEN_NO_DEQUANT_GEMM", 0)) {
         if (out_dim > UINT64_MAX / in_dim) return 0;
         /* External verifier heads project every row. Tile their vocabulary
@@ -37123,10 +37124,11 @@ static int qwen35_quant_k_matmul(
             (uint32_t)strtoul(f16_layers_env, NULL, 10) : 64u;
         const bool f16_requested =
             ds4_env_flag_enabled("DS4_CUDA_QWEN_PREFILL_F16", 0) ||
-            (!ds4_env_flag_enabled("DS4_CUDA_QWEN_NO_PREFILL_F16_GATE_UP", 0) &&
-             in_dim == 5120u && out_dim == 17408u) ||
-            (ds4_env_flag_enabled("DS4_CUDA_QWEN_PREFILL_F16_DOWN", 0) &&
-             in_dim == 17408u && out_dim == 5120u);
+            (n_tok >= 128u &&
+             ((!ds4_env_flag_enabled("DS4_CUDA_QWEN_NO_PREFILL_F16_GATE_UP", 0) &&
+               in_dim == 5120u && out_dim == 17408u) ||
+              (ds4_env_flag_enabled("DS4_CUDA_QWEN_PREFILL_F16_DOWN", 0) &&
+               in_dim == 17408u && out_dim == 5120u)));
         const bool f16_gemm = !external_drafts && f16_requested &&
             context.layer < f16_layers;
         const uint64_t weight_tmp_bytes = weight_elems *
@@ -37934,7 +37936,13 @@ static int ds4_gpu_qwen35_full_attention_rows_tensor_impl(
             (float *)key_cache->ptr, (float *)value_cache->ptr, position_start);
     }
     if (!cuda_ok(cudaGetLastError(), "qwen35 prepare kv rows")) return 0;
-    if (n_tokens >= 512u &&
+    /* Close the 8..511 serial attention gap: qwen35_attention_rows_kernel
+     * scans 0..position serially with per-step __syncthreads(), creating a
+     * 5x-7x throughput valley on long-context suffixes below 512 rows.
+     * qwen35_attention_gemm_rows_launch uses pure FP32 cublasSgemm + causal
+     * softmax and amortizes KV reads across the query rows. */
+    if (n_tokens >= 8u &&
+        (position_start + n_tokens >= 64u || n_tokens >= 64u) &&
         !ds4_env_flag_enabled("DS4_CUDA_QWEN_NO_FLASH_ATTN", 0)) {
         return qwen35_attention_gemm_rows_launch(
             out_heads, q_gate, key_cache, value_cache,

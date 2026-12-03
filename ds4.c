@@ -80939,14 +80939,18 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                 return DS4_SESSION_SYNC_INTERRUPTED;
             }
             bool chunk_ok = true;
-            /* Preserve the historically calibrated token-exact path for a
-             * complete prompt below 512 rows.  On a live long-context session,
-             * choose by the actual suffix span: row-wise Q4_K is faster below
-             * its measured 128-row GEMM crossover, while larger suffixes keep
-             * the existing layer-major path. */
+            /* On CUDA, once dequant+cuBLAS GEMM and GEMM full-attention are
+             * enabled from 8 rows upward, row-mode beats token-mode from 12
+             * rows upward across both cold short prompts and live long-context
+             * suffixes (measured crossover on RTX 3090: 8 rows tok=277ms vs
+             * row=366ms; 12 rows tok=456ms vs row=364ms). Keep Metal/ROCm
+             * dispatch and DS4_QWEN_TRACE_DIR token-exact tracing unchanged. */
             const bool metal_streamed_rows = e->backend == DS4_BACKEND_METAL &&
                 e->ssd_streaming && span > 1;
+            const bool cuda_batched_rows = e->backend == DS4_BACKEND_CUDA &&
+                span >= 12;
             if (trace_token_path || (!metal_streamed_rows &&
+                                     !cuda_batched_rows &&
                                      (prompt->len < 512 || span < 128))) {
                 for (int i = chunk_start; chunk_ok && i < chunk_end; i++) {
                     chunk_ok = qwen_graph_forward_token_mode(
