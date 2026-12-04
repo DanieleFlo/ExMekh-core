@@ -84,6 +84,9 @@ A Python frontend inspired by modern local LLM interfaces such as **LM Studio**,
 
 ## Wheel Synchronization from `exmekh_lib`
 
+To rebuild the bundled wheel, prepare the pinned source revision and apply the
+agent overlay described in [vendor-patches](vendor-patches/README.md).
+
 From the repository root in WSL:
 
 ```sh

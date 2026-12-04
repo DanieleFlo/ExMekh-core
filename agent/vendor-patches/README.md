@@ -1,6 +1,27 @@
 # ExMekh Lib patches in the bundled wheel
 
 The current wheel is built from ExMekh Lib revision
+`a7c17a2cb82db10f74db9912f542f6cade0d25ff` plus
+[`exmekh-lib-agent-overlay-a7c17a2.patch`](exmekh-lib-agent-overlay-a7c17a2.patch).
+The overlay preserves the agent's typed compaction decisions, compaction audit
+details, persistent originals, and native image references. The SDK revision
+includes tool-output archives, skill previews, and HDS file-tool inheritance.
+
+The wheel SHA-256 recorded in `agent/uv.lock` is
+`1e1d46d389cad7748aa50e803b161970f0b426b51f2c634f6d0a12075cdf24b2`.
+Apply the overlay in a clean SDK checkout at the pinned revision before running
+`./agent/sync_exmekh_lib.sh`. To reproduce the recorded binary with the same
+backend version, run the following from the repository root in Bash.
+
+~~~sh
+git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-agent-overlay-a7c17a2.patch"
+uv build exmekh_lib --force-pep517 --wheel \
+  --build-constraint <(printf '%s\n' 'uv-build==0.11.33')
+~~~
+
+## Earlier wheels
+
+The previous wheel was built from ExMekh Lib revision
 `55522672272e6296f830acc67355ff34ed764dd9` plus the patches
 [`exmekh-lib-history-compaction-audit.patch`](exmekh-lib-history-compaction-audit.patch),
 [`exmekh-lib-compaction-decisions.patch`](exmekh-lib-compaction-decisions.patch),
@@ -26,7 +47,7 @@ lineage and node. Reads after restore publish a fresh file manifest. Older
 manifests retain their original paths and report when their files have expired.
 The main HDS exposes `inspect-file` and `read-file` directly. Both bundled
 skills inherit those two tools through their parent scope.
-The wheel SHA-256 recorded in `agent/uv.lock` is
+That wheel's SHA-256 was
 `82749fe9226b422084855654f7696f718cbf84ec933b80cdaac26d9cee6f5396`.
 
 From the repository root, use a clean SDK checkout at the pinned revision
@@ -42,8 +63,6 @@ git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-output-archive.pat
 git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-hds-file-reading.patch"
 ./agent/sync_exmekh_lib.sh
 ~~~
-
-## Earlier wheels
 
 The earlier file-inspection wheel used SDK revision
 `e635fb23e28584ec8039d82c0ee91a0cef9db164` plus
