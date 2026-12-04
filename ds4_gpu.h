@@ -3667,6 +3667,8 @@ int ds4_gpu_qwen4_router_topk_tensor(
         const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size, uint64_t gate_offset,
         uint32_t gate_type, uint32_t in_dim, ds4_gpu_tensor *shared_gate,
         uint32_t n_tokens, uint32_t n_expert, uint32_t n_used);
+/* CUDA only: mirror the host route bookkeeping after top-k graph replay. */
+void ds4_gpu_qwen4_router_replayed(const ds4_gpu_tensor *selected);
 /* Rotary table for the Qwen3.8 kernels: n_pairs inverse frequencies and the
  * cos/sin magnitude scale (YaRN); NULL restores plain rope from the base. */
 void ds4_gpu_qwen4_set_rope(const float *freq, uint32_t n_pairs, float mscale);
@@ -3801,6 +3803,11 @@ int ds4_gpu_qwen4_hc_lo_act_tensor(ds4_gpu_tensor *lo_act, const ds4_gpu_tensor 
 int ds4_gpu_qwen4_hc_mix_rows_tensor(ds4_gpu_tensor *mixed, const ds4_gpu_tensor *u, const ds4_gpu_tensor *xn,
                                      uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc);
 int ds4_gpu_qwen4_mtp_stage_tensor(
+        ds4_gpu_tensor *cat, const ds4_gpu_tensor *e, const ds4_gpu_tensor *R,
+        const void *model_map, uint64_t model_size, uint64_t g_e_offset, uint64_t g_h_offset,
+        uint32_t n_embd, uint32_t n_hc, float eps);
+/* CUDA Qwen4-35B: normalize each HC stream across n_embd. */
+int ds4_gpu_qwen4_mtp_stage_grouped_tensor(
         ds4_gpu_tensor *cat, const ds4_gpu_tensor *e, const ds4_gpu_tensor *R,
         const void *model_map, uint64_t model_size, uint64_t g_e_offset, uint64_t g_h_offset,
         uint32_t n_embd, uint32_t n_hc, float eps);

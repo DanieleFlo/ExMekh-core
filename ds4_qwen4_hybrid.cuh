@@ -326,8 +326,8 @@ extern "C" int ds4_gpu_qwen4_moe_hybrid_tensor(ds4_gpu_tensor *mid, ds4_gpu_tens
         h.pair_cursor[e] = h.pair_offsets[e];
         h.pair_offsets[e + 1u] = h.pair_offsets[e] + h.uses[e];
         if (h.uses[e]) {
-            expert_cache_touch(go + (uint64_t)e * gb, 1); expert_cache_touch(uo + (uint64_t)e * gb, 1);
-            expert_cache_touch(d + (uint64_t)e * db, 1);
+            expert_cache_touch(go + (uint64_t)e * gb); expert_cache_touch(uo + (uint64_t)e * gb);
+            expert_cache_touch(d + (uint64_t)e * db);
         }
     }
     for (unsigned p = 0; p < n; p++) h.pair_ids[h.pair_cursor[(unsigned)h.ids[p]]++] = p;

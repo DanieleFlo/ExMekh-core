@@ -2905,12 +2905,16 @@ static void test_moe_mm_tiles_exact(arena_t *a, uint32_t down_type) {
 
 /* MTP input staging: cat rows [rms(e)*g_e | 0] and [0 | rms(R_s)*g_h_s]
  * (full-row or per-stream RMS), then R_out = proj[0] + proj[1+s]. */
-static void test_mtp(arena_t *a, uint32_t E, uint32_t hc) {
+static void test_mtp(arena_t *a, uint32_t E, uint32_t hc, bool grouped) {
     double *g_e, *g_h;
     const uint64_t g_e_off = arena_f32(a, E, &g_e, 0.5f, 1.5f);
     const uint64_t g_h_off = arena_f32(a, (uint64_t)hc * E, &g_h, 0.5f, 1.5f);
     float *e = rand_vec(E, 1.0f);
     float *R = rand_vec((uint64_t)hc * E, 1.0f);
+    if (grouped) {
+        for (uint32_t h = 0; h < hc; h++)
+            for (uint32_t i = 0; i < E; i++) R[h * E + i] *= h + 1u;
+    }
     float *proj = rand_vec((uint64_t)(hc + 1u) * E, 1.0f);
     double *cat = calloc((uint64_t)(hc + 1u) * 2u * E, sizeof(double));
     double *R_ref = malloc((uint64_t)hc * E * sizeof(double));
@@ -2923,6 +2927,12 @@ static void test_mtp(arena_t *a, uint32_t E, uint32_t hc) {
     for (uint32_t i = 0; i < hc * E; i++) full += (double)R[i] * R[i];
     inv = 1.0 / sqrt(full / ((double)hc * E) + eps);
     for (uint32_t s = 0; s < hc; s++) {
+        if (grouped) {
+            double stream_ss = 0.0;
+            for (uint32_t i = 0; i < E; i++)
+                stream_ss += (double)R[s * E + i] * R[s * E + i];
+            inv = 1.0 / sqrt(stream_ss / E + eps);
+        }
         for (uint32_t i = 0; i < E; i++) {
             cat[(uint64_t)(s + 1u) * 2u * E + E + i] = R[s * E + i] * inv * g_h[s * E + i];
             R_ref[s * E + i] = (double)proj[i] + proj[(s + 1u) * E + i];
@@ -2933,10 +2943,17 @@ static void test_mtp(arena_t *a, uint32_t E, uint32_t hc) {
     ds4_gpu_tensor *gcat = upload(NULL, (uint64_t)(hc + 1u) * 2u * E);
     ds4_gpu_tensor *gproj = upload(proj, (uint64_t)(hc + 1u) * E);
     ds4_gpu_tensor *gout = upload(NULL, (uint64_t)hc * E);
-    require_ok(ds4_gpu_qwen4_mtp_stage_tensor(gcat, ge, gR, a->base, a->size, g_e_off, g_h_off, E, hc, (float)eps), "mtp stage");
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    if (grouped)
+        require_ok(ds4_gpu_qwen4_mtp_stage_grouped_tensor(gcat, ge, gR, a->base, a->size,
+                        g_e_off, g_h_off, E, hc, (float)eps), "mtp grouped stage");
+    else
+#endif
+        require_ok(ds4_gpu_qwen4_mtp_stage_tensor(gcat, ge, gR, a->base, a->size,
+                        g_e_off, g_h_off, E, hc, (float)eps), "mtp stage");
     require_ok(ds4_gpu_qwen4_mtp_combine_tensor(gout, gproj, E, hc), "mtp combine");
     char name[96];
-    snprintf(name, sizeof(name), "mtp stage E=%u hc=%u", E, hc);
+    snprintf(name, sizeof(name), "mtp %s E=%u hc=%u", grouped ? "grouped stage" : "stage", E, hc);
     check_tensor(name, gcat, cat, (uint64_t)(hc + 1u) * 2u * E, 1e-5);
     snprintf(name, sizeof(name), "mtp combine E=%u hc=%u", E, hc);
     check_tensor(name, gout, R_ref, (uint64_t)hc * E, 1e-6);
@@ -2995,6 +3012,51 @@ static void test_gdn_prefill_dispatch(void) {
         ds4_gpu_tensor_free(gs); ds4_gpu_tensor_free(go); ds4_gpu_tensor_free(gsnap);
     }
 }
+
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+static void test_gdn_scan_views(void) {
+    const uint32_t Hk = 1u, Hv = 2u, D = 128u;
+    const uint64_t state_n = (uint64_t)Hv * D * D;
+    for (uint32_t tokens = 2; tokens <= 9; tokens += 7) {
+        const uint64_t counts[] = {
+            (uint64_t)tokens * Hv * D, state_n,
+            (uint64_t)tokens * (2u * Hk + Hv) * D, state_n, state_n,
+        };
+        ds4_gpu_tensor *owners[5], *views[5], *aligned[5];
+        for (size_t i = 0; i < 5; i++) {
+            const uint64_t bytes = counts[i] * sizeof(float);
+            float *data = rand_vec(counts[i], 0.05f);
+            aligned[i] = upload(data, counts[i]);
+            owners[i] = upload(NULL, counts[i] + 1u);
+            views[i] = ds4_gpu_tensor_view(owners[i], sizeof(float), bytes);
+            require_ok(views[i] && ds4_gpu_tensor_write(views[i], 0, data, bytes), "unaligned GDN view");
+            free(data);
+        }
+        ds4_gpu_tensor *a = upload(NULL, tokens * Hv), *b = upload(NULL, tokens * Hv);
+        require_ok(ds4_gpu_tensor_fill_f32(a, 0.95f, tokens * Hv) &&
+                   ds4_gpu_tensor_fill_f32(b, 0.25f, tokens * Hv), "GDN view gates");
+        require_ok(ds4_gpu_qwen4_gdn_scan_tensor(aligned[0], aligned[1], aligned[2], a, b,
+                       tokens, Hk, Hv, D, aligned[3], 0, aligned[4], tokens - 1), "aligned GDN scan");
+        require_ok(ds4_gpu_qwen4_gdn_scan_tensor(views[0], views[1], views[2], a, b,
+                       tokens, Hk, Hv, D, views[3], 0, views[4], tokens - 1), "GDN scan on FP32 views");
+        for (size_t i = 0; i < 5; i++) {
+            if (i != 2u) {
+                float *expected = download(aligned[i], counts[i]);
+                float *actual = download(views[i], counts[i]);
+                check_exact_f32("GDN views: output, state and snapshots", actual, expected, counts[i]);
+                free(actual);
+                free(expected);
+            }
+            ds4_gpu_tensor_free(views[i]);
+            ds4_gpu_tensor_free(owners[i]);
+            ds4_gpu_tensor_free(aligned[i]);
+        }
+        ds4_gpu_tensor_free(a);
+        ds4_gpu_tensor_free(b);
+    }
+    puts("GDN FP32 views: exact output, state and both snapshots");
+}
+#endif
 
 static double bench_now(void) {
     struct timespec ts;
@@ -4282,8 +4344,11 @@ int main(void) {
 #endif
     require_ok(ds4_gpu_set_model_map(arena.base, arena.size), "model map registration");
     if (mtp_only) {
-        test_mtp(&arena, 2560, 4);
-        test_mtp(&arena, 64, 4);
+        test_mtp(&arena, 2560, 4, false);
+        test_mtp(&arena, 64, 4, false);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+        test_mtp(&arena, 2048, 4, true);
+#endif
         ds4_gpu_cleanup(); munmap(arena.base, arena.size);
         if (tiered_file) fclose(tiered_file);
         puts("PASS bounded Flash MTP staging/combine (FP64 oracle)");
@@ -4392,7 +4457,15 @@ int main(void) {
         printf("all Qwen MoE decode specialization tests passed\n");
         return 0;
     }
-    if (getenv("DS4_TEST_QWEN4_IDX_PREFILTER_ONLY")) { test_idx_prefilter(); printf("all qwen4 indexer prefilter tests passed\n"); return 0; }
+    if (getenv("DS4_TEST_QWEN4_IDX_PREFILTER_ONLY")) {
+        const uint32_t million_ctx = 1048576u;
+        const uint32_t blocks = million_ctx / 4u;
+        test_idx_prefilter();
+        test_idx_score_mm(2, blocks, million_ctx - 2u);
+        test_idx_select(2, blocks, 512, blocks - 1u);
+        puts("all qwen4 indexer prefilter and long-context oracle tests passed");
+        return 0;
+    }
     const char *q4k_ordered_only = getenv("DS4_TEST_QWEN4_Q4K_ORDERED_ONLY");
     if (q4k_ordered_only && q4k_ordered_only[0] && strcmp(q4k_ordered_only, "0") != 0) {
         test_q4k_ordered_exact(&arena, 1, 640, true);
@@ -4554,9 +4627,15 @@ int main(void) {
     test_multi_gemv(&arena, 2560, 2);
     test_multi_gemv(&arena, 64, 3);
     printf("mtp\n");
-    test_mtp(&arena, 2560, 4);
-    test_mtp(&arena, 64, 4);
+    test_mtp(&arena, 2560, 4, false);
+    test_mtp(&arena, 64, 4, false);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    test_mtp(&arena, 2048, 4, true);
+#endif
     test_hc_norm_reuse(&arena);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    test_gdn_scan_views();
+#endif
     test_gdn_prefill_dispatch();
     printf("all qwen4 kernel tests passed\n");
 #ifndef __APPLE__

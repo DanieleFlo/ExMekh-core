@@ -323,9 +323,9 @@ extern "C" int ds4_gpu_qwen4_prefill_finish(void) {
             stable_offsets[p.gate + (uint64_t)e * gb] = true;
             stable_offsets[p.up + (uint64_t)e * gb] = true;
             stable_offsets[p.down + (uint64_t)e * db] = true;
-            expert_cache_touch(p.gate + (uint64_t)e * gb, 1);
-            expert_cache_touch(p.up + (uint64_t)e * gb, 1);
-            expert_cache_touch(p.down + (uint64_t)e * db, 1);
+            expert_cache_touch(p.gate + (uint64_t)e * gb);
+            expert_cache_touch(p.up + (uint64_t)e * gb);
+            expert_cache_touch(p.down + (uint64_t)e * db);
         }
     }
     if (!transfer_batch_begin(stream)) return 0;

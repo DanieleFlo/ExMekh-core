@@ -272,31 +272,34 @@ static inline uint64_t ds4_qwen4_plan_weight_limit_bytes(const ds4_qwen4_placeme
     return ds4_qwen4_plan_add_sat(p->vram_dense_fixed, p->vram_expert_budget);
 }
 
-/* Exact per-session non-evictable QSA KV + compressed indexer + pos3 bytes in VRAM. */
+/* Per-session non-evictable QSA KV planes, indexer and pos3 bytes in VRAM. */
 static inline uint64_t ds4_qwen4_plan_kv_bytes(const ds4_qwen4_model_footprint *fp,
         uint32_t ctx_cap, bool mtp_enabled, bool kv_streaming, uint32_t kv_resident_rows,
         uint64_t *out_host_kv_bytes) {
     if (out_host_kv_bytes) *out_host_kv_bytes = 0;
     if (!fp || !ctx_cap) return 0;
-    const uint32_t n_qsa = fp->n_full_attn_layers + (mtp_enabled ? fp->n_mtp_layers : 0u);
-    const uint64_t kv_row_bytes = (uint64_t)fp->n_head_kv * fp->head_dim * 2u; /* FP16 */
-    const uint32_t block_cap = ctx_cap / 4u + 1u;
-    const uint64_t ik_bytes = ds4_qwen4_plan_mul_sat((uint64_t)ctx_cap, (uint64_t)fp->idx_head_dim * 4u);
-    const uint64_t bk_bytes = ds4_qwen4_plan_mul_sat((uint64_t)block_cap, (uint64_t)fp->idx_head_dim * 2u);
-    const uint32_t res_rows = (kv_streaming && kv_resident_rows && kv_resident_rows < ctx_cap)
-        ? kv_resident_rows : ctx_cap;
-    const uint64_t vram_kv_plane = ds4_qwen4_plan_mul_sat((uint64_t)res_rows, kv_row_bytes);
-    const uint64_t per_layer_vram = ds4_qwen4_plan_add_sat(
-        ds4_qwen4_plan_mul_sat(2u, vram_kv_plane),
-        ds4_qwen4_plan_add_sat(ik_bytes, bk_bytes));
-    uint64_t total_vram = ds4_qwen4_plan_mul_sat((uint64_t)n_qsa, per_layer_vram);
-    /* pos3: [ctx_cap, 4] u32 */
-    total_vram = ds4_qwen4_plan_add_sat(total_vram, ds4_qwen4_plan_mul_sat((uint64_t)ctx_cap, 16u));
-    if (kv_streaming && out_host_kv_bytes) {
-        const uint64_t full_kv_plane = ds4_qwen4_plan_mul_sat((uint64_t)ctx_cap, kv_row_bytes);
-        *out_host_kv_bytes = ds4_qwen4_plan_mul_sat((uint64_t)n_qsa, ds4_qwen4_plan_mul_sat(2u, full_kv_plane));
-    }
-    return total_vram;
+    const uint32_t n_mtp = mtp_enabled ? fp->n_mtp_layers : 0u;
+    const uint64_t kv_row_bytes = (uint64_t)fp->n_head_kv * fp->head_dim * 4u; /* K and V in FP16 */
+    const uint64_t block_cap = (uint64_t)ctx_cap / 4u + 1u;
+    const uint64_t ik_bytes = ds4_qwen4_plan_mul_sat(ctx_cap, (uint64_t)fp->idx_head_dim * 4u);
+    const uint64_t bk_bytes = ds4_qwen4_plan_mul_sat(block_cap, (uint64_t)fp->idx_head_dim * 2u);
+    const uint64_t indexer_bytes = ds4_qwen4_plan_add_sat(ik_bytes, bk_bytes);
+    const uint64_t paged_rows = ((uint64_t)ctx_cap + 3u) & ~UINT64_C(3);
+    const uint64_t trunk_rows = !kv_streaming ? ctx_cap :
+        (kv_resident_rows && kv_resident_rows < paged_rows ? kv_resident_rows : paged_rows);
+    const uint64_t trunk_layer = ds4_qwen4_plan_add_sat(
+        ds4_qwen4_plan_mul_sat(trunk_rows, kv_row_bytes), indexer_bytes);
+    /* NextN starts at the prompt frontier and uses a separate resident cache. */
+    const uint64_t mtp_layer = ds4_qwen4_plan_add_sat(
+        ds4_qwen4_plan_mul_sat(ctx_cap, kv_row_bytes), indexer_bytes);
+    uint64_t vram = ds4_qwen4_plan_add_sat(
+        ds4_qwen4_plan_mul_sat(fp->n_full_attn_layers, trunk_layer),
+        ds4_qwen4_plan_mul_sat(n_mtp, mtp_layer));
+    vram = ds4_qwen4_plan_add_sat(vram, (uint64_t)ctx_cap * 16u); /* pos3 */
+    if (kv_streaming && out_host_kv_bytes)
+        *out_host_kv_bytes = ds4_qwen4_plan_mul_sat(fp->n_full_attn_layers,
+            ds4_qwen4_plan_mul_sat(paged_rows, kv_row_bytes));
+    return vram;
 }
 
 /* Exact per-session non-evictable GDN recurrent state + conv history + PLE conv history. */

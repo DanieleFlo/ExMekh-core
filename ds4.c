@@ -41082,8 +41082,26 @@ static ds4_context_memory ds41_graph_memory(uint32_t ctx);
 static uint32_t qwen4_prefill_capacity(uint32_t ctx, uint32_t requested) {
     if (!requested) {
         const char *env = getenv("DS4_QWEN4_PREFILL_CHUNK");
-        const unsigned long v = env && env[0] ? strtoul(env, NULL, 10) : 8192ul;
-        requested = v == 0 || v > 65536ul ? 8192u : (uint32_t)v;
+        if (env && env[0]) {
+            const unsigned long v = strtoul(env, NULL, 10);
+            requested = v == 0 || v > 65536ul ? 8192u : (uint32_t)v;
+        } else if (ds4_model_is_qwen4_35b()) {
+            /* Dynamic chunk selection based on measured free VRAM & context
+             * length: avoids stranding 5+ GiB in FP32 prefill scratch on 24 GiB
+             * GPUs while keeping large chunks on 48 GiB+ hardware. */
+            uint64_t vram_free = 0;
+#if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+            (void)ds4_gpu_device_memory_info(&vram_free, NULL);
+#endif
+            const uint64_t GiB = 1073741824ull;
+            if (vram_free >= 40ull * GiB) requested = 4096u;
+            else if (vram_free >= 18ull * GiB || vram_free == 0) {
+                requested = ctx > 131072u ? 512u : ctx > 65536u ? 1024u : 2048u;
+            } else if (vram_free >= 11ull * GiB) requested = 512u;
+            else requested = 256u;
+        } else {
+            requested = 8192u;
+        }
     }
     return requested > ctx ? ctx : requested;
 }
@@ -60327,6 +60345,7 @@ private_state:
     const uint64_t state_bytes = v_dim * DS4_N_LIN_HEAD_DIM * sizeof(float);
     const uint64_t hist_bytes = (uint64_t)(DS4_N_LIN_CONV - 1u) * conv_dim * sizeof(float);
     for (uint32_t il = 0; il < DS4_N_LAYER && ok; il++) {
+        if (!mtp && ds4_qwen4_layer_is_nextn(il)) continue;
         if (ds4_qwen4_layer_is_linear(il)) {
             if (state_pool && hist_pool) {
                 g->layer_lin_state[il] = ds4_gpu_tensor_view(state_pool[il],
@@ -60760,8 +60779,13 @@ static bool qwen4_graph_hc_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                            inject ? inject->abs_offset : 0, inject ? inject->type : DS4_TENSOR_F32,
                                            T, DS4_N_EMBD, DS4_N_HC, inject ? DS4_N_HC : 0u, DS4_RMS_EPS) &&
               qwen4_gemv(g->lo, m, down, g->xn, T);
-    if (T > 8u &&
-        up->type != DS4_TENSOR_Q8_0) {
+    const bool hc_up_gemm_ok =
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+        true;
+#else
+        up->type != DS4_TENSOR_Q8_0;
+#endif
+    if (T > 8u && hc_up_gemm_ok) {
         /* prefill: the up projection as a GEMM over the activated low-rank rows */
         return ok && ds4_gpu_qwen4_hc_lo_act_tensor(g->hc_lo_act, g->lo, T, DS4_N_HC, DS4_N_HC_LOWRANK) &&
                qwen4_gemv(g->hc_u, m, up, g->hc_lo_act, T) &&
@@ -61262,8 +61286,11 @@ static bool qwen4_graph_decode_island(ds4_qwen4_gpu_graph *g, const ds4_model *m
     for (;;) {
         const int state = capture ? ds4_gpu_decode_graph_begin(&key) : -1;
         if (state == 1) {
-            /* Replay executes kernels only; mirror the eager host swap. */
+            /* Replay executes kernels only; mirror the eager host bookkeeping. */
             if (swap) qwen4_graph_ffn_swap(g);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+            if (island == 1u) ds4_gpu_qwen4_router_replayed(g->selected);
+#endif
             return true;
         }
         bool ok;
@@ -61757,6 +61784,20 @@ static bool qwen4_graph_state_swap2(ds4_qwen4_gpu_graph *g) {
     return qwen4_graph_truncate_kv(g);
 }
 
+static bool qwen4_graph_mtp_stage(ds4_gpu_tensor *cat, const ds4_gpu_tensor *e,
+                                  const ds4_gpu_tensor *residual, const ds4_model *m,
+                                  const ds4_layer_weights *l) {
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    if (ds4_model_is_qwen4_35b())
+        return ds4_gpu_qwen4_mtp_stage_grouped_tensor(cat, e, residual, m->map, m->size,
+            l->nextn_enorm->abs_offset, l->nextn_hnorm->abs_offset,
+            DS4_N_EMBD, DS4_N_HC, DS4_RMS_EPS) != 0;
+#endif
+    return ds4_gpu_qwen4_mtp_stage_tensor(cat, e, residual, m->map, m->size,
+        l->nextn_enorm->abs_offset, l->nextn_hnorm->abs_offset,
+        DS4_N_EMBD, DS4_N_HC, DS4_RMS_EPS) != 0;
+}
+
 /* The steering bank contains trunk layers only. The predictor remains
  * unsteered; its drafts are verified by the steered target trunk.
  * One to three causal predictor steps at idx, using consecutive rows of the
@@ -61790,9 +61831,7 @@ static bool qwen4_graph_mtp_steps_inner(ds4_qwen4_gpu_graph *g, const ds4_model 
         ds4_gpu_tensor *R_row = ds4_gpu_tensor_view(R_save, (uint64_t)(row + t) * hc * emb_bytes, hc * emb_bytes);
         ds4_gpu_tensor *cat_row = ds4_gpu_tensor_view(g->mtp_cat, t * cat_bytes, cat_bytes);
         ok = e_row && R_row && cat_row &&
-             ds4_gpu_qwen4_mtp_stage_tensor(cat_row, e_row, R_row, m->map, m->size,
-                                             l->nextn_enorm->abs_offset, l->nextn_hnorm->abs_offset,
-                                             E, hc, DS4_RMS_EPS);
+             qwen4_graph_mtp_stage(cat_row, e_row, R_row, m, l);
         ds4_gpu_tensor_free(cat_row);
         ds4_gpu_tensor_free(R_row);
         ds4_gpu_tensor_free(e_row);
@@ -61898,9 +61937,7 @@ static bool qwen4_graph_mtp_chain_step_inner(ds4_qwen4_gpu_graph *g, const ds4_m
                 (uint64_t)(g->mtp_last_rows - 1u) * hc * emb_bytes, hc * emb_bytes);
         ds4_gpu_tensor *cat_row = ds4_gpu_tensor_view(g->mtp_cat, 0, cat_bytes);
         ok = e_row && R_row && cat_row &&
-             ds4_gpu_qwen4_mtp_stage_tensor(cat_row, e_row, R_row, m->map, m->size,
-                                             l->nextn_enorm->abs_offset, l->nextn_hnorm->abs_offset,
-                                             E, hc, DS4_RMS_EPS);
+             qwen4_graph_mtp_stage(cat_row, e_row, R_row, m, l);
         ds4_gpu_tensor_free(cat_row);
         ds4_gpu_tensor_free(R_row);
         ds4_gpu_tensor_free(e_row);
@@ -67258,6 +67295,7 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
             }
         } else {
             const uint32_t n = ds4_qwen4_layer_is_nextn(il) ? mtp_rows : rows;
+            if (!n) continue;
             rc = payload_write_tensor_span(fp, g->layer_k_cache[il], 0, qwen4_payload_kv_bytes(n),
                                            buf, DS4_SESSION_IO_CHUNK, err, errlen);
             if (rc == 0) rc = payload_write_tensor_span(fp, g->layer_v_cache[il], 0, qwen4_payload_kv_bytes(n),
@@ -67357,6 +67395,15 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
             }
         } else {
             const uint32_t n = ds4_qwen4_layer_is_nextn(il) ? mtp_rows : rows;
+            if (!n) continue;
+            if (ds4_qwen4_layer_is_nextn(il) && !g->mtp_R) {
+                /* A target-only session can restore a checkpoint saved with NextN. */
+                const uint64_t bytes = 2u * qwen4_payload_kv_bytes(n) +
+                    qwen4_payload_ik_bytes(n) + qwen4_payload_block_key_bytes(n);
+                rc = payload_skip_bytes(fp, bytes, buf, DS4_SESSION_IO_CHUNK,
+                                        remaining, err, errlen);
+                continue;
+            }
             rc = payload_read_tensor_span(fp, g->layer_k_cache[il], 0, qwen4_payload_kv_bytes(n),
                                           buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
             if (rc == 0) rc = payload_read_tensor_span(fp, g->layer_v_cache[il], 0, qwen4_payload_kv_bytes(n),
@@ -67415,7 +67462,7 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
         return 1;
     }
     g->pos = rows;
-    g->mtp_pos = mtp_rows;
+    g->mtp_pos = g->mtp_R ? mtp_rows : 0u;
     if (!qwen4_graph_truncate_kv(g)) {
         token_vec_free(&new_checkpoint);
         qwen4_graph_reset(g);
@@ -68430,6 +68477,8 @@ static uint32_t session_vision_position_rows(ds4_session *s) {
 #ifndef DS4_NO_GPU
     if (ds4_session_is_qwen(s) && s->qwen_graph.rope_len)
         return (uint32_t)s->checkpoint.len;
+#else
+    (void)s;
 #endif
     return 0;
 }
@@ -86411,8 +86460,7 @@ static bool qwen4_batch_mtp_drafts(qwen4_batch_member *mem, int count, const uin
         ds4_gpu_tensor *emb = ds4_gpu_tensor_view(g->batch_head_x, t * emb_bytes, emb_bytes);
         ds4_gpu_tensor *R = ds4_gpu_tensor_view(g->R, t * row_bytes, row_bytes);
         ds4_gpu_tensor *cat = ds4_gpu_tensor_view(g->part, t * cat_bytes, cat_bytes);
-        ok = emb && R && cat && ds4_gpu_qwen4_mtp_stage_tensor(cat, emb, R, m->map, m->size,
-                l->nextn_enorm->abs_offset, l->nextn_hnorm->abs_offset, E, hc, DS4_RMS_EPS);
+        ok = emb && R && cat && qwen4_graph_mtp_stage(cat, emb, R, m, l);
         ds4_gpu_tensor_free(cat);
         ds4_gpu_tensor_free(R);
         ds4_gpu_tensor_free(emb);

@@ -703,6 +703,39 @@ Unsloth riporta acceptance rate decrescenti aumentando il numero di draft token.
 
 **Gate M3:** scegliere automaticamente il profilo di inferenza più efficiente tra quelli qualificati, senza deteriorare il comportamento numerico.
 
+### Progressi M3 · 4 dicembre 2026
+
+- **T19**. L'oracle congelato rileva una discrepanza T=40 nel
+  prefill routed Q6_K con operandi FP16. Dual-TF32 diventa il
+  default per Q5_K/Q6_K e supera l'oracle. Il candidato GEMV per
+  append da 9–31 righe accelera il prefill ma cambia il greedy a
+  31 token. È stato ritirato dopo il tracciamento del router.
+  [Audit e A/B](../performance/qwen4-35b/cuda-optimization.md)
+- **T18**. Il riarmo router al replay riporta i readback da
+  10.317 a 5.280 e la prova con eviction conserva i 40 step di
+  logprob. I grafi restano opt-in per la regressione a 512 token.
+  Il nuovo dot Q6_K guadagna il 13,4–14,6% a 512/1024 con
+  full-logits bit-identici nell'A/B. Riuso e ripristino server
+  esercitati con grafi attivi. Fusione HC Q8_0 verificata con
+  logits identici, senza vantaggio stabile nel throughput. Restano
+  aperti la specializzazione routed Q8_0 e il bypass per layer residenti. [Audit, profilo e A/B](../performance/qwen4-35b/cuda-optimization.md)
+- **T20**. RMS della testa NextN per stream HC qualificato
+  nell'oracle CUDA. Un binario pilota con una o due proposte
+  riproduce tutti gli ID greedy su due prompt, con vantaggio a
+  freddo sulla sequenza numerica e perdita sulla prosa. Guard di produzione
+  ancora attivo. [Audit e risultati del pilota](../performance/qwen4-35b/mtp.md)
+- **T21**. KV paginato FP16 identico al residente al prefill e dopo
+  24 forward decode, su profilo con page miss reali. Completati 131.072
+  token effettivi, ripristino server e primo oracle INT8/FP8. Il
+  profilo 256K raggiunge 262.112 token di prompt più 16 decode.
+  A 1M è verificata l'ammissione con prompt breve. Il gate a
+  contesto pieno e la compressione restano aperti.
+  [Profilo e confronto numerico](../performance/qwen4-35b/cuda-optimization.md)
+- **Bundle contro 268628d**. Prefill caldo +63,2% a 512 e +60,9%
+  sugli append da 512 a frontier 1024. Decode caldo +20,0% e +20,1%.
+  Gate M3 ancora aperto per profondità MTP maggiori e contesto 1M
+  effettivo. Report e modifiche rimangono locali.
+
 # **M4 — Integrazione delle funzionalità agentiche**
 
 Priorità P1 · Riutilizzare il contratto Qwen3.8-27B già verificato

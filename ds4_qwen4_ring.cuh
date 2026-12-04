@@ -15,6 +15,10 @@ static uint64_t ring_ahead_groups, ring_ahead_bytes, ring_ahead_unused;
  * A domain change merely defers an unpredicted transfer to its normal path. */
 static std::unordered_map<uint64_t, std::vector<unsigned char>> ring_last_routes;
 
+static bool ring_enabled(const void *map) {
+    return tiered_cache(map) && ds4_env_flag_enabled("DS4_CUDA_QWEN4_PREFILL_RING", 1);
+}
+
 static unsigned ring_width(unsigned NE, uint64_t gb, uint64_t db) {
     uint64_t budget = 128ull * 1048576ull;
     const char *env = getenv("DS4_CUDA_QWEN4_PREFILL_RING_MB");
@@ -51,8 +55,7 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ahead(const void *map, uint64_t size,
     using namespace qwen4_cuda;
     if (!ring_ahead_clear()) return 0;
     if (!ds4_env_flag_enabled("DS4_CUDA_QWEN4_PREFILL_AHEAD", 0) ||
-        !ds4_env_flag_enabled("DS4_CUDA_QWEN4_PREFILL_RING", 0) ||
-        !tiered_cache(map) || !stable_requested() ||
+        !ring_enabled(map) ||
         (ds4_env_flag_enabled("DS4_CUDA_QWEN4_HYBRID_MOE", 0) &&
          ds4_env_flag_enabled("DS4_CUDA_QWEN4_HYBRID_PREFILL", 1))) return 1;
     unsigned minimum = 1024u;
@@ -105,7 +108,7 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ahead(const void *map, uint64_t size,
             const auto hit = expert_slot_by_offset.find(off);
             const char *ptr = NULL;
             if (hit != expert_slot_by_offset.end()) {
-                expert_cache_touch(off, 1); ptr = expert_slots[hit->second].device_ptr;
+                ptr = expert_cache_touch(off);
             } else {
                 char *dst = base+w*width*gb+(e-first)*bytes[w];
                 if (!expert_transfer(map, off, bytes[w], dst, copy)) goto failed;
@@ -128,8 +131,7 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
         uint64_t go, uint64_t uo, uint64_t doff, uint32_t gu_type, uint32_t down_type,
         uint32_t NE, uint32_t T, uint32_t NS, uint32_t E, uint32_t F, uint32_t cap) {
     using namespace qwen4_cuda;
-    if (!ds4_env_flag_enabled("DS4_CUDA_QWEN4_PREFILL_RING", 0) ||
-        !tiered_cache(map) || !stable_requested() || T <= 8u) return -1;
+    if (!ring_enabled(map) || T <= 8u) return -1;
     if (E > 65536u || F > 65536u) return -1;
     transfer_workload_rows = T;
     const uint64_t gb = expert_row_bytes(gu_type, E) * F;
@@ -140,33 +142,74 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
         !tensor(counts, (uint64_t)NE*4) ||
         go > size || gb*NE > size-go || uo > size || gb*NE > size-uo ||
         doff > size || db*NE > size-doff) return 0;
+    const unsigned width = ring_width(NE, gb, db);
+    if (!width) return -1;
     const cudaStream_t stream = cuda_decode_stream();
-    const int *uses = NULL, *ids = NULL;
     /* Also drains consumers of the previous layer before any cache pin is
      * relaxed. An external, prebuilt list still uses the legacy API. */
     if (route_lists != lists->ptr || route_counts != counts->ptr || !route_selected ||
         route_T != T || route_NS != NS || route_NE != NE || route_cap != cap) return -1;
-    if (!route_ready && !route_read(route_selected, T, NS, NE, stream)) return 0;
-    if (route_ready && !cuda_ok(cudaStreamSynchronize(stream), "Qwen prior ring consumers")) return 0;
+    if (route_ready) {
+        if (!cuda_ok(cudaStreamSynchronize(stream), "Qwen prior ring consumers")) return 0;
+    } else if (!route_read(route_selected, T, NS, NE, stream)) {
+        return 0;
+    }
     route_ready = true;
-    ids = route_host; uses = route_host+(uint64_t)T*NS;
+    const int *ids = route_host;
+    const int *uses = ids + (uint64_t)T * NS;
     expert_cache_next_epoch();
     expert_cache_observe(go, gb, NE, T, NS, ids);
     profile_observe(go, T, NS, ids);
     expert_cache_observe(uo, gb, NE, T, NS, ids);
     expert_cache_observe(doff, db, NE, T, NS, ids);
     for (unsigned e = 0; e < NE; ++e) if (uses[e] > 0) {
-        expert_cache_touch(go + e*gb, 1);
-        expert_cache_touch(uo + e*gb, 1);
-        expert_cache_touch(doff + e*db, 1);
+        expert_cache_touch(go + e*gb);
+        expert_cache_touch(uo + e*gb);
+        expert_cache_touch(doff + e*db);
     }
 
     /* Two whole-expert buffers share a byte budget, independent of GGUF
      * projection sizes. Pointer tables and counts are charged separately. */
     const uint64_t blob = 2u*gb + db;
-    const unsigned width = ring_width(NE, gb, db);
-    if (!width) return -1;
-    const unsigned groups = (NE + width-1u)/width;
+    const uint64_t offsets[] = {go, uo, doff}, bytes[] = {gb, gb, db};
+    const bool ahead = ring_ahead.active && ring_ahead.map == map && ring_ahead.size == size &&
+        ring_ahead.NE == NE && ring_ahead.T == T && ring_ahead.width == width &&
+        std::equal(offsets, offsets+3, ring_ahead.offsets) && std::equal(bytes, bytes+3, ring_ahead.bytes);
+    if (ring_ahead.active && !ahead && !ring_ahead_clear()) return 0;
+    if (ahead) for (unsigned e = 0; e < std::min(NE, ring_ahead.groups*width); ++e)
+        for (unsigned w = 0; w < 3; ++w) expert_cache_touch(offsets[w]+e*bytes[w]);
+
+    /* Pack resident VRAM hits into the same dispatch group without consuming
+     * staging slots. When all misses fit within one staging buffer (including
+     * warm layers with 0 misses), the entire layer runs in a single mid+down
+     * wave instead of splitting across NE/width tiny kernel launches. */
+    struct ring_range { unsigned first, last; };
+    std::vector<ring_range> ranges;
+    if (ahead) {
+        for (unsigned first = 0; first < NE; first += width)
+            ranges.push_back({first, std::min(first + width, NE)});
+    } else {
+        unsigned start = 0, misses = 0;
+        for (unsigned e = 0; e < NE; ++e) {
+            bool need_stage = false;
+            if (uses[e] > 0) {
+                for (unsigned w = 0; w < 3; ++w) {
+                    if (!expert_slot_by_offset.count(offsets[w] + (uint64_t)e * bytes[w])) {
+                        need_stage = true;
+                        break;
+                    }
+                }
+            }
+            if (need_stage && misses >= width) {
+                ranges.push_back({start, e});
+                start = e;
+                misses = 0;
+            }
+            if (need_stage) misses++;
+        }
+        if (start < NE) ranges.push_back({start, NE});
+    }
+    const unsigned groups = (unsigned)ranges.size();
     if (!expert_group_ensure(NE, groups, 3)) return 0;
     auto &cache = g_stream_selected_cache;
     cache.logical_tier = 0;
@@ -174,27 +217,17 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
     const uint64_t table_offset = (2u*group_bytes+255u)&~255ull;
     if (!cuda_stream_selected_ensure_bytes(&cache.prefill_ptr, &cache.prefill_capacity,
         table_offset + (uint64_t)NE*3u*sizeof(char *), "Qwen whole-expert prefill ring")) return 0;
-    const uint64_t count_bytes = (uint64_t)NE*groups*sizeof(int);
-    const uint64_t pointer_offset = (count_bytes+sizeof(char *)-1u)&~(uint64_t)(sizeof(char *)-1u);
-    int *host_counts = (int *)expert_group_host;
-    const char **ptrs = (const char **)(expert_group_host+pointer_offset);
-    memset(host_counts, 0, count_bytes);
-    memset(ptrs, 0, (uint64_t)NE*3u*sizeof(char *));
+    const auto metadata = expert_group_clear_metadata(NE, groups, 3);
+    int *host_counts = metadata.counts;
+    const char **ptrs = metadata.pointers;
     char *table = cache.prefill_ptr+table_offset;
     const cudaStream_t copy = expert_copy_stream;
-    const uint64_t offsets[] = {go, uo, doff}, bytes[] = {gb, gb, db};
-    const bool ahead = ring_ahead.active && ring_ahead.map == map && ring_ahead.size == size &&
-        ring_ahead.NE == NE && ring_ahead.T == T && ring_ahead.width == width &&
-        std::equal(offsets, offsets+3, ring_ahead.offsets) && std::equal(bytes, bytes+3, ring_ahead.bytes);
-    if (ring_ahead.active && !ahead && !ring_ahead_clear()) return 0;
-    if (ahead) for (unsigned e = 0; e < std::min(NE, ring_ahead.groups*width); ++e)
-        for (unsigned w = 0; w < 3; ++w) expert_cache_touch(offsets[w]+e*bytes[w], 1);
     if (expert_reads_start()) {
         expert_read_cursor = 0;
         expert_read_offsets.clear(); expert_read_sizes.clear();
-        for (unsigned first = 0; first < NE; first += width)
+        for (const auto &rg : ranges)
             for (unsigned w = 0; w < 3; ++w)
-                for (unsigned e = first; e < std::min(first+width, NE); ++e) if (uses[e] > 0) {
+                for (unsigned e = rg.first; e < rg.last; ++e) if (uses[e] > 0) {
                     expert_read_offsets.push_back(offsets[w]+e*bytes[w]);
                     expert_read_sizes.push_back(bytes[w]);
                 }
@@ -203,7 +236,7 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
     const bool pageable_batch = expert_ram_is_pageable();
     int ok = 0;
     for (unsigned group = 0; group < groups; ++group) {
-        const unsigned first = group*width, last = std::min(first+width, NE);
+        const unsigned first = ranges[group].first, last = ranges[group].last;
         unsigned pairs = 0, active = 0;
         for (unsigned e = first; e < last; ++e) if (uses[e] > 0) {
             host_counts[(uint64_t)group*NE+e] = std::min(uses[e], (int)cap);
@@ -217,13 +250,18 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
         char *base = cache.prefill_ptr+buffer*group_bytes;
         for (unsigned w = 0; w < 3; ++w) {
             const uint64_t projection_offset = w*width*gb;
+            unsigned stage_slot = 0;
             for (unsigned e = first; e < last; ++e) if (uses[e] > 0) {
                 const uint64_t off = offsets[w]+e*bytes[w];
                 const char *cached = NULL;
                 if (!expert_cache_get(map, off, bytes[w], copy, &cached)) goto ring_done;
-                char *dst = base+projection_offset+(e-first)*bytes[w];
                 const char *staged = ahead && group < ring_ahead.groups ? ring_ahead.pointers[(uint64_t)w*NE+e] : NULL;
-                if (!cached && !staged && !expert_transfer(map, off, bytes[w], dst, copy)) goto ring_done;
+                char *dst = NULL;
+                if (!cached && !staged) {
+                    const unsigned slot_idx = ahead ? (e - first) : stage_slot++;
+                    dst = base + projection_offset + (uint64_t)slot_idx * bytes[w];
+                    if (!expert_transfer(map, off, bytes[w], dst, copy)) goto ring_done;
+                }
                 ptrs[(uint64_t)w*NE+e] = cached ? cached : staged ? staged : dst;
             }
         }

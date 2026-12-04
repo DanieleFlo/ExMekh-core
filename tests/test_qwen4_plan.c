@@ -126,6 +126,28 @@ static void test_rtx3090_profiles(void) {
     assert(strstr(plan.reason, "ssd-streamed") != NULL);
 }
 
+static void test_paged_trunk_and_resident_nextn(void) {
+    const ds4_qwen4_model_footprint fp = qwen4_35b_ud_q6_k_xl_footprint();
+    const uint32_t ctx = 1048576u;
+    const uint32_t resident = 32768u;
+    const uint64_t kv_row = 2048u;
+    const uint64_t indexer = (uint64_t)ctx * 512u + (uint64_t)(ctx / 4u + 1u) * 256u;
+    uint64_t host = 0;
+    const uint64_t target = ds4_qwen4_plan_kv_bytes(&fp, ctx, false, true, resident, &host);
+    assert(target == 10u * (resident * kv_row + indexer) + 16ull * ctx);
+    assert(host == 10u * ctx * kv_row);
+    const uint64_t with_mtp = ds4_qwen4_plan_kv_bytes(&fp, ctx, true, true, resident, &host);
+    assert(with_mtp - target == ctx * kv_row + indexer);
+    assert(host == 10u * ctx * kv_row);
+
+    const uint32_t odd = 4097u;
+    const uint64_t resident_odd = ds4_qwen4_plan_kv_bytes(&fp, odd, false, false, resident, &host);
+    assert(host == 0);
+    const uint64_t paged_odd = ds4_qwen4_plan_kv_bytes(&fp, odd, false, true, resident, &host);
+    assert(host == 10u * 4100u * kv_row);
+    assert(paged_odd - resident_odd == 10u * 3u * kv_row);
+}
+
 static void test_48gib_full_resident_and_sessions(void) {
     const uint64_t GiB = 1073741824ull;
     const ds4_qwen4_model_footprint fp = qwen4_35b_ud_q6_k_xl_footprint();
@@ -308,6 +330,7 @@ static void test_cli_and_env_resolution(void) {
 
 int main(void) {
     test_rtx3090_profiles();
+    test_paged_trunk_and_resident_nextn();
     test_48gib_full_resident_and_sessions();
     test_host_memory_and_parsers();
     test_cli_and_env_resolution();

@@ -684,6 +684,43 @@ __device__ __forceinline__ float4 value4(const char *row, unsigned i,
         const float scale = d*sc, offset = dm*mn;
         #pragma unroll
         for (unsigned k = 0; k < 4; k++) v[k] = scale*((qs>>(8*k+shift))&(TYPE == 10 ? 3 : 15))-offset;
+    } else if (TYPE == 13) {
+        const cuda_block_q5_K *b = (const cuda_block_q5_K *)row + i / 256u;
+        const unsigned j = i & 255u, group = j >> 5u, l = j & 31u;
+        uint8_t sc_val = 0, m_val = 0;
+        dev_q4_K_get_scale_min(group, b->scales, &sc_val, &m_val);
+        const float scale = dev_f16_to_f32(b->d) * (float)sc_val;
+        const float offset = dev_f16_to_f32(b->dmin) * (float)m_val;
+        const unsigned ql_base = (group >> 1u) * 32u, shift = (group & 1u) * 4u;
+        const uint8_t hmask = (uint8_t)(1u << group);
+        uint32_t qs4, qh4;
+        memcpy(&qs4, b->qs + ql_base + l, 4);
+        memcpy(&qh4, b->qh + l, 4);
+        #pragma unroll
+        for (unsigned k = 0; k < 4; k++) {
+            const unsigned q = ((qs4 >> (8u * k + shift)) & 0x0fu) +
+                               (((qh4 >> (8u * k)) & hmask) ? 16u : 0u);
+            v[k] = scale * (float)q - offset;
+        }
+    } else if (TYPE == 14) {
+        const cuda_block_q6_K *b = (const cuda_block_q6_K *)row + i / 256u;
+        const unsigned j = i & 255u, half = j >> 7u, within = j & 127u;
+        const unsigned quad = within >> 5u, lane = within & 31u;
+        const unsigned scale_idx = half * 8u + quad * 2u + (lane >> 4u);
+        const float sc = dev_f16_to_f32(b->d) * (float)b->scales[scale_idx];
+        const unsigned ql_off = half * 64u + (quad & 1u) * 32u + lane;
+        const unsigned ql_shift = (quad >> 1u) * 4u;
+        const unsigned qh_off = half * 32u + lane;
+        const unsigned qh_shift = quad * 2u;
+        uint32_t ql4, qh4;
+        memcpy(&ql4, b->ql + ql_off, 4);
+        memcpy(&qh4, b->qh + qh_off, 4);
+        #pragma unroll
+        for (unsigned k = 0; k < 4; k++) {
+            const unsigned qlb = (ql4 >> (8u * k + ql_shift)) & 0x0fu;
+            const unsigned qhb = (qh4 >> (8u * k + qh_shift)) & 0x03u;
+            v[k] = sc * (float)((int)(qlb | (qhb << 4u)) - 32);
+        }
     } else {
         #pragma unroll
         for (unsigned k = 0; k < 4; k++) v[k] = value<TYPE>(row,i+k,grid_table,sign_table);
@@ -751,6 +788,28 @@ __global__ void router(int *selected, float *weights, const float *logits,
     if (tid < NS) weights[(uint64_t)t * NS + tid] /= red[tid];
 }
 
+/* Keep the original lane order while exposing repeated scale and packed
+ * byte loads within each superblock to the compiler. */
+template<bool PAIR>
+__device__ __forceinline__ float2 dot_q6_k(const char *row0, const char *row1,
+                                          const float *x, unsigned K) {
+    const auto *a = (const cuda_block_q6_K *)row0;
+    const auto *b = (const cuda_block_q6_K *)row1;
+    const unsigned lane = threadIdx.x & 31;
+    float gate = 0, up = 0;
+    for (unsigned block = 0; block < K / 256u; block++) {
+        const float *xb = x + block * 256u;
+        #pragma unroll
+        for (unsigned slice = 0; slice < 8; slice++) {
+            const unsigned i = slice * 32u + lane;
+            const float activation = xb[i];
+            gate += dev_q6_K_value(a + block, i) * activation;
+            if (PAIR) up += dev_q6_K_value(b + block, i) * activation;
+        }
+    }
+    return make_float2(sum(gate), PAIR ? sum(up) : 0.0f);
+}
+
 template<unsigned TYPE, bool DOWN>
 __global__ void moe_mv(float *out, const float *x, const int *selected,
         const char *w0, const char *w1, const char *sh0, const char *sh1,
@@ -785,7 +844,11 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
             const char *expert0 = routed0 ? routed0[route] : w0 + (uint64_t)e * M * rb;
             const char *expert1 = routed1 ? routed1[route] : (w1 ? w1 + (uint64_t)e * M * rb : NULL);
             const uint64_t off = (uint64_t)row * rb;
-            if ((TYPE == 16 || TYPE == 10 || TYPE == 12 || TYPE == 39) && !((uintptr_t)xt&15)) {
+            if (TYPE == 14) {
+                const float2 pair_dot = dot_q6_k<!DOWN>(expert0 + off, DOWN ? NULL : expert1 + off, xt, K);
+                a = pair_dot.x;
+                b = pair_dot.y;
+            } else if ((TYPE == 16 || TYPE == 10 || TYPE == 12 || TYPE == 39) && !((uintptr_t)xt&15)) {
                 for (unsigned i = (threadIdx.x&31)*4; i < K; i += 128) {
                     const float4 xv = *(const float4 *)(xt+i);
                     const float4 av = value4<TYPE>(expert0+off,i,grid_table,sign_table);
@@ -1703,12 +1766,31 @@ static void route_invalidate(const void *ptr, uint64_t bytes) {
     }
 }
 
+static uint64_t expert_group_pointer_offset(uint64_t count_bytes) {
+    return (count_bytes + alignof(const char *) - 1u) & ~(uint64_t)(alignof(const char *) - 1u);
+}
+
+struct expert_group_metadata {
+    int *counts;
+    const char **pointers;
+};
+
+static expert_group_metadata expert_group_clear_metadata(unsigned NE, unsigned groups,
+                                                          unsigned projections) {
+    const uint64_t count_bytes = (uint64_t)NE * groups * sizeof(int);
+    auto *counts = reinterpret_cast<int *>(expert_group_host);
+    auto *pointers = reinterpret_cast<const char **>(
+        expert_group_host + expert_group_pointer_offset(count_bytes));
+    memset(counts, 0, count_bytes);
+    memset(pointers, 0, (uint64_t)NE * projections * sizeof(char *));
+    return {counts, pointers};
+}
+
 /* Metadata lives beyond an async launch. The next route readback drains all
  * preceding groups before this storage or a cache victim can be reused. */
 static int expert_group_ensure(unsigned NE, unsigned groups, unsigned projections = 2) {
     const uint64_t count_bytes = (uint64_t)NE * groups * sizeof(int);
-    const uint64_t pointer_offset = (count_bytes + sizeof(char *) - 1u) & ~(uint64_t)(sizeof(char *) - 1u);
-    const uint64_t bytes = pointer_offset + (uint64_t)NE * projections * sizeof(char *);
+    const uint64_t bytes = expert_group_pointer_offset(count_bytes) + (uint64_t)NE * projections * sizeof(char *);
     if (!expert_copy_stream && !cuda_ok(cudaStreamCreateWithFlags(&expert_copy_stream,
                      cudaStreamNonBlocking), "Qwen expert copy stream")) return 0;
     if (!expert_copy_ready && !cuda_ok(cudaEventCreateWithFlags(&expert_copy_ready,
@@ -1865,8 +1947,7 @@ static void expert_cache_next_epoch(void) {
     }
 }
 
-static void expert_cache_touch(uint64_t off, uint64_t uses) {
-    (void)uses;
+static const char *expert_cache_touch(uint64_t off) {
     const uint64_t frequency = expert_frequency[off];
     auto ram = ram_slot_by_offset.find(off);
     if (ram != ram_slot_by_offset.end()) {
@@ -1881,7 +1962,9 @@ static void expert_cache_touch(uint64_t off, uint64_t uses) {
         const bool newly_pinned = slot.pinned_epoch != expert_epoch;
         slot.frequency = frequency; slot.last_used = slot.pinned_epoch = expert_epoch;
         decode_rank_changed(false, hit->second, newly_pinned);
+        return slot.device_ptr;
     }
+    return NULL;
 }
 
 static void expert_cache_observe(uint64_t base, uint64_t bytes, unsigned NE,
@@ -2047,9 +2130,24 @@ static size_t expert_ram_slot(uint64_t off, uint64_t bytes) {
     return index;
 }
 
+static bool expert_vram_has_free_room(uint64_t bytes) {
+    const uint64_t limit = cuda_model_cache_limit_bytes();
+    const uint64_t budget = expert_vram_budget_bytes(false);
+    return bytes <= budget && expert_reserved <= budget - bytes &&
+           g_model_range_bytes <= limit && bytes <= limit - g_model_range_bytes;
+}
+
+static bool expert_direct_vram_fill_active(uint64_t bytes) {
+    if (!ds4_env_flag_enabled("DS4_CUDA_QWEN4_DIRECT_VRAM_FILL", 1)) return false;
+    if (expert_workload_is_prefill() && expert_prefill_admit_current() == EXPERT_PREFILL_ADMIT_NEVER)
+        return false;
+    return expert_vram_has_free_room(bytes);
+}
+
 /* Keep at most sixteen reads reserved ahead, in the same projection/group
- * order as copies. When RAM=0 or RAM has no free victim, stage directly into
- * bounded pinned buffers so SSD-streamed mode stays multi-worker async. */
+ * order as copies. When VRAM still has free capacity (direct VRAM fill) or
+ * RAM=0 / RAM full, stage through bounded pinned buffers to avoid synchronous
+ * cudaMallocHost stalls and duplicate RAM mirroring of VRAM residents. */
 static void expert_reads_pump(void) {
     for (unsigned idx = 0; idx < DS4_READ_QUEUE_DEPTH; idx++) {
         auto &r = expert_read_requests[idx];
@@ -2064,7 +2162,7 @@ static void expert_reads_pump(void) {
                     if (other.active && other.offset == off) { dup_stage = true; break; }
             }
             if (dup_stage) continue;
-            const size_t slot = expert_ram_slot(off, bytes);
+            const size_t slot = expert_direct_vram_fill_active(bytes) ? SIZE_MAX : expert_ram_slot(off, bytes);
             if (slot != SIZE_MAX) {
                 r.offset = off; r.bytes = bytes; r.slot = slot;
                 r.uses_stage = false; r.stage_idx = idx;
@@ -2101,7 +2199,8 @@ static void expert_reads_begin(uint64_t o0, uint64_t o1, uint64_t bytes,
     expert_reads_pump();
 }
 
-static int expert_ram_source(uint64_t off, uint64_t bytes, const char **ptr, size_t *out_index = NULL) {
+static int expert_ram_source(uint64_t off, uint64_t bytes, const char **ptr,
+                             size_t *out_index = NULL, bool allow_ram_alloc = true) {
     *ptr = NULL;
     if (out_index) *out_index = SIZE_MAX;
     auto hit = ram_slot_by_offset.find(off);
@@ -2120,6 +2219,7 @@ static int expert_ram_source(uint64_t off, uint64_t bytes, const char **ptr, siz
         ram_hits++; return 1;
     }
     ram_misses++;
+    if (!allow_ram_alloc) return 1; /* direct VRAM fill: skip duplicate RAM slab allocation */
     const size_t index = expert_ram_slot(off, bytes);
     if (index == SIZE_MAX) return 1; /* bounded transient disk staging below */
     auto &slot = ram_slots[index];
@@ -2142,14 +2242,14 @@ static int expert_ram_source(uint64_t off, uint64_t bytes, const char **ptr, siz
 }
 
 static int expert_transfer(const void *map, uint64_t off, uint64_t bytes,
-                           char *dst, cudaStream_t stream) {
+                           char *dst, cudaStream_t stream, bool allow_ram_alloc = true) {
     expert_h2d_bytes += bytes;
     const bool is_decode = expert_workload_is_decode();
     if (is_decode) decode_h2d_bytes += bytes;
     expert_layers.record_h2d(off, bytes, is_decode);
     if (!tiered_cache(map)) return cuda_ok(cudaMemcpyAsync(dst, (const char *)map + off,
                                             bytes, cudaMemcpyHostToDevice, stream), "Qwen expert transfer");
-    /* Check async pinned-stage read first (used when RAM=0 or RAM full). */
+    /* Check async pinned-stage read first (used on direct VRAM fill, RAM=0 or RAM full). */
     if (expert_read_active) {
         for (auto &r : expert_read_requests) {
             if (r.active && r.uses_stage && r.offset == off) {
@@ -2168,7 +2268,7 @@ static int expert_transfer(const void *map, uint64_t off, uint64_t bytes,
     }
     const char *src = NULL;
     size_t ram_idx = SIZE_MAX;
-    if (!expert_ram_source(off, bytes, &src, &ram_idx)) return 0;
+    if (!expert_ram_source(off, bytes, &src, &ram_idx, allow_ram_alloc)) return 0;
     if (src) {
         if (ram_pageable) {
             if (ram_idx != SIZE_MAX && !ram_fences.sync_host(ram_idx)) return 0;
@@ -2288,7 +2388,9 @@ static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,
         if (!expert_demote(map, slot, r.bytes, stream)) return 0;
         dst = slot.device_ptr;
     }
-    if (!expert_transfer(map, off, bytes, dst, stream)) return 0;
+    const bool allow_ram_alloc =
+        !(slot_index == SIZE_MAX && ds4_env_flag_enabled("DS4_CUDA_QWEN4_DIRECT_VRAM_FILL", 1));
+    if (!expert_transfer(map, off, bytes, dst, stream, allow_ram_alloc)) return 0;
     if (slot_index == SIZE_MAX) {
         range_index = g_model_ranges.size();
         g_model_ranges.push_back({map, off, bytes, dst, NULL, NULL, 0, 0, 1});
@@ -2501,9 +2603,9 @@ static int stage_experts_tiered(const void *map, uint64_t o0, uint64_t o1,
             if (ids[i] < 0 || (unsigned)ids[i] >= NE) continue;
             const uint64_t e = (uint64_t)ids[i];
             for (unsigned w = 0; w < (pair ? 2u : 1u); w++)
-                expert_cache_touch((w ? o1 : o0) + e * bytes, 1);
+                expert_cache_touch((w ? o1 : o0) + e * bytes);
             if (layer_desc && layer_desc->down_bytes)
-                expert_cache_touch(layer_desc->down + e * layer_desc->down_bytes, 1);
+                expert_cache_touch(layer_desc->down + e * layer_desc->down_bytes);
         }
     }
     /* Submit async SSD reads for gate/up and deterministic down prefetch. */
@@ -2584,7 +2686,7 @@ static int stage_experts(const void *map, uint64_t size, uint64_t o0, uint64_t o
         for (uint64_t i = 0; i < n; i++) {
             if (ids[i] < 0 || (unsigned)ids[i] >= NE) continue;
             for (unsigned w = 0; w < (pair ? 2u : 1u); w++)
-                expert_cache_touch((w ? o1 : o0) + (uint64_t)ids[i] * bytes, 1);
+                expert_cache_touch((w ? o1 : o0) + (uint64_t)ids[i] * bytes);
         }
     }
     for (uint64_t i = 0; i < n; i++) {
@@ -2992,9 +3094,13 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
     const dim3 grid((M + 15) / 16, lists ? NE : 1, std::min(8u, (T + 15) / 16));
     const uint64_t rb = expert_row_bytes(type, K);
     if (!rb) return 0;
-    const bool fp32_mixed = type == 13 || type == 14 || type == 20 || type == 23;
+    const bool fp32_mixed = type == 20 || type == 23;
     if (!fp32_mixed && ds4_cuda_attn_tokentile_arch_ok() && !getenv("DS4_CUDA_NO_TF32")) {
-        if (lists && !g_quality_mode && (type == 16 || type == 10 || type == 12 || type == 39)) {
+        /* The mixed-quant oracle exceeds its FP32 tolerance when Q5_K/Q6_K
+         * expert tiles round both operands to FP16. */
+        const bool default_tf32 = type == 13 || type == 14;
+        if (lists && !g_quality_mode && !ds4_env_flag_enabled("DS4_CUDA_QWEN4_MOE_TF32", default_tf32) &&
+            (type == 16 || type == 10 || type == 12 || type == 13 || type == 14 || type == 39)) {
             const unsigned nt = T >= 2048 ? 64 : 32;
             unsigned *tiles = (unsigned *)cuda_tmp_alloc(((uint64_t)NE+1)*4,"Qwen expert tiles");
             if (!tiles) return 0;
@@ -3008,7 +3114,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
             if (nt == 64) matrix_half_tile<TYPE,DOWN,64,(TYPE == 10 ? 64 : 128)><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb,routed0,routed1); \
             else matrix_half_tile<TYPE,DOWN,32><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb,routed0,routed1)
 #define QWEN_HALF_TYPE(TYPE) case TYPE: if (down) { QWEN_HALF(TYPE,true); } else { QWEN_HALF(TYPE,false); } break
-            switch (type) { QWEN_HALF_TYPE(16); QWEN_HALF_TYPE(10); QWEN_HALF_TYPE(12); QWEN_HALF_TYPE(39); }
+            switch (type) { QWEN_HALF_TYPE(16); QWEN_HALF_TYPE(10); QWEN_HALF_TYPE(12); QWEN_HALF_TYPE(13); QWEN_HALF_TYPE(14); QWEN_HALF_TYPE(39); }
 #undef QWEN_HALF_TYPE
 #undef QWEN_HALF
             return launched();
@@ -3031,7 +3137,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
         else matrix_reg<TYPE,false,2><<<tcgrid,128,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb,routed0,routed1); break
         switch (type) {
         QWEN_TC(0); QWEN_TC(1); QWEN_TC(2); QWEN_TC(8); QWEN_TC(10);
-        QWEN_TC(12); QWEN_TC(16); QWEN_TC(30); QWEN_TC(39);
+        QWEN_TC(12); QWEN_TC(13); QWEN_TC(14); QWEN_TC(16); QWEN_TC(30); QWEN_TC(39);
         default: return 0;
         }
 #undef QWEN_TC
@@ -3054,6 +3160,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
 template<unsigned TYPE>
 __device__ __forceinline__ float dot(const char *row, const float *x, unsigned n,
         const uint64_t *grid, const uint8_t *signs) {
+    if (TYPE == 14) return dot_q6_k<false>(row, NULL, x, n).x;
     float acc = 0;
     if (TYPE == 1 && !(n%4) && !((uintptr_t)x&15) && !((uintptr_t)row&7)) {
         for (unsigned i = (threadIdx.x&31)*4; i < n; i += 128) {
@@ -3287,34 +3394,89 @@ __global__ void dense_rescale2(float *out, const float *xs, const float *ws,
     }
 }
 
+/* Single-pass warp-coalesced Q8_0 -> (hi, lo) half splitter: computes a safe
+ * power-of-two row scale from block scales (128 * max|d|) without scanning qs
+ * twice, then unpacks each 32-element block coalesced per warp. */
+__global__ void pack_q8_half_components(float *scales, __half *hi, __half *lo,
+        const char *w, unsigned K, uint64_t rb) {
+    const unsigned row = blockIdx.x, tid = threadIdx.x;
+    const unsigned n_blks = K / 32u;
+    const char *wr = w + (uint64_t)row * rb;
+    __shared__ float maxima[256], inv;
+    float mx = 0.0f;
+    for (unsigned b = tid; b < n_blks; b += 256u) {
+        const float d = fabsf(__half2float(*(const __half *)(wr + (uint64_t)b * 34u)));
+        mx = fmaxf(mx, d * 128.0f);
+    }
+    maxima[tid] = mx;
+    __syncthreads();
+    for (unsigned d = 128u; d; d >>= 1u) {
+        if (tid < d) maxima[tid] = fmaxf(maxima[tid], maxima[tid + d]);
+        __syncthreads();
+    }
+    if (!tid) {
+        const int e = maxima[0] > 0.0f
+            ? max(-120, min(120, (int)((__float_as_uint(maxima[0]) >> 23) & 255) - 127)) : 0;
+        inv = ldexpf(1.0f, -e);
+        scales[row] = ldexpf(1.0f, e);
+    }
+    __syncthreads();
+    const unsigned warp = tid >> 5u, lane = tid & 31u;
+    const float row_inv = inv;
+    for (unsigned b = warp; b < n_blks; b += 8u) {
+        const char *blk = wr + (uint64_t)b * 34u;
+        const float d_scaled = __half2float(*(const __half *)blk) * row_inv;
+        const float v = d_scaled * (float)((const int8_t *)blk)[2u + lane];
+        const __half h = __float2half_rn(v);
+        const uint64_t dst = (uint64_t)row * K + (uint64_t)b * 32u + lane;
+        hi[dst] = h;
+        lo[dst] = __float2half_rn((v - __half2float(h)) * 4096.0f);
+    }
+}
+
 static int dense_q8_blas(float *out, const float *x, const char *w,
         unsigned T, unsigned K, unsigned M) {
-    const unsigned bound = (unsigned)std::max(UINT64_C(1),(UINT64_C(32)<<20)/((uint64_t)K*4));
-    const unsigned tile = std::min(M,bound >= 64 ? bound/64*64 : bound);
-    const uint64_t xn = (uint64_t)T*K, wn = (uint64_t)tile*K;
-    __half *xh = (__half *)cuda_tmp_alloc((xn+wn+T+tile)*4,"Qwen Q8 projection scratch");
+    const unsigned bound = (unsigned)std::max(UINT64_C(1), (UINT64_C(32) << 20) / ((uint64_t)K * 4u));
+    const unsigned tile = std::min(M, bound >= 64 ? bound / 64 * 64 : bound);
+    const unsigned t_chunk = std::min(T, 2048u);
+    const uint64_t xn = (uint64_t)t_chunk * K, wn = (uint64_t)tile * K;
+    __half *xh = (__half *)cuda_tmp_alloc((xn + wn + t_chunk + tile) * 4u, "Qwen Q8 projection scratch");
     if (!xh) return 0;
-    __half *xl = xh+xn, *wh = xl+xn, *wl = wh+wn;
-    float *xs = (float *)(wl+wn), *ws = xs+T;
-    pack_half_components<0><<<T,256,0,cuda_decode_stream()>>>(xs,xh,xl,(const char *)x,K,(uint64_t)K*4);
-    if (!launched()) return 0;
-    const float zero = 0, one = 1, low = 0x1p-12f;
-    const uint64_t rb = row_bytes(8,K);
-    for (unsigned r = 0; r < M; r += tile) {
-        const unsigned n = std::min(tile,M-r);
-        pack_half_components<8><<<n,256,0,cuda_decode_stream()>>>(ws,wh,wl,w+(uint64_t)r*rb,K,rb);
+    __half *xl = xh + xn, *wh = xl + xn, *wl = wh + wn;
+    float *xs = (float *)(wl + wn), *ws = xs + t_chunk;
+    const float zero = 0.0f, one = 1.0f, low = 0x1p-12f;
+    const uint64_t rb = row_bytes(8, K);
+    /* Unpack each Q8_0 weight tile once across up to 2048 tokens while keeping
+     * exact 256-row cuBLAS GEMM slices for chunk-invariant FP32 precision. */
+    for (unsigned t_base = 0; t_base < T; t_base += t_chunk) {
+        const unsigned tc = std::min(t_chunk, T - t_base);
+        pack_half_components<0><<<tc, 256, 0, cuda_decode_stream()>>>(
+            xs, xh, xl, (const char *)(x + (uint64_t)t_base * K), K, (uint64_t)K * 4u);
         if (!launched()) return 0;
-        if (!cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0),CUBLAS_OP_T,CUBLAS_OP_N,
-                n,T,K,&low,wl,CUDA_R_16F,K,xh,CUDA_R_16F,K,&zero,out+r,CUDA_R_32F,M,
-                CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT),"Qwen Q8 weight residual") ||
-            !cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0),CUBLAS_OP_T,CUBLAS_OP_N,
-                n,T,K,&low,wh,CUDA_R_16F,K,xl,CUDA_R_16F,K,&one,out+r,CUDA_R_32F,M,
-                CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT),"Qwen Q8 input residual") ||
-            !cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0),CUBLAS_OP_T,CUBLAS_OP_N,
-                n,T,K,&one,wh,CUDA_R_16F,K,xh,CUDA_R_16F,K,&one,out+r,CUDA_R_32F,M,
-                CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT),"Qwen Q8 leading product")) return 0;
-        dense_rescale2<<<((uint64_t)n*T+255)/256,256,0,cuda_decode_stream()>>>(out+r,xs,ws,n,T,M);
-        if (!launched()) return 0;
+        for (unsigned r = 0; r < M; r += tile) {
+            const unsigned n = std::min(tile, M - r);
+            pack_q8_half_components<<<n, 256, 0, cuda_decode_stream()>>>(
+                ws, wh, wl, w + (uint64_t)r * rb, K, rb);
+            if (!launched()) return 0;
+            for (unsigned t0 = 0; t0 < tc; t0 += 256u) {
+                const unsigned sub_t = std::min(256u, tc - t0);
+                const __half *xh_s = xh + (uint64_t)t0 * K;
+                const __half *xl_s = xl + (uint64_t)t0 * K;
+                float *out_s = out + (uint64_t)(t_base + t0) * M + r;
+                if (!cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0), CUBLAS_OP_T, CUBLAS_OP_N,
+                        n, sub_t, K, &low, wl, CUDA_R_16F, K, xh_s, CUDA_R_16F, K, &zero, out_s, CUDA_R_32F, M,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "Qwen Q8 weight residual") ||
+                    !cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0), CUBLAS_OP_T, CUBLAS_OP_N,
+                        n, sub_t, K, &low, wh, CUDA_R_16F, K, xl_s, CUDA_R_16F, K, &one, out_s, CUDA_R_32F, M,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "Qwen Q8 input residual") ||
+                    !cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0), CUBLAS_OP_T, CUBLAS_OP_N,
+                        n, sub_t, K, &one, wh, CUDA_R_16F, K, xh_s, CUDA_R_16F, K, &one, out_s, CUDA_R_32F, M,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "Qwen Q8 leading product")) return 0;
+                dense_rescale2<<<((uint64_t)n * sub_t + 255u) / 256u, 256, 0, cuda_decode_stream()>>>(
+                    out_s, xs + t0, ws, n, sub_t, M);
+                if (!launched()) return 0;
+            }
+        }
     }
     return 1;
 }
@@ -3354,6 +3516,9 @@ static int dense_blas(float *out, const float *x, const char *w,
  * reuses expert transfers over the complete forward batch. */
 static int dense_project(float *out, const float *x, const char *w,
         unsigned type, unsigned T, unsigned K, unsigned M) {
+    if (type == 8 && T >= 32 && T <= INT_MAX && K <= INT_MAX && M <= INT_MAX &&
+        g_cublas_ready && !g_quality_mode && !getenv("DS4_CUDA_NO_TF32"))
+        return dense_q8_blas(out,x,w,T,K,M);
     if (T > 256u) {
         for (unsigned t = 0; t < T; t += 256u)
             if (!dense_project(out+(uint64_t)t*M, x+(uint64_t)t*K, w, type,
@@ -3364,25 +3529,23 @@ static int dense_project(float *out, const float *x, const char *w,
     if (type == 1 && T >= 32 && T <= INT_MAX && K <= INT_MAX && M <= INT_MAX &&
         g_cublas_ready && !g_quality_mode && !getenv("DS4_CUDA_NO_TF32"))
         return dense_f16_blas(out,x,(const __half *)w,T,K,M);
-    if (type == 8 && T >= 32 && T <= INT_MAX && K <= INT_MAX && M <= INT_MAX &&
-        g_cublas_ready && !g_quality_mode && !getenv("DS4_CUDA_NO_TF32"))
-        return dense_q8_blas(out,x,w,T,K,M);
     if (g_cublas_ready && T >= 32 && K <= INT_MAX && M <= INT_MAX && T <= INT_MAX)
         return dense_blas(out,x,w,type,T,K,M);
     return matrix_dispatch(out,x,w,NULL,NULL,NULL,type,1,T,1,1,K,M,0,false);
 }
 
+template<bool GROUPED>
 __global__ void mtp_stage(float *cat, const float *e, const float *R,
         const float *ge, const float *gh, unsigned E, unsigned hc, float eps) {
     const unsigned row = blockIdx.x, tid = threadIdx.x;
     const bool emb = row == 0;
-    const unsigned n = emb ? E : E * hc;
-    const float *rs = emb ? e : R;
+    const float *src = emb ? e : R + (uint64_t)(row - 1) * E;
+    const unsigned n = (emb || GROUPED) ? E : E * hc;
+    const float *rs = (emb || GROUPED) ? src : R;
     __shared__ float red[32];
     float ss = 0;
     for (unsigned i = tid; i < n; i += blockDim.x) ss += rs[i] * rs[i];
     const float inv = rsqrtf(block_sum(ss, red) / n + eps);
-    const float *src = emb ? e : R + (uint64_t)(row - 1) * E;
     const float *g = emb ? ge : gh + (uint64_t)(row - 1) * E;
     float *o = cat + (uint64_t)row * 2 * E;
     for (unsigned i = tid; i < E; i += blockDim.x) {
@@ -3657,9 +3820,32 @@ __global__ void gdn_prep(float *qkv, float *a, float *b, const float *A, const f
     }
 }
 
+template<unsigned N, bool VECTORIZED>
+__device__ __forceinline__ void gdn_scan_load(float (&dst)[4], const float *src) {
+    if constexpr (VECTORIZED) {
+        static_assert(N == 4);
+        const float4 v = *reinterpret_cast<const float4 *>(src);
+        dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+    } else {
+        #pragma unroll
+        for (unsigned i = 0; i < N; ++i) dst[i] = src[i];
+    }
+}
+
+template<unsigned N, bool VECTORIZED>
+__device__ __forceinline__ void gdn_scan_store(float *dst, const float (&src)[4]) {
+    if constexpr (VECTORIZED) {
+        static_assert(N == 4);
+        *reinterpret_cast<float4 *>(dst) = make_float4(src[0], src[1], src[2], src[3]);
+    } else {
+        #pragma unroll
+        for (unsigned i = 0; i < N; ++i) dst[i] = src[i];
+    }
+}
+
 /* One warp owns a state row across the whole chunk. In particular, MTP
  * snapshots contain the state after the requested token, not the final row. */
-template<unsigned ROWS, unsigned D>
+template<unsigned ROWS, unsigned D, bool VECTORIZED = false>
 __global__ void gdn_scan(float *out, float *state, const float *qkv,
                          const float *a, const float *b, unsigned T, unsigned Hk,
                          unsigned Hv, float *snap, unsigned st,
@@ -3672,31 +3858,33 @@ __global__ void gdn_scan(float *out, float *state, const float *qkv,
     float s[ROWS][4];
     #pragma unroll
     for (unsigned r = 0; r < ROWS; r++)
-        #pragma unroll
-        for (unsigned i = 0; i < npt; i++) s[r][i] = state[idx+(uint64_t)r*D+i];
+        gdn_scan_load<npt, VECTORIZED>(s[r], state + idx + (uint64_t)r * D);
     for (unsigned t = 0; t < T; t++) {
         const float *q = qkv + (uint64_t)t * C + kh * D + k0, *k = q + Hk * D;
         const float decay = a[(uint64_t)t * Hv + h], beta = b[(uint64_t)t * Hv + h];
+        float qv[4], kv[4];
+        gdn_scan_load<npt, VECTORIZED>(qv, q);
+        gdn_scan_load<npt, VECTORIZED>(kv, k);
         #pragma unroll
         for (unsigned r = 0; r < ROWS; r++) {
             const float v = qkv[(uint64_t)t*C+2*Hk*D+h*D+dv+r];
             float u = 0;
             #pragma unroll
-            for (unsigned i = 0; i < npt; i++) { s[r][i] *= decay; u += s[r][i]*k[i]; }
+            for (unsigned i = 0; i < npt; i++) { s[r][i] *= decay; u += s[r][i]*kv[i]; }
             const float delta = (v-sum(u))*beta;
             float o = 0;
             #pragma unroll
-            for (unsigned i = 0; i < npt; i++) { s[r][i] += k[i]*delta; o += s[r][i]*q[i]; }
+            for (unsigned i = 0; i < npt; i++) { s[r][i] += kv[i]*delta; o += s[r][i]*qv[i]; }
             o = sum(o);
             if (!(threadIdx.x&31)) out[((uint64_t)t*Hv+h)*D+dv+r] = o;
-            if (snap && t == st) for (unsigned i = 0; i < npt; i++) snap[idx+(uint64_t)r*D+i] = s[r][i];
-            if (snap2 && t == st2) for (unsigned i = 0; i < npt; i++) snap2[idx+(uint64_t)r*D+i] = s[r][i];
+            const uint64_t row = idx + (uint64_t)r * D;
+            if (snap && t == st) gdn_scan_store<npt, VECTORIZED>(snap + row, s[r]);
+            if (snap2 && t == st2) gdn_scan_store<npt, VECTORIZED>(snap2 + row, s[r]);
         }
     }
     #pragma unroll
     for (unsigned r = 0; r < ROWS; r++)
-        #pragma unroll
-        for (unsigned i = 0; i < npt; i++) state[idx+(uint64_t)r*D+i] = s[r][i];
+        gdn_scan_store<npt, VECTORIZED>(state + idx + (uint64_t)r * D, s[r]);
 }
 
 __global__ void gdn_out(float *o, const float *z, const float *w, unsigned H, unsigned D, float eps) {
@@ -3796,10 +3984,17 @@ extern "C" int ds4_gpu_qwen4_gdn_scan_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor
         !tensor(qkv, (uint64_t)T * (2 * Hk + Hv) * D * 4) ||
         !tensor(a, (uint64_t)T * Hv * 4) || !tensor(b, (uint64_t)T * Hv * 4) ||
         (snap && !tensor(snap, bytes)) || (snap2 && !tensor(snap2, bytes))) return 0;
-#define QWEN_GDN(ROWS, DIM) gdn_scan<ROWS,DIM><<<dim3((DIM+4*ROWS-1)/(4*ROWS),Hv),128,0,cuda_decode_stream()>>>((float *)out->ptr, \
+    const uintptr_t vector_bases = (uintptr_t)state->ptr | (uintptr_t)qkv->ptr |
+        (snap ? (uintptr_t)snap->ptr : 0u) | (snap2 ? (uintptr_t)snap2->ptr : 0u);
+#define QWEN_GDN(ROWS, DIM, VEC) gdn_scan<ROWS,DIM,VEC><<<dim3((DIM+4*ROWS-1)/(4*ROWS),Hv),128,0,cuda_decode_stream()>>>((float *)out->ptr, \
         (float *)state->ptr,(const float *)qkv->ptr,(const float *)a->ptr,(const float *)b->ptr, \
         T,Hk,Hv,snap ? (float *)snap->ptr : NULL,st,snap2 ? (float *)snap2->ptr : NULL,st2)
-#define QWEN_GDN_DIM(DIM) case DIM: if (T > 8) { QWEN_GDN(4,DIM); } else { QWEN_GDN(1,DIM); } break
+    if (D == 128 && !(vector_bases & (alignof(float4) - 1u))) {
+        if (T > 8) { QWEN_GDN(4,128,true); }
+        else { QWEN_GDN(1,128,true); }
+        return launched();
+    }
+#define QWEN_GDN_DIM(DIM) case DIM: if (T > 8) { QWEN_GDN(4,DIM,false); } else { QWEN_GDN(1,DIM,false); } break
     switch (D) { QWEN_GDN_DIM(32); QWEN_GDN_DIM(64); QWEN_GDN_DIM(96); QWEN_GDN_DIM(128); }
 #undef QWEN_GDN_DIM
 #undef QWEN_GDN
@@ -4066,6 +4261,10 @@ extern "C" int ds4_gpu_qwen4_q8_pair_tensor(ds4_gpu_tensor *o0, ds4_gpu_tensor *
            ds4_gpu_qwen4_matmul_q8_0_tensor(o1, map, size, w1, K, M1, x, T);
 }
 
+extern "C" void ds4_gpu_qwen4_router_replayed(const ds4_gpu_tensor *selected) {
+    qwen4_cuda::decode_async.arm_router((const int *)selected->ptr);
+}
+
 extern "C" int ds4_gpu_qwen4_router_topk_tensor(ds4_gpu_tensor *sel, ds4_gpu_tensor *weights,
         const ds4_gpu_tensor *logits, const ds4_gpu_tensor *x, const void *map, uint64_t size,
         uint64_t off, uint32_t type, uint32_t K, ds4_gpu_tensor *sg, uint32_t T, uint32_t NE, uint32_t NS) {
@@ -4196,8 +4395,8 @@ static int qwen4_moe_mm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         if (!down) profile_observe(o0, T, NS, ids);
         if (!down) expert_cache_observe(o1, bytes / NE, NE, T, NS, ids);
         for (unsigned e = 0; e < NE; e++) if (uses[e] > 0) {
-            expert_cache_touch(o0 + e * (bytes / NE), 1);
-            if (!down) expert_cache_touch(o1 + e * (bytes / NE), 1);
+            expert_cache_touch(o0 + e * (bytes / NE));
+            if (!down) expert_cache_touch(o1 + e * (bytes / NE));
         }
     }
     const char *w0 = expert_weight(map,size,o0,bytes), *w1 = down ? NULL : expert_weight(map,size,o1,bytes);
@@ -4231,12 +4430,9 @@ static int qwen4_moe_mm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
             const uint64_t table_offset = (group_bytes * buffers + 255u) & ~255ull;
             if (!cuda_stream_selected_ensure_bytes(&cache.prefill_ptr, &cache.prefill_capacity,
                          table_offset + (uint64_t)NE * 2u * sizeof(char *), "Qwen grouped prefill weights")) return 0;
-            const uint64_t count_bytes = (uint64_t)NE * groups * sizeof(int);
-            const uint64_t pointer_offset = (count_bytes + sizeof(char *) - 1u) & ~(uint64_t)(sizeof(char *) - 1u);
-            int *host_counts = (int *)expert_group_host;
-            const char **ptrs = (const char **)(expert_group_host + pointer_offset);
-            memset(host_counts, 0, count_bytes);
-            memset(ptrs, 0, NE * 2u * sizeof(char *));
+            const auto metadata = expert_group_clear_metadata(NE, groups, 2);
+            int *host_counts = metadata.counts;
+            const char **ptrs = metadata.pointers;
             char *table = cache.prefill_ptr + table_offset;
             const cudaStream_t copy = overlap ? expert_copy_stream : stream;
             expert_reads_begin(o0, o1, bytes / NE, NE, width, uses, down);
@@ -4364,7 +4560,8 @@ extern "C" int ds4_gpu_qwen4_hc_combine_norm_tensor(ds4_gpu_tensor *next, const 
            ds4_gpu_qwen4_hc_norm_tensor(xn,inj,next,map,size,go,io,type,T,E,hc,ni,eps);
 }
 
-extern "C" int ds4_gpu_qwen4_mtp_stage_tensor(ds4_gpu_tensor *cat, const ds4_gpu_tensor *e,
+template<bool GROUPED>
+static int cuda_qwen4_mtp_stage_tensor(ds4_gpu_tensor *cat, const ds4_gpu_tensor *e,
         const ds4_gpu_tensor *R, const void *map, uint64_t size, uint64_t eo, uint64_t ho,
         uint32_t E, uint32_t hc, float eps) {
     using namespace qwen4_cuda;
@@ -4372,9 +4569,21 @@ extern "C" int ds4_gpu_qwen4_mtp_stage_tensor(ds4_gpu_tensor *cat, const ds4_gpu
         !tensor(e,(uint64_t)E*4) || !tensor(R,(uint64_t)hc*E*4)) return 0;
     const char *ge = weight(map,size,eo,(uint64_t)E*4), *gh = weight(map,size,ho,(uint64_t)hc*E*4);
     if (!ge || !gh) return 0;
-    mtp_stage<<<hc+1,256,0,cuda_decode_stream()>>>((float *)cat->ptr,(const float *)e->ptr,
+    mtp_stage<GROUPED><<<hc+1,256,0,cuda_decode_stream()>>>((float *)cat->ptr,(const float *)e->ptr,
         (const float *)R->ptr,(const float *)ge,(const float *)gh,E,hc,eps);
     return launched();
+}
+
+extern "C" int ds4_gpu_qwen4_mtp_stage_tensor(ds4_gpu_tensor *cat, const ds4_gpu_tensor *e,
+        const ds4_gpu_tensor *R, const void *map, uint64_t size, uint64_t eo, uint64_t ho,
+        uint32_t E, uint32_t hc, float eps) {
+    return cuda_qwen4_mtp_stage_tensor<false>(cat, e, R, map, size, eo, ho, E, hc, eps);
+}
+
+extern "C" int ds4_gpu_qwen4_mtp_stage_grouped_tensor(ds4_gpu_tensor *cat, const ds4_gpu_tensor *e,
+        const ds4_gpu_tensor *R, const void *map, uint64_t size, uint64_t eo, uint64_t ho,
+        uint32_t E, uint32_t hc, float eps) {
+    return cuda_qwen4_mtp_stage_tensor<true>(cat, e, R, map, size, eo, ho, E, hc, eps);
 }
 
 extern "C" int ds4_gpu_qwen4_mtp_combine_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *proj,
