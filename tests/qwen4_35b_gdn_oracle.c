@@ -97,6 +97,50 @@ static void run_rows(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer
     assert(ds4_gpu_end_commands());
 }
 
+static void check_packed_hc(const ds4_model *model, const ds4_layer_weights *layer) {
+    enum { ROWS = 16, STREAMS = 4, RANK = 256, WIDTH = STREAMS * E };
+    const ds4_tensor *packed = layer->hc_attn_down_inject;
+    assert(packed && layer->hc_attn_down.bytes + layer->hc_attn_inject.bytes == packed->bytes);
+    assert(layer->hc_attn_inject.abs_offset == packed->abs_offset + layer->hc_attn_down.bytes);
+
+    ds4_qwen4_gpu_graph g = {0};
+    g.R = alloc_f32(ROWS * WIDTH);
+    g.xn = alloc_f32(ROWS * WIDTH);
+    g.lo = alloc_f32(ROWS * RANK);
+    g.inj = alloc_f32(ROWS * STREAMS * STREAMS * 8);
+    g.mixed = alloc_f32(ROWS * E);
+    g.blk = alloc_f32(ROWS * E);
+    float *residual = xmalloc(ROWS * WIDTH * sizeof(float));
+    float *mixed = xmalloc(ROWS * E * sizeof(float));
+    float *block = xmalloc(ROWS * E * sizeof(float));
+    for (size_t i = 0; i < ROWS * WIDTH; i++)
+        residual[i] = (float)((int)((i * 193u + i / WIDTH * 21u) % 509u) - 254) / 1024.0f;
+    for (size_t i = 0; i < ROWS * E; i++)
+        block[i] = residual[i] * 0.125f;
+
+    assert(ds4_gpu_tensor_write(g.R, 0, residual, ROWS * WIDTH * sizeof(float)));
+    assert(ds4_gpu_tensor_write(g.blk, 0, block, ROWS * E * sizeof(float)));
+    assert(ds4_gpu_begin_commands());
+    assert(qwen4_graph_hc_mix(&g, model, layer->hc_attn_norm, &layer->hc_attn_down,
+                             layer->hc_attn_up, &layer->hc_attn_inject, ROWS));
+    assert(ds4_gpu_qwen4_hc_combine_tensor(g.R, g.blk, g.inj, ROWS, E, STREAMS));
+    assert(ds4_gpu_end_commands());
+
+    for (size_t row = 0; row < ROWS; row++) {
+        float inject[STREAMS];
+        qwen4_ref_hc_mix(model, residual + row * WIDTH, layer->hc_attn_norm, &layer->hc_attn_down,
+                         layer->hc_attn_up, &layer->hc_attn_inject, mixed + row * E, inject);
+        qwen4_ref_hc_combine(residual + row * WIDTH, block + row * E, inject);
+    }
+    check("packed HC mixed input", g.mixed, mixed, ROWS * E, 5e-5f);
+    check("packed HC residual", g.R, residual, ROWS * WIDTH, 5e-5f);
+    free(block);
+    free(mixed);
+    free(residual);
+    ds4_gpu_tensor *owned[] = {g.R, g.xn, g.lo, g.inj, g.mixed, g.blk};
+    for (size_t i = 0; i < sizeof(owned) / sizeof(*owned); i++) ds4_gpu_tensor_free(owned[i]);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) ds4_die("usage: qwen4_35b_gdn_oracle Q6-SHARD-00001");
     ds4_model m;
@@ -111,6 +155,7 @@ int main(int argc, char **argv) {
     assert(ds4_gpu_init());
     ds4_gpu_set_quality(true);
     assert(ds4_gpu_set_model_fd_for_map(m.fd, m.map));
+    check_packed_hc(&m, l);
     ds4_qwen4_gpu_graph g = {0};
     g.mixed = alloc_f32(PREFILL * E);
     g.qkv = alloc_f32(PREFILL * C);

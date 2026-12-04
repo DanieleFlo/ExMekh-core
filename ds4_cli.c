@@ -333,6 +333,7 @@ static bool is_rendered_chat_prompt(const char *prompt) {
         "<｜User｜>",
         "[gMASK]",
         "<sop>",
+        "<|im_start|>",
         "<|system|>",
         "<|user|>",
         "<|assistant|>",
@@ -483,16 +484,26 @@ static void build_chat_prompt(ds4_engine *engine,
     ds4_chat_append_assistant_prefix(engine, out, think_mode);
 }
 
+static ds4_prompt_format cli_prompt_format(const cli_generation_options *gen) {
+    if (gen->raw_prompt) return DS4_PROMPT_LITERAL;
+    return is_rendered_chat_prompt(gen->prompt) ? DS4_PROMPT_RENDERED_CHAT : DS4_PROMPT_CHAT;
+}
+
 static void build_prompt(ds4_engine *engine, const cli_generation_options *gen, ds4_tokens *out) {
-    if (gen->raw_prompt) {
-        ds4_tokenize_text(engine, gen->prompt ? gen->prompt : "", out);
-    } else if (is_rendered_chat_prompt(gen->prompt)) {
+    switch (cli_prompt_format(gen)) {
+    case DS4_PROMPT_LITERAL:
+        ds4_tokenize_text(engine, gen->prompt, out);
+        break;
+    case DS4_PROMPT_RENDERED_CHAT:
         ds4_tokenize_rendered_chat(engine, gen->prompt, out);
-    } else if (gen->prefix.count == 0) {
-        ds4_encode_chat_prompt(engine, gen->system, gen->prompt,
-                               cli_effective_think_mode(gen), out);
-    } else {
-        build_chat_prompt(engine, gen, out);
+        break;
+    case DS4_PROMPT_CHAT:
+        if (gen->prefix.count == 0) {
+            ds4_encode_chat_prompt(engine, gen->system, gen->prompt, cli_effective_think_mode(gen), out);
+        } else {
+            build_chat_prompt(engine, gen, out);
+        }
+        break;
     }
 }
 
@@ -2295,19 +2306,16 @@ int main(int argc, char **argv) {
             free(cfg.prompt_owned);
             return 2;
         }
-        int rc;
-        if (cfg.gen.raw_prompt || is_rendered_chat_prompt(cfg.gen.prompt)) {
-            rc = ds4_dump_text_tokenization(cfg.engine.model_path,
-                                            cfg.gen.prompt,
-                                            stdout);
-        } else {
-            rc = ds4_dump_chat_tokenization(cfg.engine.model_path,
-                                            cfg.gen.system,
-                                            cfg.gen.prompt,
-                                            cfg.gen.think_mode,
-                                            cfg.gen.ctx_size,
-                                            stdout);
-        }
+        const ds4_tokenization_request request = {
+            .model_path = cfg.engine.model_path,
+            .ple_path = cfg.engine.ple_path,
+            .system = cfg.gen.system,
+            .text = cfg.gen.prompt,
+            .format = cli_prompt_format(&cfg.gen),
+            .think_mode = cli_effective_think_mode(&cfg.gen),
+            .context_size = cfg.gen.ctx_size,
+        };
+        const int rc = ds4_dump_tokenization(&request, stdout);
         ds4_dist_options_free(cfg.dist);
         ds4_prompt_prefix_free(&cfg.gen.prefix);
         free(cfg.prompt_owned);

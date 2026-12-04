@@ -1,5 +1,9 @@
 # Qwen4-35B-A3B · preparazione e compatibilità
 
+L'integrazione testuale su CUDA e i risultati QSA, HyperConnections,
+MoE e storage del profilo UD-Q6_K_XL sono nel
+[rapporto T08–T14](../diagnostics/qwen4-35b-text-runtime.md).
+
 ## T00 · Ambiente e revisioni
 
 Rilevazione del 4 dicembre 2026 su `feature/qwen4-35b`, creato dal commit

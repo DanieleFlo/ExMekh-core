@@ -3745,6 +3745,8 @@ int ds4_gpu_qwen4_moe_mm_down_tensor(
         uint32_t weight_type, uint32_t n_expert, uint32_t n_tokens, uint32_t n_slots, uint32_t n_out,
         uint32_t ff_dim, uint32_t out_dim, uint32_t list_cap);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+/* Copy borrowed host rows into the CUDA transfer pool before returning. */
+int ds4_gpu_qwen4_ple_upload_tensor(ds4_gpu_tensor *out, const float *rows, uint64_t bytes);
 /* Optional bounded prefill upload before routing; disabled paths are no-ops. */
 int ds4_gpu_qwen4_moe_prefill_ahead(const void *model_map, uint64_t model_size,
         uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset,

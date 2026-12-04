@@ -4441,6 +4441,8 @@ int main(void) {
     test_moe_grouped(&arena);
 #endif
     test_hc_mix_prefetch(&arena);
+    test_hc(&arena, 2048, 256, 1, 8u);
+    test_hc(&arena, 2048, 256, 16, 8u);
     test_hc(&arena, 2560, 320, 3, 1u);
     test_hc(&arena, 2560, 320, 2, 1u);
     test_hc(&arena, 2560, 320, 2, 0u);
@@ -4461,6 +4463,9 @@ int main(void) {
     test_idx_select(4, 70001, 512, 69000);
     test_idx_select(3, 600, 512, 599);
     test_idx_select(2, 3000, 512, 520);
+    test_attn_mm_keys(5, 2048, false, 512, 16, true);
+    test_attn_mm_keys(2, 2051, true, 512, 16, true);
+    test_attn_mm_keys(9, 16401, true, 512, 16, false);
     test_attn_mm(40, 0, false);
     test_attn_mm(37, 3000, true);
     test_attn_mm(3, 100, true);
@@ -4477,10 +4482,12 @@ int main(void) {
     test_ple(&arena, 2560, 3);
     test_ple(&arena, 64, 12);
     printf("router\n");
+    test_router(&arena, 256, 8, 16);
     test_router(&arena, 512, 10, 3);
     test_router(&arena, 32, 10, 5);
     printf("attention\n");
     test_attention(&arena, 24, 2, 256, 64, 4, 128, 2, 21);
+    test_attention(&arena, 16, 2, 256, 64, 4, 128, 2, 21);
     test_attention(&arena, 4, 2, 32, 8, 4, 32, 2, 30);
 #ifdef __APPLE__
     test_attention_rows(&arena);

@@ -81,12 +81,12 @@ static void create_fixture(void) {
         ds4_layer_weights *l = &w->layer[i];
         l->hc_attn_norm = norm(hc);
         l->hc_ffn_norm = norm(hc);
-        l->hc_attn_down = projection(hc, rank);
-        l->hc_ffn_down = projection(hc, rank);
+        l->hc_attn_down = *projection(hc, rank);
+        l->hc_ffn_down = *projection(hc, rank);
         l->hc_attn_up = projection(rank, hc);
         l->hc_ffn_up = projection(rank, hc);
-        l->hc_attn_inject = projection(hc, DS4_N_HC);
-        l->hc_ffn_inject = projection(hc, DS4_N_HC);
+        l->hc_attn_inject = *projection(hc, DS4_N_HC);
+        l->hc_ffn_inject = *projection(hc, DS4_N_HC);
         l->ffn_gate_inp = projection(e, DS4_N_EXPERT);
         l->ffn_gate_inp_shexp = projection(e, 1);
         l->ffn_gate_exps = experts(e, DS4_N_FF_EXP);

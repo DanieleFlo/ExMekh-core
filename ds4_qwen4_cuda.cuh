@@ -2996,6 +2996,16 @@ extern "C" int ds4_gpu_qwen4_gdn_out_tensor(ds4_gpu_tensor *out, const ds4_gpu_t
     return launched();
 }
 
+extern "C" int ds4_gpu_qwen4_ple_upload_tensor(ds4_gpu_tensor *out, const float *rows, uint64_t bytes) {
+    using namespace qwen4_cuda;
+    if (!rows || !bytes || !tensor(out, bytes)) return 0;
+    /* A transfer batch may borrow its source. PLE scratch is reused once
+     * the call returns, so this path submits immediately and owns the copy. */
+    if (transfer_batch_on || !transfer_prepare())
+        return ds4_gpu_tensor_write(out, 0, rows, bytes);
+    return transfer_upload(out->ptr, rows, bytes, cuda_decode_stream());
+}
+
 extern "C" int ds4_gpu_qwen4_ple_gate_tensor(ds4_gpu_tensor *gated, ds4_gpu_tensor *normed,
         const ds4_gpu_tensor *R, const ds4_gpu_tensor *key, const ds4_gpu_tensor *val,
         const void *map, uint64_t size, uint64_t ko, uint64_t qo, uint64_t co,

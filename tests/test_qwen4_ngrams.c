@@ -101,9 +101,21 @@ static void test_split_ple(void) {
     model_close(&m);
 
     assert(!unlink(shard));
-    model_open_with_ple(&m, backbone, override, false, false);
-    assert(qwen4_ngram_row(&m, row, out) && out[0] == 2.0f && out[127] == 2.0f);
-    model_close(&m);
+    const char *mode = getenv("DS4_QWEN4_ENGRAM_MODE");
+    char *saved_mode = mode ? strdup(mode) : NULL;
+    assert(!mode || saved_mode);
+    const char *modes[] = {"pread", "mmap", "cached"};
+    for (size_t i = 0; i < sizeof(modes) / sizeof(*modes); i++) {
+        assert(setenv("DS4_QWEN4_ENGRAM_MODE", modes[i], 1) == 0);
+        model_open_with_ple(&m, backbone, override, false, false);
+        float first[128];
+        assert(qwen4_ngram_row(&m, row, first) && first[0] == 2.0f && first[127] == 2.0f);
+        assert(qwen4_ngram_row(&m, row, out) && memcmp(first, out, sizeof(first)) == 0);
+        model_close(&m);
+    }
+    assert(saved_mode ? setenv("DS4_QWEN4_ENGRAM_MODE", saved_mode, 1) == 0 :
+                        unsetenv("DS4_QWEN4_ENGRAM_MODE") == 0);
+    free(saved_mode);
     expect_split_open_failure(backbone, NULL);
 
     split_ple_fixture(override, 1, 2, 3, row + 1, 0x4000);

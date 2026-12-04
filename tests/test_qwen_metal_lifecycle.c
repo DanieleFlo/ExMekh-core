@@ -143,8 +143,9 @@ int main(int argc, char **argv) {
     e.weights.ple_embd = &ngram;
     for (unsigned i = 0; i < DS4_N_LAYER; i++) {
         ds4_layer_weights *l = &e.weights.layer[i];
-        l->hc_attn_up = l->hc_attn_inject = l->hc_ffn_up = l->hc_ffn_inject = &dense;
-        l->hc_attn_down = l->hc_ffn_down = &dense;
+        l->hc_attn_up = l->hc_ffn_up = &dense;
+        l->hc_attn_inject = l->hc_ffn_inject = dense;
+        l->hc_attn_down = l->hc_ffn_down = dense;
         l->lin_alpha = l->lin_beta = dense;
         l->ffn_gate_exps = l->ffn_up_exps = l->ffn_down_exps = &dense;
         l->nextn_eh_proj = l->nextn_hc_head_down = l->nextn_hc_head_up = &dense;

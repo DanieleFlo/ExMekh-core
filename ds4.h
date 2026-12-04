@@ -470,6 +470,23 @@ int ds4_engine_collect_imatrix(ds4_engine *e,
                                int max_tokens,
                                int min_expert_samples);
 void ds4_engine_dump_tokens(ds4_engine *e, const ds4_tokens *tokens);
+typedef enum {
+    DS4_PROMPT_LITERAL,
+    DS4_PROMPT_RENDERED_CHAT,
+    DS4_PROMPT_CHAT,
+} ds4_prompt_format;
+
+typedef struct {
+    const char *model_path;
+    const char *ple_path;
+    const char *system;
+    const char *text;
+    ds4_prompt_format format;
+    ds4_think_mode think_mode;
+    int context_size;
+} ds4_tokenization_request;
+
+int ds4_dump_tokenization(const ds4_tokenization_request *request, FILE *fp);
 int ds4_dump_text_tokenization(const char *model_path, const char *text, FILE *fp);
 int ds4_dump_chat_tokenization(const char *model_path,
                                const char *system,
