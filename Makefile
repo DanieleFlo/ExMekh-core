@@ -1,6 +1,6 @@
 CC ?= cc
 UNAME_S := $(shell uname -s)
-DS4_API_HEADERS = ds4.h ds4_runtime.h ds4_resources.h ds4_executor.h
+DS4_API_HEADERS = ds4.h ds4_runtime.h ds4_resources.h ds4_executor.h ds4_qwen4_plan.h ds4_env.h
 
 CPU_SUPPORT_OBJS = ds4_runtime.o ds4_executor.o ds4_bundle.o ds4_resources.o ds4_checkpoint.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_layer_pack.o
 CPU_CORE_OBJS = ds4_cpu.o $(CPU_SUPPORT_OBJS)
@@ -884,7 +884,7 @@ else
 endif
 
 ds4.o ds4_cpu.o ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o ds4_metal.o ds4_cuda.o ds4_rocm.o tests/test_qwen4_cuda.o tests/test_qwen4_kernels.o tests/test_qwen4_ngram_state.o: ds4_qwen4_vision.h
-ds4.o ds4_cpu.o ds4_server.o ds4_server_cpu.o ds4_server_test.o ds4_test.o ds4_tp.o ds4_cpu_test_hooks.o ds4_test_hooks.o ds4_cuda_test_hooks.o tests/test_server_agentic_payload.o tests/test_qwen4_cuda.o: ds4_qwen4_runtime.h
+ds4.o ds4_cpu.o ds4_server.o ds4_server_cpu.o ds4_server_test.o ds4_test.o ds4_tp.o ds4_cpu_test_hooks.o ds4_test_hooks.o ds4_cuda_test_hooks.o tests/test_server_agentic_payload.o tests/test_qwen4_cuda.o: ds4_qwen4_runtime.h ds4_linux_memory.h
 
 ds4_cuda.o: ds4_cuda.cu ds4_read_queue.h ds4_qwen4_expert_cache.h ds4_qwen4_cpu.h ds4_qwen4_hybrid.cuh ds4_qwen4_transfer.cuh ds4_qwen4_profile.cuh ds4_qwen4_residency.cuh ds4_qwen4_kv.cuh ds4_qwen4_runtime.h ds4_qwen4_tuning.cuh ds4_qwen.h ds4_env.h ds4_gpu.h ds4_gpu_tp.h ds4_gpu_mgpu.h ds4_linux_memory.h ds4_deepseek41_gpu.h ds4_deepseek41_cuda.cuh ds4_glm53_vision_gpu.cuh ds4_deepseek4_vision_gpu.cuh ds4_qwen4_cuda.cuh ds4_image.h ds4_iq2_tables_cuda.inc cuda/mmq/ds4_mmq.h
 	$(NVCC) $(NVCCFLAGS) -c -o $@ ds4_cuda.cu
@@ -1412,7 +1412,7 @@ clean:
 	rm -f tests/test_metal_tp_cancel
 	rm -f ds4 ds4-server ds4-bench ds4-eval ds4_cpu ds4_native ds4_server_test ds4_test gguf-tools/quality-testing/score_official gguf-tools/quality-testing/score_official.o speed-bench/metal_decode_schedule_bench speed-bench/metal_prefill_variant_bench speed-bench/*.o tests/test_q4k_dot tests/test_mxfp4_dot tests/test_mxfp4_metal tests/test_mxfp4_rocm tests/test_mxfp4_cuda tests/test_metal_session_batch tests/test_metal_moe_prefill tests/test_qwen4_moe_mm_specialize tests/test_qwen4_conv_parallel tests/test_q8_prefill_variants tests/test_metal_dense_mpp tests/test_glm53_kda tests/test_glm53_kda_rocm tests/test_glm53_vision_engine tests/test_glm53_vision_prompt tests/test_deepseek4_vision_image tests/test_prompt_prefix tests/test_gpu_xdev tests/test_gpu_model_cache tests/test_gpu_lookup_cache_strict tests/test_engine_mgpu_refusal tests/test_engine_mgpu_runtime tests/test_engine_correctness tests/test_sampling tests/test_cuda_session_batch tests/test_cuda_mixed_batch tests/*.o *.o tests/cuda_long_context_smoke tests/cuda_long_context_smoke.o
 	rm -f tests/test_image_decode
-	rm -f tests/test_read_queue tests/test_file_reader tests/test_qwen4_expert_cache tests/test_qwen4_kernels tests/test_qwen4_cuda tests/test_qwen4_vision tests/test_qwen4_prefill
+	rm -f tests/test_read_queue tests/test_file_reader tests/test_qwen4_expert_cache tests/test_qwen4_plan tests/test_qwen4_kernels tests/test_qwen4_cuda tests/test_qwen4_vision tests/test_qwen4_prefill
 	rm -f speed-bench/session_concurrency_bench
 
 # The active tokenizer includes generated Unicode classes.
@@ -1421,7 +1421,7 @@ ds4.o ds4_cpu.o ds4_cpu_test_hooks.o: ds4_qwen4_unicode.inc
 # Host policy regression; actual CUDA replacement is covered by forced-cache
 # pressure runs of the Qwen4 kernel/model suites.
 tests/test_qwen4_expert_cache: tests/test_qwen4_expert_cache.c ds4_qwen4_expert_cache.h
-	$(CC) $(QUALITY_CFLAGS) -I. -o $@ $<
+	$(CC) $(QUALITY_CFLAGS) -I. -o $@ $< -lm
 
 .PHONY: test-qwen4-expert-cache
 tests/test_qwen4_cpu: tests/test_qwen4_cpu.c ds4_qwen4_cpu.c ds4_qwen4_cpu.h ds4_qwen4_cpu_internal.h ds4_qwen4_cpu_sign_masks.inc ds4_iq2_tables_cuda.inc
@@ -1436,6 +1436,13 @@ tests/test_qwen4_ranks: tests/test_qwen4_ranks.cpp ds4_qwen4_ranks.cuh ds4_qwen4
 
 test-qwen4-expert-cache: tests/test_qwen4_expert_cache
 	./tests/test_qwen4_expert_cache
+
+tests/test_qwen4_plan: tests/test_qwen4_plan.c ds4_ssd.c ds4_qwen4_plan.h ds4_linux_memory.h ds4_ssd.h ds4_env.h
+	$(CC) $(QUALITY_CFLAGS) -I. -o $@ tests/test_qwen4_plan.c ds4_ssd.c -lm
+
+.PHONY: test-qwen4-plan
+test-qwen4-plan: tests/test_qwen4_plan
+	./tests/test_qwen4_plan
 
 # Host queue lifetime and bounded concurrency; no model/GPU required.
 tests/test_read_queue: tests/test_read_queue.c ds4_read_queue.h

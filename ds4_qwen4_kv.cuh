@@ -38,13 +38,13 @@ static kv_cache *kv_prefill_owner[2];
 static unsigned kv_prefill_rows[2], kv_prefill_hand;
 
 static bool kv_prefill_stage_requested(void) {
-    const char *policy = getenv("DS4_CUDA_QWEN4_EXPERT_POLICY");
-    return ds4_env_flag_enabled("DS4_CUDA_QWEN4_KV_PREFILL_STAGE", policy && !strcmp(policy, "stable"));
+    return ds4_env_flag_enabled("DS4_CUDA_QWEN4_KV_PREFILL_STAGE",
+                                expert_eviction_policy_current() == EXPERT_POLICY_STABLE);
 }
 
 static bool kv_prefill_prefetch_requested(void) {
-    const char *policy = getenv("DS4_CUDA_QWEN4_EXPERT_POLICY");
-    return ds4_env_flag_enabled("DS4_CUDA_QWEN4_KV_PREFETCH", policy && !strcmp(policy, "stable"));
+    return ds4_env_flag_enabled("DS4_CUDA_QWEN4_KV_PREFETCH",
+                                expert_eviction_policy_current() == EXPERT_POLICY_STABLE);
 }
 
 static int kv_prefill_invalidate(kv_cache *c) {

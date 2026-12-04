@@ -67,6 +67,12 @@ void ds4_gpu_legacy_model_release(void);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
 /* Engine capability: select only for Flash on a single CUDA device. */
 int ds4_gpu_qwen4_set_tiered_cache(bool enabled);
+int ds4_gpu_device_memory_info(uint64_t *free_bytes, uint64_t *total_bytes);
+int ds4_gpu_qwen4_set_memory_plan(uint64_t weight_limit_bytes,
+                                  uint64_t expert_budget_bytes,
+                                  uint64_t ram_budget_bytes,
+                                  bool ram_budget_explicit,
+                                  int ram_pageable_override);
 /* Called after allocating the configured context, before caching weights.
  * Dense bytes exclude CPU embeddings and routed experts; complete-expert
  * sizes include gate/up/down, including their GGUF padding. */
@@ -88,6 +94,9 @@ int ds4_gpu_qwen4_kv_truncate(const ds4_gpu_tensor *key, unsigned rows);
 int ds4_gpu_qwen4_kv_prefetch(const ds4_gpu_tensor *key, unsigned position, unsigned tokens);
 /* Metadata snapshot: call under the engine's inference serialization guard. */
 int ds4_gpu_qwen4_tier_stats_get(ds4_gpu_qwen4_tier_stats *out);
+int ds4_gpu_qwen4_layer_stats_get(ds4_gpu_qwen4_layer_cache_stats *out,
+                                  uint32_t max_layers, uint32_t *out_count);
+int ds4_gpu_qwen4_expert_preload_warm(uint64_t max_bytes);
 int ds4_gpu_qwen4_moe_hybrid_tensor(ds4_gpu_tensor *mid, ds4_gpu_tensor *part,
         const ds4_gpu_tensor *x, const ds4_gpu_tensor *selected, const void *model_map, uint64_t model_size,
         uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset,

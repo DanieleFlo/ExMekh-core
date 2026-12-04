@@ -821,6 +821,240 @@ static bool ram_budget_set;
 static std::vector<uint64_t> ram_bytes;
 static std::unordered_map<uint64_t, size_t> ram_slot_by_offset;
 static uint64_t ram_reserved, ram_hits, ram_misses, ram_evictions, expert_disk_bytes, expert_disk_reads, expert_demotions, expert_h2d_bytes;
+static uint64_t decode_expert_hits, decode_expert_misses, decode_h2d_bytes, decode_ssd_bytes;
+static double expert_h2d_seconds, expert_gpu_wait_seconds;
+
+/* Tracks async D2H demotions and pinned H2D reads per RAM slot so host reuse
+ * synchronizes lazily only when a specific slot is still in flight. */
+class expert_ram_fences {
+    std::vector<uint64_t> demote_gen, read_gen;
+    uint64_t demote_counter = 0, demote_synced_gen = 0;
+    uint64_t read_counter = 0, read_synced_gen = 0;
+    cudaEvent_t demote_done = NULL, read_done = NULL;
+    cudaStream_t demote_stream = NULL, read_stream = NULL;
+public:
+    void on_slot_added(void) {
+        demote_gen.push_back(0);
+        read_gen.push_back(0);
+    }
+    int record_demote(size_t index, cudaStream_t stream) {
+        if (!demote_done &&
+            !cuda_ok(cudaEventCreateWithFlags(&demote_done, cudaEventDisableTiming), "Qwen RAM demote event"))
+            return 0;
+        if (!cuda_ok(cudaEventRecord(demote_done, stream), "Qwen expert demotion record")) return 0;
+        demote_gen[index] = ++demote_counter;
+        demote_stream = stream;
+        return 1;
+    }
+    int record_read(size_t index, cudaStream_t stream) {
+        if (!read_done &&
+            !cuda_ok(cudaEventCreateWithFlags(&read_done, cudaEventDisableTiming), "Qwen RAM H2D event"))
+            return 0;
+        if (!cuda_ok(cudaEventRecord(read_done, stream), "Qwen RAM H2D record")) return 0;
+        read_gen[index] = ++read_counter;
+        read_stream = stream;
+        return 1;
+    }
+    int sync_host(size_t index) {
+        if (index < demote_gen.size() && demote_gen[index] > demote_synced_gen && demote_done) {
+            if (!cuda_ok(cudaEventSynchronize(demote_done), "Qwen RAM demote sync")) return 0;
+            demote_synced_gen = demote_counter;
+        }
+        if (index < read_gen.size() && read_gen[index] > read_synced_gen && read_done) {
+            if (!cuda_ok(cudaEventSynchronize(read_done), "Qwen RAM H2D source sync")) return 0;
+            read_synced_gen = read_counter;
+        }
+        return 1;
+    }
+    int wait_demote_stream(size_t index, cudaStream_t consumer) const {
+        if (index < demote_gen.size() && demote_gen[index] > demote_synced_gen &&
+            demote_done && consumer != demote_stream) {
+            if (!cuda_ok(cudaStreamWaitEvent(consumer, demote_done, 0), "Qwen RAM demote dependency"))
+                return 0;
+        }
+        return 1;
+    }
+    void reset(void) {
+        if (demote_done) (void)cudaEventDestroy(demote_done);
+        if (read_done) (void)cudaEventDestroy(read_done);
+        demote_done = NULL; read_done = NULL;
+        demote_stream = NULL; read_stream = NULL;
+        demote_counter = demote_synced_gen = 0;
+        read_counter = read_synced_gen = 0;
+        demote_gen.clear(); read_gen.clear();
+    }
+};
+static expert_ram_fences ram_fences;
+
+struct expert_layer_desc {
+    uint64_t gate, up, down;
+    uint64_t gu_bytes, down_bytes;
+    unsigned experts;
+};
+
+/* Maps weight byte offsets back to model layers and aggregates per-layer
+ * hit/miss/eviction/transfer telemetry independently of replacement policy. */
+class expert_layer_tracker {
+    std::vector<expert_layer_desc> descs;
+    std::unordered_map<uint64_t, unsigned> by_gate;
+    std::vector<ds4_gpu_qwen4_layer_cache_stats> stats;
+    unsigned last_layer = UINT_MAX;
+
+    static bool contains(const expert_layer_desc &d, uint64_t off) {
+        const uint64_t gu_span = d.gu_bytes * d.experts;
+        const uint64_t dn_span = d.down_bytes * d.experts;
+        return (off >= d.gate && off - d.gate < gu_span) ||
+               (off >= d.up && off - d.up < gu_span) ||
+               (off >= d.down && off - d.down < dn_span);
+    }
+public:
+    struct warm_candidate { uint64_t off, bytes, freq; };
+    bool empty(void) const { return descs.empty(); }
+    void register_layers(const ds4_gpu_qwen4_expert_layout *layers, uint32_t count) {
+        descs.clear(); by_gate.clear();
+        stats.assign(count, ds4_gpu_qwen4_layer_cache_stats{});
+        descs.reserve(count);
+        last_layer = UINT_MAX;
+        for (uint32_t l = 0; l < count; l++) {
+            const uint64_t gb = expert_row_bytes(layers[l].gu_type, layers[l].embd) * layers[l].ff;
+            const uint64_t db = expert_row_bytes(layers[l].down_type, layers[l].ff) * layers[l].embd;
+            descs.push_back({layers[l].gate, layers[l].up, layers[l].down, gb, db, layers[l].experts});
+            by_gate[layers[l].gate] = l;
+        }
+    }
+    unsigned layer_for_offset(uint64_t off) {
+        if (descs.empty()) return UINT_MAX;
+        if (last_layer < descs.size() && contains(descs[last_layer], off)) return last_layer;
+        for (unsigned l = 0; l < (unsigned)descs.size(); l++) {
+            if (contains(descs[l], off)) { last_layer = l; return l; }
+        }
+        return UINT_MAX;
+    }
+    const expert_layer_desc *find_by_gate(uint64_t gate, unsigned NE) const {
+        const auto found = by_gate.find(gate);
+        if (found != by_gate.end() && found->second < descs.size() &&
+            descs[found->second].experts == NE)
+            return &descs[found->second];
+        return NULL;
+    }
+    void record_hit(unsigned layer, bool is_decode) {
+        if (layer >= stats.size()) return;
+        stats[layer].hits++;
+        if (is_decode) stats[layer].decode_hits++;
+    }
+    void record_miss(unsigned layer, bool is_decode) {
+        if (layer >= stats.size()) return;
+        stats[layer].misses++;
+        if (is_decode) stats[layer].decode_misses++;
+    }
+    void record_admit(unsigned layer, uint64_t bytes) {
+        if (layer >= stats.size()) return;
+        stats[layer].resident_slots++;
+        stats[layer].resident_bytes += bytes;
+    }
+    void record_evict(uint64_t old_off, uint64_t old_bytes, unsigned new_layer, uint64_t new_bytes) {
+        const unsigned old_layer = layer_for_offset(old_off);
+        if (old_layer < stats.size()) {
+            stats[old_layer].evictions++;
+            if (stats[old_layer].resident_slots) stats[old_layer].resident_slots--;
+            if (stats[old_layer].resident_bytes >= old_bytes) stats[old_layer].resident_bytes -= old_bytes;
+        }
+        record_admit(new_layer, new_bytes);
+    }
+    void record_ssd(uint64_t off, uint64_t bytes, bool is_decode) {
+        const unsigned l = layer_for_offset(off);
+        if (l >= stats.size()) return;
+        stats[l].ssd_bytes += bytes;
+        if (is_decode) stats[l].decode_ssd_bytes += bytes;
+    }
+    void record_h2d(uint64_t off, uint64_t bytes, bool is_decode) {
+        const unsigned l = layer_for_offset(off);
+        if (l >= stats.size()) return;
+        stats[l].h2d_bytes += bytes;
+        if (is_decode) stats[l].decode_h2d_bytes += bytes;
+    }
+    void log_summary(uint64_t dec_h2d_bytes, uint64_t dec_ssd_bytes) const {
+        if (stats.empty()) return;
+        double min_hr = 100.0, max_hr = 0.0, sum_hr = 0.0;
+        double min_dhr = 100.0, max_dhr = 0.0, sum_dhr = 0.0;
+        unsigned active_layers = 0, active_dec = 0;
+        const bool per_layer = ds4_env_flag_enabled("DS4_CUDA_QWEN4_LAYER_STATS", 0);
+        for (unsigned l = 0; l < (unsigned)stats.size(); l++) {
+            const auto &st = stats[l];
+            const uint64_t tot = st.hits + st.misses;
+            const uint64_t dtot = st.decode_hits + st.decode_misses;
+            if (tot) {
+                const double hr = 100.0 * (double)st.hits / (double)tot;
+                min_hr = std::min(min_hr, hr); max_hr = std::max(max_hr, hr);
+                sum_hr += hr; active_layers++;
+            }
+            if (dtot) {
+                const double dhr = 100.0 * (double)st.decode_hits / (double)dtot;
+                min_dhr = std::min(min_dhr, dhr); max_dhr = std::max(max_dhr, dhr);
+                sum_dhr += dhr; active_dec++;
+            }
+            if (per_layer && tot) {
+                fprintf(stderr, "ds4: Qwen layer=%02u hit=%.1f%% (%llu/%llu) dec_hit=%.1f%% (%llu/%llu) evict=%llu h2d=%.1fMiB ssd=%.1fMiB res_slots=%llu\n",
+                        l, 100.0 * (double)st.hits / (double)tot,
+                        (unsigned long long)st.hits, (unsigned long long)tot,
+                        dtot ? 100.0 * (double)st.decode_hits / (double)dtot : 0.0,
+                        (unsigned long long)st.decode_hits, (unsigned long long)dtot,
+                        (unsigned long long)st.evictions,
+                        (double)st.h2d_bytes / 1048576.0, (double)st.ssd_bytes / 1048576.0,
+                        (unsigned long long)st.resident_slots);
+            }
+        }
+        if (active_layers) {
+            fprintf(stderr, "ds4: Qwen layer hit_rate layers=%u min=%.1f%% avg=%.1f%% max=%.1f%% decode_hit=%.1f%% (min=%.1f%% max=%.1f%% dec_h2d=%.1fMiB dec_ssd=%.1fMiB)\n",
+                    active_layers, min_hr, sum_hr / active_layers, max_hr,
+                    active_dec ? sum_dhr / active_dec : 0.0,
+                    active_dec ? min_dhr : 0.0, active_dec ? max_dhr : 0.0,
+                    (double)dec_h2d_bytes / 1048576.0, (double)dec_ssd_bytes / 1048576.0);
+        }
+    }
+    int export_stats(ds4_gpu_qwen4_layer_cache_stats *out, uint32_t max_layers, uint32_t *out_count) const {
+        if (!out_count) return 0;
+        const uint32_t count = (uint32_t)stats.size();
+        *out_count = count;
+        if (!out || !max_layers) return 1;
+        const uint32_t copy = std::min(count, max_layers);
+        for (uint32_t i = 0; i < copy; i++) out[i] = stats[i];
+        return 1;
+    }
+    std::vector<warm_candidate> collect_warm_candidates(
+            const std::unordered_map<uint64_t, size_t> &resident,
+            const std::unordered_map<uint64_t, uint64_t> &frequencies) const {
+        std::vector<warm_candidate> list;
+        list.reserve(frequencies.size());
+        for (const auto &d : descs) {
+            const uint64_t bases[3] = {d.gate, d.up, d.down};
+            const uint64_t szs[3] = {d.gu_bytes, d.gu_bytes, d.down_bytes};
+            for (unsigned w = 0; w < 3; w++) {
+                for (unsigned e = 0; e < d.experts; e++) {
+                    const uint64_t off = bases[w] + (uint64_t)e * szs[w];
+                    if (resident.count(off)) continue;
+                    const auto it = frequencies.find(off);
+                    if (it != frequencies.end() && it->second > 0)
+                        list.push_back({off, szs[w], it->second});
+                }
+            }
+        }
+        return list;
+    }
+    void reset(void) {
+        descs.clear(); by_gate.clear(); stats.clear();
+        last_layer = UINT_MAX;
+    }
+};
+static expert_layer_tracker expert_layers;
+
+struct expert_decay_window {
+    unsigned experts = 0;
+    unsigned step = 0;
+    double total_weight = 0.0;
+    std::vector<double> scores;
+};
+static std::unordered_map<uint64_t, expert_decay_window> expert_decays;
 static FILE *expert_trace;
 static bool expert_trace_opened;
 /* The list builder gives a new generation even when a session reuses the same
@@ -852,6 +1086,45 @@ static double victim_cpu_seconds;
  * next forward; current physical residency and budgets remain independent. */
 static std::vector<char> expert_restored_payload;
 
+enum expert_eviction_policy {
+    EXPERT_POLICY_RECENT = 0,
+    EXPERT_POLICY_LRU = 1,
+    EXPERT_POLICY_DECAY = 2,
+    EXPERT_POLICY_STABLE = 3
+};
+
+enum expert_prefill_admit_policy {
+    EXPERT_PREFILL_ADMIT_ALWAYS = 0,
+    EXPERT_PREFILL_ADMIT_FILL = 1,
+    EXPERT_PREFILL_ADMIT_NEVER = 2
+};
+
+static expert_eviction_policy expert_eviction_policy_current(void) {
+    const char *policy = getenv("DS4_CUDA_QWEN4_EXPERT_POLICY");
+    if (!policy || !*policy) return EXPERT_POLICY_RECENT;
+    if (!strcmp(policy, "lru")) return EXPERT_POLICY_LRU;
+    if (!strcmp(policy, "decay")) return EXPERT_POLICY_DECAY;
+    if (!strcmp(policy, "stable")) return EXPERT_POLICY_STABLE;
+    return EXPERT_POLICY_RECENT;
+}
+
+static expert_prefill_admit_policy expert_prefill_admit_current(void) {
+    const char *env = getenv("DS4_CUDA_QWEN4_PREFILL_ADMIT");
+    if (!env || !*env || !strcmp(env, "always")) return EXPERT_PREFILL_ADMIT_ALWAYS;
+    if (!strcmp(env, "fill")) return EXPERT_PREFILL_ADMIT_FILL;
+    if (!strcmp(env, "never")) return EXPERT_PREFILL_ADMIT_NEVER;
+    return EXPERT_PREFILL_ADMIT_ALWAYS;
+}
+
+static double expert_decay_halflife(void) {
+    const char *env = getenv("DS4_CUDA_QWEN4_DECAY_HALFLIFE");
+    if (!env || !*env) return 64.0;
+    char *end = NULL;
+    const double v = strtod(env, &end);
+    if (end == env || *end || !std::isfinite(v) || v < 1.0 || v > 4096.0) return 64.0;
+    return v;
+}
+
 #include "ds4_qwen4_transfer.cuh"
 #include "ds4_qwen4_kv.cuh"
 #include "ds4_qwen4_ranks.cuh"
@@ -862,6 +1135,46 @@ static void ring_ahead_reset(void);
 static void profile_observe(uint64_t gate, unsigned T, unsigned NS, const int *ids);
 static uint64_t profile_frequency(uint64_t offset, uint64_t recent, unsigned rows);
 static ds4_qwen4_workload tuning_phase(unsigned T);
+
+static inline bool expert_workload_is_decode(void) {
+    return transfer_workload_rows && transfer_workload_rows <= 8u;
+}
+static inline bool expert_workload_is_prefill(void) {
+    return transfer_workload_rows > 8u;
+}
+
+/* Single canonical expert VRAM quota across admission, residency and preloading. */
+static uint64_t expert_vram_budget_bytes(bool include_physical_free) {
+    const uint64_t limit = cuda_model_cache_limit_bytes();
+    uint64_t budget = limit > dense_required ? limit - dense_required : 0;
+    budget = g_qwen4_memory_plan.cap_expert_budget(budget);
+    if (include_physical_free) {
+        /* Match the allocator's physical ceiling and outstanding dense reserve.
+         * The extra 256 MiB accounts for lazy prefill scratch, not weight bytes. */
+        size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+            uint64_t slack = 0;
+            for (const auto &arena : g_model_arenas) slack += arena.bytes - arena.used;
+            const uint64_t reserve = 2ull * 1073741824ull + 256ull * 1048576ull +
+                (dense_required > dense_reserved ? dense_required - dense_reserved : 0);
+            const uint64_t room = (uint64_t)free_bytes + slack;
+            budget = std::min(budget, room > reserve ? room - reserve : 0);
+        }
+    }
+    const char *env = getenv("DS4_CUDA_QWEN4_EXPERT_CACHE_MB");
+    if (env && *env) {
+        char *end = NULL;
+        const uint64_t mb = strtoull(env, &end, 10);
+        if (end != env && !*end && *env != '-' && mb <= UINT64_MAX / 1048576ull)
+            budget = std::min<uint64_t>(budget, mb * 1048576ull);
+    }
+    return budget;
+}
+
+static void on_memory_plan_updated(void) {
+    cache_budget_logged = false;
+    if (!ram_allocated) ram_budget_set = false;
+}
 
 #include "ds4_qwen4_residency.cuh"
 
@@ -877,9 +1190,86 @@ struct expert_read_request {
     double elapsed;
     int error;
     bool active;
+    bool uses_stage;
+    unsigned stage_idx;
 };
 static ds4_read_queue expert_reads;
 static expert_read_request expert_read_requests[DS4_READ_QUEUE_DEPTH];
+
+/* Bounded O_DIRECT-aligned pinned staging ring for async SSD streaming when
+ * RAM expert cache is disabled (ssd-streamed) or full. */
+class expert_ssd_stage_ring {
+    void *raw[DS4_READ_QUEUE_DEPTH] = {};
+    char *aligned[DS4_READ_QUEUE_DEPTH] = {};
+    uint64_t slot_bytes = 0;
+    cudaEvent_t consumed[DS4_READ_QUEUE_DEPTH] = {};
+    bool has_event[DS4_READ_QUEUE_DEPTH] = {};
+
+    int ensure(uint64_t bytes) {
+        const uint64_t align = std::max<uint64_t>(g_model_direct_align, 4096u);
+        const uint64_t need = bytes + 3u * align;
+        if (need <= slot_bytes && raw[0]) return 1;
+        for (unsigned i = 0; i < DS4_READ_QUEUE_DEPTH; i++) {
+            if (has_event[i] && consumed[i]) {
+                (void)cudaEventSynchronize(consumed[i]);
+                has_event[i] = false;
+            }
+            if (raw[i]) { (void)cudaFreeHost(raw[i]); raw[i] = NULL; }
+            aligned[i] = NULL;
+        }
+        slot_bytes = 0;
+        for (unsigned i = 0; i < DS4_READ_QUEUE_DEPTH; i++) {
+            if (!consumed[i] &&
+                !cuda_ok(cudaEventCreateWithFlags(&consumed[i], cudaEventDisableTiming),
+                         "Qwen SSD stage lifetime")) return 0;
+            if (!cuda_ok(cudaMallocHost(&raw[i], need), "Qwen SSD async staging")) {
+                for (unsigned j = 0; j < i; j++) {
+                    (void)cudaFreeHost(raw[j]);
+                    raw[j] = NULL; aligned[j] = NULL;
+                }
+                return 0;
+            }
+            aligned[i] = (char *)cuda_align_ptr(raw[i], align);
+        }
+        slot_bytes = need;
+        return 1;
+    }
+public:
+    int prepare_slot(unsigned idx, uint64_t bytes, char **dst, uint64_t *cap) {
+        if (!ensure(bytes)) return 0;
+        if (has_event[idx]) {
+            if (!cuda_ok(cudaEventSynchronize(consumed[idx]), "Qwen SSD stage reuse")) return 0;
+            has_event[idx] = false;
+        }
+        const uint64_t align = std::max<uint64_t>(g_model_direct_align, 4096u);
+        *dst = aligned[idx];
+        *cap = slot_bytes - align;
+        return 1;
+    }
+    int mark_consumed(unsigned idx, cudaStream_t stream) {
+        if (!cuda_ok(cudaEventRecord(consumed[idx], stream), "Qwen async staged SSD consumed")) return 0;
+        has_event[idx] = true;
+        return 1;
+    }
+    uint64_t allocated_bytes(void) const {
+        return raw[0] ? slot_bytes * DS4_READ_QUEUE_DEPTH : 0;
+    }
+    void reset(void) {
+        for (unsigned i = 0; i < DS4_READ_QUEUE_DEPTH; i++) {
+            if (consumed[i]) {
+                if (has_event[i]) (void)cudaEventSynchronize(consumed[i]);
+                (void)cudaEventDestroy(consumed[i]);
+                consumed[i] = NULL;
+            }
+            has_event[i] = false;
+            if (raw[i]) { (void)cudaFreeHost(raw[i]); raw[i] = NULL; }
+            aligned[i] = NULL;
+        }
+        slot_bytes = 0;
+    }
+};
+static expert_ssd_stage_ring ssd_stage_ring;
+
 static int expert_read_fd[DS4_READ_QUEUE_WORKERS], expert_read_direct_fd[DS4_READ_QUEUE_WORKERS];
 static uint64_t expert_read_align, expert_read_file_size;
 static std::vector<uint64_t> expert_read_offsets;
@@ -888,6 +1278,199 @@ static size_t expert_read_cursor;
 static uint64_t expert_read_bytes, expert_async_reads;
 static double expert_read_wait_seconds;
 static unsigned expert_read_workers, expert_read_active;
+
+/* Encapsulates double-buffered decode staging, router readback reuse (mid->down)
+ * and event-based copy/compute handoff for tiered decode. */
+class decode_async_state {
+    const int *router_sel = NULL;
+    bool router_armed = false;
+    const int *route_sel = NULL;
+    unsigned route_T = 0, route_NS = 0, route_NE = 0;
+    bool route_valid = false;
+    int *route_host = NULL;
+    uint64_t route_host_cap = 0;
+    const char **ptrs_host[2] = {};
+    uint64_t ptrs_host_cap[2] = {};
+    cudaEvent_t ptrs_done[2] = {};
+    bool ptrs_busy[2] = {};
+    unsigned ptrs_next = 0;
+    char *stage_dev[2] = {};
+    uint64_t stage_dev_cap[2] = {};
+    cudaEvent_t stage_consumed[2] = {};
+    bool stage_busy[2] = {};
+    unsigned stage_active = 0;
+    cudaEvent_t compute_done = NULL;
+    bool compute_recorded = false;
+    bool evict_waited = false;
+public:
+    const int *route_ids(void) const { return route_host; }
+    char *stage_device(unsigned buf) const { return stage_dev[buf]; }
+    const char **ptrs_host_buf(unsigned buf) const { return ptrs_host[buf]; }
+    void arm_router(const int *sel) {
+        router_sel = sel;
+        router_armed = true;
+        route_valid = false;
+    }
+    void invalidate_route(void) {
+        route_valid = false;
+        router_armed = false;
+    }
+    unsigned next_buffer(void) {
+        const unsigned buf = ptrs_next++ & 1u;
+        stage_active = buf;
+        return buf;
+    }
+    int ensure(uint64_t n, uint64_t stage_bytes, unsigned buf) {
+        if (!expert_copy_stream &&
+            !cuda_ok(cudaStreamCreateWithFlags(&expert_copy_stream, cudaStreamNonBlocking), "Qwen decode copy stream")) return 0;
+        if (!expert_copy_ready &&
+            !cuda_ok(cudaEventCreateWithFlags(&expert_copy_ready, cudaEventDisableTiming), "Qwen decode copy ready")) return 0;
+        if (!compute_done &&
+            !cuda_ok(cudaEventCreateWithFlags(&compute_done, cudaEventDisableTiming), "Qwen decode compute done")) return 0;
+        for (unsigned i = 0; i < 2; i++) {
+            if (!ptrs_done[i] &&
+                !cuda_ok(cudaEventCreateWithFlags(&ptrs_done[i], cudaEventDisableTiming), "Qwen decode ptrs done")) return 0;
+            if (!stage_consumed[i] &&
+                !cuda_ok(cudaEventCreateWithFlags(&stage_consumed[i], cudaEventDisableTiming), "Qwen decode stage consumed")) return 0;
+        }
+        const uint64_t route_bytes = n * sizeof(int);
+        if (route_bytes > route_host_cap) {
+            if (route_host) {
+                if (!cuda_ok(cudaStreamSynchronize(cuda_decode_stream()), "Qwen decode route resize")) return 0;
+                (void)cudaFreeHost(route_host); route_host = NULL; route_host_cap = 0;
+            }
+            const uint64_t alloc = std::max<uint64_t>(route_bytes, 256u * sizeof(int));
+            if (!cuda_ok(cudaMallocHost((void **)&route_host, alloc), "Qwen decode route host")) return 0;
+            route_host_cap = alloc;
+        }
+        const uint64_t ptr_bytes = n * 2u * sizeof(char *);
+        if (ptr_bytes > ptrs_host_cap[buf]) {
+            if (ptrs_busy[buf]) {
+                if (!cuda_ok(cudaEventSynchronize(ptrs_done[buf]), "Qwen decode ptrs resize")) return 0;
+                ptrs_busy[buf] = false;
+            }
+            if (ptrs_host[buf]) { (void)cudaFreeHost(ptrs_host[buf]); ptrs_host[buf] = NULL; ptrs_host_cap[buf] = 0; }
+            const uint64_t alloc = std::max<uint64_t>(ptr_bytes, 512u * sizeof(char *));
+            if (!cuda_ok(cudaMallocHost((void **)&ptrs_host[buf], alloc), "Qwen decode ptrs host")) return 0;
+            ptrs_host_cap[buf] = alloc;
+        }
+        if (stage_bytes > stage_dev_cap[buf]) {
+            if (stage_busy[buf]) {
+                if (!cuda_ok(cudaEventSynchronize(stage_consumed[buf]), "Qwen decode stage resize")) return 0;
+                stage_busy[buf] = false;
+            }
+            if (stage_dev[buf]) { (void)cudaFree(stage_dev[buf]); stage_dev[buf] = NULL; stage_dev_cap[buf] = 0; }
+            if (!cuda_ok(cudaMalloc((void **)&stage_dev[buf], stage_bytes), "Qwen decode stage dev")) return 0;
+            stage_dev_cap[buf] = stage_bytes;
+        }
+        return 1;
+    }
+    bool can_reuse_route(const int *selected, unsigned T, unsigned NS, unsigned NE, bool pair) const {
+        return !pair && route_valid && route_sel == selected &&
+               route_T == T && route_NS == NS && route_NE == NE;
+    }
+    int acquire_route(const int *selected, uint64_t n, unsigned T, unsigned NS, unsigned NE,
+                      bool pair, cudaStream_t stream, bool *reused_out) {
+        const bool reused = can_reuse_route(selected, T, NS, NE, pair);
+        *reused_out = reused;
+        if (reused) {
+            route_valid = false;
+            evict_waited = false;
+            return 1;
+        }
+        if (!cuda_ok(cudaMemcpyAsync(route_host, selected, n * sizeof(int),
+                                     cudaMemcpyDeviceToHost, stream), "Qwen selected expert IDs") ||
+            !cuda_ok(cudaStreamSynchronize(stream), "Qwen selected expert IDs ready")) return 0;
+        route_readbacks++; route_readback_bytes += n * sizeof(int);
+        compute_recorded = false;
+        evict_waited = false;
+        if (pair && router_armed && router_sel == selected) {
+            route_valid = true; route_sel = selected;
+            route_T = T; route_NS = NS; route_NE = NE;
+        } else {
+            route_valid = false;
+        }
+        router_armed = false;
+        return 1;
+    }
+    int wait_buffers_ready(unsigned buf, cudaStream_t copy) {
+        if (ptrs_busy[buf]) {
+            if (!cuda_ok(cudaEventSynchronize(ptrs_done[buf]), "Qwen decode ptrs reuse")) return 0;
+            ptrs_busy[buf] = false;
+        }
+        if (stage_busy[buf]) {
+            if (!cuda_ok(cudaStreamWaitEvent(copy, stage_consumed[buf], 0), "Qwen decode stage reuse")) return 0;
+            stage_busy[buf] = false;
+        }
+        return 1;
+    }
+    int wait_evict_if_needed(cudaStream_t stream) {
+        if (compute_recorded && !evict_waited && stream == expert_copy_stream && compute_done) {
+            if (!cuda_ok(cudaStreamWaitEvent(stream, compute_done, 0), "Qwen decode eviction wait")) return 0;
+            evict_waited = true;
+        }
+        return 1;
+    }
+    int publish_and_handoff(unsigned buf, uint64_t table_off, uint64_t n,
+                            cudaStream_t copy, cudaStream_t compute) {
+        if (!cuda_ok(cudaMemcpyAsync(stage_dev[buf] + table_off, ptrs_host[buf],
+                                     n * sizeof(char *) * 2u, cudaMemcpyHostToDevice, copy),
+                     "Qwen expert pointer table") ||
+            !cuda_ok(cudaEventRecord(ptrs_done[buf], copy), "Qwen decode ptrs copied") ||
+            !cuda_ok(cudaEventRecord(expert_copy_ready, copy), "Qwen decode experts ready") ||
+            !cuda_ok(cudaStreamWaitEvent(compute, expert_copy_ready, 0), "Qwen decode compute wait"))
+            return 0;
+        ptrs_busy[buf] = true;
+        return 1;
+    }
+    int record_compute_done(cudaStream_t stream) {
+        if (!cuda_ok(cudaEventRecord(stage_consumed[stage_active], stream), "Qwen decode stage consumed") ||
+            !cuda_ok(cudaEventRecord(compute_done, stream), "Qwen decode compute done"))
+            return 0;
+        stage_busy[stage_active] = true;
+        compute_recorded = true;
+        return 1;
+    }
+    bool has_live_resources(void) const {
+        return route_host || stage_dev[0] || stage_dev[1];
+    }
+    uint64_t host_pinned_bytes(void) const {
+        return route_host_cap + ptrs_host_cap[0] + ptrs_host_cap[1];
+    }
+    uint64_t dev_bytes(void) const {
+        return stage_dev_cap[0] + stage_dev_cap[1];
+    }
+    void reset(void) {
+        if (compute_done) (void)cudaEventDestroy(compute_done);
+        compute_done = NULL;
+        compute_recorded = false; evict_waited = false;
+        for (unsigned i = 0; i < 2; i++) {
+            if (ptrs_done[i]) (void)cudaEventDestroy(ptrs_done[i]);
+            ptrs_done[i] = NULL; ptrs_busy[i] = false;
+            if (ptrs_host[i]) (void)cudaFreeHost(ptrs_host[i]);
+            ptrs_host[i] = NULL; ptrs_host_cap[i] = 0;
+            if (stage_consumed[i]) (void)cudaEventDestroy(stage_consumed[i]);
+            stage_consumed[i] = NULL; stage_busy[i] = false;
+            if (stage_dev[i]) (void)cudaFree(stage_dev[i]);
+            stage_dev[i] = NULL; stage_dev_cap[i] = 0;
+        }
+        ptrs_next = 0; stage_active = 0;
+        if (route_host) (void)cudaFreeHost(route_host);
+        route_host = NULL; route_host_cap = 0;
+        router_sel = route_sel = NULL;
+        router_armed = route_valid = false;
+    }
+};
+static decode_async_state decode_async;
+
+static void expert_record_ssd_read(uint64_t off, uint64_t bytes, bool is_async) {
+    expert_disk_bytes += bytes;
+    expert_disk_reads++;
+    if (is_async) expert_async_reads++;
+    const bool is_decode = expert_workload_is_decode();
+    if (is_decode) decode_ssd_bytes += bytes;
+    expert_layers.record_ssd(off, bytes, is_decode);
+}
 
 static void expert_read_run(void *, unsigned worker, void *payload) {
     auto *r = (expert_read_request *)payload;
@@ -907,13 +1490,16 @@ static int expert_read_publish(expert_read_request *r) {
     expert_read_seconds += r->elapsed;
     r->active = false; expert_read_active--;
     if (r->error) {
-        ram_slot_by_offset.erase(r->offset);
+        if (!r->uses_stage) {
+            ram_slot_by_offset.erase(r->offset);
+            decode_rank_changed(true, r->slot);
+        }
         fprintf(stderr, "ds4: Qwen async expert read failed offset=%llu: %s\n",
                 (unsigned long long)r->offset, strerror(r->error));
         return 0;
     }
-    ram_slots[r->slot].device_ptr = (char *)r->payload;
-    expert_disk_bytes += r->bytes; expert_disk_reads++; expert_async_reads++;
+    if (!r->uses_stage) ram_slots[r->slot].device_ptr = (char *)r->payload;
+    expert_record_ssd_read(r->offset, r->bytes, true);
     return 1;
 }
 
@@ -934,6 +1520,7 @@ static void expert_reads_reset(void) {
             if (expert_read_direct_fd[i] >= 0) close(expert_read_direct_fd[i]);
         }
     }
+    ssd_stage_ring.reset();
 }
 
 static int expert_reads_start(void) {
@@ -1179,8 +1766,11 @@ static void expert_cache_reset(void) {
     profile_reset();
     kv_total_hits = kv_total_misses = kv_total_uploaded = 0;
     expert_reads_reset();
-    if (!ram_slots.empty() || route_host || expert_copy_stream) (void)cudaDeviceSynchronize();
+    if (!ram_slots.empty() || route_host || expert_copy_stream || decode_async.has_live_resources())
+        (void)cudaDeviceSynchronize();
     if (expert_copy_ready) (void)cudaEventDestroy(expert_copy_ready);
+    ram_fences.reset();
+    decode_async.reset();
     for (unsigned i = 0; i < 2; i++) {
         if (expert_group_consumed[i]) (void)cudaEventDestroy(expert_group_consumed[i]);
         expert_group_consumed[i] = NULL;
@@ -1194,16 +1784,22 @@ static void expert_cache_reset(void) {
     if (route_host) (void)cudaFreeHost(route_host);
     route_host = NULL; route_host_capacity = 0;
     route_reset();
-    if (ds4_env_flag_enabled("DS4_CUDA_QWEN4_CACHE_STATS", 0))
-        fprintf(stderr, "ds4: Qwen routing readbacks=%llu bytes=%llu copy_groups=%llu ring_groups=%llu expert_read_ms=%.3f victim_select_ms=%.3f\n",
+    const bool has_cache_activity = route_readbacks || expert_hits || expert_misses ||
+        expert_async_reads || expert_copy_groups || expert_ring_groups;
+    if (has_cache_activity && ds4_env_flag_enabled("DS4_CUDA_QWEN4_CACHE_STATS", 0)) {
+        fprintf(stderr, "ds4: Qwen routing readbacks=%llu bytes=%llu copy_groups=%llu ring_groups=%llu expert_read_ms=%.3f expert_h2d_ms=%.3f gpu_wait_ms=%.3f victim_select_ms=%.3f\n",
                 (unsigned long long)route_readbacks, (unsigned long long)route_readback_bytes,
                 (unsigned long long)expert_copy_groups, (unsigned long long)expert_ring_groups,
-                expert_read_seconds * 1000.0, victim_cpu_seconds * 1000.0);
-    if (ds4_env_flag_enabled("DS4_CUDA_QWEN4_CACHE_STATS", 0))
+                expert_read_seconds * 1000.0, expert_h2d_seconds * 1000.0,
+                expert_gpu_wait_seconds * 1000.0, victim_cpu_seconds * 1000.0);
         fprintf(stderr, "ds4: Qwen async reads=%llu host_wait_ms=%.3f workers=%u\n",
                 (unsigned long long)expert_async_reads, expert_read_wait_seconds * 1000.0, expert_read_workers);
+        expert_layers.log_summary(decode_h2d_bytes, decode_ssd_bytes);
+    }
     expert_async_reads = 0; expert_read_wait_seconds = 0; expert_read_workers = 0;
-    route_readbacks = route_readback_bytes = expert_copy_groups = expert_ring_groups = 0; expert_read_seconds = victim_cpu_seconds = 0;
+    route_readbacks = route_readback_bytes = expert_copy_groups = expert_ring_groups = 0;
+    expert_read_seconds = expert_h2d_seconds = expert_gpu_wait_seconds = victim_cpu_seconds = 0;
+    decode_expert_hits = decode_expert_misses = decode_h2d_bytes = decode_ssd_bytes = 0;
     gpu_victim_heaps.clear(); ram_victim_heaps.clear();
     decode_rank_reset();
     stable_reset();
@@ -1221,14 +1817,17 @@ static void expert_cache_reset(void) {
     ram_slab_pinned.clear(); ram_pageable = false;
     ram_slabs.clear(); ram_allocated = ram_slab_used = ram_slab_capacity = ram_budget = 0;
     ram_budget_set = false;
-    ram_slots.clear(); ram_raw.clear(); ram_bytes.clear(); ram_slot_by_offset.clear();
+    ram_slots.clear(); ram_raw.clear(); ram_bytes.clear();
+    ram_slot_by_offset.clear();
     ram_reserved = ram_hits = ram_misses = ram_evictions = expert_disk_bytes = expert_disk_reads = expert_demotions = expert_h2d_bytes = 0;
     if (!expert_slots.empty() && (ds4_env_flag_enabled("DS4_CUDA_QWEN4_EXPERT_CACHE_VERBOSE", 0) || ds4_env_flag_enabled("DS4_CUDA_QWEN4_CACHE_STATS", 0)))
         fprintf(stderr, "ds4: Qwen expert cache slots=%zu reserved=%llu hits=%llu misses=%llu evictions=%llu\n",
                 expert_slots.size(), (unsigned long long)expert_reserved,
                 (unsigned long long)expert_hits, (unsigned long long)expert_misses,
                 (unsigned long long)expert_evictions);
-    expert_slots.clear(); expert_slot_by_offset.clear(); expert_frequency.clear(); expert_windows.clear();
+    expert_slots.clear(); expert_slot_by_offset.clear(); expert_frequency.clear();
+    expert_windows.clear(); expert_decays.clear();
+    expert_layers.reset();
     expert_restored_payload.clear();
     expert_epoch = expert_reserved = expert_hits = expert_misses = expert_evictions = dense_reserved = 0;
     dense_required = 4ull * 1073741824ull;
@@ -1254,6 +1853,16 @@ static void expert_cache_next_epoch(void) {
         for (auto &slot : ram_slots) slot.last_used = slot.pinned_epoch = 0;
     }
     decode_rank_next_epoch();
+    /* Keep any in-flight async SSD worker target RAM slots pinned across epoch advance. */
+    if (expert_read_active) {
+        for (const auto &r : expert_read_requests) {
+            if (r.active && !r.uses_stage && r.slot < ram_slots.size()) {
+                const bool newly_pinned = ram_slots[r.slot].pinned_epoch != expert_epoch;
+                ram_slots[r.slot].pinned_epoch = expert_epoch;
+                decode_rank_changed(true, r.slot, newly_pinned);
+            }
+        }
+    }
 }
 
 static void expert_cache_touch(uint64_t off, uint64_t uses) {
@@ -1296,9 +1905,9 @@ static void expert_cache_observe(uint64_t base, uint64_t bytes, unsigned NE,
     const unsigned skip = T > 128 ? T - 128 : 0;
     ds4_qwen4_expert_observe(window.history.data(), window.counts.data(), NE, NS,
                             &window.cursor, &window.rows, T - skip, ids + (uint64_t)skip * NS);
-    /* Measured pressure workloads favor recent LFU over 128 rows. The ranking
-     * still adapts on every route; no older context contributes. Shorter and
-     * change-detected windows remain diagnostic comparisons, not the default. */
+    /* Measured pressure workloads favor recent LFU over 128 rows or exponential
+     * temporal decay. Both adapt on every route; shorter and change-detected
+     * windows remain diagnostic comparisons. */
     unsigned width = 128;
     const char *fixed = getenv("DS4_CUDA_QWEN4_EXPERT_WINDOW");
     if (fixed && !strcmp(fixed, "adaptive"))
@@ -1307,12 +1916,28 @@ static void expert_cache_observe(uint64_t base, uint64_t bytes, unsigned NE,
     else if (fixed && (atoi(fixed) == 32 || atoi(fixed) == 64 || atoi(fixed) == 128)) width = (unsigned)atoi(fixed);
     const unsigned index = width == 32 ? 0 : width == 64 ? 1 : 2;
     const unsigned divisor = std::min(width, window.rows);
-    const char *policy = getenv("DS4_CUDA_QWEN4_EXPERT_POLICY");
-    const bool lru = policy && !strcmp(policy, "lru");
-    for (unsigned e = 0; e < NE; e++) {
+    const expert_eviction_policy policy = expert_eviction_policy_current();
+    const bool lru = policy == EXPERT_POLICY_LRU;
+    const bool decay = policy == EXPERT_POLICY_DECAY;
+    expert_decay_window *dw = NULL;
+    bool partial_decay = false;
+    if (decay) {
+        const double hl = expert_decay_halflife();
+        dw = &expert_decays[base];
+        if (dw->experts != NE) {
+            dw->experts = NE; dw->step = 0; dw->total_weight = 0.0; dw->scores.assign(NE, 0.0);
+        }
+        ds4_qwen4_expert_decay_observe(dw->scores.data(), &dw->total_weight, NE, NS, T, ids, hl);
+        const unsigned stride = std::max<unsigned>(1u, std::min<unsigned>(16u, (unsigned)(hl / 8.0)));
+        if (T == 1 && (dw->step % stride) != 0) partial_decay = true;
+        dw->step += T;
+    }
+    auto sync_expert = [&](unsigned e) {
         const uint64_t off = base + (uint64_t)e * bytes;
-        const uint64_t frequency = lru ? 0 : profile_frequency(off,
-            ((uint64_t)window.counts[index * NE + e] << 20) / divisor, window.rows);
+        const uint64_t raw_freq = lru ? 0 :
+            decay ? ds4_qwen4_expert_decay_frequency(dw->scores[e], dw->total_weight) :
+                    ((uint64_t)window.counts[index * NE + e] << 20) / divisor;
+        const uint64_t frequency = lru ? 0 : profile_frequency(off, raw_freq, window.rows);
         expert_frequency[off] = frequency;
         auto hit = expert_slot_by_offset.find(off);
         if (hit != expert_slot_by_offset.end() && expert_slots[hit->second].frequency != frequency) {
@@ -1324,7 +1949,55 @@ static void expert_cache_observe(uint64_t base, uint64_t bytes, unsigned NE,
             ram_slots[ram->second].frequency = frequency;
             decode_rank_changed(true, ram->second);
         }
+    };
+    if (partial_decay) {
+        for (unsigned k = 0; k < NS; k++) {
+            const int id = ids[k];
+            if (id >= 0 && (unsigned)id < NE) sync_expert((unsigned)id);
+        }
+    } else {
+        for (unsigned e = 0; e < NE; e++) sync_expert(e);
     }
+}
+
+/* Initialize RAM cache budget and pageability once per placement plan.
+ * Callers query expert_ram_is_pageable() before opening a transfer batch so
+ * begin/end never observe a mid-loop transition from false to true. */
+static void expert_ram_ensure_configured(void) {
+    if (ram_budget_set) return;
+    const bool fallback_pageable = g_qwen4_tiered_cache &&
+        (ds4_env_flag_enabled("DS4_CUDA_QWEN4_HYBRID_MOE", 0) ||
+         ds4_env_flag_enabled("DS4_CUDA_QWEN4_KV_STREAMING", 0));
+    const bool default_pageable = g_qwen4_memory_plan.resolve_default_pageable(fallback_pageable);
+    ram_pageable = g_qwen4_tiered_cache &&
+        ds4_env_flag_enabled("DS4_CUDA_QWEN4_RAM_PAGEABLE", default_pageable);
+    ram_budget = 16ull * 1073741824ull; /* fallback when host memory is unknown */
+    uint64_t available = 0;
+    (void)ds4_linux_nonmovable_memory(&available);
+    if (g_qwen4_memory_plan.has_ram_budget()) {
+        ram_budget = g_qwen4_memory_plan.ram_budget();
+    } else {
+        /* A fixed 16 GiB ceiling thrashes on Flash even when host RAM is free.
+         * Allocate slabs lazily within the available-memory reserve, so smaller
+         * hosts remain bounded without stranding RAM on larger machines. */
+        if (available)
+            ram_budget = ds4_qwen4_ram_auto_budget(available > kv_host_reserved ? available - kv_host_reserved : 0, UINT64_MAX);
+        const char *env = getenv("DS4_CUDA_QWEN4_RAM_CACHE_MB");
+        if (env && *env && strcmp(env, "auto")) {
+            char *end = NULL; const uint64_t mb = strtoull(env, &end, 10);
+            if (end != env && !*end && *env != '-' && mb <= UINT64_MAX / 1048576ull)
+                ram_budget = mb * 1048576ull;
+            else fprintf(stderr, "ds4: invalid DS4_CUDA_QWEN4_RAM_CACHE_MB; using auto budget\n");
+        }
+    }
+    ram_budget_set = true;
+    fprintf(stderr, "ds4: Qwen %s RAM budget %.2f GiB (available %.2f GiB; 64 MiB slabs)\n",
+            ram_pageable ? "pageable" : "pinned", (double)ram_budget / 1073741824.0, (double)available / 1073741824.0);
+}
+
+static bool expert_ram_is_pageable(void) {
+    expert_ram_ensure_configured();
+    return ram_pageable;
 }
 
 /* RAM contains unchanged quantized bytes. GPU copies are cheap RAM victims:
@@ -1334,28 +2007,7 @@ static size_t expert_ram_slot(uint64_t off, uint64_t bytes) {
     if (hit != ram_slot_by_offset.end()) return hit->second;
     const uint64_t align = std::max<uint64_t>(g_model_direct_align, 1);
     const uint64_t capacity = bytes + 3 * align;
-    if (!ram_budget_set) {
-        ram_pageable = g_qwen4_tiered_cache &&
-            (ds4_env_flag_enabled("DS4_CUDA_QWEN4_HYBRID_MOE", 0) ||
-             ds4_env_flag_enabled("DS4_CUDA_QWEN4_KV_STREAMING", 0));
-        ram_budget = 16ull * 1073741824ull; /* fallback when host memory is unknown */
-        uint64_t available = 0;
-        /* A fixed 16 GiB ceiling thrashes on Flash even when host RAM is free.
-         * Allocate slabs lazily within the available-memory reserve, so smaller
-         * hosts remain bounded without stranding RAM on larger machines. */
-        if (ds4_linux_nonmovable_memory(&available))
-            ram_budget = ds4_qwen4_ram_auto_budget(available > kv_host_reserved ? available - kv_host_reserved : 0, UINT64_MAX);
-        const char *env = getenv("DS4_CUDA_QWEN4_RAM_CACHE_MB");
-        if (env && *env && strcmp(env, "auto")) {
-            char *end = NULL; const uint64_t mb = strtoull(env, &end, 10);
-            if (end != env && !*end && *env != '-' && mb <= UINT64_MAX / 1048576ull)
-                ram_budget = mb * 1048576ull;
-            else fprintf(stderr, "ds4: invalid DS4_CUDA_QWEN4_RAM_CACHE_MB; using auto budget\n");
-        }
-        ram_budget_set = true;
-        fprintf(stderr, "ds4: Qwen %s RAM budget %.2f GiB (available %.2f GiB; 64 MiB slabs)\n",
-                ram_pageable ? "pageable" : "pinned", (double)ram_budget / 1073741824.0, (double)available / 1073741824.0);
-    }
+    expert_ram_ensure_configured();
     void *raw = NULL;
     size_t index = SIZE_MAX;
     /* cudaMallocHost can synchronize the device. Amortize it over many slots;
@@ -1377,10 +2029,13 @@ static size_t expert_ram_slot(uint64_t off, uint64_t bytes) {
     if (raw) {
         index = ram_slots.size();
         ram_slots.push_back({off, capacity, expert_frequency[off], expert_epoch, expert_epoch, NULL, 0});
-        ram_raw.push_back(raw); ram_bytes.push_back(bytes); ram_reserved += capacity;
+        ram_raw.push_back(raw); ram_bytes.push_back(bytes);
+        ram_fences.on_slot_added();
+        ram_reserved += capacity;
     } else {
         index = expert_ram_victim(capacity);
         if (index == SIZE_MAX) return index;
+        if (!ram_fences.sync_host(index)) return SIZE_MAX;
         ram_slot_by_offset.erase(ram_slots[index].offset); ram_evictions++;
         ram_slots[index].offset = off; ram_bytes[index] = bytes;
     }
@@ -1393,23 +2048,41 @@ static size_t expert_ram_slot(uint64_t off, uint64_t bytes) {
 }
 
 /* Keep at most sixteen reads reserved ahead, in the same projection/group
- * order as copies. RAM=0 or pinned pressure leaves an ordinary sync miss. */
+ * order as copies. When RAM=0 or RAM has no free victim, stage directly into
+ * bounded pinned buffers so SSD-streamed mode stays multi-worker async. */
 static void expert_reads_pump(void) {
-    for (auto &r : expert_read_requests) {
+    for (unsigned idx = 0; idx < DS4_READ_QUEUE_DEPTH; idx++) {
+        auto &r = expert_read_requests[idx];
         if (r.active) continue;
         while (expert_read_cursor < expert_read_offsets.size()) {
             const uint64_t bytes = expert_read_sizes.empty() ? expert_read_bytes : expert_read_sizes[expert_read_cursor];
             const uint64_t off = expert_read_offsets[expert_read_cursor++];
             if (expert_slot_by_offset.count(off) || ram_slot_by_offset.count(off)) continue;
-            const size_t slot = expert_ram_slot(off, bytes);
-            if (slot == SIZE_MAX) continue;
-            r.offset = off; r.bytes = bytes; r.slot = slot;
-            r.destination = ram_slots[slot].device_ptr;
-            r.capacity = ram_slots[slot].capacity - g_model_direct_align;
-            r.payload = NULL; r.elapsed = 0; r.error = 0;
-            if (!ds4_read_queue_submit(&expert_reads, &r.task, &r)) {
-                ram_slot_by_offset.erase(off); break;
+            bool dup_stage = false;
+            if (expert_read_active) {
+                for (const auto &other : expert_read_requests)
+                    if (other.active && other.offset == off) { dup_stage = true; break; }
             }
+            if (dup_stage) continue;
+            const size_t slot = expert_ram_slot(off, bytes);
+            if (slot != SIZE_MAX) {
+                r.offset = off; r.bytes = bytes; r.slot = slot;
+                r.uses_stage = false; r.stage_idx = idx;
+                r.destination = ram_slots[slot].device_ptr;
+                r.capacity = ram_slots[slot].capacity - g_model_direct_align;
+                r.payload = NULL; r.elapsed = 0; r.error = 0;
+                if (!ds4_read_queue_submit(&expert_reads, &r.task, &r)) {
+                    ram_slot_by_offset.erase(off); decode_rank_changed(true, slot); break;
+                }
+                r.active = true; expert_read_active++;
+                break;
+            }
+            /* Bounded pinned staging fallback for RAM=0 / SSD-streamed mode. */
+            if (!ssd_stage_ring.prepare_slot(idx, bytes, &r.destination, &r.capacity)) break;
+            r.offset = off; r.bytes = bytes; r.slot = SIZE_MAX;
+            r.uses_stage = true; r.stage_idx = idx;
+            r.payload = NULL; r.elapsed = 0; r.error = 0;
+            if (!ds4_read_queue_submit(&expert_reads, &r.task, &r)) break;
             r.active = true; expert_read_active++;
             break;
         }
@@ -1428,18 +2101,21 @@ static void expert_reads_begin(uint64_t o0, uint64_t o1, uint64_t bytes,
     expert_reads_pump();
 }
 
-static int expert_ram_source(uint64_t off, uint64_t bytes, const char **ptr) {
+static int expert_ram_source(uint64_t off, uint64_t bytes, const char **ptr, size_t *out_index = NULL) {
     *ptr = NULL;
+    if (out_index) *out_index = SIZE_MAX;
     auto hit = ram_slot_by_offset.find(off);
     if (hit != ram_slot_by_offset.end()) {
-        if (expert_read_active) for (auto &r : expert_read_requests) if (r.active && r.offset == off) {
+        if (expert_read_active) for (auto &r : expert_read_requests) if (r.active && !r.uses_stage && r.offset == off) {
             ram_misses++;
             if (!expert_read_publish(&r)) return 0;
             *ptr = ram_slots[r.slot].device_ptr;
+            if (out_index) *out_index = r.slot;
             expert_reads_pump();
             return 1;
         }
         *ptr = ram_slots[hit->second].device_ptr;
+        if (out_index) *out_index = hit->second;
         if (!transfer_source_ready(*ptr, bytes)) return 0;
         ram_hits++; return 1;
     }
@@ -1454,33 +2130,73 @@ static int expert_ram_source(uint64_t off, uint64_t bytes, const char **ptr) {
     expert_read_seconds += cuda_wall_sec() - read_start;
     if (!read_ok) {
         ram_slot_by_offset.erase(off);
+        decode_rank_changed(true, index);
         fprintf(stderr, "ds4: Qwen expert disk read failed offset=%llu: %s\n", (unsigned long long)off, strerror(errno));
         return 0;
     }
-    slot.device_ptr = (char *)payload; expert_disk_bytes += bytes; expert_disk_reads++;
-    *ptr = payload; return 1;
+    slot.device_ptr = (char *)payload;
+    expert_record_ssd_read(off, bytes, false);
+    *ptr = payload;
+    if (out_index) *out_index = index;
+    return 1;
 }
 
 static int expert_transfer(const void *map, uint64_t off, uint64_t bytes,
                            char *dst, cudaStream_t stream) {
     expert_h2d_bytes += bytes;
+    const bool is_decode = expert_workload_is_decode();
+    if (is_decode) decode_h2d_bytes += bytes;
+    expert_layers.record_h2d(off, bytes, is_decode);
     if (!tiered_cache(map)) return cuda_ok(cudaMemcpyAsync(dst, (const char *)map + off,
                                             bytes, cudaMemcpyHostToDevice, stream), "Qwen expert transfer");
+    /* Check async pinned-stage read first (used when RAM=0 or RAM full). */
+    if (expert_read_active) {
+        for (auto &r : expert_read_requests) {
+            if (r.active && r.uses_stage && r.offset == off) {
+                if (!expert_read_publish(&r)) return 0;
+                const double h2d_start = cuda_wall_sec();
+                const int ok = cuda_ok(cudaMemcpyAsync(dst, r.payload, bytes,
+                                                       cudaMemcpyHostToDevice, stream),
+                                       "Qwen async staged SSD H2D") &&
+                               ssd_stage_ring.mark_consumed(r.stage_idx, stream);
+                expert_h2d_seconds += cuda_wall_sec() - h2d_start;
+                if (!ok) return 0;
+                expert_reads_pump();
+                return 1;
+            }
+        }
+    }
     const char *src = NULL;
-    if (!expert_ram_source(off, bytes, &src)) return 0;
-    if (src) return ram_pageable ? transfer_upload(dst, src, bytes, stream) :
-        cuda_ok(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream), "Qwen RAM expert transfer");
-    /* No RAM victim is safe (or RAM disabled). A synchronized transient source
-     * handles the miss without dropping experts or stealing an active source. */
+    size_t ram_idx = SIZE_MAX;
+    if (!expert_ram_source(off, bytes, &src, &ram_idx)) return 0;
+    if (src) {
+        if (ram_pageable) {
+            if (ram_idx != SIZE_MAX && !ram_fences.sync_host(ram_idx)) return 0;
+            const double h2d_start = cuda_wall_sec();
+            const int ok = transfer_upload(dst, src, bytes, stream);
+            expert_h2d_seconds += cuda_wall_sec() - h2d_start;
+            return ok;
+        }
+        if (ram_idx != SIZE_MAX && !ram_fences.wait_demote_stream(ram_idx, stream)) return 0;
+        const double h2d_start = cuda_wall_sec();
+        const int ok = cuda_ok(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream), "Qwen RAM expert transfer");
+        if (ok && ram_idx != SIZE_MAX && !ram_fences.record_read(ram_idx, stream)) return 0;
+        expert_h2d_seconds += cuda_wall_sec() - h2d_start;
+        return ok;
+    }
+    /* No RAM victim is safe (or RAM disabled) and no async read was queued. */
     if (!cuda_ok(cudaStreamSynchronize(stream), "Qwen transient source drain") ||
         !cuda_model_stage_pool_alloc(bytes + 3 * g_model_direct_align)) return 0;
     const double read_start = cuda_wall_sec();
     const int read_ok = cuda_model_stage_read(g_model_stage[0], g_model_stage_bytes - g_model_direct_align, off, bytes, &src);
     expert_read_seconds += cuda_wall_sec() - read_start;
     if (!read_ok) return 0;
-    expert_disk_bytes += bytes; expert_disk_reads++;
-    return cuda_ok(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream), "Qwen disk expert transfer") &&
-           cuda_ok(cudaStreamSynchronize(stream), "Qwen transient source ready");
+    expert_record_ssd_read(off, bytes, false);
+    const double h2d_start = cuda_wall_sec();
+    const int ok = cuda_ok(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream), "Qwen disk expert transfer") &&
+                   cuda_ok(cudaStreamSynchronize(stream), "Qwen transient source ready");
+    expert_h2d_seconds += cuda_wall_sec() - h2d_start;
+    return ok;
 }
 
 static int expert_demote(const void *map, const ds4_qwen4_expert_slot &slot,
@@ -1490,34 +2206,39 @@ static int expert_demote(const void *map, const ds4_qwen4_expert_slot &slot,
     if (index == SIZE_MAX) return 1; /* capacity pressure leaves the expert on disk */
     expert_demotions++;
     if (ram_pageable) return transfer_download(ram_slots[index].device_ptr, slot.device_ptr, bytes, stream);
-    return cuda_ok(cudaMemcpyAsync(ram_slots[index].device_ptr, slot.device_ptr, bytes,
-                                  cudaMemcpyDeviceToHost, stream), "Qwen expert demotion") &&
-           cuda_ok(cudaStreamSynchronize(stream), "Qwen expert demotion ready");
+    /* Async D2H on the same copy stream preserves FIFO order before the GPU
+     * slot is overwritten; host reuse syncs via ram_fences lazily. */
+    if (!cuda_ok(cudaMemcpyAsync(ram_slots[index].device_ptr, slot.device_ptr, bytes,
+                                 cudaMemcpyDeviceToHost, stream), "Qwen expert demotion")) return 0;
+    return ram_fences.record_demote(index, stream);
 }
 
 static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,
                             cudaStream_t stream, const char **ptr) {
     *ptr = NULL;
+    const bool is_decode = expert_workload_is_decode();
+    const bool in_prefill = expert_workload_is_prefill();
+    const unsigned layer = expert_layers.layer_for_offset(off);
     auto hit = expert_slot_by_offset.find(off);
     if (hit != expert_slot_by_offset.end()) {
         *ptr = expert_slots[hit->second].device_ptr;
         expert_hits++;
+        if (is_decode) decode_expert_hits++;
+        expert_layers.record_hit(layer, is_decode);
         return 1;
     }
     expert_misses++;
+    if (is_decode) decode_expert_misses++;
+    expert_layers.record_miss(layer, is_decode);
     /* Stable residents own their complete triplets for the engine lifetime.
      * Misses stream through bounded staging without changing the RAM/VRAM
      * complement. An allocation failure also preserves this ownership. */
     if (stable_prefill && !stable_layers.empty() && !stable_offsets.count(off)) return 1;
+    const expert_prefill_admit_policy prefill_mode =
+        in_prefill ? expert_prefill_admit_current() : EXPERT_PREFILL_ADMIT_ALWAYS;
+    if (prefill_mode == EXPERT_PREFILL_ADMIT_NEVER) return 1;
     const uint64_t limit = cuda_model_cache_limit_bytes(), reserve = dense_required;
-    uint64_t budget = limit > reserve ? limit - reserve : 0;
-    const char *env = getenv("DS4_CUDA_QWEN4_EXPERT_CACHE_MB");
-    if (env && env[0]) {
-        char *end = NULL;
-        const uint64_t mb = strtoull(env, &end, 10);
-        if (end != env && !*end && *env != '-' && mb <= UINT64_MAX / 1048576ull)
-            budget = std::min<uint64_t>(budget, mb * 1048576ull);
-    }
+    const uint64_t budget = expert_vram_budget_bytes(false);
     if (!cache_budget_logged && cache_ctx) {
         cache_budget_logged = true;
         /* The total-cache bound also charges auxiliary weights such as the
@@ -1549,7 +2270,7 @@ static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,
                                     reserve > dense_reserved ? reserve - dense_reserved : 0);
     }
     if (!dst) {
-        if (stable_prefill && !stable_layers.empty()) return 1;
+        if ((stable_prefill && !stable_layers.empty()) || prefill_mode == EXPERT_PREFILL_ADMIT_FILL) return 1;
         slot_index = expert_gpu_victim(bytes);
         if (slot_index == SIZE_MAX) return 1; /* all eligible slots active: stage the miss */
         const auto &slot = expert_slots[slot_index];
@@ -1561,6 +2282,9 @@ static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,
         range_index = range->second;
         const auto &r = g_model_ranges[range_index];
         if (r.host_base != map || r.device_ptr != slot.device_ptr || !r.arena_allocated) return 0;
+        /* In decode async mode, ensure prior compute finished reading any GPU
+         * cache slot before overwriting or demoting the victim on copy_stream. */
+        if (is_decode && !decode_async.wait_evict_if_needed(stream)) return 0;
         if (!expert_demote(map, slot, r.bytes, stream)) return 0;
         dst = slot.device_ptr;
     }
@@ -1572,6 +2296,7 @@ static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,
         expert_reserved += bytes;
         slot_index = expert_slots.size();
         expert_slots.push_back({off, bytes, expert_frequency[off], expert_epoch, expert_epoch, dst, 0});
+        expert_layers.record_admit(layer, bytes);
     } else {
         /* All size-specific heaps discard this newly pinned entry lazily;
          * their immutable ranking keys do not change under an in-flight heap. */
@@ -1580,12 +2305,13 @@ static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,
             fprintf(stderr, "ds4: Qwen expert eviction old=%llu new=%llu old_frequency=%llu bytes=%llu\n",
                     (unsigned long long)slot.offset, (unsigned long long)off,
                     (unsigned long long)slot.frequency, (unsigned long long)bytes);
+        auto &r = g_model_ranges[range_index];
+        expert_layers.record_evict(slot.offset, r.bytes, layer, bytes);
         expert_slot_by_offset.erase(slot.offset);
         decode_rank_ram_residency(slot.offset);
         g_model_range_by_offset.erase(slot.offset);
         slot.offset = off; slot.frequency = expert_frequency[off];
         slot.last_used = slot.pinned_epoch = expert_epoch;
-        auto &r = g_model_ranges[range_index];
         r.offset = off; r.bytes = bytes;
         /* Reserved capacity remains charged: shrinking a live range cannot
          * create imaginary free VRAM in the arena's budget. */
@@ -1703,7 +2429,7 @@ static int expert_state_import(const void *buffer, uint64_t size) {
     }
     /* Complete validation precedes mutation. Physical residency is rebuilt on
      * demand under CURRENT budgets; child/cache pointers cannot enter a parent. */
-    expert_windows.clear(); expert_frequency.clear();
+    expert_windows.clear(); expert_decays.clear(); expert_frequency.clear();
     decode_rank_reset();
     for (auto &entry : gpu_victim_heaps) entry.second.epoch = UINT64_MAX;
     for (auto &entry : ram_victim_heaps) entry.second.epoch = UINT64_MAX;
@@ -1728,9 +2454,101 @@ static int expert_state_import(const void *buffer, uint64_t size) {
     return 1;
 }
 
-/* Compact only the selected experts into the existing temporary slab.
- * The kernels keep their original slot ordering and dot products. Copying
- * contiguous GGUF bytes avoids issuing every quantized load across PCIe. */
+static void decode_async_prefetch_misses(uint64_t o0, uint64_t o1, uint64_t bytes,
+        const int *ids, uint64_t n, unsigned NE, bool pair,
+        const expert_layer_desc *layer_desc) {
+    if (!expert_reads_start()) return;
+    expert_read_cursor = 0;
+    expert_read_offsets.clear();
+    expert_read_sizes.clear();
+    auto enqueue_missing = [&](uint64_t base, uint64_t sz) {
+        for (uint64_t i = 0; i < n; i++) {
+            if (ids[i] < 0 || (unsigned)ids[i] >= NE) continue;
+            const uint64_t off = base + (uint64_t)ids[i] * sz;
+            if (!expert_slot_by_offset.count(off) && !ram_slot_by_offset.count(off)) {
+                expert_read_offsets.push_back(off);
+                expert_read_sizes.push_back(sz);
+            }
+        }
+    };
+    enqueue_missing(o0, bytes);
+    if (pair) enqueue_missing(o1, bytes);
+    if (layer_desc && layer_desc->down_bytes) enqueue_missing(layer_desc->down, layer_desc->down_bytes);
+    if (!expert_read_offsets.empty()) expert_reads_pump();
+}
+
+static int stage_experts_tiered(const void *map, uint64_t o0, uint64_t o1,
+        uint64_t bytes, const int *selected, unsigned NE, unsigned T, unsigned NS,
+        bool pair, bool cache_enabled, uint64_t table_off, uint64_t total_stage,
+        cudaStream_t stream, const char *const **p0, const char *const **p1) {
+    const uint64_t n = (uint64_t)T * NS;
+    const unsigned buf = decode_async.next_buffer();
+    if (!decode_async.ensure(n, total_stage, buf)) return 0;
+    const double wait_start = cuda_wall_sec();
+    if (!decode_async.can_reuse_route(selected, T, NS, NE, pair) &&
+        expert_read_active && !expert_reads_finish()) return 0;
+    bool reuse_route = false;
+    if (!decode_async.acquire_route(selected, n, T, NS, NE, pair, stream, &reuse_route)) return 0;
+    const int *ids = decode_async.route_ids();
+    if (pair) profile_observe(o0, T, NS, ids);
+
+    const expert_layer_desc *layer_desc = pair ? expert_layers.find_by_gate(o0, NE) : NULL;
+    if (cache_enabled) {
+        expert_cache_next_epoch();
+        expert_cache_observe(o0, bytes, NE, T, NS, ids);
+        if (pair) expert_cache_observe(o1, bytes, NE, T, NS, ids);
+        for (uint64_t i = 0; i < n; i++) {
+            if (ids[i] < 0 || (unsigned)ids[i] >= NE) continue;
+            const uint64_t e = (uint64_t)ids[i];
+            for (unsigned w = 0; w < (pair ? 2u : 1u); w++)
+                expert_cache_touch((w ? o1 : o0) + e * bytes, 1);
+            if (layer_desc && layer_desc->down_bytes)
+                expert_cache_touch(layer_desc->down + e * layer_desc->down_bytes, 1);
+        }
+    }
+    /* Submit async SSD reads for gate/up and deterministic down prefetch. */
+    if (!reuse_route) decode_async_prefetch_misses(o0, o1, bytes, ids, n, NE, pair, layer_desc);
+    const cudaStream_t copy = expert_copy_stream;
+    if (!decode_async.wait_buffers_ready(buf, copy)) return 0;
+
+    char *tmp = decode_async.stage_device(buf);
+    const char **ptrs = decode_async.ptrs_host_buf(buf);
+    memset(ptrs, 0, n * 2u * sizeof(char *));
+    const bool pageable_batch = expert_ram_is_pageable();
+    if (pageable_batch && !transfer_batch_begin(copy)) { (void)expert_reads_finish(); return 0; }
+    int ok = 1;
+    for (uint64_t i = 0; i < n && ok; i++) {
+        if (ids[i] < 0 || (unsigned)ids[i] >= NE) continue;
+        for (unsigned w = 0; w < (pair ? 2u : 1u) && ok; w++) {
+            const uint64_t off = (w ? o1 : o0) + (uint64_t)ids[i] * bytes;
+            const char *cached = NULL;
+            if (cache_enabled && !expert_cache_get(map, off, bytes, copy, &cached)) { ok = 0; break; }
+            char *dst = tmp + (w * n + i) * bytes;
+            if (!cached && !expert_transfer(map, off, bytes, dst, copy)) { ok = 0; break; }
+            ptrs[w * n + i] = cached ? cached : dst;
+        }
+    }
+    if (pageable_batch && !transfer_batch_end()) ok = 0;
+    if (!ok) {
+        (void)expert_reads_finish();
+        (void)cudaStreamSynchronize(copy);
+        return 0;
+    }
+    if (!decode_async.publish_and_handoff(buf, table_off, n, copy, stream)) {
+        (void)expert_reads_finish();
+        return 0;
+    }
+    if (!pair && expert_read_active && !expert_reads_finish()) return 0;
+    expert_gpu_wait_seconds += cuda_wall_sec() - wait_start;
+    *p0 = (const char *const *)(tmp + table_off);
+    *p1 = pair ? *p0 + n : NULL;
+    return 1;
+}
+
+/* Compact only the selected experts into bounded staging.
+ * The kernels keep their original slot ordering and dot products. In tiered
+ * mode, decode uses a single router readback per layer, async SSD prefetch
+ * across gate/up/down, double-buffered device staging and a dedicated copy stream. */
 static int stage_experts(const void *map, uint64_t size, uint64_t o0, uint64_t o1,
         uint64_t bytes, const int *selected, unsigned NE, unsigned T, unsigned NS,
         bool pair, const char *const **p0, const char *const **p1) {
@@ -1740,26 +2558,29 @@ static int stage_experts(const void *map, uint64_t size, uint64_t o0, uint64_t o
     const uint64_t n = (uint64_t)T * NS;
     if (!bytes || !n || (!tiered_cache(map) && n > 256) || o0 > size || bytes * NE > size - o0 ||
         (pair && (o1 > size || bytes * NE > size - o1))) return 0;
-    std::vector<int> ids(n);
     const cudaStream_t stream = cuda_decode_stream();
+    const bool cache_enabled = expert_cache_enabled(map);
+    const uint64_t data_bytes = n * bytes * (pair ? 2u : 1u);
+    const uint64_t table_off = (data_bytes + 255u) & ~255ull;
+    const uint64_t total_stage = table_off + n * sizeof(char *) * 2u;
+
+    if (tiered_cache(map)) {
+        return stage_experts_tiered(map, o0, o1, bytes, selected, NE, T, NS, pair,
+                                    cache_enabled, table_off, total_stage, stream, p0, p1);
+    }
+
+    std::vector<int> ids(n);
     if (!cuda_ok(cudaMemcpyAsync(ids.data(), selected, n * sizeof(int),
                                 cudaMemcpyDeviceToHost, stream), "Qwen selected expert IDs") ||
         !cuda_ok(cudaStreamSynchronize(stream), "Qwen selected expert IDs ready")) return 0;
     if (pair) profile_observe(o0, T, NS, ids.data());
-    const uint64_t data_bytes = n * bytes * (pair ? 2u : 1u);
-    const uint64_t table_off = (data_bytes + 255u) & ~255ull;
-    char *tmp = (char *)cuda_tmp_alloc_on(0, table_off + n * sizeof(char *) * 2u,
-                                        "Qwen selected expert bytes");
+    char *tmp = (char *)cuda_tmp_alloc_on(0, total_stage, "Qwen selected expert bytes");
     if (!tmp) return 0;
     std::vector<const char *> ptrs(n * 2u, NULL);
-    const bool cache_enabled = expert_cache_enabled(map);
     if (cache_enabled) {
         expert_cache_next_epoch();
         expert_cache_observe(o0, bytes, NE, T, NS, ids.data());
         if (pair) expert_cache_observe(o1, bytes, NE, T, NS, ids.data());
-        /* Pin all hits first, including a later slot and duplicate IDs.
-         * The selected-ID readback above also drains prior expert kernels,
-         * so no previous launch can still consume a victim's allocation. */
         for (uint64_t i = 0; i < n; i++) {
             if (ids[i] < 0 || (unsigned)ids[i] >= NE) continue;
             for (unsigned w = 0; w < (pair ? 2u : 1u); w++)
@@ -3253,6 +4074,7 @@ extern "C" int ds4_gpu_qwen4_router_topk_tensor(ds4_gpu_tensor *sel, ds4_gpu_ten
         !tensor(sel, (uint64_t)T*NS*4) || !tensor(weights, (uint64_t)T*NS*4) || !tensor(logits, (uint64_t)T*NE*4)) return 0;
     const char *wg = K ? weight(map, size, off, row_bytes(type, K)) : NULL;
     if (K && (!wg || !tensor(x, (uint64_t)T*K*4) || !tensor(sg, (uint64_t)T*4))) return 0;
+    decode_async.arm_router((const int *)sel->ptr);
     router<<<T,256,0,cuda_decode_stream()>>>((int *)sel->ptr, (float *)weights->ptr, (const float *)logits->ptr,
         K ? (const float *)x->ptr : NULL, wg, K ? (float *)sg->ptr : NULL, NE, NS, K, type);
     return launched();
@@ -3273,8 +4095,10 @@ extern "C" int ds4_gpu_qwen4_moe_mid_tensor(ds4_gpu_tensor *mid, const ds4_gpu_t
     if (!g || !u || (st != UINT_MAX && (!sg || !su))) return 0;
     const char *const *p0 = NULL, *const *p1 = NULL;
     if (!stage_experts(map,size,go,uo,bytes/NE,(const int *)sel->ptr,NE,T,NS,true,&p0,&p1)) return 0;
-    return moe_mv_dispatch((float *)mid->ptr,(const float *)x->ptr,(const int *)sel->ptr,
+    const int ok = moe_mv_dispatch((float *)mid->ptr,(const float *)x->ptr,(const int *)sel->ptr,
                            g,u,sg,su,type,st,NE,T,NS,K,M,false,p0,p1);
+    if (ok && tiered_cache(map) && !decode_async.record_compute_done(cuda_decode_stream())) return 0;
+    return ok;
 }
 
 extern "C" int ds4_gpu_qwen4_moe_down_tensor(ds4_gpu_tensor *part, const ds4_gpu_tensor *mid,
@@ -3291,8 +4115,10 @@ extern "C" int ds4_gpu_qwen4_moe_down_tensor(ds4_gpu_tensor *part, const ds4_gpu
     const char *const *p0 = NULL, *const *p1 = NULL;
     if (!stage_experts(map,size,off,0,expert_row_bytes(type,K)*M,(const int *)sel->ptr,
                        NE,T,NS,false,&p0,&p1)) return 0;
-    return moe_mv_dispatch((float *)part->ptr,(const float *)mid->ptr,(const int *)sel->ptr,
+    const int ok = moe_mv_dispatch((float *)part->ptr,(const float *)mid->ptr,(const int *)sel->ptr,
                            w,NULL,sw,NULL,type,st,NE,T,NS,K,M,true,p0,p1);
+    if (ok && tiered_cache(map) && !decode_async.record_compute_done(cuda_decode_stream())) return 0;
+    return ok;
 }
 
 extern "C" int ds4_gpu_qwen4_moe_reduce_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *part,
@@ -3330,6 +4156,8 @@ static int qwen4_moe_mm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         uint32_t NO, uint32_t K, uint32_t M, uint32_t cap, bool down) {
     using namespace qwen4_cuda;
     transfer_workload_rows = T;
+    decode_async.invalidate_route();
+    if (expert_read_active && !expert_reads_finish()) return 0;
     if (!T || !NE || !NS || NS > NE || NO < NS || !K || !M || cap < T ||
         !tensor(out,(uint64_t)T*NO*M*4) || !tensor(x,(uint64_t)T*(down ? NO : 1)*K*4) ||
         !tensor(lists,(uint64_t)NE*cap*4) || !tensor(counts,(uint64_t)NE*4)) return 0;
@@ -3430,7 +4258,8 @@ static int qwen4_moe_mm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
                 /* The hybrid/KV arena is ordinary RAM. Aggregate small
                  * projection copies here as in the hybrid scheduler, so the
                  * fallback does not wait for each pair of pinned buffers. */
-                if (ram_pageable && !transfer_batch_begin(copy)) goto prefill_reads_done;
+                const bool pageable_batch = expert_ram_is_pageable();
+                if (pageable_batch && !transfer_batch_begin(copy)) goto prefill_reads_done;
                 char *group_weights = cache.prefill_ptr + buffer * group_bytes;
                 for (unsigned w = 0; w < (down ? 1u : 2u); w++) for (unsigned e = first; e < last; e++) {
                     if (uses[e] <= 0) continue;
@@ -3441,7 +4270,7 @@ static int qwen4_moe_mm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
                     if (!cached && !expert_transfer(map, off, bytes / NE, dst, copy)) goto prefill_reads_done;
                     ptrs[w * NE + e] = cached ? cached : dst;
                 }
-                if (ram_pageable && !transfer_batch_end()) goto prefill_reads_done;
+                if (pageable_batch && !transfer_batch_end()) goto prefill_reads_done;
                 int *group_counts = expert_group_counts + (uint64_t)group * NE;
                 if (!cuda_ok(cudaMemcpyAsync(group_counts, host_counts + (uint64_t)group * NE,
                              NE * sizeof(int), cudaMemcpyHostToDevice, copy), "Qwen group counts")) goto prefill_reads_done;
@@ -3774,14 +4603,26 @@ extern "C" int ds4_gpu_qwen4_tier_stats_get(ds4_gpu_qwen4_tier_stats *out) {
     out->kv_h2d_bytes = kv_total_uploaded; out->kv_hits = kv_total_hits; out->kv_misses = kv_total_misses;
     out->host_weight_bytes = ram_allocated; out->kv_host_bytes = kv_host_reserved;
     out->staging_bytes = (transfer_host[0] != NULL) * transfer_capacity + (transfer_host[1] != NULL) * transfer_capacity;
-    out->staging_bytes += expert_group_capacity;
-    out->hybrid_workspace_bytes += g_stream_selected_cache.prefill_capacity + expert_group_counts_capacity;
+    out->staging_bytes += expert_group_capacity + decode_async.host_pinned_bytes() + ssd_stage_ring.allocated_bytes();
+    out->hybrid_workspace_bytes += g_stream_selected_cache.prefill_capacity + expert_group_counts_capacity +
+        decode_async.dev_bytes();
     for (const auto &pair : kv_prefill_stage) for (const auto *t : pair) if (t) out->kv_workspace_bytes += t->bytes;
     out->expert_vram_bytes = expert_reserved; out->cpu_wait_seconds = hybrid_cpu_seconds;
     out->cpu_h2d_bytes = hybrid_cpu_h2d_bytes; out->activation_d2h_bytes = hybrid_activation_d2h_bytes;
     out->cpu_stage_jobs = transfer_stage_jobs;
     out->hybrid_host_bytes += decode_rank_bytes();
     out->staging_wait_seconds = transfer_stage_wait; out->victim_select_seconds = victim_cpu_seconds;
+    out->expert_misses = expert_misses; out->expert_evictions = expert_evictions;
+    out->ram_hits = ram_hits; out->ram_misses = ram_misses; out->ram_evictions = ram_evictions;
+    out->expert_demotions = expert_demotions; out->async_reads = expert_async_reads;
+    out->decode_hits = decode_expert_hits; out->decode_misses = decode_expert_misses;
+    out->decode_h2d_bytes = decode_h2d_bytes; out->decode_ssd_bytes = decode_ssd_bytes;
+    out->ssd_read_seconds = expert_read_seconds; out->ssd_wait_seconds = expert_read_wait_seconds;
+    out->h2d_seconds = expert_h2d_seconds; out->gpu_weight_wait_seconds = expert_gpu_wait_seconds;
+    out->host_pinned_bytes = out->staging_bytes + route_host_capacity;
+    out->host_pageable_bytes = kv_host_reserved + out->hybrid_host_bytes;
+    if (ram_pageable) out->host_pageable_bytes += ram_allocated;
+    else out->host_pinned_bytes += ram_allocated;
     for (const auto &entry : kv_caches) {
         const kv_cache *c = entry.second;
         if (entry.first != c->device[0]) continue;
@@ -3798,4 +4639,60 @@ extern "C" int ds4_gpu_qwen4_tier_stats_get(ds4_gpu_qwen4_tier_stats *out) {
             (h.capacity / h.NS) * h.E * sizeof(float) + h.capacity * (h.E + 3ull * h.F) * sizeof(float);
     }
     return 1;
+}
+
+extern "C" int ds4_gpu_qwen4_layer_stats_get(ds4_gpu_qwen4_layer_cache_stats *out,
+        uint32_t max_layers, uint32_t *out_count) {
+    return qwen4_cuda::expert_layers.export_stats(out, max_layers, out_count);
+}
+
+/* Proactively restore hot experts into VRAM after parking/checkpoint restore,
+ * bounded by current VRAM budget and optional caller cap. Never evicts hotter
+ * residents or exceeds budgets. */
+extern "C" int ds4_gpu_qwen4_expert_preload_warm(uint64_t max_bytes) {
+    using namespace qwen4_cuda;
+    if (!g_qwen4_tiered_cache || !g_model_host_base || expert_layers.empty() || expert_frequency.empty())
+        return 1;
+    const uint64_t budget_total = expert_placement_budget();
+    uint64_t available = budget_total > expert_reserved ? budget_total - expert_reserved : 0;
+    if (max_bytes && max_bytes < available) available = max_bytes;
+    if (!available) return 1;
+
+    using candidate = expert_layer_tracker::warm_candidate;
+    std::vector<candidate> list = expert_layers.collect_warm_candidates(expert_slot_by_offset, expert_frequency);
+    if (list.empty()) return 1;
+    std::sort(list.begin(), list.end(), [](const candidate &a, const candidate &b) {
+        return a.freq != b.freq ? a.freq > b.freq : a.off < b.off;
+    });
+    if (!expert_copy_stream &&
+        !cuda_ok(cudaStreamCreateWithFlags(&expert_copy_stream, cudaStreamNonBlocking), "Qwen warm preload stream")) return 0;
+    const cudaStream_t copy = expert_copy_stream;
+    transfer_workload_rows = 1;
+    expert_cache_next_epoch();
+    uint64_t planned = 0;
+    std::vector<candidate> chosen;
+    for (const auto &c : list) {
+        if (c.bytes > available - planned) break;
+        chosen.push_back(c);
+        planned += c.bytes;
+    }
+    if (chosen.empty()) return 1;
+    if (expert_reads_start()) {
+        expert_read_cursor = 0; expert_read_offsets.clear(); expert_read_sizes.clear();
+        for (const auto &c : chosen) {
+            expert_read_offsets.push_back(c.off); expert_read_sizes.push_back(c.bytes);
+        }
+        expert_reads_pump();
+    }
+    const bool pageable_batch = expert_ram_is_pageable();
+    if (pageable_batch && !transfer_batch_begin(copy)) { (void)expert_reads_finish(); return 0; }
+    int ok = 1;
+    for (const auto &c : chosen) {
+        const char *ptr = NULL;
+        if (!expert_cache_get(g_model_host_base, c.off, c.bytes, copy, &ptr)) { ok = 0; break; }
+    }
+    if (pageable_batch && !transfer_batch_end()) ok = 0;
+    const int reads_ok = expert_reads_finish();
+    const int sync_ok = cuda_ok(cudaStreamSynchronize(copy), "Qwen warm preload ready");
+    return ok && reads_ok && sync_ok;
 }

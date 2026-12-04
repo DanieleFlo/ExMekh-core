@@ -1,4 +1,4 @@
-/* Persistent exact replacement indices for small hybrid forwards. Included
+/* Persistent exact replacement indices for small tiered forwards. Included
  * inside qwen4_cuda; metadata only, never changes the router or arithmetic.
  * Prefill retains the bulk heaps. Decode updates only changed leaves instead
  * of rebuilding every RAM/VRAM candidate list at each layer. */
@@ -58,7 +58,6 @@ static uint64_t decode_rank_bytes(void) {
 }
 static void decode_rank_next_epoch(void) {
     const bool enabled = transfer_workload_rows && transfer_workload_rows <= 8u &&
-        ds4_env_flag_enabled("DS4_CUDA_QWEN4_HYBRID_MOE", 0) &&
         ds4_env_flag_enabled("DS4_CUDA_QWEN4_DECODE_RANKS", 1);
     if (!enabled) { if (decode_rank_active) decode_rank_reset(); return; }
     const double start = cuda_wall_sec();

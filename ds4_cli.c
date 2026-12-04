@@ -1995,6 +1995,15 @@ static cli_config parse_options(int argc, char **argv) {
         }
         if (tp_parse == DS4_TP_CLI_MATCHED) continue;
 
+        char mem_parse_err[256] = {0};
+        ds4_qwen4_plan_cli_result mem_parse = ds4_qwen4_plan_parse_cli_arg(
+            arg, &i, argc, argv, &c.engine.qwen4_memory, mem_parse_err, sizeof(mem_parse_err));
+        if (mem_parse == DS4_QWEN4_PLAN_CLI_ERROR) {
+            fprintf(stderr, "ds4: %s\n", mem_parse_err[0] ? mem_parse_err : "invalid memory option");
+            exit(2);
+        }
+        if (mem_parse == DS4_QWEN4_PLAN_CLI_MATCHED) continue;
+
         if (!strcmp(arg, "-p") || !strcmp(arg, "--prompt")) {
             if (c.gen.prompt) {
                 fprintf(stderr, "ds4: specify only one prompt source\n");

@@ -102,7 +102,7 @@ static int ds4_read_queue_start(ds4_read_queue *q, unsigned workers,
     return 1;
 }
 
-static unsigned ds4_read_queue_workers(const ds4_read_queue *q) { return q->n_workers; }
+static inline unsigned ds4_read_queue_workers(const ds4_read_queue *q) { return q->n_workers; }
 
 static int ds4_read_queue_submit(ds4_read_queue *q, ds4_read_task *task, void *payload) {
     if (!q->n_workers || !task) return 0;

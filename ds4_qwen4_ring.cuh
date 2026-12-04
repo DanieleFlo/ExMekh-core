@@ -93,9 +93,10 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ahead(const void *map, uint64_t size,
     const cudaStream_t copy = expert_copy_stream;
     /* Leave the previous consumer's epoch pinned. The copy stream waits on
      * each physical buffer; only routing later advances the cache epoch. */
+    const bool pageable_batch = expert_ram_is_pageable();
     for (unsigned group = 0; group < ring_ahead.groups; ++group) {
         if (!cuda_ok(cudaStreamWaitEvent(copy, expert_group_consumed[group], 0), "Qwen ahead buffer lifetime") ||
-            (ram_pageable && !transfer_batch_begin(copy))) goto failed;
+            (pageable_batch && !transfer_batch_begin(copy))) goto failed;
         char *base = cache.prefill_ptr+group*group_bytes;
         const unsigned first = group*width, last = std::min(first+width, NE);
         for (unsigned w = 0; w < 3; ++w) for (unsigned e = first; e < last; ++e) {
@@ -112,7 +113,7 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ahead(const void *map, uint64_t size,
             }
             ring_ahead.pointers[(uint64_t)w*NE+e] = ptr;
         }
-        if (ram_pageable && !transfer_batch_end()) goto failed;
+        if (pageable_batch && !transfer_batch_end()) goto failed;
         ring_ahead_groups++;
     }
     return 1;
@@ -199,6 +200,7 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
                 }
         expert_reads_pump();
     }
+    const bool pageable_batch = expert_ram_is_pageable();
     int ok = 0;
     for (unsigned group = 0; group < groups; ++group) {
         const unsigned first = group*width, last = std::min(first+width, NE);
@@ -211,7 +213,7 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
         const unsigned buffer = group%2u;
         if (group >= 2u && !cuda_ok(cudaStreamWaitEvent(copy, expert_group_consumed[buffer], 0),
             "Qwen whole expert reuse")) goto ring_done;
-        if (ram_pageable && !transfer_batch_begin(copy)) goto ring_done;
+        if (pageable_batch && !transfer_batch_begin(copy)) goto ring_done;
         char *base = cache.prefill_ptr+buffer*group_bytes;
         for (unsigned w = 0; w < 3; ++w) {
             const uint64_t projection_offset = w*width*gb;
@@ -225,7 +227,7 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
                 ptrs[(uint64_t)w*NE+e] = cached ? cached : staged ? staged : dst;
             }
         }
-        if (ram_pageable && !transfer_batch_end()) goto ring_done;
+        if (pageable_batch && !transfer_batch_end()) goto ring_done;
         int *group_counts = expert_group_counts+(uint64_t)group*NE;
         if (!cuda_ok(cudaMemcpyAsync(group_counts, host_counts+(uint64_t)group*NE,
             NE*sizeof(int), cudaMemcpyHostToDevice, copy), "Qwen whole expert counts")) goto ring_done;

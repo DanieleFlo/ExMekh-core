@@ -130,8 +130,7 @@ static int transfer_prepare(void) {
     if (!transfer_workers_attempted) {
         transfer_workers_attempted = true;
         const char *env = getenv("DS4_CUDA_QWEN4_STAGING_WORKERS");
-        const char *policy = getenv("DS4_CUDA_QWEN4_EXPERT_POLICY");
-        unsigned workers = policy && !strcmp(policy, "stable") ? 2u : 0u;
+        unsigned workers = expert_eviction_policy_current() == EXPERT_POLICY_STABLE ? 2u : 0u;
         if (env && *env) {
             char *end = NULL; const unsigned long n = strtoul(env, &end, 10);
             if (end != env && !*end && *env != '-' && n <= 4u) workers = (unsigned)n;

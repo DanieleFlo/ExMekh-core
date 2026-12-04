@@ -63,9 +63,7 @@
 #define DS4_HAS_QWEN4_METAL 1
 #endif
 #endif
-#ifdef DS4_ROCM_BUILD
 #include "ds4_linux_memory.h"
-#endif
 
 #ifdef DS4_TEST_HOOKS
 static uint64_t ds4_test_ds41_native_evals;
@@ -43826,6 +43824,14 @@ struct ds4_engine {
      * caller that doesn't set the option observe the prior behavior). */
     int            placement_ctx_hint;
     int            placement_session_count_hint;
+    ds4_qwen4_memory_options qwen4_memory;
+    ds4_qwen4_placement_plan qwen4_plan;
+    uint64_t       qwen4_initial_vram_free;
+    uint64_t       qwen4_initial_vram_total;
+    uint32_t       qwen4_planned_ctx;
+    uint32_t       qwen4_planned_prefill;
+    uint32_t       qwen4_planned_sessions;
+    bool           qwen4_plan_applied;
     uint32_t       glm_session_count;
     uint64_t       glm_session_graph_bytes;
 };
@@ -43988,13 +43994,16 @@ static void ds4_engine_print_startup_memory(
 #endif
     const uint64_t kv_bytes =
         ds4_add_sat_u64(mem.raw_bytes, mem.compressed_bytes);
-    const uint64_t dynamic_expert_cache_bytes =
+    uint64_t dynamic_expert_cache_bytes =
         ds4_engine_dynamic_expert_cache_bytes(e);
     const uint64_t expert_reserved_bytes =
         e->ssd_streaming_prefill_headroom_bytes;
     uint64_t resident_model_bytes = e->startup_model_span_bytes;
 #ifndef DS4_NO_GPU
-    if (e->ssd_streaming_static_decode_map &&
+    if (e->qwen4_plan_applied) {
+        resident_model_bytes = e->qwen4_plan.vram_dense_fixed;
+        dynamic_expert_cache_bytes = e->qwen4_plan.vram_expert_budget;
+    } else if (e->ssd_streaming_static_decode_map &&
         e->ssd_streaming_decode_map_bytes != 0) {
         resident_model_bytes = e->ssd_streaming_decode_map_bytes;
     } else if (e->ssd_streaming) {
@@ -59965,6 +59974,205 @@ static ds4_gpu_tensor *qwen4_graph_alloc_f32(uint64_t n) {
 }
 
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+/* Single authoritative classification of Qwen4 non-routed fixed GPU weights
+ * (excluding CPU embeddings, disk-only Engram n-grams, and routed experts).
+ * Both the placement planner and cache preparation use this exact walk. */
+static void qwen4_collect_dense_ranges(const ds4_model *model, const ds4_weights *w,
+                                       uint64_t *offsets, uint64_t *sizes,
+                                       uint32_t *out_count, uint64_t *out_total_bytes) {
+    uint32_t count = 0;
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < model->n_tensors; i++) {
+        const ds4_tensor *t = &model->tensors[i];
+        if (!t->bytes || t == model->ngram_tensor || t == w->token_embd) continue;
+        bool separate = false;
+        for (uint32_t il = 0; il < DS4_N_LAYER && !separate; il++) {
+            const ds4_layer_weights *l = &w->layer[il];
+            separate = t == l->ffn_gate_exps || t == l->ffn_up_exps || t == l->ffn_down_exps ||
+                       t == l->lin_qkv_gate || t == l->lin_beta_alpha ||
+                       t == l->hc_attn_down_inject || t == l->hc_ffn_down_inject;
+        }
+        if (separate) continue;
+        if (offsets && sizes) {
+            offsets[count] = t->abs_offset;
+            sizes[count] = t->bytes;
+        }
+        count++;
+        total += t->bytes;
+    }
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *l = &w->layer[il];
+        const ds4_tensor *ranges[] = {
+            l->lin_qkv_gate ? &l->lin_qkv : NULL, l->lin_qkv_gate ? &l->lin_gate : NULL,
+            l->lin_beta_alpha ? &l->lin_beta : NULL, l->lin_beta_alpha ? &l->lin_alpha : NULL,
+            l->hc_attn_down_inject ? &l->hc_attn_down : NULL, l->hc_attn_down_inject ? &l->hc_attn_inject : NULL,
+            l->hc_ffn_down_inject ? &l->hc_ffn_down : NULL, l->hc_ffn_down_inject ? &l->hc_ffn_inject : NULL,
+        };
+        for (uint32_t i = 0; i < sizeof(ranges) / sizeof(*ranges); i++) {
+            if (!ranges[i]) continue;
+            if (offsets && sizes) {
+                offsets[count] = ranges[i]->abs_offset;
+                sizes[count] = ranges[i]->bytes;
+            }
+            count++;
+            total += ranges[i]->bytes;
+        }
+    }
+    if (out_count) *out_count = count;
+    if (out_total_bytes) *out_total_bytes = total;
+}
+
+static bool qwen4_cuda_kv_resident_rows(uint32_t min_rows, uint32_t *out_rows) {
+    uint32_t resident = 32768u;
+    const char *env = getenv("DS4_CUDA_QWEN4_KV_RESIDENT");
+    if (env && *env) {
+        char *end = NULL;
+        const unsigned long value = strtoul(env, &end, 10);
+        if (end == env || *end || env[0] == '-' || value > UINT32_MAX ||
+            value < min_rows || (value % 4u) != 0) {
+            fprintf(stderr, "ds4: Qwen KV resident cells must be a multiple of four and at least %u\n", min_rows);
+            return false;
+        }
+        resident = (uint32_t)value;
+    }
+    if (out_rows) *out_rows = resident;
+    return true;
+}
+
+static void qwen4_build_model_footprint(const ds4_model *model, const ds4_weights *w,
+                                        ds4_qwen4_model_footprint *fp) {
+    memset(fp, 0, sizeof(*fp));
+    const uint32_t n_mtp = DS4_N_NEXTN_PREDICT;
+    const uint32_t n_trunk = DS4_N_LAYER > n_mtp ? DS4_N_LAYER - n_mtp : DS4_N_LAYER;
+    fp->n_trunk_layers = n_trunk;
+    fp->n_mtp_layers = n_mtp;
+    for (uint32_t il = 0; il < n_trunk; il++) {
+        if (ds4_qwen4_layer_is_linear(il)) fp->n_linear_layers++;
+        else fp->n_full_attn_layers++;
+    }
+    fp->n_embd = DS4_N_EMBD;
+    fp->n_hc = DS4_N_HC;
+    fp->n_hc_lowrank = DS4_N_HC_LOWRANK;
+    fp->n_head = DS4_N_HEAD;
+    fp->n_head_kv = DS4_N_HEAD_KV;
+    fp->head_dim = DS4_N_HEAD_DIM;
+    fp->idx_head = DS4_N_INDEXER_HEAD;
+    fp->idx_head_dim = DS4_N_INDEXER_HEAD_DIM;
+    fp->idx_top_k = DS4_N_INDEXER_TOP_K;
+    fp->lin_v_head = DS4_N_LIN_V_HEAD;
+    fp->lin_head_dim = DS4_N_LIN_HEAD_DIM;
+    fp->lin_conv_dim = DS4_N_LIN_CONV_DIM;
+    fp->lin_conv_kernel = DS4_N_LIN_CONV;
+    fp->ple_conv_kernel = DS4_N_PLE_CONV;
+    fp->ple_ngram = DS4_N_PLE_NGRAM;
+    fp->n_experts = DS4_N_EXPERT;
+    fp->n_experts_used = DS4_N_EXPERT_USED;
+    fp->ff_exp = DS4_N_FF_EXP;
+    fp->vocab_size = DS4_N_VOCAB;
+    fp->engram_bytes = model->ngram_tensor ? model->ngram_tensor->bytes : 0;
+
+    uint64_t expert_min = UINT64_MAX, expert_max = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *l = &w->layer[il];
+        const uint64_t routed = l->ffn_gate_exps->bytes + l->ffn_up_exps->bytes + l->ffn_down_exps->bytes;
+        if (il < n_trunk) fp->routed_total_bytes += routed;
+        else fp->mtp_routed_bytes += routed;
+        const uint64_t expert = routed / DS4_N_EXPERT;
+        if (expert < expert_min) expert_min = expert;
+        if (expert > expert_max) expert_max = expert;
+    }
+    fp->expert_min_bytes = expert_min == UINT64_MAX ? 0 : expert_min;
+    fp->expert_max_bytes = expert_max;
+    qwen4_collect_dense_ranges(model, w, NULL, NULL, NULL, &fp->dense_fixed_bytes);
+}
+
+static bool qwen4_cuda_plan_needed(const ds4_engine *e) {
+    if (!e || e->backend != DS4_BACKEND_CUDA || !ds4_model_is_qwen4() || !qwen4_cuda_tiered_enabled())
+        return false;
+    return ds4_model_is_qwen4_35b() || ds4_qwen4_plan_options_explicit(&e->qwen4_memory);
+}
+
+static bool qwen4_cuda_plan_admit(ds4_engine *e, uint32_t ctx_cap, uint32_t cap_tokens,
+                                  uint32_t live_sessions, bool apply_plan) {
+    if (!qwen4_cuda_plan_needed(e)) return true;
+    uint32_t sessions = live_sessions + 1u;
+    if (e->placement_session_count_hint > 0 && (uint32_t)e->placement_session_count_hint > sessions)
+        sessions = (uint32_t)e->placement_session_count_hint;
+    if (e->qwen4_plan_applied &&
+        e->qwen4_planned_ctx == ctx_cap &&
+        e->qwen4_planned_prefill == cap_tokens &&
+        e->qwen4_planned_sessions >= sessions &&
+        live_sessions == 0) {
+        return true;
+    }
+
+    ds4_qwen4_model_footprint fp;
+    qwen4_build_model_footprint(&e->model, &e->weights, &fp);
+
+    ds4_qwen4_plan_request req;
+    memset(&req, 0, sizeof(req));
+    req.ctx_cap = ctx_cap;
+    req.prefill_cap = cap_tokens;
+    req.sessions = sessions;
+    req.mtp_enabled = e->glm_mtp && DS4_N_NEXTN_PREDICT != 0;
+    req.share_workspace = false; /* CUDA Qwen4 sessions currently allocate private graph scratch. */
+
+    char opt_err[256] = {0};
+    if (!ds4_qwen4_plan_apply_options_and_env(&e->qwen4_memory, &req, opt_err, sizeof(opt_err))) {
+        fprintf(stderr, "ds4: %s\n", opt_err[0] ? opt_err : "invalid Qwen4 memory option");
+        return false;
+    }
+    if (req.kv_streaming) {
+        const uint32_t sel_stride = (DS4_N_INDEXER_TOP_K / 4u) * 4u + 4u;
+        if (!qwen4_cuda_kv_resident_rows(sel_stride, &req.kv_resident_rows)) return false;
+    }
+
+    if (!e->qwen4_initial_vram_free) {
+        (void)ds4_gpu_device_memory_info(&e->qwen4_initial_vram_free, &e->qwen4_initial_vram_total);
+    }
+    req.vram_free_bytes = e->qwen4_initial_vram_free;
+
+    ds4_linux_host_memory hm;
+    memset(&hm, 0, sizeof(hm));
+    if (ds4_linux_host_memory_snapshot(&hm)) {
+        req.ram_available_bytes = hm.nonmovable_avail;
+        req.ram_page_cache_bytes = hm.page_cache;
+    } else {
+        req.ram_available_bytes = 24ull * 1073741824ull;
+    }
+
+    ds4_qwen4_placement_plan plan;
+    if (!ds4_qwen4_plan_build(&fp, &req, &plan)) {
+        fprintf(stderr, "ds4: Qwen4 placement rejected: %s\n", plan.reason);
+        return false;
+    }
+    if (live_sessions > 0) {
+        uint64_t cur_free = 0;
+        const uint64_t delta = ds4_qwen4_plan_session_delta_vram(
+            &fp, ctx_cap, cap_tokens, req.mtp_enabled,
+            req.kv_streaming, req.kv_resident_rows, req.share_workspace);
+        if (ds4_gpu_device_memory_info(&cur_free, NULL) &&
+            cur_free < ds4_qwen4_plan_add_sat(delta, 512ull * 1048576ull)) {
+            fprintf(stderr,
+                    "ds4: Qwen4 placement rejected additional session (%u live): need %.2f GiB + 0.50 GiB headroom, only %.2f GiB VRAM free\n",
+                    live_sessions, (double)delta / 1073741824.0, (double)cur_free / 1073741824.0);
+            return false;
+        }
+    }
+    ds4_qwen4_plan_log(&plan, stderr);
+    if (apply_plan) {
+        (void)ds4_gpu_qwen4_set_memory_plan(ds4_qwen4_plan_weight_limit_bytes(&plan),
+                                            plan.vram_expert_budget,
+                                            plan.ram_budget, true, req.ram_pageable ? 1 : 0);
+        e->qwen4_plan = plan;
+        e->qwen4_planned_ctx = ctx_cap;
+        e->qwen4_planned_prefill = cap_tokens;
+        e->qwen4_planned_sessions = sessions;
+        e->qwen4_plan_applied = true;
+    }
+    return true;
+}
+
 static bool qwen4_prepare_cuda_weights(const ds4_model *model, const ds4_weights *w,
                                        uint32_t ctx_cap, uint32_t cap_tokens, bool mtp) {
     /* Count the original GGUF bytes, rather than guessing a dense quota.
@@ -59982,34 +60190,7 @@ static bool qwen4_prepare_cuda_weights(const ds4_model *model, const ds4_weights
     uint64_t *offsets = xmalloc(max_ranges * sizeof(*offsets));
     uint64_t *sizes = xmalloc(max_ranges * sizeof(*sizes));
     uint32_t count = 0;
-    for (uint64_t i = 0; i < model->n_tensors; i++) {
-        const ds4_tensor *t = &model->tensors[i];
-        if (!t->bytes || t == model->ngram_tensor || t == w->token_embd) continue;
-        bool separate = false;
-        for (uint32_t il = 0; il < DS4_N_LAYER && !separate; il++) {
-            const ds4_layer_weights *l = &w->layer[il];
-            separate = t == l->ffn_gate_exps || t == l->ffn_up_exps || t == l->ffn_down_exps ||
-                       t == l->lin_qkv_gate || t == l->lin_beta_alpha ||
-                       t == l->hc_attn_down_inject || t == l->hc_ffn_down_inject;
-        }
-        if (separate) continue;
-        offsets[count] = t->abs_offset;
-        sizes[count++] = t->bytes;
-    }
-    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        const ds4_layer_weights *l = &w->layer[il];
-        const ds4_tensor *ranges[] = {
-            l->lin_qkv_gate ? &l->lin_qkv : NULL, l->lin_qkv_gate ? &l->lin_gate : NULL,
-            l->lin_beta_alpha ? &l->lin_beta : NULL, l->lin_beta_alpha ? &l->lin_alpha : NULL,
-            l->hc_attn_down_inject ? &l->hc_attn_down : NULL, l->hc_attn_down_inject ? &l->hc_attn_inject : NULL,
-            l->hc_ffn_down_inject ? &l->hc_ffn_down : NULL, l->hc_ffn_down_inject ? &l->hc_ffn_inject : NULL,
-        };
-        for (uint32_t i = 0; i < sizeof(ranges) / sizeof(*ranges); i++) {
-            if (!ranges[i]) continue;
-            offsets[count] = ranges[i]->abs_offset;
-            sizes[count++] = ranges[i]->bytes;
-        }
-    }
+    qwen4_collect_dense_ranges(model, w, offsets, sizes, &count, NULL);
     /* Make every fixed weight resident before experts compete for VRAM.
      * Lazy BLAS/staging workspaces can otherwise spend the spare memory
      * while the final dense projections are still waiting to be loaded. */
@@ -60170,15 +60351,9 @@ private_state:
              * requires a contiguous, initialized logical history. */
             if (!ds4_qwen4_layer_is_nextn(il) &&
                 ds4_env_flag_enabled("DS4_CUDA_QWEN4_KV_STREAMING", 0)) {
-                unsigned resident = 32768;
-                const char *env = getenv("DS4_CUDA_QWEN4_KV_RESIDENT");
-                if (env && *env) {
-                    char *end = NULL; const unsigned long value = strtoul(env, &end, 10);
-                    if (end == env || *end || value > UINT32_MAX || value < g->sel_stride || value % 4u) {
-                        fprintf(stderr, "ds4: Qwen KV resident cells must be a multiple of four and at least %u\n", g->sel_stride);
-                        qwen4_graph_free(g); return false;
-                    }
-                    resident = (unsigned)value;
+                uint32_t resident = 32768u;
+                if (!qwen4_cuda_kv_resident_rows(g->sel_stride, &resident)) {
+                    qwen4_graph_free(g); return false;
                 }
                 streamed = ds4_gpu_qwen4_kv_alloc(&g->layer_k_cache[il], &g->layer_v_cache[il],
                     ctx_cap, resident, cap_tokens, g->sel_stride, DS4_N_HEAD_KV, DS4_N_HEAD_DIM) != 0;
@@ -67223,7 +67398,11 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
             void *cache = xmalloc(n);
             rc = payload_read_bytes(fp, cache, n, remaining, err, errlen);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
-            if (!rc && s->engine->backend == DS4_BACKEND_CUDA && !ds4_gpu_qwen4_expert_state_import(cache, n)) rc = 1;
+            if (!rc && s->engine->backend == DS4_BACKEND_CUDA) {
+                if (!ds4_gpu_qwen4_expert_state_import(cache, n)) rc = 1;
+                else if (ds4_env_flag_enabled("DS4_CUDA_QWEN4_WARM_RESTORE", 0) &&
+                         !ds4_gpu_qwen4_expert_preload_warm(0)) rc = 1;
+            }
 #endif
             free(cache);
         }
@@ -70235,6 +70414,14 @@ int ds4_engine_generate_argmax(
             ds4_session_free(s);
             return rc;
         }
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && defined(DS4_HAS_QWEN4_GPU)
+        if (ds4_model_is_qwen4() &&
+            !qwen4_cuda_plan_admit(e, (uint32_t)ctx_size,
+                                   qwen4_prefill_capacity((uint32_t)ctx_size, e->prefill_chunk),
+                                   0u, true)) {
+            return 1;
+        }
+#endif
         return generate_metal_graph_raw_swa(model, vocab, weights, prompt,
                                             n_predict, ctx_size, e->quality,
                                             e->ssd_streaming,
@@ -75995,6 +76182,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
     e->ssd_streaming_cache_bytes = opt->ssd_streaming_cache_bytes;
     e->ssd_streaming_full_layers = opt->ssd_streaming_full_layers;
     e->ssd_streaming_preload_experts = opt->ssd_streaming_preload_experts;
+    e->qwen4_memory = opt->qwen4_memory;
     if (e->power_percent > 100) e->power_percent = 100;
     e->mtp_draft_tokens = opt->mtp_draft_tokens > 0 ? opt->mtp_draft_tokens : 1;
     if (e->mtp_draft_tokens > 16) e->mtp_draft_tokens = 16;
@@ -77326,6 +77514,14 @@ static int ds4_engine_open_internal(ds4_engine **out,
             if (e->backend == DS4_BACKEND_CUDA && !ds4_gpu_qwen4_set_tiered_cache(tiered)) {
                 fprintf(stderr, "ds4: invalid Flash CUDA cache configuration\n");
                 ds4_engine_close(e); *out = NULL; return 1;
+            }
+            if (tiered) {
+                const uint32_t plan_ctx = opt->context_size > 0 ? (uint32_t)opt->context_size
+                    : (opt->placement_ctx_hint > 0 ? (uint32_t)opt->placement_ctx_hint : 512u);
+                const uint32_t plan_prefill = qwen4_prefill_capacity(plan_ctx, e->prefill_chunk);
+                if (!qwen4_cuda_plan_admit(e, plan_ctx, plan_prefill, 0u, true)) {
+                    ds4_engine_close(e); *out = NULL; return 1;
+                }
             }
 #endif
             const uint64_t span_offset = e->model.tensor_data_pos;
@@ -78843,6 +79039,17 @@ static int ds4_session_create_internal(ds4_session **out, ds4_engine *e, int ctx
             return 1;
         }
         const uint32_t cap_tokens = qwen4_prefill_capacity((uint32_t)ctx_size, e->prefill_chunk);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+        {
+            uint32_t live_qwen4 = 0;
+            for (ds4_session *cur = e->sessions; cur; cur = cur->engine_next)
+                if (cur->qwen4_graph_ready) live_qwen4++;
+            if (!qwen4_cuda_plan_admit(e, (uint32_t)ctx_size, cap_tokens, live_qwen4, live_qwen4 == 0)) {
+                free(s);
+                return 1;
+            }
+        }
+#endif
         /* Every slot of a batched server has the same shape, so one arena of
          * transients serves them all and each extra session then costs only
          * its own caches.  A session that needs a wider arena replaces it

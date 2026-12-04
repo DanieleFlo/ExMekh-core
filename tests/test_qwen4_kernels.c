@@ -4577,6 +4577,15 @@ int main(void) {
         free(again);
         free(state);
         puts("Qwen recent expert metadata round trip: PASS");
+        /* Verify T15 warm preload after import and per-layer / tier telemetry. */
+        require_ok(ds4_gpu_qwen4_expert_preload_warm(0), "warm preload after import");
+        ds4_gpu_qwen4_tier_stats tstats;
+        require_ok(ds4_gpu_qwen4_tier_stats_get(&tstats), "tier stats snapshot");
+        require_ok(tstats.weight_hits + tstats.expert_misses > 0, "tier stats non-zero activity");
+        ds4_gpu_qwen4_layer_cache_stats lstats[4];
+        uint32_t lcount = 0;
+        require_ok(ds4_gpu_qwen4_layer_stats_get(lstats, 4, &lcount), "layer stats snapshot");
+        puts("Qwen warm preload and tier/layer telemetry: PASS");
         /* An unreadable cold expert must fail closed, never launch on zeros
          * or on the unregistered mmap. This range has not been requested. */
         require_ok(ftruncate(fileno(tiered_file), 0) == 0, "truncate cold source");

@@ -1,6 +1,7 @@
 #ifndef DS4_QWEN4_EXPERT_CACHE_H
 #define DS4_QWEN4_EXPERT_CACHE_H
 
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -81,6 +82,42 @@ static inline unsigned ds4_qwen4_expert_window(const unsigned *last32,
     if (squared > 72 * df) return 32;
     if (squared > 18 * df) return 64;
     return 128;
+}
+
+/* Exponential temporal decay ranking (EWMA selection probability per expert).
+ * `total_weight` tracks sum of active token weights so `score / total_weight`
+ * lies in [0, 1] and remains directly comparable across all model layers. */
+static inline void ds4_qwen4_expert_decay_observe(double *scores, double *total_weight,
+        unsigned experts, unsigned selected, unsigned tokens, const int *ids,
+        double half_life) {
+    if (!scores || !total_weight || !experts || !selected || !tokens || !ids) return;
+    if (half_life < 1.0) half_life = 1.0;
+    const double alpha = exp(-0.69314718055994530942 / half_life);
+    unsigned cap = (unsigned)(half_life * 20.0 + 1.0);
+    if (cap < 32u) cap = 32u;
+    if (cap > 512u) cap = 512u;
+    const unsigned count = tokens > cap ? cap : tokens;
+    const unsigned skip = tokens - count;
+    const double decay = pow(alpha, (double)count);
+    for (unsigned e = 0; e < experts; e++) scores[e] *= decay;
+    *total_weight = (*total_weight) * decay;
+    double weight = pow(alpha, (double)(count > 0 ? count - 1u : 0u));
+    const double inv_alpha = 1.0 / alpha;
+    for (unsigned t = 0; t < count; t++) {
+        for (unsigned k = 0; k < selected; k++) {
+            const int e = ids[(uint64_t)(skip + t) * selected + k];
+            if (e >= 0 && (unsigned)e < experts) scores[e] += weight;
+        }
+        *total_weight += weight;
+        weight *= inv_alpha;
+    }
+}
+
+static inline uint64_t ds4_qwen4_expert_decay_frequency(double score, double total_weight) {
+    if (!(total_weight > 0.0) || !(score > 0.0)) return 0;
+    const double prob = score / total_weight;
+    if (prob >= 1.0) return 1048576ull;
+    return (uint64_t)(prob * 1048576.0 + 0.5);
 }
 
 /* Same ordering as the linear scan, including its lowest-index tie-break. */

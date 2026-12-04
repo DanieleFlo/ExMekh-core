@@ -24527,6 +24527,17 @@ static server_config parse_options(int argc, char **argv) {
         }
         if (tp_parse == DS4_TP_CLI_MATCHED) continue;
 
+        char mem_parse_err[256] = {0};
+        ds4_qwen4_plan_cli_result mem_parse = ds4_qwen4_plan_parse_cli_arg(
+            arg, &i, argc, argv, &c.engine.qwen4_memory, mem_parse_err, sizeof(mem_parse_err));
+        if (mem_parse == DS4_QWEN4_PLAN_CLI_ERROR) {
+            server_log(DS4_LOG_DEFAULT,
+                       DS4_SERVER_TEXT_MESSAGE,
+                       mem_parse_err[0] ? mem_parse_err : "invalid memory option");
+            exit(2);
+        }
+        if (mem_parse == DS4_QWEN4_PLAN_CLI_MATCHED) continue;
+
         if (!strcmp(arg, "-m") || !strcmp(arg, "--model")) {
             c.engine.model_path = need_arg(&i, argc, argv, arg);
 #ifdef DS4_NATIVE_SUITE

@@ -15,8 +15,7 @@ static unsigned mtp_resident_layers;
 static bool mtp_resident_loaded;
 
 static bool stable_requested(void) {
-    const char *policy = getenv("DS4_CUDA_QWEN4_EXPERT_POLICY");
-    return policy && !strcmp(policy, "stable");
+    return expert_eviction_policy_current() == EXPERT_POLICY_STABLE;
 }
 
 static void stable_reset(void) {
@@ -53,26 +52,7 @@ static void stable_observe(uint64_t gate, unsigned NE, unsigned T, unsigned NS, 
 }
 
 static uint64_t expert_placement_budget(void) {
-    const uint64_t limit = cuda_model_cache_limit_bytes();
-    uint64_t budget = limit > dense_required ? limit - dense_required : 0;
-    /* Match the allocator's physical ceiling and outstanding dense reserve.
-     * The extra 256 MiB accounts for lazy prefill scratch, not weight bytes. */
-    size_t free_bytes = 0, total_bytes = 0;
-    if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
-        uint64_t slack = 0;
-        for (const auto &arena : g_model_arenas) slack += arena.bytes - arena.used;
-        const uint64_t reserve = 2ull * 1073741824ull + 256ull * 1048576ull +
-            (dense_required > dense_reserved ? dense_required - dense_reserved : 0);
-        const uint64_t room = (uint64_t)free_bytes + slack;
-        budget = std::min(budget, room > reserve ? room - reserve : 0);
-    }
-    const char *env = getenv("DS4_CUDA_QWEN4_EXPERT_CACHE_MB");
-    if (env && *env) {
-        char *end = NULL; const uint64_t mb = strtoull(env, &end, 10);
-        if (end != env && !*end && *env != '-' && mb <= UINT64_MAX / 1048576ull)
-            budget = std::min<uint64_t>(budget, mb * 1048576ull);
-    }
-    return budget;
+    return expert_vram_budget_bytes(true);
 }
 
 /* Reserve the draft's complete experts inside the existing quota. No extra

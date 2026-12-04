@@ -109,6 +109,7 @@ __pycache__/
 /tests/test_qwen35_mrope
 
 /tests/test_qwen4_expert_cache
+/tests/test_qwen4_plan
 /tests/test_qwen4_cpu
 /tests/test_qwen4_ranks
 /tests/test_qwen4_tuning

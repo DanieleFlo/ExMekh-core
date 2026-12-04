@@ -558,6 +558,44 @@ static void *g_aligned_q81_scratch;
 static uint64_t g_model_range_bytes;
 static uint64_t g_model_auto_cache_limit;
 static bool g_qwen4_tiered_cache;
+
+class qwen4_memory_plan_state {
+    uint64_t weight_limit_bytes = 0;
+    uint64_t expert_budget_bytes = 0;
+    uint64_t ram_budget_bytes = 0;
+    bool ram_budget_set = false;
+    int ram_pageable_override = -1;
+public:
+    void reset(void) {
+        weight_limit_bytes = 0;
+        expert_budget_bytes = 0;
+        ram_budget_bytes = 0;
+        ram_budget_set = false;
+        ram_pageable_override = -1;
+    }
+    void apply(uint64_t weight_limit, uint64_t expert_budget,
+               uint64_t ram_budget, bool ram_explicit, int pageable_override) {
+        weight_limit_bytes = weight_limit;
+        expert_budget_bytes = expert_budget;
+        ram_budget_bytes = ram_budget;
+        ram_budget_set = ram_explicit;
+        ram_pageable_override = pageable_override;
+    }
+    uint64_t cap_weight_limit(uint64_t limit) const {
+        return (weight_limit_bytes > 0 && weight_limit_bytes < limit)
+            ? weight_limit_bytes : limit;
+    }
+    uint64_t cap_expert_budget(uint64_t budget) const {
+        return (expert_budget_bytes > 0 && expert_budget_bytes < budget)
+            ? expert_budget_bytes : budget;
+    }
+    bool has_ram_budget(void) const { return ram_budget_set; }
+    uint64_t ram_budget(void) const { return ram_budget_bytes; }
+    bool resolve_default_pageable(bool fallback) const {
+        return ram_pageable_override >= 0 ? (ram_pageable_override != 0) : fallback;
+    }
+};
+static qwen4_memory_plan_state g_qwen4_memory_plan;
 static uint64_t g_q8_f16_bytes;
 static uint64_t g_q8_f32_bytes;
 static int g_q8_cache_suppressed;
@@ -2481,22 +2519,30 @@ static bool cuda_model_cache_auto_requested(void) {
 }
 
 static uint64_t cuda_model_cache_limit_bytes(void) {
+    uint64_t limit = UINT64_MAX;
     if (cuda_model_cache_auto_requested()) {
-        if (g_model_auto_cache_limit) return g_model_auto_cache_limit;
-        size_t free_bytes = 0, total_bytes = 0;
-        const uint64_t reserve = 2ull * 1073741824ull;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) return 0;
-        return g_model_range_bytes + (free_bytes > reserve ? free_bytes - reserve : 0);
+        if (g_model_auto_cache_limit) {
+            limit = g_model_auto_cache_limit;
+        } else {
+            size_t free_bytes = 0, total_bytes = 0;
+            const uint64_t reserve = 2ull * 1073741824ull;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) return 0;
+            limit = g_model_range_bytes + (free_bytes > reserve ? free_bytes - reserve : 0);
+        }
+    } else {
+        uint64_t gb = 0;
+        const char *env = getenv("DS4_CUDA_WEIGHT_CACHE_LIMIT_GB");
+        if (env && env[0]) {
+            char *end = NULL;
+            unsigned long long v = strtoull(env, &end, 10);
+            if (end != env && !*end) gb = (uint64_t)v;
+        }
+        if (gb > 0 && gb <= UINT64_MAX / 1073741824ull) limit = gb * 1073741824ull;
     }
-    uint64_t gb = 0;
-    const char *env = getenv("DS4_CUDA_WEIGHT_CACHE_LIMIT_GB");
-    if (env && env[0]) {
-        char *end = NULL;
-        unsigned long long v = strtoull(env, &end, 10);
-        if (end != env && !*end) gb = (uint64_t)v;
+    if (g_qwen4_tiered_cache) {
+        limit = g_qwen4_memory_plan.cap_weight_limit(limit);
     }
-    if (gb == 0 || gb > UINT64_MAX / 1073741824ull) return UINT64_MAX;
-    return gb * 1073741824ull;
+    return limit;
 }
 
 static uint64_t cuda_model_arena_chunk_bytes(uint64_t need) {
@@ -2819,6 +2865,7 @@ copy_failed:
 namespace qwen4_cuda {
     static bool kv_streamed(const void *ptr);
     static int kv_io(const void *ptr, uint64_t offset, void *data, uint64_t bytes, bool write);
+    static void on_memory_plan_updated(void);
     static void kv_release(const void *ptr);
     static uint64_t kv_host_reserved;
     static void expert_cache_reset(void);
@@ -3103,6 +3150,7 @@ extern "C" void ds4_gpu_legacy_model_release(void) {
 
     cuda_model_range_release_all();
     g_qwen4_tiered_cache = false;
+    g_qwen4_memory_plan.reset();
     cuda_derived_range_release_all();
     cuda_q8_f16_cache_release_all();
     g_q8_f16_disabled_after_oom = 0;
@@ -38401,11 +38449,36 @@ extern "C" void ds4_gpu_set_glm_mtp_verify_mode(bool enabled) {
     g_glm_mtp_verify_mode = enabled;
 }
 
+extern "C" int ds4_gpu_device_memory_info(uint64_t *free_bytes, uint64_t *total_bytes) {
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    if (free_bytes) *free_bytes = (uint64_t)free_b;
+    if (total_bytes) *total_bytes = (uint64_t)total_b;
+    return 1;
+}
+
+extern "C" int ds4_gpu_qwen4_set_memory_plan(uint64_t weight_limit_bytes,
+                                             uint64_t expert_budget_bytes,
+                                             uint64_t ram_budget_bytes,
+                                             bool ram_budget_explicit,
+                                             int ram_pageable_override) {
+    g_qwen4_memory_plan.apply(weight_limit_bytes, expert_budget_bytes,
+                              ram_budget_bytes, ram_budget_explicit,
+                              ram_pageable_override);
+    g_model_auto_cache_limit = 0;
+    qwen4_cuda::on_memory_plan_updated();
+    return 1;
+}
+
 extern "C" int ds4_gpu_qwen4_set_tiered_cache(bool enabled) {
     /* An inherited Flash environment must not change other model allocators.
      * The engine supplies this capability before selecting its model map. */
     if (enabled && (g_n_gpus != 1 || getenv("DS4_CUDA_COPY_MODEL_CHUNKED"))) return 0;
     g_qwen4_tiered_cache = enabled;
+    if (!enabled) g_qwen4_memory_plan.reset();
     if (enabled && cuda_model_cache_limit_bytes() == UINT64_MAX) {
         g_qwen4_tiered_cache = false;
         return 0;

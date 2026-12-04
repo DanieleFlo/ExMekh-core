@@ -17,9 +17,9 @@ int main(void) {
     assert(ds4_qwen4_ram_auto_budget(UINT64_MAX, 16*GiB) == 16*GiB);
     assert(ds4_qwen4_ram_auto_budget(48*GiB, 0) == 0);
     ds4_qwen4_expert_slot slots[] = {
-        {0, 64, 100, 1, 0, NULL},
-        {64, 64, 2, 2, 0, NULL},
-        {128, 64, 2, 3, 0, NULL}
+        {0, 64, 100, 1, 0, NULL, 0},
+        {64, 64, 2, 2, 0, NULL, 0},
+        {128, 64, 2, 3, 0, NULL, 0}
     };
     assert(ds4_qwen4_expert_victim(slots, 3, 64, 10) == 1); /* hot survives; cold LRU leaves */
     slots[1].pinned_epoch = 10;
@@ -53,6 +53,23 @@ int main(void) {
         for (unsigned e = 0; e < 8; e++) { sum += counts[w * 8 + e]; if (e < 6) assert(counts[w * 8 + e] == 0); }
         assert(sum == (32u << w) * 2); /* conservation, and no distant history */
     }
-    puts("Qwen expert policy: hot retention, LRU tie, pinning, capacities and adaptive recent window PASS");
+    /* Exponential temporal decay policy: cross-layer normalized & fast domain adaptation. */
+    double dw[8] = {0.0};
+    double total_w = 0.0;
+    int d_route[2] = {0, 1};
+    for (unsigned t = 0; t < 32; t++)
+        ds4_qwen4_expert_decay_observe(dw, &total_w, 8, 2, 1, d_route, 8.0);
+    const uint64_t f0_hot = ds4_qwen4_expert_decay_frequency(dw[0], total_w);
+    const uint64_t f2_cold = ds4_qwen4_expert_decay_frequency(dw[2], total_w);
+    assert(f0_hot == 1048576u && f2_cold == 0u);
+    /* Domain switch to experts {4, 5}: after 16 tokens (2 half-lives), new set dominates old set. */
+    d_route[0] = 4; d_route[1] = 5;
+    for (unsigned t = 0; t < 16; t++)
+        ds4_qwen4_expert_decay_observe(dw, &total_w, 8, 2, 1, d_route, 8.0);
+    const uint64_t f0_decayed = ds4_qwen4_expert_decay_frequency(dw[0], total_w);
+    const uint64_t f4_new = ds4_qwen4_expert_decay_frequency(dw[4], total_w);
+    assert(f4_new > f0_decayed * 2u);
+    assert(f0_decayed + f4_new <= 1048580u && f0_decayed + f4_new >= 1048572u);
+    puts("Qwen expert policy: hot retention, LRU tie, pinning, capacities, recent window & exponential decay PASS");
     return 0;
 }

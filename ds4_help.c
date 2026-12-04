@@ -156,6 +156,9 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     opt(fp, c, "--backend NAME", "Backend name: metal, cuda, or cpu.");
     opt(fp, c, "--gpu-vram N[,N,...]|auto", "CUDA VRAM budgets per device, in GiB, or auto-detect free VRAM.");
     opt(fp, c, "--gpu-devices N[,N,...]", "CUDA device indices used by multi-GPU placement.");
+    opt(fp, c, "--memory-mode MODE", "Qwen4-35B-A3B placement mode: auto, full-resident, hybrid, or ssd-streamed.");
+    opt(fp, c, "--vram-budget SIZE", "Qwen4-35B-A3B explicit VRAM budget (e.g. 20GB, 8192MB) with upfront admission.");
+    opt(fp, c, "--ram-budget SIZE", "Qwen4-35B-A3B explicit host RAM expert cache budget (0 or e.g. 16GB, 8192MB).");
     if (tool != DS4_HELP_EVAL) {
         opt(fp, c, "--cuda-tensor-parallel", "Enable the paired DeepSeek tensor/expert path on an even multi-GPU CUDA placement.");
     }

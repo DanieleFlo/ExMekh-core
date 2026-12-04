@@ -7,6 +7,7 @@
 #include <stdio.h>
 
 #include "ds4_ssd.h"
+#include "ds4_qwen4_plan.h"
 #include "ds4_runtime.h"
 #include "ds4_resources.h"
 #include "ds4_executor.h"
@@ -231,6 +232,7 @@ typedef struct {
     ds4_distributed_options distributed;
     ds4_tp_options tp;
     const char *ple_path;       /* Optional Q8_0 table for Qwen4-35B-A3B GGUF inspection. */
+    ds4_qwen4_memory_options qwen4_memory;
 } ds4_engine_options;
 
 typedef struct {

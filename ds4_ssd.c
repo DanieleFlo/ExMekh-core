@@ -43,6 +43,52 @@ bool ds4_parse_gib_arg(const char *s, uint64_t *bytes) {
     return true;
 }
 
+bool ds4_parse_memory_budget_arg(const char *s, uint64_t *bytes) {
+    if (bytes) *bytes = 0;
+    if (!s || !s[0] || !bytes) return false;
+    static const uint64_t DS4_MIB = 1024ull * 1024ull;
+    size_t len = strlen(s);
+    uint64_t unit = DS4_GIB;
+    if (len > 3 &&
+        (s[len - 3] == 'g' || s[len - 3] == 'G') &&
+        (s[len - 2] == 'i' || s[len - 2] == 'I') &&
+        (s[len - 1] == 'b' || s[len - 1] == 'B')) {
+        len -= 3;
+    } else if (len > 3 &&
+               (s[len - 3] == 'm' || s[len - 3] == 'M') &&
+               (s[len - 2] == 'i' || s[len - 2] == 'I') &&
+               (s[len - 1] == 'b' || s[len - 1] == 'B')) {
+        unit = DS4_MIB;
+        len -= 3;
+    } else if (len > 2 &&
+               (s[len - 2] == 'g' || s[len - 2] == 'G') &&
+               (s[len - 1] == 'b' || s[len - 1] == 'B')) {
+        len -= 2;
+    } else if (len > 2 &&
+               (s[len - 2] == 'm' || s[len - 2] == 'M') &&
+               (s[len - 1] == 'b' || s[len - 1] == 'B')) {
+        unit = DS4_MIB;
+        len -= 2;
+    } else if (len > 1 && (s[len - 1] == 'g' || s[len - 1] == 'G')) {
+        len -= 1;
+    } else if (len > 1 && (s[len - 1] == 'm' || s[len - 1] == 'M')) {
+        unit = DS4_MIB;
+        len -= 1;
+    }
+    if (len == 0 || len >= 32) return false;
+    for (size_t i = 0; i < len; i++) {
+        if (!isdigit((unsigned char)s[i])) return false;
+    }
+    char numbuf[32];
+    memcpy(numbuf, s, len);
+    numbuf[len] = '\0';
+    errno = 0;
+    unsigned long long v = strtoull(numbuf, NULL, 10);
+    if (errno != 0 || v > UINT64_MAX / unit) return false;
+    *bytes = (uint64_t)v * unit;
+    return true;
+}
+
 bool ds4_parse_streaming_cache_experts_arg(const char *s,
                                            uint32_t   *experts,
                                            uint64_t   *bytes) {

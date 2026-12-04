@@ -76,9 +76,7 @@ static int profile_preload(void) {
         uint64_t required = 0;
         for (unsigned w = 0; w < 3; w++) if (!expert_slot_by_offset.count(offsets[w])) required += sizes[w];
         const uint64_t limit = cuda_model_cache_limit_bytes();
-        uint64_t budget = limit > dense_required ? limit - dense_required : 0;
-        const char *env = getenv("DS4_CUDA_QWEN4_EXPERT_CACHE_MB");
-        if (env && *env) budget = std::min<uint64_t>(budget, strtoull(env, NULL, 10) * 1048576ull);
+        const uint64_t budget = expert_vram_budget_bytes(false);
         if (expert_reserved > budget || required > budget - expert_reserved ||
             g_model_range_bytes > limit || required > limit - g_model_range_bytes) continue;
         bool hit = true;
@@ -179,6 +177,7 @@ extern "C" int ds4_gpu_qwen4_runtime_prepare(const void *map, uint64_t size,
         const ds4_gpu_qwen4_expert_layout *layers, uint32_t count, uint32_t prefill, uint32_t nextn_layers) {
     using namespace qwen4_cuda;
     if (!tiered_cache(map)) return 1;
+    if (layers && count && count <= 256) expert_layers.register_layers(layers, count);
     const bool hybrid_on = ds4_env_flag_enabled("DS4_CUDA_QWEN4_HYBRID_MOE", 0);
     const bool kv_on = ds4_env_flag_enabled("DS4_CUDA_QWEN4_KV_STREAMING", 0);
     const bool resident_mtp = nextn_layers && ds4_env_flag_enabled("DS4_CUDA_QWEN4_MTP_RESIDENT", 0);
@@ -229,6 +228,15 @@ extern "C" int ds4_gpu_qwen4_runtime_prepare(const void *map, uint64_t size,
         const char *value = getenv(name); const size_t length = value ? strlen(value) : 0;
         tuning_key = profile_hash(tuning_key, &length, sizeof(length));
         if (length) tuning_key = profile_hash(tuning_key, value, length);
+    }
+    const char *extra_policy_names[] = {"DS4_CUDA_QWEN4_DECAY_HALFLIFE", "DS4_CUDA_QWEN4_PREFILL_ADMIT", "DS4_CUDA_QWEN4_RAM_PAGEABLE"};
+    for (const char *name : extra_policy_names) {
+        const char *value = getenv(name);
+        if (value && *value) {
+            const size_t nlen = strlen(name), vlen = strlen(value);
+            tuning_key = profile_hash(tuning_key, name, nlen);
+            tuning_key = profile_hash(tuning_key, value, vlen);
+        }
     }
     const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     tuning_key = profile_hash(tuning_key, &cpus, sizeof(cpus));

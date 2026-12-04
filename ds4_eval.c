@@ -1204,6 +1204,7 @@ typedef struct {
     ds4_think_mode think_mode;
     ds4_dist_options dist;
     ds4_tp_options tp;
+    ds4_qwen4_memory_options qwen4_memory;
     bool plain;
     bool warm_weights;
     bool quality;
@@ -1654,6 +1655,15 @@ static eval_config parse_options(int argc, char **argv) {
             exit(2);
         }
         if (tp_parse == DS4_TP_CLI_MATCHED) continue;
+
+        char mem_parse_err[256] = {0};
+        ds4_qwen4_plan_cli_result mem_parse = ds4_qwen4_plan_parse_cli_arg(
+            arg, &i, argc, argv, &c.qwen4_memory, mem_parse_err, sizeof(mem_parse_err));
+        if (mem_parse == DS4_QWEN4_PLAN_CLI_ERROR) {
+            fprintf(stderr, "ds4-eval: %s\n", mem_parse_err[0] ? mem_parse_err : "invalid memory option");
+            exit(2);
+        }
+        if (mem_parse == DS4_QWEN4_PLAN_CLI_MATCHED) continue;
 
         if (!strcmp(arg, "-m") || !strcmp(arg, "--model")) {
             c.model_path = need_arg(&i, argc, argv, arg);
@@ -4790,6 +4800,7 @@ int main(int argc, char **argv) {
         .ssd_streaming_full_layers_set = cfg.ssd_streaming_full_layers_set,
         .distributed = cfg.dist,
         .tp = cfg.tp,
+        .qwen4_memory = cfg.qwen4_memory,
     };
     char dist_err[256];
     if (ds4_dist_prepare_engine_options(&cfg.dist, &opt, dist_err, sizeof(dist_err)) != 0) {

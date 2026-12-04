@@ -62,6 +62,7 @@ typedef struct {
     uint32_t ssd_streaming_full_layers;
     uint32_t ssd_streaming_preload_experts;
     uint64_t simulate_used_memory_bytes;
+    ds4_qwen4_memory_options qwen4_memory;
     double step_mul;
     const char *dump_frontier_logits_dir;
     ds4_dist_options dist;
@@ -294,6 +295,15 @@ static bench_config parse_options(int argc, char **argv) {
             exit(2);
         }
         if (tp_parse == DS4_TP_CLI_MATCHED) continue;
+
+        char mem_parse_err[256] = {0};
+        ds4_qwen4_plan_cli_result mem_parse = ds4_qwen4_plan_parse_cli_arg(
+            arg, &i, argc, argv, &c.qwen4_memory, mem_parse_err, sizeof(mem_parse_err));
+        if (mem_parse == DS4_QWEN4_PLAN_CLI_ERROR) {
+            fprintf(stderr, "ds4-bench: %s\n", mem_parse_err[0] ? mem_parse_err : "invalid memory option");
+            exit(2);
+        }
+        if (mem_parse == DS4_QWEN4_PLAN_CLI_MATCHED) continue;
 
         if (!strcmp(arg, "-m") || !strcmp(arg, "--model")) {
             c.model_path = need_arg(&i, argc, argv, arg);
@@ -802,6 +812,7 @@ int main(int argc, char **argv) {
         .expert_profile_path = cfg.expert_profile_path,
         .distributed = cfg.dist,
         .tp = cfg.tp,
+        .qwen4_memory = cfg.qwen4_memory,
     };
     char dist_err[256];
     if (ds4_dist_prepare_engine_options(&cfg.dist, &opt, dist_err, sizeof(dist_err)) != 0) {
@@ -1160,16 +1171,33 @@ int main(int argc, char **argv) {
 #if defined(DS4_BENCH_HAVE_CUDA_PROFILER)
         if (tier_decode) {
             ds4_gpu_qwen4_tier_stats after;
-            if (ds4_gpu_qwen4_tier_stats_get(&after))
+            if (ds4_gpu_qwen4_tier_stats_get(&after)) {
+                const uint64_t dhits = after.decode_hits - decode_tiers_before.decode_hits;
+                const uint64_t dmisses = after.decode_misses - decode_tiers_before.decode_misses;
+                const double dhr = (dhits + dmisses) ? 100.0 * (double)dhits / (double)(dhits + dmisses) : 0.0;
                 fprintf(stderr, "ds4-bench: decode tiers ctx=%d tokens=%d SSD_bytes=%llu expert_H2D=%llu KV_H2D=%llu "
-                    "CPU_stage_jobs=%llu staging_wait_ms=%.3f victim_select_ms=%.3f expert_VRAM=%llu\n",
+                    "dec_hit=%.1f%% (%llu/%llu) evict=%llu demote=%llu async_reads=%llu "
+                    "CPU_stage_jobs=%llu staging_wait_ms=%.3f ssd_read_ms=%.3f ssd_wait_ms=%.3f "
+                    "h2d_ms=%.3f gpu_wait_ms=%.3f victim_select_ms=%.3f "
+                    "expert_VRAM=%llu host_pinned=%llu host_pageable=%llu\n",
                     frontier, gen_done, (unsigned long long)(after.ssd_bytes - decode_tiers_before.ssd_bytes),
                     (unsigned long long)(after.expert_h2d_bytes - decode_tiers_before.expert_h2d_bytes),
                     (unsigned long long)(after.kv_h2d_bytes - decode_tiers_before.kv_h2d_bytes),
+                    dhr, (unsigned long long)dhits, (unsigned long long)(dhits + dmisses),
+                    (unsigned long long)(after.expert_evictions - decode_tiers_before.expert_evictions),
+                    (unsigned long long)(after.expert_demotions - decode_tiers_before.expert_demotions),
+                    (unsigned long long)(after.async_reads - decode_tiers_before.async_reads),
                     (unsigned long long)(after.cpu_stage_jobs - decode_tiers_before.cpu_stage_jobs),
                     1000.0 * (after.staging_wait_seconds - decode_tiers_before.staging_wait_seconds),
+                    1000.0 * (after.ssd_read_seconds - decode_tiers_before.ssd_read_seconds),
+                    1000.0 * (after.ssd_wait_seconds - decode_tiers_before.ssd_wait_seconds),
+                    1000.0 * (after.h2d_seconds - decode_tiers_before.h2d_seconds),
+                    1000.0 * (after.gpu_weight_wait_seconds - decode_tiers_before.gpu_weight_wait_seconds),
                     1000.0 * (after.victim_select_seconds - decode_tiers_before.victim_select_seconds),
-                    (unsigned long long)after.expert_vram_bytes);
+                    (unsigned long long)after.expert_vram_bytes,
+                    (unsigned long long)after.host_pinned_bytes,
+                    (unsigned long long)after.host_pageable_bytes);
+            }
         }
 #endif
         if (cfg.show_output && gen_token_buf && gen_token_count > 0) {
