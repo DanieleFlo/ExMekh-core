@@ -1,0 +1,47 @@
+[
+  {
+    "id": "italian",
+    "prompt": "Spiega in due frasi perché si forma la rugiada. Rispondi in italiano."
+  },
+  {
+    "id": "english",
+    "prompt": "Explain the difference between residence time and travel time in one sentence each."
+  },
+  {
+    "id": "code",
+    "prompt": "Return a Python function stable_unique(items) that removes duplicates from a list of integers while preserving order. Return only code."
+  },
+  {
+    "id": "math",
+    "prompt": "Calcola la somma dei quadrati degli interi da 1 a 12. Restituisci solo il numero."
+  },
+  {
+    "id": "tool",
+    "prompt": "Consulta la temperatura attuale di Roma con il solo strumento disponibile.",
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "lookup_temperature",
+          "description": "Returns the temperature of a city in Celsius.",
+          "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+            "additionalProperties": false
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "image",
+    "prompt": "What color is the left half of this image? Answer with one color name.",
+    "image": "red-blue-224"
+  },
+  {
+    "id": "qsa-over-budget",
+    "prompt": "Quale codice ha la voce 17? Rispondi solo con il numero.",
+    "records": 128
+  }
+]

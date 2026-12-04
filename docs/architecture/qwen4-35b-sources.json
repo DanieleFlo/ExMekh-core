@@ -1,0 +1,821 @@
+{
+  "schema_version": 1,
+  "exmekh_base": "344ae43c40f80c07b630c47a9ecd4a283de71e7a",
+  "sources": {
+    "QwenLM/Qwen4": "a2d8b7b6ebc9500b13725877f2cefacae5e72e25",
+    "huggingface/transformers": "a190db5d34ade1d6c52fbd6dbfa975f5e461b67e",
+    "ggml-org/llama.cpp": "a4e5552dbbb8128d5a3335b7dafba40a45a24eac",
+    "unslothai/unsloth": "24d18c7936c1c1b9bd4fc3af37d996cdf1b23010",
+    "vllm-project/vllm": "2dab11399a5f302f93101fc696284640974564d0",
+    "wici-ai/inferssd": "0123896e7871373323c1a541b2f34443c1dbb036",
+    "Niko1221/Strata": "781d7d55abe30e99eb9394a8601f68536cf99f6c",
+    "antirez/ds4": "b3f50180ec2c7324892be1f50bc83555ccb8d5e7",
+    "NVIDIA-NeMo/Automodel": "6797b5e9579a04218ed0cddbd425d9cad8a00e1c"
+  },
+  "models": {
+    "Qwen/Qwen4-35B-A3B": {
+      "revision": "849378c8db0d4537b7c6731738147378729d8920",
+      "license": "apache-2.0",
+      "artifacts": [
+        {
+          "path": "LICENSE",
+          "size_bytes": 11544,
+          "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "README.md",
+          "size_bytes": 16298,
+          "sha256": "7703ae6c7d083ae929fdc70e014905f8b97b6417ca750bbeed2a71eca670a47e",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "config.json",
+          "size_bytes": 3831,
+          "sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "configuration.json",
+          "size_bytes": 29,
+          "sha256": "8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "encoding_qwen4.py",
+          "size_bytes": 32745,
+          "sha256": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "generation_config.json",
+          "size_bytes": 201,
+          "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "model-00001-of-00033.safetensors",
+          "size_bytes": 3840087952,
+          "sha256": "8c92922add67a7155277f19a690a2c55714d8076cacfee9d773be4a81c1d8980",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00002-of-00033.safetensors",
+          "size_bytes": 3840087968,
+          "sha256": "d2a8ff40a2b7c3b35748dea244a2ccd6e39a8cb7a9fffa27d5bf7e1afd40fefb",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00003-of-00033.safetensors",
+          "size_bytes": 3840087968,
+          "sha256": "cfd22a6460b68b546f030d45ec2b3aadb8533ec7bf892ec7465f5fb17eaebe71",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00004-of-00033.safetensors",
+          "size_bytes": 3840087968,
+          "sha256": "04315039a4bf4e8db8015ea58252997982064e70ff1c05de0f8b012d99e3b1be",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00005-of-00033.safetensors",
+          "size_bytes": 3840087968,
+          "sha256": "41d12065433d708ff932f6afab0023fdf7a11cb739ed48cafd683614f583a044",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00006-of-00033.safetensors",
+          "size_bytes": 3840087968,
+          "sha256": "d1ed925b6c04a25805199b398ddc6b36c13a65fe533a1d5760b98c3e6918fdce",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00007-of-00033.safetensors",
+          "size_bytes": 3840087968,
+          "sha256": "0bd48269eebf069e28e7ae44f1b63313e10a69c2bcfa1319d2240d3a2d892751",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00008-of-00033.safetensors",
+          "size_bytes": 3840087968,
+          "sha256": "c1db7c60efe11de5d13915f2fb76cbaff5377fc10ec1888aaf800c36cb893779",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00009-of-00033.safetensors",
+          "size_bytes": 3840087976,
+          "sha256": "e46d2f21ee3bacce976e531a09bc08b37609e9ed4c4929cf9b973592b9efe640",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00010-of-00033.safetensors",
+          "size_bytes": 3840087976,
+          "sha256": "5351b09ce9de1f430a3c50b90a1b6b6c17eef3b3299d8468ffc378b0908a5017",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00011-of-00033.safetensors",
+          "size_bytes": 3657863056,
+          "sha256": "fffcdb3f48d07ba205a2c268e33de09fdbe8e6f84134a84f61c2f24bba984e81",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00012-of-00033.safetensors",
+          "size_bytes": 3758097088,
+          "sha256": "40d540e2978e05d088f83514012da5d0af293fc93bfb6805922915eddc41bbfd",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00013-of-00033.safetensors",
+          "size_bytes": 3221226048,
+          "sha256": "9f0e53b093e383e5094d78776288912ddd6f22cb455ae11911167e207d6f6561",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00014-of-00033.safetensors",
+          "size_bytes": 3221226048,
+          "sha256": "b90ae5dfa42b65d406537bf7325bf66e2458e535271c8988b259ee7705d56cb0",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00015-of-00033.safetensors",
+          "size_bytes": 3221226048,
+          "sha256": "c7981bd332476b6f129b9b06a082b5200792eaa23c78a8f66c45c78b601c93e0",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00016-of-00033.safetensors",
+          "size_bytes": 3221226048,
+          "sha256": "d16bc0f0645b20b3e69b62c9b0ad70464cf4507158da52af3d4a41dbcea16eb6",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00017-of-00033.safetensors",
+          "size_bytes": 3221291720,
+          "sha256": "29ff0d4b9865f8f3eb8f9b880838d694784f2d30e073ce9778db59d221be74bb",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00018-of-00033.safetensors",
+          "size_bytes": 3221226048,
+          "sha256": "a09b09057cdb1621da2715158b94b9f90ba69aec5ca7e2e854fdd0ef7e3bab2a",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00019-of-00033.safetensors",
+          "size_bytes": 3238003400,
+          "sha256": "3aef173e0c7d7d9d57cad34ca7fd8ddf25cd388d954b66584351a1cbe1477ee8",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00020-of-00033.safetensors",
+          "size_bytes": 3223389032,
+          "sha256": "5fe2bf09c2b79565ba1e7ca0b9073696b2c7f640c4fbae14ea764b7e1cfaee29",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00021-of-00033.safetensors",
+          "size_bytes": 3225420512,
+          "sha256": "3ce355340220964cec43e80402abdead97509ced363795275813aa17111f0607",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00022-of-00033.safetensors",
+          "size_bytes": 3221226048,
+          "sha256": "f3c4b078e4cbe7922797294fbabe4a2c9d53c86dce2f1248a7efbbe6e1120e84",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00023-of-00033.safetensors",
+          "size_bytes": 3221242576,
+          "sha256": "87a0ffac7540780cd412f98ffffd4036b1f944699bd59c8fea445e3f24eac4a4",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00024-of-00033.safetensors",
+          "size_bytes": 3221226048,
+          "sha256": "47f2123ba0debbacf836e9eba9c14b41455f1ffb9a290e55938900f8436a4285",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00025-of-00033.safetensors",
+          "size_bytes": 3222274752,
+          "sha256": "6431fbd1cc52602fb46e742c2a216522212ed3ba4cebc157a107b0251bcb86be",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00026-of-00033.safetensors",
+          "size_bytes": 3221226048,
+          "sha256": "8c23f517390f25e7c0055f106d3e62617f36a8e8155c4b11564d1ff1713baba8",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00027-of-00033.safetensors",
+          "size_bytes": 3292529656,
+          "sha256": "eaa49b3fea36f5f95493041e681e93bb87b593a5e96d64a852cc7200bb0c2f3a",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00028-of-00033.safetensors",
+          "size_bytes": 3223323344,
+          "sha256": "bc0b4441e9367b0bac72c40d5dc34ae289237c9bb9890f1c7d5e74f87f655990",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00029-of-00033.safetensors",
+          "size_bytes": 3221291736,
+          "sha256": "52b574aedde474bc0628d10f5ba200cc7940ae6827ca9925ec438ef0fc058e4c",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00030-of-00033.safetensors",
+          "size_bytes": 3221242576,
+          "sha256": "e740b7b0c20952d7b1469da82fe041473f8e5527b93f71781b4c894050ffc865",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00031-of-00033.safetensors",
+          "size_bytes": 3990681344,
+          "sha256": "9e8e75e76c5ab79ead919ca3cf76d81490caa8f1efef5fe6e6ecf4f0794b5b2c",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00032-of-00033.safetensors",
+          "size_bytes": 3983571640,
+          "sha256": "8b1e94aea5e9092801b0fa849c2d49bf81392c9afc783a76ba04667f459cd2ca",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00033-of-00033.safetensors",
+          "size_bytes": 1775812056,
+          "sha256": "f0a4425c3f49eeae2ef8c75f4f9b9be314281f179d9f09af378951cb9c7f8089",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "size_bytes": 150088,
+          "sha256": "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "size_bytes": 476,
+          "sha256": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "processing_qwen4.py",
+          "size_bytes": 31336,
+          "sha256": "8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "processor_config.json",
+          "size_bytes": 132,
+          "sha256": "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "qwen4_detector.py",
+          "size_bytes": 7781,
+          "sha256": "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "tiktoken.model",
+          "size_bytes": 4827458,
+          "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "tokenization_qwen4.py",
+          "size_bytes": 14766,
+          "sha256": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "tokenizer-compat/chat_template.jinja",
+          "size_bytes": 11897,
+          "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "tokenizer-compat/merges.txt",
+          "size_bytes": 3600846,
+          "sha256": "c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "tokenizer-compat/tokenizer.json",
+          "size_bytes": 13305274,
+          "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "tokenizer-compat/tokenizer_config.json",
+          "size_bytes": 8645,
+          "sha256": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "tokenizer-compat/vocab.json",
+          "size_bytes": 6970804,
+          "sha256": "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "size_bytes": 7334,
+          "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "video_preprocessor_config.json",
+          "size_bytes": 471,
+          "sha256": "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a",
+          "sha256_source": "downloaded-file"
+        }
+      ]
+    },
+    "Qwen/Qwen4-35B-A3B-FP8": {
+      "revision": "4d35041fcd017a5608bd83bb65388757919d029c",
+      "license": "apache-2.0",
+      "artifacts": [
+        {
+          "path": "LICENSE",
+          "size_bytes": 11544,
+          "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "README.md",
+          "size_bytes": 16354,
+          "sha256": "7a4ed5c8ad13e436a5810869f8c093cbbc9df206b36ad4336f00bd07c1121b45",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "config.json",
+          "size_bytes": 62190,
+          "sha256": "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "configuration.json",
+          "size_bytes": 29,
+          "sha256": "8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "encoding_qwen4.py",
+          "size_bytes": 32745,
+          "sha256": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "generation_config.json",
+          "size_bytes": 201,
+          "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "model-00001-of-00033.safetensors",
+          "size_bytes": 1920045114,
+          "sha256": "590b39795890b183ec2611a98426cb940769ab4ed0ec99d37c1483dc93250554",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00002-of-00033.safetensors",
+          "size_bytes": 1920044992,
+          "sha256": "1b259768572b67f4d552398fd02d9392c6b97541473bcac720cdfd80357d8a0d",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00003-of-00033.safetensors",
+          "size_bytes": 1920044992,
+          "sha256": "7232efe5ad1b509f5395b4161fb53de238432e35c72b0e97ff441ccac0840053",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00004-of-00033.safetensors",
+          "size_bytes": 1920044992,
+          "sha256": "4edb8b804706f1c2c079846688cdeb317cbd71517e5f66626a48f4e31899f3ca",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00005-of-00033.safetensors",
+          "size_bytes": 1920044992,
+          "sha256": "2f7cf2fbc45bb3a070e7a1fe06d351485a2ce24078a211986a6af3b68989aa1b",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00006-of-00033.safetensors",
+          "size_bytes": 1920044992,
+          "sha256": "65b02d642526b9c88498b226e6fe268ad28013e8885ed325847d1e49e758376d",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00007-of-00033.safetensors",
+          "size_bytes": 1920044992,
+          "sha256": "14c77631d60cf2bbcf18de77ed508943194b52a5653a3f1777d02fce7002f95f",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00008-of-00033.safetensors",
+          "size_bytes": 1920044992,
+          "sha256": "0c1f67f91b7427f3302d025fb83e82e06664c39dec09d894b2ac0014b78611a3",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00009-of-00033.safetensors",
+          "size_bytes": 1920045000,
+          "sha256": "f4e6292823969e6255073f9d4512ee1b9730ccf5514c1bbafc4beab2f39dbba6",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00010-of-00033.safetensors",
+          "size_bytes": 1920045000,
+          "sha256": "25bca5d4e2298594af8968bea60b4ca6031c2d7f97aafb47b41636114c349d8d",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00011-of-00033.safetensors",
+          "size_bytes": 1841239424,
+          "sha256": "dcf8a4a0de7b8ec037346419730efa457c6c9af816e0e1b7793c3e2f3612e3f8",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00012-of-00033.safetensors",
+          "size_bytes": 1880020064,
+          "sha256": "0fe1c383327a46b88fb6d5b575b625a9bf25de4186c2944186655846d6c4eef0",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00013-of-00033.safetensors",
+          "size_bytes": 1611445048,
+          "sha256": "1ccd75d58b0acbbcd293bf880ff22cd9410a2af8ae8cd0c3d7e506f57b085d8c",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00014-of-00033.safetensors",
+          "size_bytes": 1611445048,
+          "sha256": "7fedd361d91743099116970af1618aed011337eab391bc9ea4910cb3a485fee5",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00015-of-00033.safetensors",
+          "size_bytes": 1611445048,
+          "sha256": "1f701e139138ea97f8d78224f15a4238906cc8bdff7a636cf98e41159eabe6cb",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00016-of-00033.safetensors",
+          "size_bytes": 1611446584,
+          "sha256": "994f5895c63e83e04094fe0d1de00d1952c5d9fcf1ed6a0aa8e2456e54868027",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00017-of-00033.safetensors",
+          "size_bytes": 1611513792,
+          "sha256": "e18e5f4039ec4a64fa876679544cddde10a9391a229a42c3f49b73f7e825d5cf",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00018-of-00033.safetensors",
+          "size_bytes": 1611448120,
+          "sha256": "c8064280afc7f6f5db62a0b440fab295143bbb733206c70c0fdcc9ba03f34d25",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00019-of-00033.safetensors",
+          "size_bytes": 1628225560,
+          "sha256": "2638b74dec33c509cc40747582221690321afc7a137ad73e23e6b603033745da",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00020-of-00033.safetensors",
+          "size_bytes": 1613611120,
+          "sha256": "a7a852d73d7f667ec5dc8134e905aefc481bcaf37c59be99cc637cd76f5a1274",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00021-of-00033.safetensors",
+          "size_bytes": 1615642608,
+          "sha256": "b274bbd769a5336ae1d0349429d559f5d3856359be3bded0ae24b6801f055fb2",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00022-of-00033.safetensors",
+          "size_bytes": 1611448120,
+          "sha256": "4688193b50b7c161d9eec8c54517f7daa780efce5e55b6d91b2943bc430de7f4",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00023-of-00033.safetensors",
+          "size_bytes": 1611464648,
+          "sha256": "c0b41f8fdcea2908d02fb919d16251b13c7a8cb8e9ed0b474a5ec5dcf855f596",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00024-of-00033.safetensors",
+          "size_bytes": 1611448120,
+          "sha256": "0f751896eeb14d9a1d2b1d5e06d5bcff6286ac2dd9c42c6f19a53184c0d1b1ab",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00025-of-00033.safetensors",
+          "size_bytes": 1612496832,
+          "sha256": "1fcc83952a05816836530bce4eb7157a4205b88bb6f98a115b2b92c5ace8c9b9",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00026-of-00033.safetensors",
+          "size_bytes": 1611448120,
+          "sha256": "eea002917b42fc5943672758014f188b0367834ae89e05c25703580045292891",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00027-of-00033.safetensors",
+          "size_bytes": 1682752024,
+          "sha256": "99c8abd88da7007b948b3f247c7376b1fb57caf6cb2c6a47ccb68589f5820180",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00028-of-00033.safetensors",
+          "size_bytes": 1613545432,
+          "sha256": "90df3470c7652c5e9afd5a9b31df9dc249fd0d5e08314d50fde5f8bda69f81f5",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00029-of-00033.safetensors",
+          "size_bytes": 1611513808,
+          "sha256": "fb4b395a1b844972323c5d23963643b5a014373f0ed5ebe0f958e6bfdd0900f5",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00030-of-00033.safetensors",
+          "size_bytes": 1611464648,
+          "sha256": "056888b2ef57e7e69a7ca0af343189f766272c7984835fb486ba40edae4ffe92",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00031-of-00033.safetensors",
+          "size_bytes": 2380878184,
+          "sha256": "6385e3652e9c88b27815a6691cbae6fec1050d811df4241acfd972b3f8a62b13",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00032-of-00033.safetensors",
+          "size_bytes": 3983573400,
+          "sha256": "7ad456cde15e2595153a58985c5fc7adc7173f0d848b1b80d83d8cb65d4c82b7",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model-00033-of-00033.safetensors",
+          "size_bytes": 1775814456,
+          "sha256": "bce1b59b7063c104c42f02f646120f041233cf26f05ecaf59ad9e7207a96cc4c",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "size_bytes": 7340981,
+          "sha256": "2b2c439ee21216b63d9fb49fe214c37f527077f4b40454a34c6e87ced12c0d28",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "size_bytes": 476,
+          "sha256": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "processing_qwen4.py",
+          "size_bytes": 31336,
+          "sha256": "8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "processor_config.json",
+          "size_bytes": 132,
+          "sha256": "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "qwen4_detector.py",
+          "size_bytes": 7781,
+          "sha256": "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "tiktoken.model",
+          "size_bytes": 4579414,
+          "sha256": "8dde380a6405e935f5de16a99eb61c824f3f814dd1ed298784c72babb7a03cdd",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "tokenization_qwen4.py",
+          "size_bytes": 14766,
+          "sha256": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "tokenizer-compat/chat_template.jinja",
+          "size_bytes": 11897,
+          "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "tokenizer-compat/merges.txt",
+          "size_bytes": 3600846,
+          "sha256": "c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "tokenizer-compat/tokenizer.json",
+          "size_bytes": 13305274,
+          "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "tokenizer-compat/tokenizer_config.json",
+          "size_bytes": 8645,
+          "sha256": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "tokenizer-compat/vocab.json",
+          "size_bytes": 6970804,
+          "sha256": "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "size_bytes": 7334,
+          "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "video_preprocessor_config.json",
+          "size_bytes": 471,
+          "sha256": "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a",
+          "sha256_source": "downloaded-file"
+        }
+      ]
+    },
+    "unsloth/Qwen4-35B-A3B-GGUF": {
+      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "license": "apache-2.0",
+      "artifacts": [
+        {
+          "path": "LICENSE",
+          "size_bytes": 11544,
+          "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "README.md",
+          "size_bytes": 16223,
+          "sha256": "5ef6b5573cbb545ac90f877ba31b7057e0f46b97324ee1c2352c3d7147578699",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+          "size_bytes": 20516282464,
+          "sha256": "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+          "size_bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+          "size_bytes": 23664328800,
+          "sha256": "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+          "size_bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+          "size_bytes": 24719106144,
+          "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+          "size_bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+          "size_bytes": 30450999392,
+          "sha256": "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+          "size_bytes": 21760487616,
+          "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+          "size_bytes": 40530169952,
+          "sha256": "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf",
+          "size_bytes": 21760487616,
+          "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "engram/Qwen4-35B-A3B-engram-BF16.gguf_file",
+          "size_bytes": 40960917696,
+          "sha256": "a58ad32bc6398722fb79ea3a67f3cce6ac43888cec3842aefd0e10d52016a68f",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+          "size_bytes": 11520258240,
+          "sha256": "da740466adc6ca45106b7bb1612a6f47be3c0079364be382c299aa001287ba2b",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file",
+          "size_bytes": 15360344256,
+          "sha256": "00cb6246372f4365b26eeda2fbda9c73f3a4292477e856be90e61aaf5759d0ae",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+          "size_bytes": 21760487616,
+          "sha256": "0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "engram/README.md",
+          "size_bytes": 5020,
+          "sha256": "cffb12414a3fa7e89fae3aab43c425980820627864e99ff1ae9696c3a92b2c12",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "engram/set_split.py",
+          "size_bytes": 350,
+          "sha256": "eb3be9761e83ed4e32f200680b62e85c8ad5dffc654452f77a8a11b5da1a45c5",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "mmproj-BF16.gguf",
+          "size_bytes": 902822144,
+          "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "mmproj-F16.gguf",
+          "size_bytes": 899283200,
+          "sha256": "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "mmproj-F32.gguf",
+          "size_bytes": 1786304768,
+          "sha256": "15a5c0d161a770948e7abfc0388d77f9af93bb7b66b9507bbdc7fed592befd4a",
+          "sha256_source": "hub-lfs"
+        }
+      ]
+    },
+    "ggml-org/Qwen4-35B-A3B-GGUF": {
+      "revision": "139730111990ae9f6dee8c4660d15a3b7a127c95",
+      "license": "apache-2.0",
+      "artifacts": [
+        {
+          "path": "Qwen4-35B-A3B-Q6_K.gguf",
+          "size_bytes": 51009596832,
+          "sha256": "6c23a97a50f2b56600118e494c5c9737aeb34f60212c33c5cc85ce2b52b63888",
+          "sha256_source": "hub-lfs"
+        },
+        {
+          "path": "README.md",
+          "size_bytes": 3093,
+          "sha256": "f2775d08c79507b6a0844cc40a3103ace84f560e58d21f9ef5be4c3c4d81a7cf",
+          "sha256_source": "downloaded-file"
+        },
+        {
+          "path": "mmproj-Qwen4-35B-A3B-BF16.gguf",
+          "size_bytes": 902822368,
+          "sha256": "1beaf1fe78ba5a6adfbcf3dd58e40997562f015bb1c126253d55fd11f4d186ab",
+          "sha256_source": "hub-lfs"
+        }
+      ]
+    }
+  }
+}

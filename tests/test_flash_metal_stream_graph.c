@@ -96,10 +96,10 @@ static void create_fixture(void) {
         l->ffn_up_shexp = projection(e, DS4_N_FF_EXP);
         l->ffn_down_shexp = projection(DS4_N_FF_EXP, e);
         if (ds4_qwen4_layer_is_linear(i)) {
-            l->lin_qkv = projection(e, DS4_N_LIN_CONV_DIM);
-            l->lin_gate = projection(e, DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM);
-            l->lin_alpha = projection(e, DS4_N_LIN_V_HEAD);
-            l->lin_beta = projection(e, DS4_N_LIN_V_HEAD);
+            l->lin_qkv = *projection(e, DS4_N_LIN_CONV_DIM);
+            l->lin_gate = *projection(e, DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM);
+            l->lin_alpha = *projection(e, DS4_N_LIN_V_HEAD);
+            l->lin_beta = *projection(e, DS4_N_LIN_V_HEAD);
             l->lin_out = projection(DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM, e);
             l->lin_norm = norm(DS4_N_LIN_HEAD_DIM);
             l->lin_a = matrix(DS4_N_LIN_V_HEAD, 1, -.1f, 0);

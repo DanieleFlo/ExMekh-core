@@ -22,6 +22,138 @@ static void u32(FILE *f, uint32_t n) { assert(fwrite(&n, 4, 1, f) == 1); }
 static void u64(FILE *f, uint64_t n) { assert(fwrite(&n, 8, 1, f) == 1); }
 static void str(FILE *f, const char *s) { u64(f, strlen(s)); assert(fwrite(s, strlen(s), 1, f) == 1); }
 
+static void split_metadata(FILE *f, uint16_t index, uint16_t count, uint32_t total) {
+    str(f, "split.no"); u32(f, GGUF_VALUE_UINT16);
+    assert(fwrite(&index, sizeof(index), 1, f) == 1);
+    str(f, "split.count"); u32(f, GGUF_VALUE_UINT16);
+    assert(fwrite(&count, sizeof(count), 1, f) == 1);
+    str(f, "split.tensors.count"); u32(f, GGUF_VALUE_INT32); u32(f, total);
+}
+
+static FILE *split_fixture(const char *path, uint64_t metadata,
+                           uint16_t index, uint16_t count, uint32_t total) {
+    FILE *f = fopen(path, "wb");
+    assert(f);
+    assert(fwrite("GGUF", 4, 1, f) == 1);
+    u32(f, 3); u64(f, 1); u64(f, 3 + metadata);
+    split_metadata(f, index, count, total);
+    return f;
+}
+
+static void split_backbone_fixture(const char *path, uint32_t file_type) {
+    FILE *f = split_fixture(path, 3, 0, 2, 2);
+    str(f, "general.architecture"); u32(f, GGUF_VALUE_STRING); str(f, "qwen4exp");
+    str(f, "qwen4exp.embedding_length"); u32(f, GGUF_VALUE_UINT32);
+    u32(f, DS4_SHAPE_QWEN4_35B_A3B.n_embd);
+    str(f, "general.file_type"); u32(f, GGUF_VALUE_UINT32); u32(f, file_type);
+    str(f, "token_embd.weight");
+    u32(f, 2); u64(f, 1); u64(f, 1); u32(f, DS4_TENSOR_F32); u64(f, 0);
+    assert(!fseeko(f, (off_t)align_up(ftello(f), 32), SEEK_SET));
+    u32(f, 0x3f800000);
+    assert(!fclose(f));
+}
+
+static void split_ple_fixture(const char *path, uint16_t index, uint16_t count,
+                              uint32_t total, uint32_t rows, uint16_t scale) {
+    FILE *f = split_fixture(path, 0, index, count, total);
+    str(f, "per_layer_token_embd.weight");
+    u32(f, 2); u64(f, 128); u64(f, rows); u32(f, DS4_TENSOR_Q8_0); u64(f, 0);
+    const uint64_t data = align_up(ftello(f), 32);
+    int8_t quants[32];
+    memset(quants, 1, sizeof(quants));
+    assert(!fseeko(f, (off_t)(data + 4ull * 34 * (rows - 1)), SEEK_SET));
+    for (size_t i = 0; i < 4; i++) {
+        assert(fwrite(&scale, sizeof(scale), 1, f) == 1);
+        assert(fwrite(quants, sizeof(quants), 1, f) == 1);
+    }
+    assert(!fclose(f));
+}
+
+static void expect_split_open_failure(const char *backbone, const char *ple) {
+    const pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        ds4_model m;
+        model_open_with_ple(&m, backbone, ple, false, false);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 1);
+}
+
+static void test_split_ple(void) {
+    char dir[] = "/tmp/ds4-qwen-ple-XXXXXX";
+    assert(mkdtemp(dir));
+    char backbone[128], shard[128], override[128];
+    snprintf(backbone, sizeof(backbone), "%s/model-00001-of-00002.gguf", dir);
+    snprintf(shard, sizeof(shard), "%s/model-00002-of-00002.gguf", dir);
+    snprintf(override, sizeof(override), "%s/replacement.gguf", dir);
+    const uint32_t row = 32000000;
+    split_backbone_fixture(backbone, 18);
+    split_ple_fixture(shard, 1, 2, 2, row + 1, 0x3c00);
+    split_ple_fixture(override, 0, 1, 882, row + 1, 0x4000);
+    ds4_model m;
+    model_open(&m, backbone, false, false);
+    assert(m.n_tensors == 1 && m.size == m.file_size && m.max_tensor_bytes == 4);
+    assert(m.ngram_fd != m.fd && m.ngram_tensor == model_find_tensor(&m, "per_layer_token_embd.weight"));
+    float out[128];
+    assert(qwen4_ngram_row(&m, row, out) && out[0] == 1.0f && out[127] == 1.0f);
+    model_close(&m);
+
+    assert(!unlink(shard));
+    model_open_with_ple(&m, backbone, override, false, false);
+    assert(qwen4_ngram_row(&m, row, out) && out[0] == 2.0f && out[127] == 2.0f);
+    model_close(&m);
+    expect_split_open_failure(backbone, NULL);
+
+    split_ple_fixture(override, 1, 2, 3, row + 1, 0x4000);
+    expect_split_open_failure(backbone, override);
+    split_ple_fixture(override, 1, 2, 2, row + 1, 0x4000);
+    model_open_with_ple(&m, backbone, override, false, false);
+    model_close(&m);
+
+    split_backbone_fixture(backbone, 15);
+    expect_split_open_failure(backbone, override);
+    assert(!unlink(override) && !unlink(backbone) && !rmdir(dir));
+}
+
+static void test_packed_ple(void) {
+    char path[] = "/tmp/ds4-qwen-ple-quant-XXXXXX";
+    const int fd = mkstemp(path);
+    assert(fd >= 0);
+    ds4_tensor t = {.ndim = 2, .dim = {32, 2}, .abs_offset = 64};
+    ds4_model m = {.ngram_fd = fd, .ngram_tensor = &t};
+    float out[32];
+    const uint32_t types[] = {DS4_TENSOR_Q8_0, DS4_TENSOR_IQ4_NL, DS4_TENSOR_Q5_1};
+    for (size_t n = 0; n < sizeof(types) / sizeof(types[0]); n++) {
+        t.type = types[n];
+        uint64_t bytes;
+        assert(tensor_nbytes(t.type, t.dim[0], &bytes));
+        uint8_t block[34] = {0, 0x38}; /* half 0.5 */
+        if (t.type == DS4_TENSOR_Q8_0) {
+            for (int i = 0; i < 32; i++) block[2+i] = (uint8_t)(i-16);
+        } else if (t.type == DS4_TENSOR_IQ4_NL) {
+            memset(block + 2, 0xf0, 16);
+        } else {
+            block[3] = 0xc8; /* half -8 */
+            block[4] = 1;    /* high bit for value zero */
+            memset(block + 8, 0xf0, 16);
+        }
+        assert(pwrite(fd, block, bytes, (off_t)(t.abs_offset + bytes)) == (ssize_t)bytes);
+        assert(qwen4_ngram_row(&m, 1, out));
+        for (int i = 0; i < 32; i++) {
+            const float expected = t.type == DS4_TENSOR_Q8_0 ? 0.5f * (i-16) :
+                t.type == DS4_TENSOR_IQ4_NL ? (i < 16 ? -63.5f : 56.5f) :
+                i == 0 ? 0.0f : i < 16 ? -8.0f : -0.5f;
+            assert(out[i] == expected);
+        }
+        block[1] = 0x7c; /* half infinity */
+        assert(pwrite(fd, block, bytes, (off_t)(t.abs_offset + bytes)) == (ssize_t)bytes);
+        assert(!qwen4_ngram_row(&m, 1, out) && errno == EDOM);
+    }
+    assert(!close(fd) && !unlink(path));
+}
+
 static uint16_t value(size_t row, size_t col) {
     const uint16_t edge[] = {0, 0x8000, 1, 0x8001, 0x007f, 0x0080, 0x3f80, 0xbf80, 0x7f7f};
     return col < sizeof(edge)/sizeof(*edge) ? edge[col] : (uint16_t)(0x3000 + (row*17+col) % 4096);
@@ -52,6 +184,8 @@ static void fixture(const char *path, bool bad_alignment, uint32_t type) {
 }
 
 int main(void) {
+    test_split_ple();
+    test_packed_ple();
     char path[] = "/tmp/ds4-qwen-ngrams-XXXXXX";
     int fd = mkstemp(path);
     assert(fd >= 0);

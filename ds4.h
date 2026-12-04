@@ -90,6 +90,7 @@ typedef enum {
     DS4_MODEL_DEEPSEEK_V41_FLASH,
     DS4_MODEL_QWEN38_FLASH_NEXT,
     DS4_MODEL_QWEN4_MINI,
+    DS4_MODEL_QWEN4_35B_A3B,
 } ds4_model_kind;
 
 typedef struct {
@@ -229,6 +230,7 @@ typedef struct {
     bool load_output;
     ds4_distributed_options distributed;
     ds4_tp_options tp;
+    const char *ple_path;       /* Optional Q8_0 table for Qwen4-35B-A3B GGUF inspection. */
 } ds4_engine_options;
 
 typedef struct {

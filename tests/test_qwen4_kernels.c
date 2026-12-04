@@ -663,7 +663,7 @@ static void gdn_reference(uint32_t Hk, uint32_t Hv, uint32_t D, uint32_t K, uint
     free(conv);
 }
 
-static void test_gdn(arena_t *a, uint32_t Hk, uint32_t Hv, uint32_t D, uint32_t T) {
+static void test_gdn(arena_t *a, uint32_t Hk, uint32_t Hv, uint32_t D, uint32_t T, uint32_t E) {
     const uint32_t K = 4, kd = Hk * D, vd = Hv * D, C = 2 * kd + vd;
     double *conv_w, *ssm_a, *dt, *norm_w;
     const uint64_t conv_off = arena_f32(a, (uint64_t)C * K, &conv_w, -0.5f, 0.5f);
@@ -674,7 +674,6 @@ static void test_gdn(arena_t *a, uint32_t Hk, uint32_t Hv, uint32_t D, uint32_t 
     float *z = rand_vec((uint64_t)T * vd, 1.0f);
     /* raw alpha/beta come from Q8 projections of a random input so the
      * fused front kernel can be checked against the same reference */
-    const uint32_t E = 2560;
     double *alpha_w, *beta_w;
     const uint64_t alpha_off = arena_q8_0(a, Hv, E, &alpha_w, 0.05f);
     const uint64_t beta_off = arena_q8_0(a, Hv, E, &beta_w, 0.05f);
@@ -4453,9 +4452,10 @@ int main(void) {
     test_hc(&arena, 64, 8, 1, 8u);
     test_hc(&arena, 64, 8, 3, 8u);
     printf("gated delta net\n");
-    test_gdn(&arena, 16, 48, 128, 5);
-    test_gdn(&arena, 16, 48, 128, 40);
-    test_gdn(&arena, 16, 48, 128, 200);
+    test_gdn(&arena, 16, 48, 128, 5, 2560);
+    test_gdn(&arena, 16, 48, 128, 40, 2560);
+    test_gdn(&arena, 16, 48, 128, 200, 2560);
+    test_gdn(&arena, 16, 32, 128, 40, 2048);
     test_idx_score_mm(37, 3001, 11000);
     test_idx_score_mm(3, 70, 100);
     test_idx_select(4, 70001, 512, 69000);
@@ -4470,9 +4470,9 @@ int main(void) {
 #ifndef __APPLE__
     test_attn_groups();
 #endif
-    test_gdn(&arena, 2, 6, 32, 7);
-    test_gdn(&arena, 2, 6, 64, 9);
-    test_gdn(&arena, 2, 6, 96, 17);
+    test_gdn(&arena, 2, 6, 32, 7, 2560);
+    test_gdn(&arena, 2, 6, 64, 9, 2560);
+    test_gdn(&arena, 2, 6, 96, 17, 2560);
     printf("ple\n");
     test_ple(&arena, 2560, 3);
     test_ple(&arena, 64, 12);

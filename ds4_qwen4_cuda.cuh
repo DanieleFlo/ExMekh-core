@@ -433,7 +433,11 @@ static uint64_t row_bytes(uint32_t type, uint64_t n) {
     case 39: return n % 32 ? 0 : n / 32 * 17;
     case 10: return n % 256 ? 0 : n / 256 * 84;
     case 12: return n % 256 ? 0 : n / 256 * 144;
+    case 13: return n % 256 ? 0 : n / 256 * sizeof(cuda_block_q5_K);
+    case 14: return n % 256 ? 0 : n / 256 * sizeof(cuda_block_q6_K);
     case 16: return n % 256 ? 0 : n / 256 * 66;
+    case 20: return n % 32 ? 0 : n / 32 * sizeof(cuda_block_iq4_nl);
+    case 23: return n % 256 ? 0 : n / 256 * sizeof(cuda_block_iq4_xs);
     default: return 0;
     }
 }
@@ -572,6 +576,10 @@ __device__ __forceinline__ float value(const char *row, unsigned i,
         const unsigned q = (b->qs[j / 64 * 32 + j % 32] >> (4 * (group & 1))) & 15;
         return dev_f16_to_f32(b->d) * sc * q - dev_f16_to_f32(b->dmin) * mn;
     }
+    if (TYPE == 13) return dev_q5_K_value((const cuda_block_q5_K *)row + i / 256, i % 256);
+    if (TYPE == 14) return dev_q6_K_value((const cuda_block_q6_K *)row + i / 256, i % 256);
+    if (TYPE == 20) return dev_iq4_nl_value((const cuda_block_iq4_nl *)row + i / 32, i % 32);
+    if (TYPE == 23) return dev_iq4_xs_value((const cuda_block_iq4_xs *)row + i / 256, i % 256);
     if (TYPE == 16) {
         const cuda_block_iq2_xxs *b = (const cuda_block_iq2_xxs *)row + i / 256;
         const unsigned j = i % 256, group = j / 32, sub = j % 32 / 8;
@@ -594,6 +602,10 @@ __device__ __forceinline__ float scalar(const char *row, unsigned i, unsigned ty
     case 1: return value<1>(row, i);
     case 2: return value<2>(row, i);
     case 8: return value<8>(row, i);
+    case 13: return value<13>(row, i);
+    case 14: return value<14>(row, i);
+    case 20: return value<20>(row, i);
+    case 23: return value<23>(row, i);
     case 30: return value<30>(row, i);
     case 39: return value<39>(row, i);
     default: return 0;
@@ -1784,7 +1796,8 @@ static int moe_mv_dispatch(float *out, const float *x, const int *sel,
     else moe_mv<TYPE, false><<<grid,128,0,cuda_decode_stream()>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb,routed0,routed1,skip_mode); break
     switch (type) {
     QWEN_MOE(0); QWEN_MOE(1); QWEN_MOE(2); QWEN_MOE(8); QWEN_MOE(10);
-    QWEN_MOE(12); QWEN_MOE(16); QWEN_MOE(30); QWEN_MOE(39);
+    QWEN_MOE(12); QWEN_MOE(13); QWEN_MOE(14); QWEN_MOE(16);
+    QWEN_MOE(20); QWEN_MOE(23); QWEN_MOE(30); QWEN_MOE(39);
     default: return 0;
     }
 #undef QWEN_MOE
@@ -2157,7 +2170,9 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
     const unsigned padding = active_experts ? active_experts : NE;
     const dim3 grid((M + 15) / 16, lists ? NE : 1, std::min(8u, (T + 15) / 16));
     const uint64_t rb = expert_row_bytes(type, K);
-    if (ds4_cuda_attn_tokentile_arch_ok() && !getenv("DS4_CUDA_NO_TF32")) {
+    if (!rb) return 0;
+    const bool fp32_mixed = type == 13 || type == 14 || type == 20 || type == 23;
+    if (!fp32_mixed && ds4_cuda_attn_tokentile_arch_ok() && !getenv("DS4_CUDA_NO_TF32")) {
         if (lists && !g_quality_mode && (type == 16 || type == 10 || type == 12 || type == 39)) {
             const unsigned nt = T >= 2048 ? 64 : 32;
             unsigned *tiles = (unsigned *)cuda_tmp_alloc(((uint64_t)NE+1)*4,"Qwen expert tiles");
@@ -2207,7 +2222,8 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
     else matrix<TYPE,false,true><<<grid,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,T,NS,NO,K,M,cap,rb,routed0,routed1); break
     switch (type) {
     QWEN_MM(0); QWEN_MM(1); QWEN_MM(2); QWEN_MM(8); QWEN_MM(10);
-    QWEN_MM(12); QWEN_MM(16); QWEN_MM(30); QWEN_MM(39);
+    QWEN_MM(12); QWEN_MM(13); QWEN_MM(14); QWEN_MM(16);
+    QWEN_MM(20); QWEN_MM(23); QWEN_MM(30); QWEN_MM(39);
     default: return 0;
     }
 #undef QWEN_MM
@@ -2318,7 +2334,8 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
     else matvec<TYPE><<<grid,128,0,cuda_decode_stream()>>>(out,w,x,K,M,stride); break
     switch (type) {
     QWEN_MV(0); QWEN_MV(1); QWEN_MV(2); QWEN_MV(8); QWEN_MV(10);
-    QWEN_MV(12); QWEN_MV(16); QWEN_MV(30); QWEN_MV(39);
+    QWEN_MV(12); QWEN_MV(13); QWEN_MV(14); QWEN_MV(16);
+    QWEN_MV(20); QWEN_MV(23); QWEN_MV(30); QWEN_MV(39);
     default: return 0;
     }
 #undef QWEN_MV
@@ -2497,7 +2514,8 @@ static int dense_blas(float *out, const float *x, const char *w,
 #define QWEN_UNPACK(TYPE) case TYPE: unpack<TYPE><<<((uint64_t)n*K+255)/256,256,0,cuda_decode_stream()>>>(scratch,w+(uint64_t)r*rb,K,n,rb); break
             switch (type) {
             QWEN_UNPACK(1); QWEN_UNPACK(2); QWEN_UNPACK(8); QWEN_UNPACK(10);
-            QWEN_UNPACK(12); QWEN_UNPACK(16); QWEN_UNPACK(30); QWEN_UNPACK(39);
+            QWEN_UNPACK(12); QWEN_UNPACK(13); QWEN_UNPACK(14); QWEN_UNPACK(16);
+            QWEN_UNPACK(20); QWEN_UNPACK(23); QWEN_UNPACK(30); QWEN_UNPACK(39);
             default: return 0;
             }
 #undef QWEN_UNPACK
