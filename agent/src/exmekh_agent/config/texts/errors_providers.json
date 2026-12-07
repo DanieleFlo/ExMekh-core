@@ -1,4 +1,5 @@
 {
   "provider_health.provider_health_check_failed_s": "Provider health check failed: %s",
+  "output_ids.exhausted": "The tokenizer output ID space is exhausted.",
   "context_usage.fallback_token_estimation_due_to_tokenizer_error_s": "Fallback token estimation due to tokenizer error: %s"
 }

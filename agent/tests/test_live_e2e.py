@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 from dotenv import load_dotenv
+from exmekh_lib.core.models.xml_header import XmlHeader
+from PIL import Image, ImageDraw, ImageFont
 
 from exmekh_agent.config import config
 from exmekh_agent.exmekh_bridge.agents import agent_runner
@@ -12,12 +15,14 @@ from exmekh_agent.exmekh_bridge.agents.agent_runner import (
     check_provider_health,
     run_agent_turn,
 )
+from exmekh_agent.exmekh_bridge.history.image_input import attachment_images
 from exmekh_agent.exmekh_bridge.models import (
     ChatMessage,
     ChatSettings,
     SkillNode,
     ToolEvent,
 )
+from exmekh_agent.exmekh_bridge.providers.context_usage import get_qwen_tokenizer
 from exmekh_agent.state.session_manager import SessionManager
 from exmekh_agent.ui.chat.chat_view import ChatViewComponent
 from exmekh_agent.ui.chat.input_bar import InputBarComponent
@@ -92,6 +97,33 @@ def test_live_web_ui_components_init() -> None:
 
 
 @pytest.mark.asyncio
+async def test_live_e2e_reads_two_pdf_pages() -> None:
+    labels = ("LIMA-729", "OSLO-843")
+    font = ImageFont.load_default(size=54)
+    pages = []
+    for label in labels:
+        page = Image.new("RGB", (580, 280), "white")
+        ImageDraw.Draw(page).text((40, 100), label, fill="black", font=font)
+        pages.append(page)
+    pdf = BytesIO()
+    pages[0].save(pdf, "PDF", save_all=True, append_images=pages[1:])
+    images, total_pages = attachment_images("live-fixture.pdf", pdf.getvalue())
+    assert len(images) == total_pages == 2
+
+    answer = await run_agent_turn(
+        user_prompt="Read the two codes in page order. Reply with only the codes.",
+        model=config.default_model,
+        agent_mode="quick_chat",
+        image_urls=images,
+        on_token=lambda _: None,
+        on_reasoning=lambda *_: None,
+        on_tool_event=lambda _: None,
+    )
+    answer = answer.upper()
+    assert 0 <= answer.find(labels[0]) < answer.find(labels[1]), answer
+
+
+@pytest.mark.asyncio
 async def test_live_e2e_quick_chat_waiting_for_response(record_property) -> None:
     """End-to-end test of Quick Chat mode: streams tokens and waits for final answer."""
     streamed_tokens: list[str] = []
@@ -163,6 +195,7 @@ async def test_live_e2e_deep_agent_tool_execution() -> None:
     streamed_tokens: list[str] = []
     reasoning_tokens: list[str] = []
     tool_events: list[ToolEvent] = []
+    snapshots: list[ChatMessage] = []
 
     token_value = "EXMEKH-AGENT-LIVE-E2E-OK"
     prompt = (
@@ -176,6 +209,9 @@ async def test_live_e2e_deep_agent_tool_execution() -> None:
         on_token=lambda t: streamed_tokens.append(t),
         on_reasoning=lambda r: reasoning_tokens.append(r),
         on_tool_event=lambda ev: tool_events.append(ev),
+        on_raw_history=lambda raw, tree: snapshots.append(
+            ChatMessage(role="assistant", raw_history=raw, skill_history_tree=tree)
+        ),
         agent_mode="deep_agent",
     )
 
@@ -198,6 +234,17 @@ async def test_live_e2e_deep_agent_tool_execution() -> None:
     ), (
         "IMPLEMENTATION: mock-tool invocation did not produce a successful terminal event"
     )
+    saved = snapshots[-1].output_for_call(mock_ev.tool_call_id)
+    assert saved is not None
+    header = XmlHeader.parse_content(saved)
+    assert header is not None
+    output_id = header.field("id")
+    assert output_id is not None
+    parts = output_id.split("_")
+    vocabulary = get_qwen_tokenizer().get_id_vocabulary()
+    assert len(parts) == 3 and all(part in vocabulary for part in parts), output_id
+    assert header.field("tool-call-id") == mock_ev.tool_call_id
+    assert header.field("args") is None
 
     full_response = "".join(streamed_tokens) or response_text
     safe_print(f"\n[LIVE Tool Execution Event]: {mock_ev}")

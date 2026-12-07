@@ -72,6 +72,7 @@ from exmekh_agent.exmekh_bridge.models import (
     ToolEvent,
 )
 from exmekh_agent.exmekh_bridge.models.inference_timing import TimingObserver
+from exmekh_agent.exmekh_bridge.providers.agent_turn_provider import AgentTurnProvider
 from exmekh_agent.exmekh_bridge.providers.agent_turn_provider import (
     AgentTurnProvider as LocalProvider,
 )
@@ -230,6 +231,11 @@ def _execute_agent_turn_sync_unlocked(request: AgentTurnRequest) -> str:
 
 def _run_agent_with_provider(request: AgentTurnRequest, provider: LocalProvider) -> str:
     content = user_content(request.user_prompt, request.image_urls or [])
+    prior_exmekh = convert_to_exmekh_messages(
+        request.history, current_user_prompt=request.user_prompt
+    )
+    if isinstance(provider, AgentTurnProvider):
+        provider.retain_output_ids(request.retained_output_ids())
     context_provider = None
     if (
         config.get_server_context_length(request.model, request.base_url) is not None
@@ -334,9 +340,6 @@ def _run_agent_with_provider(request: AgentTurnRequest, provider: LocalProvider)
             agent_context_id=request.agent_context_id,
         )
 
-    prior_exmekh = convert_to_exmekh_messages(
-        request.history, current_user_prompt=request.user_prompt
-    )
     content_by_dump = {
         message.message_dump()["content"]: serialize_user_content(message)
         for message in [*prior_exmekh, UserMessage(content)]
@@ -345,7 +348,8 @@ def _run_agent_with_provider(request: AgentTurnRequest, provider: LocalProvider)
     }
 
     archive = HistoryArchive(latest_model_context(request.history))
-    archive.begin_turn([exmekh_message_to_raw_dict(m) for m in prior_exmekh])
+    prior_raw = [exmekh_message_to_raw_dict(message) for message in prior_exmekh]
+    archive.begin_turn(prior_raw)
 
     def publish_multimodal_history(raw_history, skill_tree):
         restored_history, restored_tree = restore_image_history(
@@ -464,9 +468,7 @@ def _run_agent_with_provider(request: AgentTurnRequest, provider: LocalProvider)
         if request.steering is not None and request.agent_mode == "deep_agent":
             # Restored messages follow one system message and precede the
             # initial user message. Skill compaction preserves that prefix.
-            archived_prefix = archive.expand(
-                [exmekh_message_to_raw_dict(m) for m in prior_exmekh]
-            )
+            archived_prefix = archive.expand(prior_raw)
             request.steering.bind(agent.steer, history_start=len(archived_prefix) + 2)
         response = agent.run(user_message=content)
         feedback.wait_for_images(request.cancellation_event, agent.capabilities_by_node)

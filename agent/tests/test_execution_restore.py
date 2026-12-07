@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 import pytest
 from exmekh_lib.capabilities.tools.read_tool_output.tool_output_reader import (
@@ -380,6 +381,11 @@ def test_rereading_a_tool_preserves_its_original_invocation_metadata(
         assert record.name == "work"
         assert record.tool_call_id == "original-call"
         assert record.args == {"path": "report.txt"}
+        recovered = ToolOutputReader(lambda: cache).read("original-output")
+        parsed = XmlHeader.parse_content(recovered.content)
+        assert parsed is not None
+        assert ET.fromstring(parsed.header).findtext("args/path") == "report.txt"
+        assert parsed.body == "result"
         assert [entry.saved_output_id for entry in history.entries] == [
             "original-output",
             "original-output",

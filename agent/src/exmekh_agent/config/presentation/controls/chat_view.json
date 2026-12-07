@@ -62,6 +62,7 @@
   "render_skill_node.classes.active_body": "skill-activity w-full pt-2 gap-2",
   "render_skill_node.classes.finished_header": "execution-row skill-compact-header items-center justify-between w-full",
   "render_skill_node.classes.finished_body": "skill-activity w-full py-2 gap-2",
+  "render_skill_node.classes.output": "skill-result w-full",
   "execution_row.icon_size": "xs",
   "execution_row.spinner_color": "grey-5",
   "execution_row.icon_classes": "text-zinc-500",

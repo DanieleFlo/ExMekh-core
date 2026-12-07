@@ -37,6 +37,11 @@ from PIL import Image
 from pydantic import BaseModel
 
 from exmekh_agent.config import config
+from exmekh_agent.config.execution import (
+    is_thinking_enabled,
+    normalize_reasoning_effort,
+    parse_reasoning_effort,
+)
 from exmekh_agent.exmekh_bridge.agents.agent_runner import execute_agent_turn_sync
 from exmekh_agent.exmekh_bridge.agents.cancellation import CancellableProvider
 from exmekh_agent.exmekh_bridge.agents.collector import TurnStreamCollector
@@ -172,6 +177,17 @@ def test_nested_provider_wrappers_delegate_tool_serialization(with_tools):
     ) as serialize:
         assert guarded.get_tools_text(tools) == "wire tools"
     serialize.assert_called_once_with(tools)
+
+
+def test_nested_provider_wrappers_preserve_the_output_id_allocator():
+    provider = StubProvider()
+    tracker = ContextTrackingProvider(
+        provider, on_context=None, context_id="root", ds4_qwen=True, thinking=False
+    )
+    guarded = CancellableProvider(tracker, Event())
+    with patch.object(provider, "generate_id", return_value="one_two_three") as generate:
+        assert guarded.generate_id() == "one_two_three"
+    generate.assert_called_once_with()
 
 
 @pytest.mark.parametrize("changed", ["history", "tools"])
@@ -1013,12 +1029,6 @@ def test_ds4_thinking_history_distinguishes_empty_calls_from_tool_context():
 
 
 def test_qwen4_reasoning_effort_off_alias_and_ds4_qwen_detection(monkeypatch):
-    from exmekh_agent.config.execution import (
-        is_thinking_enabled,
-        normalize_reasoning_effort,
-        parse_reasoning_effort,
-    )
-
     assert normalize_reasoning_effort(" OFF ") == "none"
     assert not is_thinking_enabled("off")
     assert not is_thinking_enabled("none")

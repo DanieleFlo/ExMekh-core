@@ -1,0 +1,31 @@
+--- a/src/exmekh_lib/config/runtime.py
++++ b/src/exmekh_lib/config/runtime.py
+@@ -141,14 +141,21 @@
+     def harness_output_guidance(self) -> str:
+         return (
+             "<harness-output-guidance>\n"
+-            "Here, open a skill with a tool call using its exact name; reading a file "
+-            "does not open it. Skill-only tools require an open skill exposing them; "
+-            "after exit, only the restored caller's tools are allowed.\n"
++            "At root, no skill is open. Open one by calling its exact name through "
++            "the tool API. Use native calls; never write tool markup yourself. "
++            "A listed tool can still require an open skill; reading a file does not open it.\n"
+             "Finish the scoped work, then call the configured exit tool to close one "
+-            "level. At root, answer the user. Exit replaces the inner transcript with "
+-            "the returned result: carry outcome, completed actions, essential facts, "
+-            "references and next step in text. Reopening starts a new invocation; "
+-            "reuse completed work instead of repeating it.\n"
++            "level. Return outcomes, facts and references. A DeepSkill result with "
++            "<response-type>final</response-type> means the skill closed and the caller "
++            "is active again. At root, answer directly from a complete result. "
++            "For example, if the returned file result contains the requested code, "
++            "give that code without further file calls. Inside a parent skill, "
++            "continue it or close it when done. Reopen only for new work.\n"
++            "Example, if available: call deep-thinking with {}, then date-time inside. Close it "
++            'with text="The clock returned UTC." and items=[]. After the return, answer '
++            "at root without calling exit again. For a simple skill test, one successful "
++            "tool call is enough."
++            "\n"
+             "Plan for the next consumer: promote saved output IDs in items only if "
+             "the caller needs their full details immediately. If concise text suffices, "
+             "use items=[]. If another skill will use the details, return their ID/path "

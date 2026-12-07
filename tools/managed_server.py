@@ -671,7 +671,8 @@ class Core:
             }
             return job["progress"]
 
-    def _ensure(self, artifact, job, import_only=False, *, store=None):
+    def _ensure(self, store, artifact, job, *, import_only):
+        self._check_job(job)
         with self._lock:
             job["file"] = artifact.path
             entry = next(
@@ -690,7 +691,7 @@ class Core:
                     entry.update(state=phase, progress=progress)
 
         try:
-            path = (store or self._store).ensure(
+            path = store.ensure(
                 artifact, report, lambda: self._check_job(job), import_only=import_only
             )
         except Stopped:
@@ -705,24 +706,22 @@ class Core:
                 entry.update(state="verified", progress=None)
         return path
 
-    def _ensure_bundle(
-        self, store, artifacts, job, *, feature, import_only, record_files
-    ):
-        if record_files:
-            with self._lock:
-                job["files"] = [
-                    self._job_file(
-                        asset.path, feature, asset.size, store.installed(asset)
-                    )
-                    for asset in artifacts
-                ]
-        ensured = []
-        for artifact in artifacts:
-            self._check_job(job)
-            ensured.append(
-                self._ensure(artifact, job, import_only=import_only, store=store)
+    def _track_artifacts(self, job, sources):
+        files = [
+            self._job_file(
+                artifact.path, feature, artifact.size, store.installed(artifact)
             )
-        return ensured
+            for feature, (store, artifacts) in sources.items()
+            for artifact in artifacts
+        ]
+        with self._lock:
+            job["files"] = files
+
+    def _ensure_bundle(self, store, artifacts, job, *, import_only):
+        return [
+            self._ensure(store, artifact, job, import_only=import_only)
+            for artifact in artifacts
+        ]
 
     def _run_job(self, job):
         kind = job["kind"]
@@ -736,25 +735,14 @@ class Core:
                 self._catalog.remove_suite_model(model)
             else:
                 store, artifacts = self._catalog.suite_bundle(model)
-                self._ensure_bundle(
-                    store,
-                    artifacts,
-                    job,
-                    feature=model,
-                    import_only=kind == "import",
-                    record_files=True,
-                )
+                self._track_artifacts(job, {model: (store, artifacts)})
+                self._ensure_bundle(store, artifacts, job, import_only=kind == "import")
             return
         if kind in ("download", "import"):
             store, artifacts = self._catalog.files_for(model, None)
-            self._ensure_bundle(
-                store,
-                artifacts,
-                job,
-                feature=None,
-                import_only=kind == "import",
-                record_files=len(artifacts) > 1,
-            )
+            if len(artifacts) > 1:
+                self._track_artifacts(job, {None: (store, artifacts)})
+            self._ensure_bundle(store, artifacts, job, import_only=kind == "import")
         elif kind == "remove":
             self._catalog.remove_model(model)
         else:
@@ -783,37 +771,23 @@ class Core:
                     "Core could not read the file list for this feature."
                 )
                 effective["features"].remove(feature)
-        files = [
-            self._job_file(
-                artifact.path, feature, artifact.size, store.installed(artifact)
-            )
-            for feature, (store, artifacts) in sources.items()
-            for artifact in artifacts
-        ]
-        with self._lock:
-            job["files"] = files
-        ensured_chat = [
-            self._ensure(chat_file, job, import_only=restore, store=chat_store)
-            for chat_file in chat_files
-        ]
-        model_path = ensured_chat[0]
+        self._track_artifacts(job, sources)
+        model_path, *_ = self._ensure_bundle(
+            chat_store, chat_files, job, import_only=restore
+        )
         prepared = PreparedProfile(effective, model_path, optional_errors)
         if mtp_source := sources.get("mtp"):
             store, (artifact,) = mtp_source
-            prepared.mtp_path = self._ensure(
-                artifact, job, import_only=restore, store=store
-            )
+            prepared.mtp_path = self._ensure(store, artifact, job, import_only=restore)
         for feature in effective["features"][:]:
             try:
                 self._catalog.validate({**profile, "features": [feature]}, host)
                 store, artifacts = sources[feature]
+                paths = self._ensure_bundle(store, artifacts, job, import_only=restore)
                 if feature == "vision":
-                    prepared.vision_path = self._ensure(
-                        artifacts[0], job, import_only=restore, store=store
-                    )
+                    (prepared.vision_path,) = paths
                 else:
-                    for artifact in artifacts:
-                        self._ensure(artifact, job, import_only=restore, store=store)
+                    self._check_job(job)
                     self._progress(job, "preparing_assets")
                     prepared.suite[feature] = self._suite.prepare(feature, store.root)
             except (Problem, OSError, ValueError, subprocess.SubprocessError) as exc:

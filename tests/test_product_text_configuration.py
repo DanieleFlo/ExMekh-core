@@ -24,6 +24,19 @@ tooltip = f"Context tokens before closing: {count}"'''
         self.assertEqual({item.start for item in found}, {2, 3, 4})
         self.assertFalse(python_product_literals('message = app_text("chat.context")'))
 
+    def test_python_guard_distinguishes_sql_from_product_text(self):
+        source = """
+connection.execute("CREATE TABLE IF NOT EXISTS records (id INTEGER)")
+connection.execute("SELECT id FROM records")
+connection.execute("INSERT INTO records VALUES (1) ON CONFLICT DO NOTHING")
+logger.warning("SELECT id FROM records failed")
+provider.execute("An inline instruction")
+"""
+        self.assertEqual(
+            [item.value for item in python_product_literals(source)],
+            ["SELECT id FROM records failed", "An inline instruction"],
+        )
+
     def test_c_guard_combines_literals_but_excludes_comments_wire_and_native_fixtures(
         self,
     ):

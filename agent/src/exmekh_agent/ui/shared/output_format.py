@@ -41,19 +41,26 @@ def format_output_text(body: str) -> str:
         return body
 
 
-def format_output_html(text: str | None) -> str:
+def format_output_html(text: str | None, *, show_response: bool = False) -> str:
     unavailable = ""
     recorded = None
+    header = ""
     body = ""
     if text is None:
         unavailable = ui_text("shared.output_format.unavailable")
     elif not text:
         unavailable = ui_text("shared.output_format.empty")
+    elif show_response:
+        header, body = RecordedToolOutput.split_header(text) or ("", text)
     else:
         recorded = RecordedToolOutput.parse(text)
         body = format_output_text(recorded.body if recorded else text)
     return render_html(
-        "shared/output.html", unavailable=unavailable, recorded=recorded, body=body
+        "shared/output.html",
+        unavailable=unavailable,
+        recorded=recorded,
+        header=header,
+        body=body,
     )
 
 

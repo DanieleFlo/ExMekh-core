@@ -25,24 +25,15 @@ async def test_user_opens_tool_and_skill_outputs_scrolls_and_closes(output_serve
             panels = page.locator(".tool-output-panel")
             first_output = panels.filter(has_text="FIRST RESULT")
             first_details = first_output.locator("..")
-            first_parameters = first_details.locator(".tool-parameters-expansion")
-            first_parameters_body = first_parameters.locator(".tool-parameters-panel")
             await expect(first_output).not_to_be_visible()
-            await expect(first_parameters).not_to_be_visible()
             await rows.nth(0).click()
             await expect(first_output).to_be_visible()
-            await expect(first_parameters).to_be_visible()
-            await expect(first_parameters_body).not_to_be_visible()
-            assert (await first_parameters.bounding_box())["y"] < (
-                await first_output.bounding_box()
-            )["y"]
-            await first_parameters.get_by_text("Parameters", exact=True).click()
-            await expect(first_parameters_body).to_be_visible()
-            await expect(first_parameters_body).to_contain_text(
-                '"command": "first command"'
+            await expect(first_output.locator(".output-header")).to_contain_text(
+                "<id>first-output</id>"
             )
-            await first_parameters.get_by_text("Parameters", exact=True).click()
-            await expect(first_parameters_body).not_to_be_visible()
+            await expect(
+                first_details.locator(".tool-parameters-expansion")
+            ).to_have_count(0)
             await expect(panels.filter(has_text="FIRST RESULT")).to_contain_text(
                 "FIRST RESULT"
             )
@@ -58,18 +49,12 @@ async def test_user_opens_tool_and_skill_outputs_scrolls_and_closes(output_serve
             )
             await rows.nth(1).focus()
             await rows.nth(1).press("Enter")
-            await expect(panels.filter(has_text="SECOND RESULT")).to_be_visible()
-            await expect(panels.filter(has_text="SECOND RESULT")).to_contain_text(
-                '"result": "SECOND RESULT"'
+            second_output = panels.filter(has_text="SECOND RESULT")
+            await expect(second_output).to_be_visible()
+            await expect(second_output).to_contain_text('"result":"SECOND RESULT"')
+            second_parameters = second_output.locator("..").locator(
+                ".tool-parameters-expansion"
             )
-            second_parameters = (
-                panels.filter(has_text="SECOND RESULT")
-                .locator("..")
-                .locator(".tool-parameters-expansion")
-            )
-            await expect(
-                second_parameters.locator(".tool-parameters-panel")
-            ).not_to_be_visible()
             await second_parameters.get_by_text("Parameters", exact=True).click()
             await expect(
                 second_parameters.locator(".tool-parameters-panel")
@@ -93,38 +78,33 @@ async def test_user_opens_tool_and_skill_outputs_scrolls_and_closes(output_serve
             await expect(skill_header).to_have_attribute("aria-expanded", "true")
             await skill_header.press("Space")
             await expect(skill_header).to_have_attribute("aria-expanded", "false")
-            await skill_header.click()
-            await page.locator(".skill-output-expansion .q-item").first.click()
+            skill_result = skill_header.locator("~ .skill-result")
+            await expect(skill_result).to_be_visible()
+            assert await skill_result.evaluate(
+                "element => getComputedStyle(element).borderLeftColor"
+            ) == await skill_header.evaluate(
+                "element => getComputedStyle(element).borderLeftColor"
+            )
+            await skill_result.get_by_text("Skill output", exact=True).click()
             await expect(page.locator(".skill-output-panel")).to_contain_text(
                 "SKILL FINAL RESULT"
             )
+            await expect(page.locator(".skill-output-panel")).to_be_visible()
+            await expect(skill_header).to_have_attribute("aria-expanded", "false")
+            await skill_header.click()
             await (
                 page.locator(".tool-event-card")
                 .filter(has_text="Tool: calculate")
                 .click()
             )
-            await expect(panels.filter(has_text='"answer": 42')).to_contain_text(
-                '"answer": 42'
+            nested_output = panels.filter(has_text='"answer":42')
+            await expect(nested_output.locator(".output-header")).to_contain_text(
+                "<id>inner-output</id>"
             )
-            nested_parameters = (
-                panels.filter(has_text='"answer": 42')
-                .locator("..")
-                .locator(".tool-parameters-expansion")
-            )
-            await expect(
-                nested_parameters.locator(".tool-parameters-panel")
-            ).not_to_be_visible()
-            await nested_parameters.get_by_text("Parameters", exact=True).click()
-            await expect(
-                nested_parameters.locator(".tool-parameters-panel")
-            ).to_contain_text('"expression": "6 * 7"')
             await page.locator(".sidebar-item-selected").first.click()
             await expect(skill_header).to_have_attribute("aria-expanded", "true")
             await expect(page.locator(".skill-output-panel")).to_be_visible()
-            await expect(panels.filter(has_text='"answer": 42')).to_be_visible()
-            await expect(
-                nested_parameters.locator(".tool-parameters-panel")
-            ).to_be_visible()
+            await expect(nested_output).to_be_visible()
             await expect(panels.filter(has_text="FIRST RESULT")).not_to_be_visible()
             state = await (await page.request.get(output_server + "/test/state")).json()
             assert state["session"]["messages"][-1]["skills"][0]["is_collapsed"] is True

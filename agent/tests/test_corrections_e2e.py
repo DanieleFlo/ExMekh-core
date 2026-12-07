@@ -32,8 +32,8 @@ async def test_tool_thinking_and_tokens_are_visible_before_final_answer(live_ser
             await tool.click()
             panel = page.locator(".tool-output-panel").filter(has_text="total_seconds")
             await expect(panel).to_be_visible()
-            await expect(panel.locator(".output-thinking")).to_contain_text(
-                "THINKING SUMMARY"
+            await expect(panel.locator(".output-response-header")).to_contain_text(
+                "<thinking>THINKING SUMMARY"
             )
             assert (await (await page.request.get(live_server + "/test/live")).json())[
                 "summaries"
@@ -50,8 +50,8 @@ async def test_tool_thinking_and_tokens_are_visible_before_final_answer(live_ser
             await page.reload(wait_until="networkidle")
             await expect(tool).to_have_attribute("aria-expanded", "false")
             await tool.click()
-            await expect(panel.locator(".output-thinking")).to_contain_text(
-                "THINKING SUMMARY"
+            await expect(panel.locator(".output-response-header")).to_contain_text(
+                "<thinking>THINKING SUMMARY"
             )
             first_count = await counter.inner_text()
             await expect(counter).not_to_have_text(first_count, timeout=5000)
@@ -66,6 +66,9 @@ async def test_tool_thinking_and_tokens_are_visible_before_final_answer(live_ser
             await expect(page.locator(".skill-output-panel")).to_contain_text(
                 "Verified 24 elapsed hours"
             )
+            await expect(
+                page.locator(".tool-event-card").filter(has_text="Tool: exit_agent")
+            ).to_have_count(1)
             await expect(
                 page.get_by_text("FINAL ANSWER", exact=True)
             ).not_to_be_visible()

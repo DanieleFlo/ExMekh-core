@@ -163,6 +163,7 @@ Read the [agentic contract](docs/agentic/agent-api.md) and [frontend integration
 | --- | --- |
 | **Qwen3.8-27B UD-Q4_K_S** (`qwen35`) | Pinned GGUF and external MTP sidecar; local CUDA validation of model-specific inference, tool/API constraints, checkpointing and a matching vision path |
 | **Qwen3.8 Flash Next** (`qwen4exp`) | Separate architecture and protocol, with locally tested CUDA paths and specialized expert/weight/KV handling; resource and performance characteristics differ substantially from 27B |
+| **Qwen4-35B-A3B** | Unsloth `UD-Q6_K_XL` only, with two GGUF shards and an optional F16 vision projector. CUDA on RTX 3090 has been tested with tiered memory, Responses API tools, vision and native suite transitions. MTP defaults to off. |
 | **DeepSeek V4/V4.1, GLM 5.2/5.3 and other DS4 families** | Upstream-derived implementations are integrated; successful compilation does **not** certify local full-model inference |
 | **Qwen-Image-2.1-Turbo / EmbeddingGemma-2** | Native CUDA/Metal paths; bounded M5 Pro image and embedding numerical gates pass with declared independent reference devices. Extended quality and release qualification remain separate |
 | **Metal, ROCm, distributed and multi-GPU** | Qwen27/Flash Metal streaming profiles pass locally; other model/backend/topology combinations require their own qualification |
@@ -179,6 +180,25 @@ quality and lifecycle gates; their verdicts are recorded in that report.
 Qwen3.8-27B and Flash Next use **different model loaders, tensor graphs, tokenization/tool dialects, and memory behavior**. Do not interchange their GGUF files, MTP configurations, or vision encoders. ExMekh is **not** a universal runner for arbitrary GGUF files.
 
 See [Qwen3.8 compatibility and artifact hashes](docs/architecture/qwen38-compatibility.md), [Flash Next guide](docs/upstream/QWEN38_FLASH_NEXT.md), and the [native suite status](docs/architecture/native-suite-release.md).
+
+### Qwen4-35B-A3B on CUDA
+
+```bash
+./download_model.sh qwen4-q6
+./download_model.sh qwen4-vision  # Optional for image inputs
+DS4_MODEL_PROFILE=qwen4-35b ./start-ds4-server.sh --manual
+```
+
+The two pinned shards occupy about 52.2 GB on disk. The CUDA launcher defaults
+to a 65,536-token context and sizes the prefill chunk automatically. Operator
+overrides include `DS4_VRAM_BUDGET`, `DS4_RAM_BUDGET`, `DS4_MEMORY_MODE`,
+`DS4_SSD_STREAMING` and `DS4_VISION_MODEL`. Keep MTP disabled for the
+qualified production profile.
+
+See the [Qwen4 compatibility and artifact manifest](docs/architecture/qwen4-35b-compatibility.md),
+[upstream attribution](docs/architecture/qwen4-upstream-provenance.md),
+[memory benchmark and reproduction commands](docs/performance/qwen4-35b/memory-hierarchy.md)
+and [open qualification gates](docs/roadmaps/qwen4-35b-integration.md#t42--qualificazione-delle-prestazioni-rtx-3090).
 
 ## Getting started
 

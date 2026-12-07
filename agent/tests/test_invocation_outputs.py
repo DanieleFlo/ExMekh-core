@@ -5,7 +5,8 @@ from copy import deepcopy
 
 import pytest
 
-from exmekh_agent.exmekh_bridge.models import ChatMessage
+from exmekh_agent.exmekh_bridge.history.compaction import ModelContextCheckpoint
+from exmekh_agent.exmekh_bridge.models import ChatMessage, ToolEvent
 from exmekh_agent.ui.history.json_format import format_json_to_highlighted_html
 from exmekh_agent.ui.shared.output_format import (
     format_output_html,
@@ -100,6 +101,79 @@ def test_legacy_function_outputs_use_the_same_invocation_lookup():
     )
     assert message.output_for_call("legacy") == "Legacy result"
     assert message.output_for_call(None) is None
+
+
+def test_compacted_skill_uses_saved_return_by_opening_call_id():
+    response = "<header><name>research</name><id>saved</id></header>\nresult"
+    message = ChatMessage(
+        role="assistant",
+        skill_history_tree=[
+            {
+                "skill": "parent",
+                "children": [
+                    {
+                        "skill": "research",
+                        "history": [
+                            {
+                                "role": "assistant",
+                                "tool_calls": [{"id": "first", "name": "research"}],
+                            }
+                        ],
+                        "output": "",
+                    },
+                    {
+                        "skill": "research",
+                        "opening_tool_call_id": "second",
+                        "output": response,
+                    },
+                ],
+            }
+        ],
+    )
+    assert message.output_for_call("second") == response
+    assert message.output_for_call("first") == ""
+    assert message.output_for_call("unrelated") is None
+
+
+def test_invocation_details_can_be_recovered_from_checkpoint_replacements():
+    message = ChatMessage(
+        role="assistant",
+        model_context=ModelContextCheckpoint(
+            history=[
+                {
+                    "role": "assistant",
+                    "tool_calls": [{"id": "marker", "name": "compact"}],
+                }
+            ],
+            replacements={
+                "marker": [
+                    {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "original",
+                                "name": "research",
+                                "arguments": {"query": "retained"},
+                            }
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "original", "content": "saved"},
+                ]
+            },
+        ),
+    )
+    event = ToolEvent(tool_name="research", tool_call_id="original")
+    assert message.output_for_call(event.tool_call_id) == "saved"
+    assert message.arguments_for_tool(event) == {"query": "retained"}
+
+
+def test_invocation_panel_renders_full_header_and_original_body_safely():
+    header = "<header><name>research</name><id>saved</id><args><x>1</x></args></header>"
+    body = '{"answer":[1,2],"html":"<script>"}'
+    rendered = format_output_html(f"{header}\n{body}", show_response=True)
+    assert header in html.unescape(rendered)
+    assert body in html.unescape(rendered)
+    assert "<script>" not in rendered
 
 
 @pytest.mark.parametrize("reverse", [False, True])

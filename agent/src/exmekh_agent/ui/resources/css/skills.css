@@ -11,7 +11,8 @@
     min-width: 0;
 }
 
-.skill-activity {
+.skill-activity,
+.skill-result {
     border-left: 2px solid var(--border-subtle);
     padding-inline-start: 10px;
 }
@@ -40,11 +41,13 @@
     --execution-row-accent: var(--rose);
 }
 
-.skill-header-completed + .skill-activity {
+.skill-header-completed + .skill-activity,
+.skill-header-completed ~ .skill-result {
     border-left-color: var(--green);
 }
 
-.skill-header-error + .skill-activity {
+.skill-header-error + .skill-activity,
+.skill-header-error ~ .skill-result {
     border-left-color: var(--rose);
 }
 
@@ -166,6 +169,7 @@
 .invocation-output-panel { position: relative; width: 100%; min-width: 0; max-height: 240px; overflow: auto; padding: 12px 36px 12px 12px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 7px; font-family: monospace; font-size: 12px; }
 .output-text { display: block; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; color: var(--text-secondary); }
 .output-header { display: flex; gap: 8px; flex-wrap: wrap; color: var(--sky-soft); padding-bottom: 10px; border-bottom: 1px solid var(--border-subtle); margin-bottom: 10px; }
+.output-response-header { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
 .output-id { color: var(--text-dim); font-size: 10px; overflow-wrap: anywhere; }
 .output-thinking { display: block; white-space: pre-wrap; color: var(--text-muted); border-left: 2px solid var(--border-strong); padding-left: 10px; margin-bottom: 12px; }
 .output-unavailable { color: var(--text-dim); }

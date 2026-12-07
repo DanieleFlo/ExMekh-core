@@ -279,7 +279,8 @@ fail:
 }
 
 static int test_qwen4_portable_checkpoint(ds4_engine *engine, int ctx,
-                                          const char *directory, bool fast) {
+                                          const char *directory, bool fast,
+                                          int park_cycles) {
     ds4_session *live = NULL, *destination = NULL;
     ds4_session_checkpoint *disk = NULL;
     ds4_session_snapshot memory = {0};
@@ -315,10 +316,38 @@ static int test_qwen4_portable_checkpoint(ds4_engine *engine, int ctx,
           "Qwen4 RAM restore failed after rewind: %s", err);
     CHECK(assert_unchanged(live, &parent, parent_logits, vocab, "Qwen4 RAM") == 0,
           "Qwen4 RAM restore changed the parent frontier");
-    CHECK(ds4_session_park(live, directory) == DS4_STATUS_OK, "Qwen4 park failed");
-    CHECK(ds4_session_resume(live) == DS4_STATUS_OK, "Qwen4 resume failed");
-    CHECK(assert_unchanged(live, &parent, parent_logits, vocab, "Qwen4 parking") == 0,
-          "Qwen4 park/resume changed the parent frontier");
+    ds4_session_memory first_resumed = {0};
+    double park_ms = 0, resume_ms = 0;
+    for (int cycle = 0; cycle < park_cycles; ++cycle) {
+        const double park_start = monotonic_ms();
+        CHECK(ds4_session_park(live, directory) == DS4_STATUS_OK,
+              "Qwen4 park failed at cycle %d", cycle + 1);
+        park_ms += monotonic_ms() - park_start;
+        ds4_session_memory parked;
+        CHECK(ds4_session_memory_query(live, &parked) == DS4_STATUS_OK &&
+              parked.capacity_known && parked.parked && !parked.device_capacity,
+              "Qwen4 park retained device allocations at cycle %d", cycle + 1);
+
+        const double resume_start = monotonic_ms();
+        CHECK(ds4_session_resume(live) == DS4_STATUS_OK,
+              "Qwen4 resume failed at cycle %d", cycle + 1);
+        resume_ms += monotonic_ms() - resume_start;
+        CHECK(assert_unchanged(live, &parent, parent_logits, vocab, "Qwen4 parking") == 0,
+              "Qwen4 park/resume changed the parent frontier at cycle %d", cycle + 1);
+        ds4_session_memory resumed;
+        CHECK(ds4_session_memory_query(live, &resumed) == DS4_STATUS_OK &&
+              resumed.capacity_known && !resumed.parked && resumed.device_capacity,
+              "Qwen4 resume failed to restore device allocations at cycle %d", cycle + 1);
+        if (cycle == 0) first_resumed = resumed;
+        CHECK(resumed.device_capacity == first_resumed.device_capacity &&
+              resumed.host_capacity == first_resumed.host_capacity,
+              "Qwen4 session capacity changed at cycle %d", cycle + 1);
+    }
+    printf("Qwen4 park/resume PASS cycles=%d park_ms=%.2f resume_ms=%.2f "
+           "device_bytes=%llu host_bytes=%llu\n",
+           park_cycles, park_ms, resume_ms,
+           (unsigned long long)first_resumed.device_capacity,
+           (unsigned long long)first_resumed.host_capacity);
 
     CHECK(ds4_session_create(&destination, engine, ctx) == 0,
           "Qwen4 destination session create failed");
@@ -430,7 +459,10 @@ int main(void) {
     CHECK(ds4_engine_open(&engine, &options) == 0, "engine open failed");
     const ds4_model_descriptor *descriptor = ds4_engine_model_descriptor(engine);
     if (descriptor && descriptor->kind == DS4_MODEL_QWEN4_35B_A3B) {
-        rc = test_qwen4_portable_checkpoint(engine, options.context_size, dir, fast);
+        int park_cycles;
+        CHECK(qwen_test_positive_env("DS4_QWEN4_PARK_CYCLES", 1, &park_cycles),
+              "invalid Qwen4 park/resume cycle count");
+        rc = test_qwen4_portable_checkpoint(engine, options.context_size, dir, fast, park_cycles);
         goto fail;
     }
     const bool mtp_enabled = ds4_engine_has_mtp(engine);

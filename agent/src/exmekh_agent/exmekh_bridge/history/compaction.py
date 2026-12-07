@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any
@@ -13,6 +13,7 @@ from exmekh_lib.core.agents.deep_agent import (
 )
 from pydantic import BaseModel, Field
 
+from exmekh_agent.exmekh_bridge.history.recorded_history import RecordedHistory
 from exmekh_agent.exmekh_bridge.history.tool_calls import parse_tool_calls
 from exmekh_agent.utils.execution_clock import execution_timestamp
 
@@ -89,6 +90,20 @@ class ModelContextCheckpoint(BaseModel):
 
         visit(messages, frozenset())
         return expanded
+
+    def _recorded_history(self) -> RecordedHistory:
+        return RecordedHistory(self.expand(self.history))
+
+    def output_for_call(self, call_id: str) -> str | None:
+        return self._recorded_history().output_for_call(call_id)
+
+    def arguments_for_call(self, call_id: str) -> dict[str, Any]:
+        return self._recorded_history().arguments_for_call(call_id)
+
+    def retained_output_ids(self) -> Iterator[str]:
+        yield from RecordedHistory(self.history).output_ids()
+        for original in self.replacements.values():
+            yield from RecordedHistory(original).output_ids()
 
     def expand_tree(self, tree: list[dict[str, Any]]) -> list[dict[str, Any]]:
         expanded = deepcopy(tree)

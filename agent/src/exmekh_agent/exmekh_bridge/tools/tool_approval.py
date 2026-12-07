@@ -261,7 +261,10 @@ class CommandApprovalEvaluator:
         effective_api_key = self.api_key or config.api_key
         system_message = SystemMessage(
             f"{self.hds.get_hds()}\n\n"
-            f"Bash denylist (JSON array):\n{json.dumps(config.shell_denylist)}"
+            + app_text(
+                "approvals.tool_approval.bash_denylist",
+                denylist=json.dumps(config.shell_denylist),
+            )
         )
 
         try:

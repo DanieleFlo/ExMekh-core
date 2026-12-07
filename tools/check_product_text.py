@@ -13,6 +13,9 @@ C_TOKEN = re.compile(
 C_LEXEME = re.compile(C_TOKEN.pattern + r"|[A-Za-z_]\w*|[()]", re.DOTALL)
 C_FUNCTION = re.compile(r"(?m)^static\s+[\w *]+?\b(\w+)\s*\(")
 PROSE = re.compile(r"[A-Za-z]{2,} [A-Za-z]{2,}")
+SQL_STATEMENT = re.compile(
+    r"^\s*(?:CREATE TABLE(?: IF NOT EXISTS)?|SELECT [^\n]+ FROM|INSERT INTO)\s+\w+"
+)
 SERVER_TEST_BOUNDARY = "\n#else\n\nstatic int test_failures = 0;"
 PROMPT_FUNCTIONS = {
     "prepend_response_schema_instruction",
@@ -104,8 +107,18 @@ def c_product_literals(source: str) -> tuple[ProductLiteral, ...]:
 
 def python_product_literals(source: str) -> tuple[ProductLiteral, ...]:
     tree = ast.parse(source)
-    documents: set[int] = set()
+    non_prose: set[int] = set()
     for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "execute"
+            and node.args
+            and isinstance(sql := node.args[0], ast.Constant)
+            and isinstance(sql.value, str)
+            and SQL_STATEMENT.match(sql.value)
+        ):
+            non_prose.add(id(sql))
         if (
             isinstance(
                 node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
@@ -114,14 +127,14 @@ def python_product_literals(source: str) -> tuple[ProductLiteral, ...]:
         ):
             first = node.body[0]
             if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
-                documents.add(id(first.value))
+                non_prose.add(id(first.value))
     result = []
     seen: set[int] = set()
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Constant)
             and isinstance(node.value, str)
-            and id(node) not in documents
+            and id(node) not in non_prose
             and id(node) not in seen
         ):
             value = node.value

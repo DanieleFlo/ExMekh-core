@@ -6,7 +6,6 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from concurrent.futures import CancelledError
 from threading import Event
-from uuid import uuid4
 
 from exmekh_lib.core.models.native_suite import NativeSuiteClient
 from exmekh_lib.core.models.provider_request import ProviderRequest
@@ -94,9 +93,7 @@ class CancellableProvider(Provider):
         self._cancellation = cancellation
 
     def generate_id(self) -> str:
-        # A restarted provider can reuse its short tokenizer IDs while the
-        # client's execution archive still contains the original results.
-        return uuid4().hex
+        return self._provider.generate_id()
 
     def get_tools_text(self, tools: Tools | None) -> str:
         return self._provider.get_tools_text(tools)

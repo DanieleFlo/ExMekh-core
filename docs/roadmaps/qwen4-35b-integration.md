@@ -1317,39 +1317,37 @@ I test numerici e di regressione accompagnano tutte le milestone; M8 raccoglie l
 
 ## **7. Tracker operativo**
 
-Completamento roadmap
+| Milestone | Evidenze disponibili |
+| --- | --- |
+| M0 — Audit e baseline | [Compatibilità](../architecture/qwen4-35b-compatibility.md), [oracle](../diagnostics/qwen4-35b-oracles.md), [baseline](../performance/qwen4-35b/baseline.md) |
+| M1 — Inferenza nativa | [Loader](../diagnostics/qwen4-35b-loader.md), [runtime testuale](../diagnostics/qwen4-35b-text-runtime.md) |
+| M2 — Memory engine | [Architettura della memoria](../architecture/qwen4-memory-engine.md) |
+| M3 — CUDA e MTP | [CUDA](../performance/qwen4-35b/cuda-optimization.md), [MTP sperimentale](../performance/qwen4-35b/mtp.md) |
+| M4 — Funzionalità agentiche | [Diagnostica agentica](../diagnostics/qwen4-35b-agentic.md) e registro M4 |
+| M5 — Visione multimodale | [Diagnostica vision](../diagnostics/qwen4-35b-vision.md) e registro M5 |
+| M6 — Native suite | [Qualificazione delle transizioni](../performance/qwen4-35b/native-suite.md) e registro M6 |
+| M7 — Integrazione prodotto | Registro M7 per T37–T40 |
+| M8 — Benchmark e release | T41 misurato. T42–T46 tracciati nel registro seguente. |
 
-# **0 / 47 task**
+### Registro T42–T46 · 2026-12-07
 
-# **0%**
+| Task | Evidenze e gate residui |
+| --- | --- |
+| T42 | Su RTX 3090, T41 misura 54,21–55,28 t/s in tiered con cache calda e circa 22 t/s in streaming con 4 GiB di cache esperti GPU. Restano il confronto prestazionale con llama.cpp e la verifica di InferSSD sullo stesso Q6. La [cattura llama.cpp CPU](../diagnostics/qwen4-35b-oracles.md) è un oracle numerico. |
+| T43 | L'audit strict su Qwen4 CUDA passa per Quick Chat, Deep Agent con tool, PDF, recupero fra turni e compattazione. Cinque test e 12 richieste, con zero violazioni e zero segnalazioni. Il run concorrente del workflow file ha segnalato due prefill a freddo imprevisti su un sottoagente. Restano BFCL, corpus comparativo sui tre modelli e confronto fra history piatta e gerarchica. [Log e riproduzione](../diagnostics/qwen4-35b-agentic.md#verifica-live-con-audit-strict) |
+| T44 | Il [registro M6](../performance/qwen4-35b/native-suite.md) copre generazione, editing, vision, retrieval e transizioni ripetute. Sul server Qwen4 CUDA a 131.072 token sono passati i nuovi gate di OCR e lettura grafico (`test_05_reads_screenshot_and_compares_chart`) e di lettura ordinata di due pagine PDF attraverso Quick Chat (`test_live_e2e_reads_two_pdf_pages`). Il gate HTTP di generazione, editing e ripresa della chat passa. Restano il corpus esteso e i gate di qualità visiva. |
+| T45 | Il registro M6 copre transizioni ripetute a 4K e 16K. Il gate CUDA per 100 cicli di park/resume è implementato in `tests/test_agentic_checkpoint.c` e compilato per `sm_86`. Il gate standalone attende una finestra con la GPU libera. Restano fault injection SSD e regressioni hardware Qwen27/Flash. Metal e ROCm rimangono senza qualifica Qwen4 per la release. |
+| T46 | Il [README](../../README.md#qwen4-35b-a3b-on-cuda) documenta il profilo CUDA, i download, i parametri, i report riproducibili e l'attribuzione. La qualifica finale resta subordinata ai gate aperti. |
 
-M0 — Audit e baseline0/4
+Il gate T45 verifica l'uguaglianza bit per bit del fronte di inferenza e la
+capacità registrata della sessione dopo ogni ripristino. Riporta a parte il
+tempo cumulativo di parking e ripristino.
 
-T00 — Congelamento sorgenti
-
-T01 — Audit Flash
-
-T02 — Oracle esterni
-
-T03 — Baseline modelli attuali
-
-M1 — Inferenza nativa0/8
-
-M2 — Memory engine0/6
-
-M3 — CUDA e MTP0/4
-
-M4 — Funzionalità agentiche0/5
-
-M5 — Visione multimodale0/4
-
-M6 — Native suite0/6
-
-M7 — Integrazione prodotto0/4
-
-M8 — Benchmark e release0/6
-
-&#x20;Copia checklist Markdown
+```bash
+make CUDA_ARCH=sm_86 tests/test_agentic_checkpoint
+DS4_TEST_MODEL=gguf/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf \
+  DS4_AGENTIC_FAST=1 DS4_QWEN4_PARK_CYCLES=100 ./tests/test_agentic_checkpoint
+```
 
 ## **8. Priorità delle fonti da analizzare durante lo sviluppo**
 
@@ -1407,4 +1405,4 @@ Le tre innovazioni che prioritizzerei nello sviluppo di ExMekh sono:
 
 **3. Ottimizzazione dell'intero ciclo agentico multimodale.** L'obiettivo finale non è soltanto generare a 50 token/s, ma poter ragionare, leggere immagini, eseguire tool, delegare skill, generare immagini, valutarle e riprendere il ragionamento sulla stessa RTX 3090, senza full reload e full prefill inutili.
 
-La roadmap contiene **47 task distribuiti in 9 milestone**. I nuovi nomi delle strutture C, delle API, dei profili e dei file sono proposte implementative. Il supporto Qwen4 di Strata e le prestazioni di `UD-Q6_K_XL` su RTX 3090 rimangono da verificare.
+La roadmap contiene **47 task distribuiti in 9 milestone**. Il registro operativo riporta le implementazioni e i gate aperti. Le misure T41 su RTX 3090 restano il riferimento del ramo. Il confronto con Strata richiede la verifica della sua copertura Qwen4.

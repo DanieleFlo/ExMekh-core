@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
 
@@ -43,6 +44,24 @@ class RecordedToolOutput:
         """Separate the recorded envelope without changing tool-authored text."""
         parsed = cls._content(text)
         return None if parsed is None else (parsed.header, parsed.body)
+
+    @classmethod
+    def has_arguments(cls, text: object) -> bool:
+        """Tell callers whether the response already displays its arguments."""
+        parsed = cls._content(text)
+        if parsed is None:
+            return False
+        try:
+            return parsed.field("args/*") is not None
+        except ValueError:
+            return False
+
+    @classmethod
+    def output_ids(cls, text: object) -> Iterator[str]:
+        output = cls.parse(text)
+        if output is not None:
+            yield output.id
+            yield from (reference.id for reference in output.used_tools or ())
 
     @classmethod
     def parse(cls, text: object) -> RecordedToolOutput | None:

@@ -230,9 +230,13 @@ class ChatMessage(MessageAttachments):
         """Resolve arguments through the recorded invocation's public API."""
         if event.arguments:
             return event.arguments
-        return RecordedHistory(
+        call_id = event.tool_call_id
+        arguments = RecordedHistory(
             self.raw_history, self.skill_history_tree
-        ).arguments_for_call(event.tool_call_id)
+        ).arguments_for_call(call_id)
+        if arguments or call_id is None or self.model_context is None:
+            return arguments
+        return self.model_context.arguments_for_call(call_id)
 
     def display_tool(self, event: ToolEvent) -> ToolEvent:
         return next(
@@ -295,9 +299,19 @@ class ChatMessage(MessageAttachments):
 
     def output_for_call(self, call_id: str | None) -> str | None:
         """Resolve one invocation without exposing how its transcripts are stored."""
-        return RecordedHistory(
+        output = RecordedHistory(
             self.raw_history, self.skill_history_tree
         ).output_for_call(call_id)
+        if output is not None or call_id is None or self.model_context is None:
+            return output
+        return self.model_context.output_for_call(call_id)
+
+    def retained_output_ids(self) -> Iterator[str]:
+        yield from RecordedHistory(
+            self.raw_history, self.skill_history_tree
+        ).output_ids()
+        if self.model_context is not None:
+            yield from self.model_context.retained_output_ids()
 
     def find_steering_message(
         self,
@@ -593,6 +607,11 @@ class SubAgentConversation(BaseModel):
 
     def message_history(self) -> list[ChatMessage]:
         return list(self.messages)
+
+    def retained_output_ids(self) -> Iterator[str]:
+        yield from RecordedHistory(self.raw_history).output_ids()
+        for message in self.messages:
+            yield from message.retained_output_ids()
 
     def find_delegated_answer(self, delegation_id: str) -> ChatMessage | None:
         return next(

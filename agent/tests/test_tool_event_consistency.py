@@ -254,6 +254,38 @@ def test_graph_waits_while_a_child_conversation_is_active() -> None:
     assert view.graph_view.render_session.call_args.kwargs["is_generating"]
 
 
+def test_parent_exit_echo_is_hidden_when_skill_already_owns_that_call() -> None:
+    child_exit = ToolEvent(
+        tool_name="exit_agent",
+        tool_call_id="skill-exit",
+        depth=2,
+        skill_path="/outer/deep-thinking",
+    )
+    skill = SkillNode(
+        path="/outer/deep-thinking",
+        opening_tool_call_id="skill-open",
+        status="completed",
+        tool_events=[child_exit],
+    )
+    outer = SkillNode(
+        path="/outer", opening_tool_call_id="outer-open", sub_skills=[skill]
+    )
+    duplicate = ToolEvent(tool_name="exit_agent", tool_call_id="skill-exit")
+    root_error = ToolEvent(
+        tool_name="exit_agent", tool_call_id="root-exit", status="error"
+    )
+    message = ChatMessage(
+        role="assistant",
+        skills=[outer],
+        tool_events=[child_exit, duplicate, root_error],
+    )
+
+    assert message.ordered_activity() == [outer, root_error.normalized_copy()]
+    assert outer.ordered_activity() == [skill]
+    assert skill.ordered_activity() == [child_exit.normalized_copy()]
+    assert duplicate in message.tool_events
+
+
 def test_skill_owns_lookup_and_attachment_to_the_deepest_known_parent() -> None:
     older = SkillNode(path="/root/worker", opening_tool_call_id="old")
     current = SkillNode(path="/root/worker", opening_tool_call_id="new")

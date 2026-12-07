@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from threading import Lock
 
@@ -23,13 +24,13 @@ class JsonRecordStore[T: BaseModel]:
         directory.mkdir(parents=True, exist_ok=True)
 
     def load_all(self) -> list[T]:
-        records = []
+        return list(self.iter_records())
+
+    def iter_records(self) -> Iterator[T]:
         for path in self.directory.glob("*.json"):
             try:
-                records.append(
-                    self.model_type.model_validate_json(
-                        path.read_text(encoding="utf-8")
-                    )
+                yield self.model_type.model_validate_json(
+                    path.read_text(encoding="utf-8")
                 )
             except (OSError, ValueError) as error:
                 logger.warning(
@@ -38,7 +39,6 @@ class JsonRecordStore[T: BaseModel]:
                     path,
                     error,
                 )
-        return records
 
     def read_saved(self, record_id: str) -> str:
         """Read the exact serialized record written by this store."""

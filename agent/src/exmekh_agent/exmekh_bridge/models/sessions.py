@@ -52,6 +52,14 @@ class ChatSession(BaseModel):
     def output_archive_scope(self) -> str:
         return self.split_origin_id or self.id
 
+    def retained_output_ids(self) -> Iterator[str]:
+        for message in self.messages:
+            yield from message.retained_output_ids()
+        for child in self.sub_agent_conversations:
+            yield from child.retained_output_ids()
+        if self.steered_turn_checkpoint is not None:
+            yield from self.steered_turn_checkpoint.response.retained_output_ids()
+
     def split_after(self, message_id: str, number: int) -> ChatSession:
         """Copy a completed turn boundary, retaining only its execution history."""
         index = next(

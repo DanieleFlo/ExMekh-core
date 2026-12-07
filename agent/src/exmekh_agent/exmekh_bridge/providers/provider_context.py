@@ -148,6 +148,9 @@ class ContextTrackingProvider(Provider):
     def get_tools_text(self, tools: Tools | None) -> str:
         return self._provider.get_tools_text(tools)
 
+    def generate_id(self) -> str:
+        return self._provider.generate_id()
+
     def native_suite(self) -> NativeSuiteClient:
         return self._provider.native_suite()
 

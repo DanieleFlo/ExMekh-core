@@ -24,6 +24,7 @@ from exmekh_agent.exmekh_bridge.history.message_attachments import (
     attached_files,
     saved_images,
 )
+from exmekh_agent.exmekh_bridge.history.recorded_output import RecordedToolOutput
 from exmekh_agent.exmekh_bridge.models import (
     ChatMessage,
     ChatSession,
@@ -1265,8 +1266,11 @@ class ChatViewComponent:
                     UI_PRESENTATION["render_skill_node.classes.finished_body"]
                 ) as body:
                     body_ref = body
-
                     self._render_skill_activity(node)
+
+                with ui.column().classes(
+                    UI_PRESENTATION["render_skill_node.classes.output"]
+                ):
                     self._render_scoped_output(
                         ui_text("chat.chat_view.skill_output"),
                         output_key,
@@ -1514,7 +1518,7 @@ class ChatViewComponent:
     @staticmethod
     def _render_invocation_output(output: str | None, panel_class: str) -> ui.column:
         with ui.column().classes(f"invocation-output-panel {panel_class}") as panel:
-            ui.html(format_output_html(output)).classes(
+            ui.html(format_output_html(output, show_response=True)).classes(
                 UI_PRESENTATION["render_output_panel.classes.w_full"]
             )
             if output is not None:
@@ -1626,12 +1630,11 @@ class ChatViewComponent:
                 if is_running:
                     self.live_tool_timer_labels.append((ev, tool_timer_lbl))
         if not is_running:
+            output = self._output_for_call(ev.tool_call_id)
             with ui.column().classes(UI_PRESENTATION["tool_details.classes"]) as panel:
-                if arguments_json:
+                if arguments_json and not RecordedToolOutput.has_arguments(output):
                     self._render_tool_parameters(ev, arguments_json)
-                self._render_invocation_output(
-                    self._output_for_call(ev.tool_call_id), "tool-output-panel"
-                )
+                self._render_invocation_output(output, "tool-output-panel")
             tool_row.classes(
                 UI_PRESENTATION["render_tool_event.classes.tool_output_toggle"]
             )

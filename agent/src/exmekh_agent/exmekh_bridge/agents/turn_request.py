@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
 from exmekh_lib.core.agents.deep_agent import DeepAgentCompactionProgressEvent
+from exmekh_lib.interfaces.message import Message
 
 from exmekh_agent.config.agents import DEFAULTS as AGENT_DEFAULTS
 from exmekh_agent.exmekh_bridge.agents.steering import TurnSteering
 from exmekh_agent.exmekh_bridge.agents.sub_agents import SubAgentEvent
 from exmekh_agent.exmekh_bridge.history.compaction import ModelContextCheckpoint
+from exmekh_agent.exmekh_bridge.history.recorded_history import RecordedHistory
+from exmekh_agent.exmekh_bridge.history.recorded_output import RecordedToolOutput
 from exmekh_agent.exmekh_bridge.models import (
+    ChatMessage,
     ProviderContextUsage,
     SkillNode,
     SubAgentConversation,
@@ -72,3 +76,15 @@ class AgentTurnRequest:
         Callable[[DeepAgentCompactionProgressEvent], None] | None
     ) = None
     output_archive_scope: str | None = None
+
+    def retained_output_ids(self) -> Iterator[str]:
+        """Include supplied transcripts even when replay discards their prefix."""
+        for message in self.history or ():
+            if isinstance(message, ChatMessage):
+                yield from message.retained_output_ids()
+            elif isinstance(message, dict):
+                yield from RecordedHistory([message]).output_ids()
+            elif isinstance(message, Message) and message.get_role_name() == "tool":
+                yield from RecordedToolOutput.output_ids(message.get_message())
+        for child in self.sub_agent_history or ():
+            yield from child.retained_output_ids()

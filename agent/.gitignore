@@ -26,6 +26,7 @@ data/chats/
 data/projects/
 data/agent-capabilities/
 data/agent-designs/
+/data/output_ids.sqlite3*
 .exmekh_lib/
 # Cache created before the library rename
 .qs/

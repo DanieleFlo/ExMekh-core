@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from itertools import chain
 from typing import Any
 
 from exmekh_agent.config.formatting import DEFAULTS as FORMAT_DEFAULTS
+from exmekh_agent.exmekh_bridge.history.recorded_output import RecordedToolOutput
+from exmekh_agent.exmekh_bridge.history.skill_history import skill_opening_call_id
 from exmekh_agent.exmekh_bridge.history.tool_attachments import (
     tool_attachment_image_urls,
 )
@@ -21,7 +24,7 @@ from exmekh_agent.exmekh_bridge.history.tool_calls import (
 @dataclass(frozen=True)
 class RecordedHistory:
     messages: list[dict[str, Any]]
-    skills: list[dict[str, Any]]
+    skills: list[dict[str, Any]] = field(default_factory=list)
 
     def messages_after(self, previous: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Return a cumulative suffix, or all independent messages, as owned data.
@@ -49,10 +52,27 @@ class RecordedHistory:
     def scopes(self) -> Iterator[list[dict[str, Any]]]:
         """Visit the root transcript and all retained skill transcripts."""
         yield self.messages
+        for skill in self._skill_entries():
+            yield skill.get("history") or []
+
+    def _skill_entries(self) -> Iterator[dict[str, Any]]:
         pending = list(self.skills)
         for skill in pending:
-            yield skill.get("history") or []
+            yield skill
             pending.extend(skill.get("children") or [])
+
+    def output_ids(self) -> Iterator[str]:
+        """Include retained skill results and their references outside the working context."""
+        messages = (
+            message.get("content")
+            for scope in self.scopes()
+            for message in scope
+            if self._is_tool_message(message)
+        )
+        for content in chain(
+            messages, (skill.get("output") for skill in self._skill_entries())
+        ):
+            yield from RecordedToolOutput.output_ids(content)
 
     def arguments_for_call(self, call_id: str | None) -> dict[str, Any]:
         for scope in self.scopes():
@@ -85,11 +105,11 @@ class RecordedHistory:
         for scope in self.scopes():
             correlated = deepcopy(scope)
             restore_tool_call_ids(correlated)
-            yield from (
-                message
-                for message in correlated
-                if str(message.get("role", "")).lower() in {"tool", "function"}
-            )
+            yield from filter(self._is_tool_message, correlated)
+
+    @staticmethod
+    def _is_tool_message(message: dict[str, Any]) -> bool:
+        return str(message.get("role", "")).lower() in {"tool", "function"}
 
     def output_for_call(self, call_id: str | None) -> str | None:
         if call_id is None:
@@ -108,6 +128,10 @@ class RecordedHistory:
                         indent=FORMAT_DEFAULTS["indent_spaces"],
                     )
                 )
+        for skill in self._skill_entries():
+            output = skill.get("output")
+            if isinstance(output, str) and skill_opening_call_id(skill) == call_id:
+                return output
         return None
 
     def restored_snapshot(

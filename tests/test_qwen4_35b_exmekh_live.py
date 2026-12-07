@@ -19,7 +19,7 @@ from exmekh_lib.core.models.tools import Tools
 from exmekh_lib.core.models.user_message import ImagesUserMessage, UserMessage
 from exmekh_lib.providers.local import LocalProvider
 from httpx2 import Client as HTTPClient
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 URL = os.getenv("DS4_SUITE_HTTP_URL")
 MODEL = os.getenv("DS4_SUITE_LLM_MODEL", "qwen4-35b-a3b")
@@ -177,6 +177,35 @@ class Qwen4ExmekhLibLiveTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual(len(rows[0]["embedding"]), 128)
         self.assertEqual(len(rows[1]["embedding"]), 128)
+
+    def test_05_reads_screenshot_and_compares_chart(self):
+        image = Image.new("RGB", (640, 480), "white")
+        draw = ImageDraw.Draw(image)
+        font = ImageFont.load_default(size=40)
+        draw.text((36, 22), "Report ID: LIMA-729", fill="black", font=font)
+        draw.line((55, 390, 590, 390), fill="black", width=4)
+        draw.rectangle((125, 260, 255, 387), fill="#4477aa")
+        draw.rectangle((385, 135, 515, 387), fill="#4477aa")
+        draw.text((120, 410), "Alpha", fill="black", font=font)
+        draw.text((385, 410), "Beta", fill="black", font=font)
+
+        client = Client(
+            self._provider(), SystemMessage("Answer accurately from the image.")
+        )
+        response = client.call(
+            ClientRequest(
+                UserMessage([
+                    "Read the report ID and name the category with the taller bar. "
+                    "Use the format ID, CATEGORY.",
+                    ImagesUserMessage([image]),
+                ]),
+                extra={"max_output_tokens": 64, "temperature": 0},
+            )
+        )
+        answer = (response.get_message() or "").upper()
+        self.assertIn("LIMA-729", answer)
+        self.assertIn("BETA", answer)
+        self.assertNotIn("ALPHA", answer)
 
     def test_04_cancellation_and_retry_recovery(self):
         # Cancel an in-flight streaming response mid-generation, then verify

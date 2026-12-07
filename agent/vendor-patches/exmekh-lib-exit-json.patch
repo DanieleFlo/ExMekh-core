@@ -1,0 +1,94 @@
+--- a/src/exmekh_lib/core/agents/exit_tool/items.py
++++ b/src/exmekh_lib/core/agents/exit_tool/items.py
+@@ -2,6 +2,7 @@
+ 
+ import re
+ from collections.abc import Callable
++from json import JSONDecodeError, JSONDecoder
+ 
+ from exmekh_lib.config.agent_text import AGENT_TEXT
+ from exmekh_lib.config.validation import VALIDATION_PATTERNS
+@@ -11,6 +12,30 @@
+ from exmekh_lib.core.tool_calls.output_view import ToolOutputView
+ 
+ _PLACEHOLDER = re.compile(VALIDATION_PATTERNS.exit_item_placeholder)
++_JSON_OBJECT_START = re.compile(r'\{\s*"')
++_JSON_DECODER = JSONDecoder()
++
++
++def has_incomplete_exit_placeholder(text: str) -> bool:
++    remaining = _PLACEHOLDER.sub("", text)
++    if "{{" in remaining:
++        return True
++    if "}}" not in remaining:
++        return False
++
++    # A nested JSON object can end in consecutive braces without a placeholder.
++    start = 0
++    for opening in _JSON_OBJECT_START.finditer(remaining):
++        if opening.start() < start:
++            continue
++        try:
++            _, end = _JSON_DECODER.raw_decode(remaining, opening.start())
++        except (JSONDecodeError, RecursionError):
++            continue
++        if "}}" in remaining[start : opening.start()]:
++            return True
++        start = end
++    return "}}" in remaining[start:]
+ 
+ 
+ class ExitItemError(ValueError):
+@@ -68,8 +93,7 @@
+ 
+     @staticmethod
+     def _validate_placeholder_syntax(text: str) -> None:
+-        remaining = _PLACEHOLDER.sub("", text)
+-        if "{{" in remaining or "}}" in remaining:
++        if has_incomplete_exit_placeholder(text):
+             raise ExitItemError(
+                 AGENT_TEXT.incomplete_placeholder_use_text_and_items_id_output_or
+             )
+--- a/evaluations/workflow_cases.py
++++ b/evaluations/workflow_cases.py
+@@ -7,6 +7,7 @@
+ from xml.etree import ElementTree as ET
+ 
+ from evaluations.tool_argument_grading import RawToolCall, parse_arguments
++from exmekh_lib.core.agents.exit_tool.items import has_incomplete_exit_placeholder
+ from exmekh_lib.core.models.creation_document import CreationDocument, CreationElement
+ from exmekh_lib.core.reasoning_tools.math import calculate
+ from exmekh_lib.utils.xml import append_text_element, render_xml, stringify_tool_result
+@@ -518,12 +519,9 @@
+                 identifier in available and available[identifier] in body
+                 for identifier in case.items
+             )
+-        placeholders = re.findall(r"\{\{([^{}]+)\}\}", body)
++        placeholders = re.findall(r"\{\{([^{}]*)\}\}", body)
+         checks["listed_placeholders"] = selected is not None and all(
+             aliases.get(p, p) in selected for p in placeholders
+         )
+-        remaining = re.sub(r"\{\{[^{}]+\}\}", "", body)
+-        checks["well_formed_placeholders"] = (
+-            "{{" not in remaining and "}}" not in remaining
+-        )
++        checks["well_formed_placeholders"] = not has_incomplete_exit_placeholder(body)
+     return WorkflowGrade(100 * sum(checks.values()) / len(checks), checks)
+--- a/tests/core/agents/exit_tool/test_items.py
++++ b/tests/core/agents/exit_tool/test_items.py
+@@ -230,6 +230,15 @@
+                 resolver.compose(text, items, "/parent", opening.position)
+ 
+ 
++def test_exit_text_accepts_nested_json_without_a_placeholder(tmp_path: Path) -> None:
++    with SessionCache(tmp_path) as session:
++        resolver = ExitItemResolver(ExecutionHistory(), lambda: session.node("main"))
++        text = 'Use {"op":"not","arg":{"var":"P"}} in the check.'
++        assert resolver.compose(text, [], "/parent", 0) == text
++        with pytest.raises(ExitItemError, match="Incomplete placeholder"):
++            resolver.compose(text + " stray }}", [], "/parent", 0)
++
++
+ def test_control_character_is_preserved_as_base64_xml(tmp_path: Path) -> None:
+     with SessionCache(tmp_path) as session:
+         cache = session.node("main")

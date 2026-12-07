@@ -20635,7 +20635,7 @@ static void slot_pending_rollback_apply(server *s, server_slot *slot) {
         request_live_state_clear(s, slot);
         server_log(DS4_LOG_WARNING,
                    DS4_SERVER_TEXT_RESIDENT_REQUEST_FRONTIER_RESTORE_FAILED_CTX_S_ERROR_S,
-                   pr.context_id ? pr.context_id : "interactive",
+                   pr.context_id ? pr.context_id : DS4_SERVER_TEXT_INTERACTIVE_CONTEXT,
                    rb_err[0] ? rb_err : DS4_SERVER_TEXT_UNKNOWN_ERROR);
     }
     slot_pending_rollback_clear(&pr);
@@ -24529,7 +24529,7 @@ static server_config parse_options(int argc, char **argv) {
         if (mem_parse == DS4_QWEN4_PLAN_CLI_ERROR) {
             server_log(DS4_LOG_DEFAULT,
                        DS4_SERVER_TEXT_MESSAGE,
-                       mem_parse_err[0] ? mem_parse_err : "invalid memory option");
+                       mem_parse_err[0] ? mem_parse_err : DS4_SERVER_TEXT_INVALID_MEMORY_OPTION);
             exit(2);
         }
         if (mem_parse == DS4_QWEN4_PLAN_CLI_MATCHED) continue;
@@ -24970,7 +24970,7 @@ int main(int argc, char **argv) {
     if (!server_diag_store_open_jsonl(&s.diag, diag_jsonl_path,
                                       diag_err, sizeof(diag_err))) {
         server_log(DS4_LOG_WARNING,
-                   "ds4-server: failed to open diagnostics jsonl %s: %s",
+                   DS4_SERVER_TEXT_OPEN_DIAGNOSTICS_JSONL_FAILED,
                    diag_jsonl_path, diag_err);
     }
     s.slots = xmalloc((size_t)slot_count * sizeof(*s.slots));

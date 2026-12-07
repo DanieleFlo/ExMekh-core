@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 
+from exmekh_lib.core.models.xml_header import XmlHeader
+
 from exmekh_agent.config import config
 from exmekh_agent.exmekh_bridge.models import ChatMessage, SkillNode, ToolEvent
 from exmekh_agent.main import main
@@ -12,7 +14,11 @@ from tests.image_samples import png_bytes
 from tests.run_message_edit_agent import provider
 
 
-def output(name: str, identifier: str, body: str) -> str:
+def output(
+    name: str, identifier: str, body: str, *, args: dict[str, str] | None = None
+) -> str:
+    if args is not None:
+        return XmlHeader("Tool", name, identifier, args=args).prepend_to(body)
     return f"<header>\n<name>{name}</name>\n<type>Tool</type>\n<id>{identifier}</id>\n</header>\n{body}"
 
 
@@ -70,6 +76,7 @@ def seed() -> None:
                 "first-output",
                 "FIRST RESULT\n"
                 + "\n".join(f"Log line {index:03d}: completed" for index in range(120)),
+                args={"command": "first command"},
             ),
         },
         {

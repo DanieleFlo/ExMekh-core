@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator
 from copy import deepcopy
 from typing import Any, Literal
 
+from exmekh_lib.config.runtime import RUNTIME
 from exmekh_lib.interfaces.operation_progress import OperationProgress
 from pydantic import BaseModel, Field
 
@@ -281,6 +282,18 @@ class SkillNode(BaseModel):
             block.finalize_timing()
         record_tool_event(self.tool_events, event)
 
+    def completed_exit_call_ids(self) -> Iterator[str]:
+        """Identify returns owned by this invocation and its descendants."""
+        for node in self.iter_nodes():
+            for event in node.tool_events:
+                if (
+                    event.tool_name == RUNTIME.exit_tool_name
+                    and event.skill_path == node.path
+                    and event.execution_status == "completed"
+                    and event.tool_call_id is not None
+                ):
+                    yield event.tool_call_id
+
     def ordered_activity(self) -> list[SkillNode | ToolEvent]:
         """Expose child invocations and tools once, in their opening order."""
         return ordered_execution_activity(self.sub_skills, self.tool_events)
@@ -467,13 +480,21 @@ def ordered_execution_activity(
     *,
     scope_path: str | None = None,
 ) -> list[SkillNode | ToolEvent]:
-    """Expose tools and skill openings once in chronological order."""
+    """Expose tools, skill openings and nested returns once per invocation."""
     opening_ids = {skill.opening_tool_call_id for skill in skills}
+    nested_exit_ids = {
+        call_id for skill in skills for call_id in skill.completed_exit_call_ids()
+    }
     recorded_tools: list[ToolEvent] = []
     for event in tools:
         if skills and scope_path is not None and event.skill_path != scope_path:
             continue
         if event.tool_call_id is not None and event.tool_call_id in opening_ids:
+            continue
+        if (
+            event.tool_name == RUNTIME.exit_tool_name
+            and event.tool_call_id in nested_exit_ids
+        ):
             continue
         record_tool_event(recorded_tools, event)
     return sorted(

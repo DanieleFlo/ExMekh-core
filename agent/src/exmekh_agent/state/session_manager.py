@@ -25,6 +25,7 @@ from exmekh_agent.exmekh_bridge.models import (
 from exmekh_agent.exmekh_bridge.models.sessions import SteeredTurnCheckpoint
 from exmekh_agent.state.active_turns import active_turns
 from exmekh_agent.state.agent_design import AgentDesign, AgentProfile
+from exmekh_agent.state.chat_store import ChatStore
 from exmekh_agent.state.input_drafts import AttachmentSource, InputDraftStore
 from exmekh_agent.state.json_store import JsonRecordStore
 from exmekh_agent.state.sub_agent_conversations import apply_sub_agent_event
@@ -58,7 +59,7 @@ class SessionManager:
         self.projects_dir = (
             self.storage_dir.parent / STORAGE_DEFAULTS["projects_directory"]
         )
-        self._session_store = JsonRecordStore(self.storage_dir, ChatSession)
+        self._session_store = ChatStore(self.storage_dir)
         self._project_store = JsonRecordStore(self.projects_dir, Project)
         self._input_drafts = InputDraftStore(
             self.storage_dir.parent / STORAGE_DEFAULTS["drafts_directory"]

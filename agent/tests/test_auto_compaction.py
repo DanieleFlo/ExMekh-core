@@ -385,6 +385,7 @@ def test_steering_received_during_compaction_precedes_resumed_inference(
 
 
 def test_child_compaction_keeps_separate_history_and_restores_it(probe, tmp_path):
+    command = "printf 'CHILD_ORIGINAL " + "evidence " * 150 + "'"
     probe.script = [
         tool_call(
             "call_sub_agent",
@@ -393,7 +394,7 @@ def test_child_compaction_keeps_separate_history_and_restores_it(probe, tmp_path
         ),
         tool_call(
             "bash",
-            {"command": "printf 'CHILD_ORIGINAL " + "evidence " * 150 + "'"},
+            {"command": command},
             "child-work",
         ),
         AssistantMessage("CHILD_DONE"),
@@ -407,6 +408,7 @@ def test_child_compaction_keeps_separate_history_and_restores_it(probe, tmp_path
         session,
         sub_events=events,
         on_compaction_progress=root_progress.append,
+        on_request_manual_approval=lambda proposed: proposed == command,
     )
     assert session.messages[-1].content == "ROOT_DONE"
     child = session.sub_agent_conversations[0]

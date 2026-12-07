@@ -1,0 +1,74 @@
+--- a/src/exmekh_lib/core/tool_calls/output_formatter.py
++++ b/src/exmekh_lib/core/tool_calls/output_formatter.py
+@@ -105,7 +105,9 @@
+             self._new_header("Tool", name)
+             if execution is None
+             else self._execution_header(
+-                execution.output_id or self.generate_output_id(), execution
++                execution.output_id or self.generate_output_id(),
++                execution,
++                include_args=False,
+             )
+         )
+         if execution is None:
+@@ -127,8 +129,8 @@
+         *,
+         partial_error: str | None = None,
+     ) -> str:
+-        """Render a read with the same execution metadata as its immediate reply."""
+-        header = cls._execution_header(output_id, execution)
++        """Render a read with the arguments of the original execution."""
++        header = cls._execution_header(output_id, execution, include_args=True)
+         if partial_error is not None:
+             header.add_field("partial-output-error", partial_error)
+             header.add_field(
+@@ -149,12 +151,14 @@
+         return header.prepend_to(content)
+ 
+     @staticmethod
+-    def _execution_header(output_id: str, execution: ExecutionSnapshot) -> XmlHeader:
++    def _execution_header(
++        output_id: str, execution: ExecutionSnapshot, *, include_args: bool
++    ) -> XmlHeader:
+         header = XmlHeader(
+             source="Tool",
+             name=execution.name,
+             id=output_id,
+-            args=execution.tool_call().get_arguments(),
++            args=execution.tool_call().get_arguments() if include_args else None,
+         )
+         for name, value in execution.status_info().items():
+             if name != "output_id":
+--- a/tests/core/tool_calls/test_output_formatter.py
++++ b/tests/core/tool_calls/test_output_formatter.py
+@@ -131,7 +131,7 @@
+ 
+ 
+ @pytest.mark.parametrize("status", ["running", "completed", "failed", "cancelled"])
+-def test_managed_reply_and_read_have_identical_execution_metadata(status):
++def test_managed_reply_omits_args_and_read_includes_them(status):
+     snapshot = ExecutionSnapshot(
+         call_id="call",
+         name="work",
+@@ -149,7 +149,20 @@
+     )
+     read = formatter.format_execution_output("output", snapshot, None)
+ 
+-    assert immediate == read
++    immediate_output = XmlHeader.parse_content(immediate)
++    read_output = XmlHeader.parse_content(read)
++    assert immediate_output is not None
++    assert read_output is not None
++    immediate_header = ET.fromstring(immediate_output.header)
++    read_header = ET.fromstring(read_output.header)
++    assert immediate_header.find("args") is None
++    args = read_header.find("args")
++    assert args is not None and args.findtext("text") == "<&>"
++    read_header.remove(args)
++    assert [(field.tag, field.text) for field in immediate_header] == [
++        (field.tag, field.text) for field in read_header
++    ]
++    assert immediate_output.body == read_output.body
+     assert output_id == "output"
+ 
+ 
