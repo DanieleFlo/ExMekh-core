@@ -347,6 +347,87 @@ class ServerLauncherTests(unittest.TestCase):
         self.assertIn("Vision model not found:", result.stderr)
         self.assertNotIn("Checking", result.stdout)
 
+    def qwen4_command(self, **overrides):
+        env = launcher_environment(DS4_BACKEND="cuda", DS4_MODEL_PROFILE="qwen4-35b")
+        env.update(overrides)
+        result = subprocess.run(
+            ["bash", str(ROOT / "start-ds4-server.sh"), "--manual", "--print-command"],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        args = shlex.split(result.stdout)
+        environment = {}
+        for argument in args[1:]:
+            if "=" not in argument:
+                break
+            key, value = argument.split("=", 1)
+            environment[key] = value
+        return args, environment
+
+    def test_qwen4_35b_cuda_defaults_and_budget_options(self):
+        with tempfile.TemporaryDirectory(prefix="qwen4 models ") as directory:
+            model_dir = Path(directory)
+            vision = model_dir / "mmproj-Qwen4-35B-A3B-F16.gguf"
+            vision.touch()
+            args, env = self.qwen4_command(DS4_GGUF_DIR=directory)
+            self.assertEqual(
+                args[args.index("-m") + 1],
+                str(model_dir / "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"),
+            )
+            self.assertEqual(args[args.index("--vision") + 1], str(vision))
+            self.assertEqual(args[args.index("--ctx") + 1], "65536")
+            self.assertEqual(args[args.index("--prefill-chunk") + 1], "2048")
+            self.assertIn("--no-mtp", args)
+            self.assertNotIn("--mtp", args)
+            self.assertEqual(env["DS4_CUDA_QWEN4_TIERED_CACHE"], "1")
+            self.assertEqual(env["DS4_CUDA_QWEN4_KV_STREAMING"], "1")
+            self.assertEqual(env["DS4_CUDA_QWEN4_SUITE_EXPERT_RECLAIM"], "1")
+
+        # Long-context auto prefill chunk scaling and explicit budget/MTP/SSD overrides.
+        args_long, _ = self.qwen4_command(
+            DS4_CTX="262144",
+            DS4_MEMORY_MODE="hybrid",
+            DS4_VRAM_BUDGET="20GB",
+            DS4_RAM_BUDGET="16GB",
+            DS4_SSD_STREAMING="1",
+            DS4_MTP="1",
+        )
+        self.assertEqual(args_long[args_long.index("--prefill-chunk") + 1], "512")
+        self.assertEqual(args_long[args_long.index("--memory-mode") + 1], "hybrid")
+        self.assertEqual(args_long[args_long.index("--vram-budget") + 1], "20GB")
+        self.assertEqual(args_long[args_long.index("--ram-budget") + 1], "16GB")
+        self.assertIn("--ssd-streaming", args_long)
+        self.assertIn("--mtp", args_long)
+
+    def test_qwen4_35b_missing_second_shard_fails_before_building(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shard1 = root / "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
+            shard1.touch()
+            result = subprocess.run(
+                ["bash", str(ROOT / "start-ds4-server.sh"), "--manual"],
+                env=launcher_environment(
+                    DS4_BACKEND="cuda",
+                    DS4_MODEL_PROFILE="qwen4-35b",
+                    DS4_GGUF_DIR=directory,
+                ),
+                text=True,
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("Model shard not found:", result.stderr)
+            self.assertIn("00002-of-00002.gguf", result.stderr)
+            self.assertNotIn("Checking", result.stdout)
+
+    def test_invalid_memory_mode_is_rejected(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.qwen4_command(DS4_MEMORY_MODE="bogus")
+
 
 if __name__ == "__main__":
     unittest.main()

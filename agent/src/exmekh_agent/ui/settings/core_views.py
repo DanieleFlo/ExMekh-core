@@ -851,17 +851,7 @@ def row_for_inventory_model(
                         if active or not model.get("removable", False)
                         else None
                     )
-                    confirmation = (
-                        ui_text(
-                            "system_settings.confirm_optional_model_removal",
-                            name=model["name"],
-                        )
-                        if optional
-                        else ui_text(
-                            "system_settings.confirm_model_removal",
-                            filename=model["filename"],
-                        )
-                    )
+                    confirmation = _removal_confirmation(model, optional=optional)
                     _removal_button(
                         client,
                         model_id,
@@ -876,8 +866,25 @@ def row_for_inventory_model(
         )
 
 
+def _model_file_count(model: dict) -> int:
+    return len(model.get("files") or ())
+
+
+def _removal_confirmation(model: dict, *, optional: bool) -> str:
+    if optional:
+        return ui_text(
+            "system_settings.confirm_optional_model_removal",
+            name=model["name"],
+        )
+    target = model["name"] if _model_file_count(model) > 1 else model["filename"]
+    return ui_text("system_settings.confirm_model_removal", filename=target)
+
+
 def model_identity(model: dict) -> None:
     details = [format_file_size(model["size_bytes"])]
+    file_count = _model_file_count(model)
+    if file_count > 1:
+        details.append(ui_text("system_settings.model_file_count", count=file_count))
     if any(
         feature["id"] == "vision" and feature["available"]
         for feature in model.get("features", ())

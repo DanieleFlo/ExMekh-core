@@ -5,6 +5,8 @@ GLM_UNSLOTH_REPO="unsloth/GLM-5.2-GGUF"
 GLM_ANTIREZ_REPO="antirez/GLM-5.2-GGUF"
 QWEN38_27B_REPO="unsloth/Qwen3.8-27B-GGUF"
 QWEN38_REVISION="4ca720788d1e01f1bff70c033e0d0028fd02e502"
+QWEN4_35B_REPO="unsloth/Qwen4-35B-A3B-GGUF"
+QWEN4_35B_REVISION="85a51187d937d87d799be9a10fa30732ee31432c"
 GLM53_REPO="antirez/glm-5.3-flash-gguf"
 GLM53_FULL_REPO="antirez/glm-5.3-gguf"
 QWEN38_REPO="antirez/qwen3.8-flash-next-gguf"
@@ -48,6 +50,12 @@ QWEN38_Q2_FILE="Qwen3.8-Flash-Next-Q2.gguf"
 QWEN38_VISION_FILE="mmproj-Qwen3.8-Flash-Next-Q8_0.gguf"
 QWEN38_27B_VISION_REMOTE="mmproj-F16.gguf"
 QWEN38_27B_VISION_FILE="mmproj-Qwen3.8-27B-F16.gguf"
+QWEN4_35B_SHARD1_REMOTE="UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
+QWEN4_35B_SHARD2_REMOTE="UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+QWEN4_35B_SHARD1_FILE="Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
+QWEN4_35B_SHARD2_FILE="Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+QWEN4_35B_VISION_REMOTE="mmproj-F16.gguf"
+QWEN4_35B_VISION_FILE="mmproj-Qwen4-35B-A3B-F16.gguf"
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 OUT_DIR=${DS4_GGUF_DIR:-"$ROOT/gguf"}
@@ -96,6 +104,8 @@ Usage:
   ./download_model.sh qwen38-q2 [--token TOKEN]
   ./download_model.sh qwen38-q4k [--token TOKEN]
   ./download_model.sh qwen38-vision [--token TOKEN]
+  ./download_model.sh qwen4-q6 [--token TOKEN]
+  ./download_model.sh qwen4-vision [--token TOKEN]
 
 Targets:
 
@@ -242,6 +252,17 @@ Targets:
   qwen38-vision
        Qwen3.8-Flash-Next vision encoder, about 0.6 GB on disk. Load it
        with --vision; this target does not update ./ds4flash.gguf.
+
+  qwen4-q6 (alias: qwen4-35b)
+       Qwen4-35B-A3B Unsloth UD-Q6_K_XL (only supported Qwen4-35B quant),
+       pinned from unsloth/Qwen4-35B-A3B-GGUF. Downloads both shards
+       (28.36 GiB backbone + 20.27 GiB Engram Q8_0, 48.63 GiB total),
+       verifies free space and SHA-256 checksums, and links ./ds4flash.gguf
+       to shard 1.
+
+  qwen4-vision (alias: qwen4-35b-vision)
+       Pinned Qwen4-35B-A3B F16 vision projector, about 858 MiB, saved as
+       mmproj-Qwen4-35B-A3B-F16.gguf. Keeps the selected language model.
 
 Options:
   --no-link     Download without changing ./ds4flash.gguf.
@@ -438,6 +459,21 @@ case "$MODEL" in
         FORCE_HF_DOWNLOAD=1
         LINK_MODEL=0
         ;;
+    qwen4-q6|qwen4-35b)
+        REPO=$QWEN4_35B_REPO
+        HF_REVISION=$QWEN4_35B_REVISION
+        MODEL_FILE=$QWEN4_35B_SHARD1_FILE
+        MODEL_FILES="$QWEN4_35B_SHARD1_REMOTE $QWEN4_35B_SHARD2_REMOTE"
+        FLATTEN_DOWNLOADS=1
+        FORCE_HF_DOWNLOAD=1
+        ;;
+    qwen4-vision|qwen4-35b-vision)
+        REPO=$QWEN4_35B_REPO
+        HF_REVISION=$QWEN4_35B_REVISION
+        MODEL_FILE=$QWEN4_35B_VISION_REMOTE
+        FORCE_HF_DOWNLOAD=1
+        LINK_MODEL=0
+        ;;
     -h|--help|help)
         usage
         exit 0
@@ -508,6 +544,10 @@ local_download_name() {
         printf '%s\n' "$QWEN38_27B_VISION_FILE"
         return 0
     fi
+    if { [ "$MODEL" = qwen4-vision ] || [ "$MODEL" = qwen4-35b-vision ]; } && [ "$1" = "$QWEN4_35B_VISION_REMOTE" ]; then
+        printf '%s\n' "$QWEN4_35B_VISION_FILE"
+        return 0
+    fi
     if [ "${FLATTEN_DOWNLOADS:-0}" -eq 1 ]; then
         basename "$1"
     else
@@ -516,10 +556,22 @@ local_download_name() {
 }
 
 artifact_identity() {
-    case "$1" in
-        "$QWEN38_27B_VISION_REMOTE")
+    case "$(local_download_name "$1")" in
+        "$QWEN38_27B_VISION_FILE")
             expected_bytes=927607488
             expected_sha=cbb841a9ee0636b2ec172f5bb8df2ea8dfeb01e90fe7c6126581d662a0b4e43e
+            ;;
+        "$QWEN4_35B_SHARD1_FILE")
+            expected_bytes=30450999392
+            expected_sha=078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d
+            ;;
+        "$QWEN4_35B_SHARD2_FILE")
+            expected_bytes=21760487616
+            expected_sha=537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e
+            ;;
+        "$QWEN4_35B_VISION_FILE")
+            expected_bytes=899283200
+            expected_sha=3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6
             ;;
         "$QWEN38_Q2_FILE")
             expected_bytes=147207127040
@@ -776,14 +828,44 @@ with Path(str(pending) + ".lock").open("a") as lock:
 PY
 }
 
+check_total_free_space() {
+    command -v python3 >/dev/null 2>&1 || return 0
+    total_needed=0
+    for item in "$@"; do
+        item_local=$(local_download_name "$item")
+        item_out="$OUT_DIR/$item_local"
+        [ -s "$item_out" ] && continue
+        if artifact_identity "$item"; then
+            total_needed=$((total_needed + expected_bytes))
+        fi
+    done
+    [ "$total_needed" -gt 0 ] || return 0
+    mkdir -p "$OUT_DIR"
+    python3 - "$OUT_DIR" "$total_needed" "$MODEL" <<'PY'
+import shutil
+import sys
+
+out_dir, needed, target = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+free = shutil.disk_usage(out_dir).free
+if free < needed:
+    sys.exit(
+        f"Not enough disk space in {out_dir} for {target}: "
+        f"need {needed} bytes, only {free} bytes free."
+    )
+PY
+}
+
 if [ "$MODEL" = "ds41f-q4" ]; then
     download_ds41_q4
 elif [ -n "$MODEL_FILES" ]; then
+    # shellcheck disable=SC2086
+    check_total_free_space $MODEL_FILES
     for file in $MODEL_FILES; do
         download_one "$file"
         verify_sha256 "$file"
     done
 else
+    check_total_free_space "$MODEL_FILE"
     download_one "$MODEL_FILE"
     verify_sha256 "$MODEL_FILE"
 fi
@@ -828,4 +910,12 @@ fi
 if [ "$MODEL" = qwen38-27b-vision ]; then
     echo "Qwen3.8-27B vision encoder downloaded; the language model selection is unchanged."
     printf '  ./ds4 -m gguf/Qwen3.8-27B-UD-Q4_K_S.gguf --vision "%s/%s"\n' "$OUT_DIR" "$QWEN38_27B_VISION_FILE"
+fi
+if [ "$MODEL" = qwen4-q6 ] || [ "$MODEL" = qwen4-35b ]; then
+    echo "Run Qwen4-35B-A3B UD-Q6_K_XL with:"
+    printf '  DS4_MODEL_PROFILE=qwen4-35b ./start-ds4-server.sh --manual\n'
+fi
+if [ "$MODEL" = qwen4-vision ] || [ "$MODEL" = qwen4-35b-vision ]; then
+    echo "Qwen4-35B-A3B vision encoder downloaded; the language model selection is unchanged."
+    printf '  ./ds4 -m "%s/%s" --vision "%s/%s"\n' "$OUT_DIR" "$QWEN4_35B_SHARD1_FILE" "$OUT_DIR" "$QWEN4_35B_VISION_FILE"
 fi

@@ -421,3 +421,40 @@ async def test_checkpoint_storage_totals_and_batch_deletion(server):
     )
     with pytest.raises(CoreProblem):
         await client.delete_checkpoint(second)
+
+
+def test_qwen4_35b_memory_options_expose_disabled_mtp_reason():
+    from exmekh_agent.ui.settings.setup_pages import _MemoryOptions
+
+    model = {
+        "id": "qwen4-35b",
+        "name": "Qwen4-35B-A3B UD-Q6_K_XL",
+        "files": [
+            "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+            "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+        ],
+        "modes": [
+            {
+                "mode_id": "tiered",
+                "label": "CUDA streaming (VRAM, RAM and SSD)",
+                "available": True,
+                "reason": None,
+                "estimated_max_context_tokens": 262144,
+                "recommended_context_tokens": 65536,
+                "estimated_max_context_tokens_with_vision": 262144,
+            }
+        ],
+        "mtp": {
+            "available_modes": [],
+            "embedded": True,
+            "reason": "Embedded MTP is disabled in production for Qwen4-35B-A3B.",
+        },
+    }
+    options = _MemoryOptions(model)
+    assert options.available == {"tiered": "CUDA streaming (VRAM, RAM and SSD)"}
+    assert not options.supports_mtp("tiered")
+    assert options.mtp_selection("tiered", None) is False
+    assert options.mtp_unavailable_reason() == (
+        "Embedded MTP is disabled in production for Qwen4-35B-A3B."
+    )
+    assert options.recommendation("tiered", True, False) == 65536

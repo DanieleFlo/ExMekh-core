@@ -31,7 +31,7 @@ case "$backend" in
     *) echo "Unknown DS4_BACKEND: $backend (use auto, metal, cuda, or cpu)" >&2; exit 2 ;;
 esac
 # Small native defaults fit the qualification profile; explicit capacities win.
-if [[ "$backend" == cuda ]]; then
+if [[ "$backend" == cuda && "$profile" != qwen4-35b && "$profile" != qwen4 ]]; then
     default_mtp=1
 else
     default_mtp=0
@@ -59,7 +59,20 @@ fi
 
 profile_env=()
 prefill_args=()
+memory_args=()
 gguf_dir="${DS4_GGUF_DIR:-gguf}"
+load_cuda_env_file() {
+    local env_file="$1"
+    while IFS='=' read -r name default; do
+        [[ -z "$name" || "$name" == \#* ]] && continue
+        value="${!name:-$default}"
+        if [[ "$name" == DS4_PREFILL_CHUNK ]]; then
+            prefill_args=(--prefill-chunk "$value")
+        else
+            profile_env+=("$name=$value")
+        fi
+    done < "$env_file"
+}
 case "$profile" in
     qwen27)
         model="${DS4_MODEL:-$gguf_dir/Qwen3.8-27B-UD-Q4_K_S.gguf}"
@@ -83,14 +96,7 @@ case "$profile" in
             flash_runtime="${DS4_FLASH_PROFILE:-standard}"
             case "$flash_runtime" in
                 standard)
-                    while IFS='=' read -r name default; do
-                        value="${!name:-$default}"
-                        if [[ "$name" == DS4_PREFILL_CHUNK ]]; then
-                            prefill_args=(--prefill-chunk "$value")
-                        else
-                            profile_env+=("$name=$value")
-                        fi
-                    done < config/flash-cuda-standard.env
+                    load_cuda_env_file config/flash-cuda-standard.env
                     ;;
                 legacy)
                     prefill_args=(--prefill-chunk "${DS4_PREFILL_CHUNK:-256}")
@@ -104,8 +110,43 @@ case "$profile" in
             esac
         fi
         ;;
-    *) echo "Unknown DS4_MODEL_PROFILE: $profile (use qwen27 or flash)" >&2; exit 2 ;;
+    qwen4-35b|qwen4)
+        model="${DS4_MODEL:-$gguf_dir/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf}"
+        vision_model="${DS4_VISION_MODEL-}"
+        context="${DS4_CTX:-512}"
+        prefill_args=(--prefill-chunk "${DS4_PREFILL_CHUNK:-64}")
+        if [[ "$backend" == cuda ]]; then
+            vision_model="${DS4_VISION_MODEL-$gguf_dir/mmproj-Qwen4-35B-A3B-F16.gguf}"
+            context="${DS4_CTX:-65536}"
+            load_cuda_env_file config/qwen4-35b-cuda-standard.env
+            if [[ -z "${DS4_PREFILL_CHUNK:-}" && "$context" =~ ^[0-9]+$ ]]; then
+                if (( context > 131072 )); then
+                    prefill_args=(--prefill-chunk 512)
+                elif (( context > 65536 )); then
+                    prefill_args=(--prefill-chunk 1024)
+                fi
+            fi
+        fi
+        ;;
+    *) echo "Unknown DS4_MODEL_PROFILE: $profile (use qwen27, flash, or qwen4-35b)" >&2; exit 2 ;;
 esac
+memory_mode="${DS4_MEMORY_MODE:-${DS4_QWEN4_MEMORY_MODE:-}}"
+if [[ -n "$memory_mode" ]]; then
+    case "$memory_mode" in
+        auto|full-resident|full|hybrid|ssd-streamed|ssd)
+            memory_args+=(--memory-mode "$memory_mode")
+            ;;
+        *) echo "Invalid DS4_MEMORY_MODE: $memory_mode (use auto, full-resident, hybrid, or ssd-streamed)" >&2; exit 2 ;;
+    esac
+fi
+vram_budget="${DS4_VRAM_BUDGET:-${DS4_QWEN4_VRAM_BUDGET:-}}"
+if [[ -n "$vram_budget" ]]; then
+    memory_args+=(--vram-budget "$vram_budget")
+fi
+ram_budget="${DS4_RAM_BUDGET:-${DS4_QWEN4_RAM_BUDGET:-}}"
+if [[ -n "$ram_budget" ]]; then
+    memory_args+=(--ram-budget "$ram_budget")
+fi
 if [[ "$profile" == qwen27 && -n "${DS4_PREFILL_CHUNK:-}" ]]; then
     prefill_args=(--prefill-chunk "$DS4_PREFILL_CHUNK")
 fi
@@ -133,7 +174,7 @@ case "${DS4_SSD_STREAMING:-0}" in
 esac
 server_args=("--$backend" -m "$model" ${vision_args[@]+"${vision_args[@]}"} --ctx "$context"
     ${prefill_args[@]+"${prefill_args[@]}"} --host 0.0.0.0 "${mtp_args[@]}" --port "$SERVER_PORT" ${kv_args[@]+"${kv_args[@]}"}
-    ${suite_args[@]+"${suite_args[@]}"} ${stream_args[@]+"${stream_args[@]}"})
+    ${suite_args[@]+"${suite_args[@]}"} ${memory_args[@]+"${memory_args[@]}"} ${stream_args[@]+"${stream_args[@]}"})
 
 # Review the exact command without building, allocating a context or loading weights.
 if [[ "${1:-}" == --print-command ]]; then
@@ -143,6 +184,10 @@ if [[ "${1:-}" == --print-command ]]; then
     exit 0
 fi
 [[ -f "$model" ]] || { echo "Model not found: $model" >&2; exit 2; }
+if [[ "$model" == *-00001-of-00002.gguf ]]; then
+    sibling_shard="${model%-00001-of-00002.gguf}-00002-of-00002.gguf"
+    [[ -f "$sibling_shard" ]] || { echo "Model shard not found: $sibling_shard" >&2; exit 2; }
+fi
 if [[ ${#vision_args[@]} -gt 0 && ! -f "$vision_model" ]]; then
     echo "Vision model not found: $vision_model" >&2
     exit 2

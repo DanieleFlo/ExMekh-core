@@ -516,7 +516,7 @@ class Core:
                     409,
                 )
             return
-        installed = self._store.installed(self._catalog.model_file(model))
+        installed = self._catalog.model_installed(model)
         if not self._can_remove(model, installed):
             raise Problem(
                 "MODEL_IN_USE", "Switch to another model before removing this one.", 409
@@ -562,6 +562,8 @@ class Core:
                 job["files"] = files
             elif suite_model:
                 job["model_name"] = self._catalog.suite_model_name(model)
+            elif self._catalog.has_model(model):
+                job["model_name"] = self._catalog.model_name(model)
             self._jobs[job["id"]] = job
             if profile:
                 self._activation = job["id"]
@@ -703,6 +705,25 @@ class Core:
                 entry.update(state="verified", progress=None)
         return path
 
+    def _ensure_bundle(
+        self, store, artifacts, job, *, feature, import_only, record_files
+    ):
+        if record_files:
+            with self._lock:
+                job["files"] = [
+                    self._job_file(
+                        asset.path, feature, asset.size, store.installed(asset)
+                    )
+                    for asset in artifacts
+                ]
+        ensured = []
+        for artifact in artifacts:
+            self._check_job(job)
+            ensured.append(
+                self._ensure(artifact, job, import_only=import_only, store=store)
+            )
+        return ensured
+
     def _run_job(self, job):
         kind = job["kind"]
         model = job["model_id"]
@@ -715,26 +736,29 @@ class Core:
                 self._catalog.remove_suite_model(model)
             else:
                 store, artifacts = self._catalog.suite_bundle(model)
-                with self._lock:
-                    job["files"] = [
-                        self._job_file(
-                            asset.path, model, asset.size, store.installed(asset)
-                        )
-                        for asset in artifacts
-                    ]
-                for artifact in artifacts:
-                    self._check_job(job)
-                    self._ensure(
-                        artifact, job, import_only=kind == "import", store=store
-                    )
+                self._ensure_bundle(
+                    store,
+                    artifacts,
+                    job,
+                    feature=model,
+                    import_only=kind == "import",
+                    record_files=True,
+                )
             return
-        artifact = self._catalog.model_file(model)
         if kind in ("download", "import"):
-            self._ensure(artifact, job, import_only=kind == "import")
+            store, artifacts = self._catalog.files_for(model, None)
+            self._ensure_bundle(
+                store,
+                artifacts,
+                job,
+                feature=None,
+                import_only=kind == "import",
+                record_files=len(artifacts) > 1,
+            )
         elif kind == "remove":
-            self._store.remove(artifact)
+            self._catalog.remove_model(model)
         else:
-            self._store.discard_partial(artifact)
+            self._catalog.discard_model_partials(model)
 
     def _apply(self, job, restore):
         self._progress(job, "checking_profile")
@@ -749,7 +773,7 @@ class Core:
         effective = copy.deepcopy(profile)
         optional_errors = {}
         sources = self._catalog.required_files(profile)
-        chat_store, (chat_file,) = sources[None]
+        chat_store, chat_files = sources[None]
         for feature in profile["features"]:
             try:
                 sources[feature] = self._catalog.files_for(model, feature)
@@ -768,7 +792,11 @@ class Core:
         ]
         with self._lock:
             job["files"] = files
-        model_path = self._ensure(chat_file, job, import_only=restore, store=chat_store)
+        ensured_chat = [
+            self._ensure(chat_file, job, import_only=restore, store=chat_store)
+            for chat_file in chat_files
+        ]
+        model_path = ensured_chat[0]
         prepared = PreparedProfile(effective, model_path, optional_errors)
         if mtp_source := sources.get("mtp"):
             store, (artifact,) = mtp_source
@@ -937,22 +965,16 @@ class Core:
         native_load_seconds = time.monotonic() - started
         device_bytes = self._worker.device_memory()
         after = self.host(refresh=True)
-        model = profile["model_id"]
-        vision = (
-            self._catalog.vision_file(model).size
-            if "vision" in profile["features"]
-            else 0
-        )
-        mtp = self._catalog.mtp_file(model) if profile["mtp"] else None
+        model_bytes, vision_bytes, mtp_bytes = self._catalog.artifact_sizes(profile)
         with self._lock:
             self._replacement_memory = ReplacementMemory.observed(
                 before,
                 after,
                 profile,
-                self._catalog.model_file(model).size,
-                vision,
+                model_bytes,
+                vision_bytes,
                 device_bytes,
-                mtp_bytes=mtp.size if mtp else 0,
+                mtp_bytes=mtp_bytes,
             )
         if not recovering:
             with self._lock:

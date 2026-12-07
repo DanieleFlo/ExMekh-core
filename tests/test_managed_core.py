@@ -46,7 +46,10 @@ from managed_memory import (  # noqa: E402
 from managed_server import Core  # noqa: E402
 from managed_startup import StartupEstimate  # noqa: E402
 from managed_worker import NativeLaunch, NativeModel, NativeWorker  # noqa: E402
-from qwen_flash_launcher import FLASH_CUDA_STANDARD  # noqa: E402
+from qwen_flash_launcher import (  # noqa: E402
+    FLASH_CUDA_STANDARD,
+    QWEN4_35B_CUDA_STANDARD,
+)
 
 
 class ServerFixture:
@@ -164,7 +167,73 @@ class ManagedMemoryTests(unittest.TestCase):
         limit = max_context("flash", "tiered", host, weights, vision)
         self.assertEqual(limit, ((2 * GIB) // (13 * 4 * 2048)) * 4)
         host["devices"][0]["free_bytes"] = 6 * GIB
-        self.assertEqual(max_context("flash", "tiered", host, weights), 0)
+        self.assertEqual(
+            max_context("flash", "tiered", host, weights), 0
+        )
+
+    def test_qwen4_35b_tiered_budget_mtp_guard_and_launch(self):
+        host = {**self.cuda_host(), "ram_available_bytes": 24 * GIB}
+        shards = ModelCatalog.model_files("qwen4-35b")
+        self.assertEqual(len(shards), 2)
+        self.assertEqual(
+            ModelCatalog.model_size("qwen4-35b"), 30450999392 + 21760487616
+        )
+        option = next(
+            item for item in modes("qwen4-35b", host) if item["mode_id"] == "tiered"
+        )
+        self.assertTrue(option["available"])
+        self.assertEqual(option["estimated_max_context_tokens"], 262144)
+        self.assertEqual(option["recommended_context_tokens"], 65536)
+        self.assertEqual(option["estimated_max_context_tokens_with_vision"], 262144)
+        self.assertNotIn("estimated_max_context_tokens_with_mtp", option)
+
+        with tempfile.TemporaryDirectory() as directory:
+            media = Path(directory) / "gemma-media.ds4p"
+            media.touch()
+            catalog = ModelCatalog(None, media, suite_store=None, native_stores={})
+            profile = catalog.parse_profile(
+                {
+                    "model_id": "qwen4-35b",
+                    "mode_id": "tiered",
+                    "context_tokens": 65536,
+                    "features": ["vision", "images", "embeddings"],
+                }
+            )
+            self.assertFalse(profile["mtp"])
+            catalog.validate(profile, host)
+            with self.assertRaises(Problem) as mtp_blocked:
+                catalog.validate({**profile, "mtp": True}, host)
+            self.assertEqual(mtp_blocked.exception.code, "MTP_UNAVAILABLE")
+
+        for tokens, expected_chunk in (
+            (32768, "2048"),
+            (65536, "2048"),
+            (131072, "1024"),
+            (262144, "512"),
+        ):
+            with self.subTest(tokens=tokens):
+                profile = ModelCatalog.parse_profile(
+                    {
+                        "model_id": "qwen4-35b",
+                        "mode_id": "tiered",
+                        "context_tokens": tokens,
+                    }
+                )
+                launch = NativeLaunch.for_profile(
+                    Path("ds4-server"),
+                    "cuda",
+                    profile,
+                    Path(shards[0].path),
+                    None,
+                    None,
+                    Path("kv"),
+                )
+                self.assertIn("--no-mtp", launch.argv)
+                self.assertEqual(
+                    launch.argv[launch.argv.index("--prefill-chunk") + 1],
+                    expected_chunk,
+                )
+                self.assertEqual(dict(launch.environment), QWEN4_35B_CUDA_STANDARD)
 
     def test_mtp_context_limits_and_launch_selection(self):
         catalog = ModelCatalog(None, None, suite_store=None, native_stores={})
@@ -1544,6 +1613,117 @@ with socket.socket(fileno=int(os.environ["DS4_MANAGED_LISTENER_FD"])) as listene
                     )
                 ],
             )
+
+    def test_qwen4_35b_multi_shard_download_import_apply_and_remove(self):
+        shard1_data = b"qwen4-backbone-shard-1"
+        shard2_data = b"qwen4-engram-shard-2"
+        shard1 = Artifact(
+            "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+            "https://example.test/shard1",
+            len(shard1_data),
+            hashlib.sha256(shard1_data).hexdigest(),
+        )
+        shard2 = Artifact(
+            "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+            "https://example.test/shard2",
+            len(shard2_data),
+            hashlib.sha256(shard2_data).hexdigest(),
+        )
+        payloads = {shard1.path: shard1_data, shard2.path: shard2_data}
+        host = {
+            "backend": "cuda",
+            "system": "Linux",
+            "ram_bytes": 64 * GIB,
+            "ram_available_bytes": 32 * GIB,
+            "disk_free_bytes": 200 * GIB,
+            "execution_device_uuid": "GPU-test",
+            "devices": [
+                {
+                    "uuid": "GPU-test",
+                    "compute": "8.6",
+                    "free_bytes": 22 * GIB,
+                    "total_bytes": 24 * GIB,
+                }
+            ],
+        }
+
+        def fake_download(_store, artifact, partial, _offset, _report, _check):
+            partial.write_bytes(payloads[artifact.path])
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(Core, "host", return_value=host),
+            patch.dict(
+                MODELS["qwen4-35b"], artifact=shard1, shards=(shard1, shard2)
+            ),
+            patch.object(
+                PinnedStore, "_download", autospec=True, side_effect=fake_download
+            ),
+        ):
+            root = Path(directory)
+            core = Core(root / "state", root / "gguf", "cuda")
+            try:
+                def model_entry():
+                    return next(
+                        item
+                        for item in core.catalog()["models"]
+                        if item["id"] == "qwen4-35b"
+                    )
+
+                entry = model_entry()
+                self.assertEqual(entry["files"], [shard1.path, shard2.path])
+                self.assertEqual(entry["size_bytes"], len(shard1_data) + len(shard2_data))
+                self.assertFalse(entry["installed"])
+                self.assertFalse(entry["importable"])
+                self.assertEqual(entry["mtp"]["available_modes"], [])
+                self.assertIn("disabled", entry["mtp"]["reason"])
+
+                # Only shard 1 present on disk -> not importable yet, but removable.
+                (root / "gguf" / shard1.path).write_bytes(shard1_data)
+                partial_entry = model_entry()
+                self.assertFalse(partial_entry["importable"])
+                self.assertTrue(partial_entry["has_files"])
+
+                # Download verifies shard 1 and downloads shard 2.
+                job = core.submit({"kind": "download", "model_id": "qwen4-35b"})
+                deadline = time.monotonic() + 5
+                while core.get_jobs(job["id"])["state"] not in {"completed", "failed"}:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                done = core.get_jobs(job["id"])
+                self.assertEqual(done["state"], "completed")
+                self.assertEqual(len(done["files"]), 2)
+                self.assertTrue(all(f["state"] == "verified" for f in done["files"]))
+                self.assertTrue(model_entry()["installed"])
+
+                # Apply prepares both shards and passes shard 1 to the worker.
+                plan = core.plan(
+                    {
+                        "model_id": "qwen4-35b",
+                        "mode_id": "tiered",
+                        "context_tokens": 32768,
+                    }
+                )
+                self.assertEqual(plan["missing_bytes"], 0)
+                self.assertEqual(len(plan["files"]), 2)
+
+                # Remove deletes both shards atomically.
+                remove_job = core.submit({"kind": "remove", "model_id": "qwen4-35b"})
+                deadline = time.monotonic() + 5
+                while core.get_jobs(remove_job["id"])["state"] not in {
+                    "completed",
+                    "failed",
+                }:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                self.assertEqual(
+                    core.get_jobs(remove_job["id"])["state"], "completed"
+                )
+                self.assertFalse((root / "gguf" / shard1.path).exists())
+                self.assertFalse((root / "gguf" / shard2.path).exists())
+                self.assertFalse(model_entry()["has_files"])
+            finally:
+                core.close()
 
 
 if __name__ == "__main__":

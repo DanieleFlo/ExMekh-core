@@ -20,6 +20,7 @@ PREFILL_ROWS = {
 }
 CUDA_MODES = frozenset({"vram", "tiered"})
 FLASH_DENSE_RESERVE = 21 * GIB // 4  # Pinned Flash Q2 has 5.14 GiB fixed CUDA weights.
+QWEN4_35B_DENSE_RESERVE = 7 * GIB // 2  # Pinned Qwen4-35B UD-Q6_K_XL has ~3.22 GiB fixed CUDA weights.
 
 
 def qwen27_graph_bytes(tokens, rows, mtp=False):
@@ -55,6 +56,20 @@ def flash_graph_bytes(tokens, rows, mtp=False):
     return raw + index + scratch + recurrent
 
 
+def qwen4_35b_graph_bytes(tokens, rows, mtp=False):
+    # ds4.c:ds4_context_memory_estimate_with_prefill_mode for Qwen4-35B-A3B
+    # (10 QSA attention layers, 30 GDN linear layers, E=2048, n_hc=4,
+    # n_experts_used=8, ff_exp=768, lin_v_head=48, lin_conv_dim=12288).
+    blocks = tokens // 4 + 1
+    raw = 10 * tokens * 2 * 2 * 256 * 2 + tokens * 16
+    index = 10 * (tokens * 128 * 4 + blocks * 128 * 2)
+    scratch = (
+        rows * (12 * 8192 + 24 * 2048 + 9 * (2048 + 2 * 768) + 2 * blocks) * 4
+    )
+    recurrent = 3 * 30 * (48 * 128 * 128 + 3 * 12288) * 4
+    return raw + index + scratch + recurrent
+
+
 @dataclass(frozen=True)
 class ModelMemory:
     max_tokens: int
@@ -62,6 +77,23 @@ class ModelMemory:
     metal_kv_row_bytes: int
     modes: frozenset[str]
     graph_bytes: Callable[[int, int, bool], int]
+    vision_modes: frozenset[str] = frozenset()
+    cuda_vision_parks_text: bool = False
+    cuda_suite_mode: str = "vram"
+    metal_suite_modes: frozenset[str] = frozenset()
+    tiered_dense_reserve: int = 0
+    tiered_attn_layers: int = 0
+    tiered_recommended_tokens: int = 65536
+    tiered_prefill_thresholds: tuple[tuple[int, int], ...] = ()
+
+    def prefill_rows(self, mode, tokens):
+        rows = PREFILL_ROWS[mode]
+        if mode == "tiered":
+            for min_tokens, cap in self.tiered_prefill_thresholds:
+                if tokens > min_tokens:
+                    rows = min(rows, cap)
+                    break
+        return min(tokens, rows)
 
 
 # GGUF metadata and tensor sizes for the exact hashes pinned in managed_catalog.
@@ -72,6 +104,9 @@ MODEL_MEMORY = {
         metal_kv_row_bytes=4096,
         modes=frozenset({"vram", "unified", "ssd"}),
         graph_bytes=qwen27_graph_bytes,
+        vision_modes=frozenset({"vram", "unified", "ssd"}),
+        cuda_vision_parks_text=True,
+        cuda_suite_mode="vram",
     ),
     "flash": ModelMemory(
         max_tokens=262144,
@@ -79,6 +114,25 @@ MODEL_MEMORY = {
         metal_kv_row_bytes=1024,
         modes=frozenset({"ssd", "tiered"}),
         graph_bytes=flash_graph_bytes,
+        vision_modes=frozenset({"tiered"}),
+        cuda_suite_mode="tiered",
+        metal_suite_modes=frozenset({"ssd"}),
+        tiered_dense_reserve=FLASH_DENSE_RESERVE,
+        tiered_attn_layers=13,
+        tiered_recommended_tokens=65536,
+    ),
+    "qwen4-35b": ModelMemory(
+        max_tokens=262144,
+        stream_binding_bytes=0,
+        metal_kv_row_bytes=2048,
+        modes=frozenset({"tiered"}),
+        graph_bytes=qwen4_35b_graph_bytes,
+        vision_modes=frozenset({"tiered"}),
+        cuda_suite_mode="tiered",
+        tiered_dense_reserve=QWEN4_35B_DENSE_RESERVE,
+        tiered_attn_layers=10,
+        tiered_recommended_tokens=65536,
+        tiered_prefill_thresholds=((131072, 512), (65536, 1024)),
     ),
 }
 
@@ -113,8 +167,9 @@ class ReplacementMemory:
         model, mode, tokens = (
             profile[key] for key in ("model_id", "mode_id", "context_tokens")
         )
+        descriptor = MODEL_MEMORY[model]
         if mode == "ssd":
-            weights = MODEL_MEMORY[model].stream_binding_bytes
+            weights = descriptor.stream_binding_bytes
         mtp = profile["mtp"]
         reserve = (
             _cuda_runtime_reserve(model, cuda_device(before), mtp)
@@ -122,8 +177,8 @@ class ReplacementMemory:
             else METAL_RUNTIME
         )
         vision_resident = vision + VISION_RUNTIME if vision else 0
-        if model == "qwen27" and mode == "vram":
-            # Qwen CUDA only maps the vision encoder while the text graph is parked.
+        if descriptor.cuda_vision_parks_text and mode == "vram":
+            # Resident CUDA vision maps the encoder only while the text graph is parked.
             vision_resident = 0
         resident = (
             weights
@@ -212,9 +267,18 @@ class ReplacementMemory:
                     )
 
 
+def prefill_rows(model, mode, tokens):
+    """Return the qualified prefill chunk size for a model, mode and context."""
+    descriptor = MODEL_MEMORY.get(model)
+    if descriptor is None:
+        return PREFILL_ROWS[mode]
+    return descriptor.prefill_rows(mode, tokens)
+
+
 def context_bytes(model, mode, tokens, mtp=False):
     """Use the native graph geometry, including the launcher's prefill capacity."""
-    return MODEL_MEMORY[model].graph_bytes(tokens, min(tokens, PREFILL_ROWS[mode]), mtp)
+    descriptor = MODEL_MEMORY[model]
+    return descriptor.graph_bytes(tokens, descriptor.prefill_rows(mode, tokens), mtp)
 
 
 def metal_reserve():
@@ -245,7 +309,7 @@ def max_context(
             - mtp_bytes
             - _cuda_runtime_reserve(model, device, mtp)
         )
-        if model == "qwen27":
+        if descriptor.cuda_vision_parks_text:
             # On CUDA, ds4.c parks the text and MTP graphs before running
             # Vision and releases the encoder mapping before restoring them.
             if vision > budget:
@@ -266,7 +330,7 @@ def max_context(
             return 0
         budget = (
             min(device["free_bytes"], device["total_bytes"])
-            - FLASH_DENSE_RESERVE
+            - descriptor.tiered_dense_reserve
             - CUDA_RESERVE
             - auxiliary
         )
@@ -274,7 +338,7 @@ def max_context(
         def fits(tokens):
             # Budget host K/V for every attention layer. Count full raw KV
             # in the GPU estimate too, allowing for transfer workspaces.
-            host_kv = 13 * ((tokens + 3) // 4 * 4) * 2048
+            host_kv = descriptor.tiered_attn_layers * ((tokens + 3) // 4 * 4) * 2048
             return (
                 host_kv + CUDA_RESERVE <= available_ram
                 and context_bytes(model, mode, tokens, mtp) <= budget

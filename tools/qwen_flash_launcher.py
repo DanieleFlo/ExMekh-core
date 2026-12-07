@@ -6,12 +6,25 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-FLASH_CUDA_STANDARD = dict(
-    line.split("=", 1)
-    for line in (ROOT / "config/flash-cuda-standard.env")
-    .read_text(encoding="utf-8")
-    .splitlines()
-)
+def _load_env_file(relative_path):
+    return dict(
+        line.split("=", 1)
+        for line in (ROOT / relative_path).read_text(encoding="utf-8").splitlines()
+        if line and not line.startswith("#")
+    )
+
+
+FLASH_CUDA_STANDARD = _load_env_file("config/flash-cuda-standard.env")
+QWEN4_35B_CUDA_STANDARD = _load_env_file("config/qwen4-35b-cuda-standard.env")
+TIERED_CUDA_ENVIRONMENTS = {
+    "flash": FLASH_CUDA_STANDARD,
+    "qwen4-35b": QWEN4_35B_CUDA_STANDARD,
+}
+
+
+def tiered_cuda_environment(model_id):
+    """Return the pinned CUDA tiered-cache environment for a managed model."""
+    return TIERED_CUDA_ENVIRONMENTS.get(model_id, FLASH_CUDA_STANDARD)
 
 
 def launcher_environment(profile="standard", *, backend="auto"):

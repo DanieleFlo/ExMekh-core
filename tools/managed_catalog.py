@@ -9,12 +9,38 @@ from suite_bundle import validate_spec
 
 HF = "https://huggingface.co"
 QWEN_REV = "4ca720788d1e01f1bff70c033e0d0028fd02e502"
+QWEN4_35B_REV = "85a51187d937d87d799be9a10fa30732ee31432c"
 
 
 def qwen_artifact(path, remote, size, digest):
     return Artifact(
         path, f"{HF}/unsloth/Qwen3.8-27B-GGUF/resolve/{QWEN_REV}/{remote}", size, digest
     )
+
+
+def qwen4_35b_artifact(path, remote, size, digest):
+    return Artifact(
+        path,
+        f"{HF}/unsloth/Qwen4-35B-A3B-GGUF/resolve/{QWEN4_35B_REV}/{remote}",
+        size,
+        digest,
+    )
+
+
+_QWEN4_35B_SHARDS = (
+    qwen4_35b_artifact(
+        "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+        "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+        30450999392,
+        "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d",
+    ),
+    qwen4_35b_artifact(
+        "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+        "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+        21760487616,
+        "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+    ),
+)
 
 
 MODELS = {
@@ -42,6 +68,7 @@ MODELS = {
     "flash": {
         "name": "Qwen3.8 Flash Next Q2",
         "embedded_mtp": True,
+        "default_mtp_modes": frozenset({"tiered"}),
         "artifact": Artifact(
             "Qwen3.8-Flash-Next-Q2.gguf",
             f"{HF}/antirez/qwen3.8-flash-next-gguf/resolve/main/Qwen3.8-Flash-Next-Q2.gguf",
@@ -53,6 +80,22 @@ MODELS = {
             f"{HF}/antirez/qwen3.8-flash-next-gguf/resolve/main/mmproj-Qwen3.8-Flash-Next-Q8_0.gguf",
             616703104,
             "b2e9b5e4a44c107f8867e67dbf09b607fd99ae33c1a97a60a6720aeb252a9dad",
+        ),
+    },
+    "qwen4-35b": {
+        "name": "Qwen4-35B-A3B UD-Q6_K_XL",
+        "embedded_mtp": False,
+        "mtp_disabled_reason": (
+            "Embedded MTP is disabled in production for Qwen4-35B-A3B "
+            "while speculative decoding remains gated."
+        ),
+        "artifact": _QWEN4_35B_SHARDS[0],
+        "shards": _QWEN4_35B_SHARDS,
+        "vision": qwen4_35b_artifact(
+            "mmproj-Qwen4-35B-A3B-F16.gguf",
+            "mmproj-F16.gguf",
+            899283200,
+            "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6",
         ),
     },
 }
@@ -71,14 +114,16 @@ SUITE_MANIFESTS = {
 
 
 def _default_mtp(model, mode):
-    return model == "flash" and mode == "tiered"
+    entry = MODELS.get(model)
+    return bool(entry and mode in entry.get("default_mtp_modes", ()))
 
 
 def modes(model, host):
     """Expose qualified envelopes. The worker performs native admission at load."""
     metal = host["backend"] == "metal" and host["system"] == "Darwin"
     entry = MODELS[model]
-    weights = entry["artifact"].size
+    memory = MODEL_MEMORY[model]
+    weights = ModelCatalog.model_size(model)
     vision = entry.get("vision")
     mtp = entry.get("mtp")
     supports_mtp = bool(mtp or entry.get("embedded_mtp"))
@@ -92,7 +137,7 @@ def modes(model, host):
     }
     reasons = {
         "ssd": "SSD streaming requires compatible Metal unified memory and enough room for the model's streaming cache and context.",
-        "tiered": "Flash CUDA streaming requires an SM 8.6 GPU and enough free VRAM and RAM.",
+        "tiered": "CUDA streaming requires an SM 8.6 GPU and enough free VRAM and RAM.",
         "ram": "This model has no managed CPU-only profile.",
         "vram": "This profile requires a compatible CUDA model and enough free memory on the GPU selected by CUDA.",
         "unified": "This profile requires a compatible Metal model and enough unified memory for the weights and context.",
@@ -101,18 +146,18 @@ def modes(model, host):
     for key, label in labels.items():
         if key == "unified" and not metal:
             continue
-        if key == "tiered" and (model != "flash" or host["backend"] != "cuda"):
+        if key == "tiered" and ("tiered" not in memory.modes or host["backend"] != "cuda"):
             continue
         limit = max_context(model, key, host, weights)
-        vision_bytes = (
-            vision.size if vision and (model != "flash" or key == "tiered") else 0
-        )
+        vision_bytes = vision.size if vision and key in memory.vision_modes else 0
         vision_limit = (
             max_context(model, key, host, weights, vision_bytes)
             if limit and vision_bytes
             else 0
         )
-        recommended = min(limit, 65536) if key == "tiered" else limit
+        recommended = (
+            min(limit, memory.tiered_recommended_tokens) if key == "tiered" else limit
+        )
         option = {
             "mode_id": key,
             "label": label,
@@ -167,8 +212,33 @@ class ModelCatalog:
         return SUITE_NAMES[model_id]
 
     @staticmethod
-    def model_file(model_id):
-        return MODELS[model_id]["artifact"]
+    def model_files(model_id):
+        entry = MODELS[model_id]
+        if "shards" in entry:
+            return list(entry["shards"])
+        return [entry["artifact"]]
+
+    @classmethod
+    def model_file(cls, model_id):
+        return cls.model_files(model_id)[0]
+
+    @classmethod
+    def model_size(cls, model_id):
+        return sum(artifact.size for artifact in cls.model_files(model_id))
+
+    def model_installed(self, model_id):
+        return all(self._store.installed(item) for item in self.model_files(model_id))
+
+    def remove_model(self, model_id):
+        artifacts = self.model_files(model_id)
+        if len(artifacts) == 1:
+            self._store.remove(artifacts[0])
+        else:
+            self._store.remove_all(artifacts)
+
+    def discard_model_partials(self, model_id):
+        for artifact in self.model_files(model_id):
+            self._store.discard_partial(artifact)
 
     @staticmethod
     def vision_file(model_id):
@@ -177,6 +247,16 @@ class ModelCatalog:
     @staticmethod
     def mtp_file(model_id):
         return MODELS[model_id].get("mtp")
+
+    @classmethod
+    def artifact_sizes(cls, profile):
+        """Return (model_bytes, vision_bytes, mtp_bytes) for a parsed profile."""
+        model = profile["model_id"]
+        vision = (
+            cls.vision_file(model).size if "vision" in profile["features"] else 0
+        )
+        mtp = cls.mtp_file(model) if profile["mtp"] else None
+        return cls.model_size(model), vision, (mtp.size if mtp else 0)
 
     def suite_bundle(self, feature):
         try:
@@ -264,10 +344,18 @@ class ModelCatalog:
             and host["system"] == "Darwin"
             and host.get("unified_memory")
         )
-        cuda_suite_mode = "tiered" if model_id == "flash" else "vram"
+        memory = MODEL_MEMORY[model_id]
         suite = bool(
-            (device and device["compute"] == "8.6" and mode in (None, cuda_suite_mode))
-            or (metal and model_id == "flash" and mode in (None, "ssd"))
+            (
+                device
+                and device["compute"] == "8.6"
+                and mode in (None, memory.cuda_suite_mode)
+            )
+            or (
+                metal
+                and memory.metal_suite_modes
+                and (mode is None or mode in memory.metal_suite_modes)
+            )
         )
         suite_reason = (
             "Image generation and embeddings require a compatible CUDA SM 8.6 "
@@ -275,9 +363,14 @@ class ModelCatalog:
         )
         gemma_media = bool(self._gemma_media and self._gemma_media.is_file())
         vision = (
-            bool(device and mode in (None, "tiered"))
-            if model_id == "flash"
-            else "vision" in MODELS[model_id] and bool(device or metal)
+            "vision" in MODELS[model_id]
+            and bool(device or metal)
+            and (mode is None or mode in memory.vision_modes)
+            and (
+                bool(device)
+                if memory.vision_modes <= frozenset({"vram", "tiered"})
+                else True
+            )
         )
         return {
             "vision": (
@@ -306,8 +399,11 @@ class ModelCatalog:
         suite = self._describe_suite()
         data = []
         for key, model in MODELS.items():
-            artifact = model["artifact"]
-            state = self._store.inspect(artifact)
+            artifacts = self.model_files(key)
+            states = [self._store.inspect(artifact) for artifact in artifacts]
+            installed = all(state.installed for state in states)
+            importable = not installed and all(state.present for state in states)
+            has_files = any(state.present for state in states)
             options = modes(key, host)
             mtp_modes = [
                 option["mode_id"]
@@ -318,11 +414,13 @@ class ModelCatalog:
                 {
                     "id": key,
                     "name": model["name"],
-                    "filename": artifact.path,
-                    "size_bytes": artifact.size,
+                    "filename": artifacts[0].path,
+                    "files": [artifact.path for artifact in artifacts],
+                    "size_bytes": sum(artifact.size for artifact in artifacts),
                     "max_context_tokens": MODEL_MEMORY[key].max_tokens,
-                    "installed": state.installed,
-                    "importable": not state.installed and state.present,
+                    "installed": installed,
+                    "importable": importable,
+                    "has_files": has_files,
                     "modes": options,
                     "features": self._describe_features(key, host, options, suite),
                     "mtp": self._describe_mtp(key, mtp_modes),
@@ -331,10 +429,13 @@ class ModelCatalog:
         return data, list(suite.values())
 
     def _describe_mtp(self, model, available_modes):
-        if MODELS[model].get("embedded_mtp"):
+        entry = MODELS[model]
+        if entry.get("embedded_mtp"):
             return {"available_modes": available_modes, "embedded": True}
-        if "mtp" in MODELS[model]:
+        if "mtp" in entry:
             return self._feature_entry(model, "mtp", available_modes, None, {})
+        if reason := entry.get("mtp_disabled_reason"):
+            return {"available_modes": [], "embedded": True, "reason": reason}
         return None
 
     def _describe_features(self, model, host, options, suite):
@@ -425,7 +526,7 @@ class ModelCatalog:
 
     def files_for(self, model_id, feature):
         if feature is None:
-            return self._store, [self.model_file(model_id)]
+            return self._store, self.model_files(model_id)
         if feature == "vision":
             return self._store, [self.vision_file(model_id)]
         if feature == "mtp":
@@ -466,9 +567,11 @@ class ModelCatalog:
         if profile["mtp"]:
             key += "_with_mtp"
             if key not in option:
-                raise Problem(
-                    "MTP_UNAVAILABLE", "MTP is unavailable for this memory mode."
+                reason = (
+                    MODELS[model].get("mtp_disabled_reason")
+                    or "MTP is unavailable for this memory mode."
                 )
+                raise Problem("MTP_UNAVAILABLE", reason)
             if "vision" in profile["features"]:
                 key += "_and_vision"
         elif "vision" in profile["features"]:

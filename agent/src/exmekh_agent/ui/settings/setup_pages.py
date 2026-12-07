@@ -147,6 +147,10 @@ class _MemoryOptions:
             and self.limit(mode, with_mtp=True) > 0
         )
 
+    def mtp_unavailable_reason(self) -> str | None:
+        reason = self._mtp.get("reason")
+        return reason if isinstance(reason, str) and reason else None
+
     def mtp_caption(self) -> str:
         if self._mtp.get("embedded"):
             return ui_text("system_settings.mtp_embedded")
@@ -454,7 +458,8 @@ def _render_runtime_step(
                 STYLES["classes.item_detail"]
             )
             mtp_unavailable = ui.label(
-                ui_text("system_settings.mtp_unavailable_for_mode")
+                memory.mtp_unavailable_reason()
+                or ui_text("system_settings.mtp_unavailable_for_mode")
             ).classes(STYLES["classes.item_detail"])
             mtp_unavailable.set_visibility(not memory.supports_mtp(selected_mode))
 

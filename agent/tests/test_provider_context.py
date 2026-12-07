@@ -1010,3 +1010,65 @@ def test_ds4_thinking_history_distinguishes_empty_calls_from_tool_context():
     tool_prompt = render_ds4_qwen_prompt(messages, [], thinking=True)
     assert tool_prompt.count("<think>") == 2
     assert "<tool_response>" in tool_prompt
+
+
+def test_qwen4_reasoning_effort_off_alias_and_ds4_qwen_detection(monkeypatch):
+    from exmekh_agent.config.execution import (
+        is_thinking_enabled,
+        normalize_reasoning_effort,
+        parse_reasoning_effort,
+    )
+
+    assert normalize_reasoning_effort(" OFF ") == "none"
+    assert not is_thinking_enabled("off")
+    assert not is_thinking_enabled("none")
+    assert is_thinking_enabled("low")
+    assert parse_reasoning_effort("off") == parse_reasoning_effort("none")
+    for effort in ("none", "low", "medium", "high", "xhigh"):
+        assert parse_reasoning_effort(effort) is not None
+
+    monkeypatch.setattr(config, "model_owners", {})
+    config.record_provider_model(
+        "qwen4-35b-a3b",
+        "http://core.test/v1",
+        owner="ds4.c",
+        context_length=65536,
+    )
+    assert config.uses_ds4_qwen_prompt("qwen4-35b-a3b", "http://core.test/v1")
+    off_tracker = ContextTrackingProvider.for_agent_turn(
+        StubProvider(),
+        model="qwen4-35b-a3b",
+        base_url="http://core.test/v1",
+        api_type="responses",
+        reasoning_effort="off",
+        context_id="root",
+        agent_mode="chat",
+        on_context=None,
+    )
+    none_tracker = ContextTrackingProvider.for_agent_turn(
+        StubProvider(),
+        model="qwen4-35b-a3b",
+        base_url="http://core.test/v1",
+        api_type="responses",
+        reasoning_effort="none",
+        context_id="root",
+        agent_mode="chat",
+        on_context=None,
+    )
+    low_tracker = ContextTrackingProvider.for_agent_turn(
+        StubProvider(),
+        model="qwen4-35b-a3b",
+        base_url="http://core.test/v1",
+        api_type="responses",
+        reasoning_effort="low",
+        context_id="root",
+        agent_mode="chat",
+        on_context=None,
+    )
+    request = ProviderRequest([UserMessage("hello")])
+    assert off_tracker.count_request_tokens(request) == none_tracker.count_request_tokens(
+        request
+    )
+    assert off_tracker.count_request_tokens(request) > low_tracker.count_request_tokens(
+        request
+    )

@@ -15,8 +15,8 @@ from pathlib import Path
 
 from managed_assets import ROOT, Problem, atomic_json
 from managed_checkpoints import CachePolicy
-from managed_memory import PREFILL_ROWS
-from qwen_flash_launcher import FLASH_CUDA_STANDARD
+from managed_memory import prefill_rows
+from qwen_flash_launcher import tiered_cuda_environment
 
 STARTUP_PHASES = ("opening_model", "initializing_runtime", "ready")
 
@@ -65,8 +65,10 @@ class NativeLaunch:
         else:
             argv.append("--mtp")
         # Resident Qwen27 on CUDA already has a tuned native prefill default.
+        model_id = profile.get("model_id")
         if mode != "vram":
-            argv.extend(["--prefill-chunk", str(PREFILL_ROWS[mode])])
+            rows = prefill_rows(model_id, mode, profile["context_tokens"])
+            argv.extend(["--prefill-chunk", str(rows)])
         if mode == "ssd":
             argv.extend(["--ssd-streaming", "--ssd-streaming-cold"])
         elif mode == "unified":
@@ -74,7 +76,11 @@ class NativeLaunch:
         argv.extend((cache_policy or CachePolicy()).launch_arguments(mode))
         if vision:
             argv.extend(["--vision", str(vision)])
-        environment = tuple(FLASH_CUDA_STANDARD.items()) if mode == "tiered" else ()
+        environment = (
+            tuple(tiered_cuda_environment(model_id).items())
+            if mode == "tiered"
+            else ()
+        )
         return cls(tuple(argv), suite, environment)
 
 

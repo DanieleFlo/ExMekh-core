@@ -16,8 +16,17 @@ QWEN_Q2 = "Qwen3.8-Flash-Next-Q2.gguf"
 QWEN_Q4 = "Qwen3.8-Flash-Next-Q4.gguf"
 QWEN27_VISION_REMOTE = "mmproj-F16.gguf"
 QWEN27_VISION = "mmproj-Qwen3.8-27B-F16.gguf"
+QWEN4_SHARD1_REMOTE = "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
+QWEN4_SHARD2_REMOTE = "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+QWEN4_SHARD1 = "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
+QWEN4_SHARD2 = "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+QWEN4_VISION_REMOTE = "mmproj-F16.gguf"
+QWEN4_VISION = "mmproj-Qwen4-35B-A3B-F16.gguf"
 ARTIFACTS = {
     QWEN27_VISION_REMOTE: (927607488, "cbb841a9ee0636b2ec172f5bb8df2ea8dfeb01e90fe7c6126581d662a0b4e43e"),
+    QWEN4_SHARD1_REMOTE: (30450999392, "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d"),
+    QWEN4_SHARD2_REMOTE: (21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
+    QWEN4_VISION: (899283200, "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"),
     QWEN_Q2: (147207127040, "b1b93fa69aca5f187b0fb813aca8f3ec1beb5cf8cf0bd38cf041b93e0b6ccac9"),
     QWEN_Q4: (177280286720, "680944460a8cbe93ba8b6d7b6107213ffb7e22320bd913000e563ca0a0f25a8a"),
     Q2: (365713686528, "1ce6a8f8806205c13330d7ca287bd198331dc5ca35ccc5d8a9a92a188a6f6f42"),
@@ -31,6 +40,8 @@ ARTIFACTS = {
 def payload(name):
     if name == Q4:
         return payload(PART1) + payload(PART2)
+    if name == QWEN4_VISION:
+        return (QWEN4_VISION_REMOTE + "\n").encode()
     return (name + "\n").encode()
 
 
@@ -59,7 +70,14 @@ from pathlib import Path
 import sys
 args = sys.argv[1:]
 assert args[0] == 'download'
-if args[2] == 'mmproj-F16.gguf':
+if args[1] == 'unsloth/Qwen4-35B-A3B-GGUF':
+    assert args[args.index('--revision') + 1] == '85a51187d937d87d799be9a10fa30732ee31432c'
+    assert args[2] in (
+        'UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf',
+        'UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf',
+        'mmproj-F16.gguf',
+    )
+elif args[2] == 'mmproj-F16.gguf':
     assert args[1] == 'unsloth/Qwen3.8-27B-GGUF'
     assert args[args.index('--revision') + 1] == '4ca720788d1e01f1bff70c033e0d0028fd02e502'
 else:
@@ -68,8 +86,9 @@ else:
 if os.environ.get('FAIL_DOWNLOAD'):
     sys.exit(7)
 out = Path(args[args.index('--local-dir') + 1])
-out.mkdir(parents=True, exist_ok=True)
-(out / args[2]).write_bytes((args[2] + '\\n').encode())
+dest = out / args[2]
+dest.parent.mkdir(parents=True, exist_ok=True)
+dest.write_bytes((args[2] + '\\n').encode())
 """)
         hf.chmod(0o755)
         self.env = dict(os.environ, HOME=str(self.root / "home"), HF_TOKEN="",
@@ -208,11 +227,53 @@ out.mkdir(parents=True, exist_ok=True)
         self.run_download("ds41f-q4")
         self.assertEqual((self.out / Q4).read_bytes(), payload(Q4))
 
+    def test_qwen4_ud_q6_k_xl_shards_vision_and_disk_space(self):
+        out = self.run_download("qwen4-q6")
+        self.assertIn("Verifying SHA-256", out)
+        shard1 = self.out / QWEN4_SHARD1
+        shard2 = self.out / QWEN4_SHARD2
+        self.assertEqual(shard1.read_bytes(), payload(QWEN4_SHARD1_REMOTE))
+        self.assertEqual(shard2.read_bytes(), payload(QWEN4_SHARD2_REMOTE))
+        self.assertFalse((self.out / "UD-Q6_K_XL").exists())
+        link = self.root / "ds4flash.gguf"
+        self.assertEqual(link.resolve(), shard1)
+        self.assertIn("Already downloaded", self.run_download("qwen4-35b"))
+
+        # Vision projector is flattened without touching the selected chat model.
+        self.assertIn("Verifying SHA-256", self.run_download("qwen4-vision"))
+        vision = self.out / QWEN4_VISION
+        self.assertEqual(vision.read_bytes(), payload(QWEN4_VISION))
+        self.assertFalse((self.out / QWEN4_VISION_REMOTE).exists())
+        self.assertEqual(link.resolve(), shard1)
+
+        # Corrupt shard 2 must fail verification and leave no bad link update.
+        shard2.write_bytes(b"x" * len(payload(QWEN4_SHARD2_REMOTE)))
+        self.assertIn("Checksum mismatch", self.run_download("qwen4-q6", ok=False))
+
+        # Insufficient total disk space (even if enough for shard 1 alone) must
+        # abort before downloading any shard.
+        shard1.unlink()
+        shard2.unlink()
+        enough_for_one = len(payload(QWEN4_SHARD1_REMOTE))
+        (self.bin / "sitecustomize.py").write_text(
+            "import shutil\nfrom collections import namedtuple\n"
+            f"shutil.disk_usage = lambda _: namedtuple('usage', 'total used free')(1, 1, {enough_for_one})\n"
+        )
+        self.env["PYTHONPATH"] = str(self.bin)
+        self.env["FAIL_DOWNLOAD"] = "1"
+        self.assertIn("Not enough disk space", self.run_download("qwen4-q6", ok=False))
+        self.assertFalse(shard1.exists())
+        self.assertFalse(shard2.exists())
+        del self.env["PYTHONPATH"]
+        del self.env["FAIL_DOWNLOAD"]
+
     def test_help_and_invalid_target(self):
         help_text = self.run_download("--help")
         self.assertIn("ds41f-q2", help_text)
         self.assertIn("ds41f-q4", help_text)
         self.assertIn("ds41f-vision", help_text)
+        self.assertIn("qwen4-q6", help_text)
+        self.assertIn("qwen4-vision", help_text)
         self.assertIn("Unknown model", self.run_download("nonexistent", ok=False))
         self.assertFalse(self.out.exists())
 

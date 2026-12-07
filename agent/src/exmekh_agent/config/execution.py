@@ -62,7 +62,21 @@ def reasoning_effort_options() -> tuple[str, ...]:
     return tuple(_REASONING_EFFORTS)
 
 
+def normalize_reasoning_effort(value: str | None) -> str:
+    """Normalize configured reasoning effort aliases (including Qwen4 'off')."""
+    if not value:
+        return ""
+    normalized = value.strip().lower()
+    return "none" if normalized == "off" else normalized
+
+
+def is_thinking_enabled(value: str | None) -> bool:
+    """Return whether a reasoning effort setting enables model thinking."""
+    return normalize_reasoning_effort(value) != "none"
+
+
 def parse_reasoning_effort(
     value: str | None,
 ) -> ReasoningEffortLMH | ReasoningEffortLMX | None:
-    return _REASONING_EFFORTS.get(value.strip().lower()) if value else None
+    normalized = normalize_reasoning_effort(value)
+    return _REASONING_EFFORTS.get(normalized) if normalized else None

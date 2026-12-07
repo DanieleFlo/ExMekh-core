@@ -1202,6 +1202,15 @@ Esempio del contratto configurabile desiderato, non ancora implementato:
 
 **Nota:** il repository distribuisce ExMekh-Lib come wheel sotto `agent/wheels/`, ma non contiene il suo intero sorgente di sviluppo. Le eventuali modifiche alla libreria richiedono il repository corrispondente.
 
+### Registro M7 · 2026-12-07
+
+Integrazione di `Qwen4-35B-A3B` (`UD-Q6_K_XL` come unica variante GGUF) nel prodotto ExMekh completata (T37–T40):
+
+- **T37 (Downloader e catalogo gestito)**. Esteso `download_model.sh` con i target pinnati `qwen4-q6` (alias `qwen4-35b`, entrambi gli shard `00001-of-00002` + `00002-of-00002` Engram Q8_0 da `unsloth/Qwen4-35B-A3B-GGUF` rev `85a51187d937d87d799be9a10fa30732ee31432c`) e `qwen4-vision` (alias `qwen4-35b-vision`, `mmproj-F16.gguf` salvato come `mmproj-Qwen4-35B-A3B-F16.gguf`), con verifica di spazio libero, dimensione e SHA-256 senza duplicazioni. Estesi `tools/managed_catalog.py`, `tools/managed_memory.py`, `tools/managed_worker.py` e `tools/managed_server.py` per modelli multi-shard (download/import/apply/remove atomici, geometria `qwen4_35b_graph_bytes` fino a 262.144 token, MTP disattivato in produzione con motivazione esplicita, supporto `vision`, `images` e `embeddings` in modalità `tiered`). Verificato con `tests/test_model_download.py` e `tests/test_managed_core.py` (45/45 OK).
+- **T38 (Configurazione e launcher)**. Aggiunto `config/qwen4-35b-cuda-standard.env` e il profilo `DS4_MODEL_PROFILE=qwen4-35b` (alias `qwen4`) in `start-ds4-server.sh` con default `--no-mtp`, `--ctx 65536`, scaling automatico di `--prefill-chunk` (`2048`/`1024`/`512`), budget VRAM/RAM/memory-mode (`DS4_MEMORY_MODE`, `DS4_VRAM_BUDGET`, `DS4_RAM_BUDGET`, `DS4_SSD_STREAMING`), override `DS4_MTP`/`DS4_VISION_MODEL`, verifica fail-fast dello shard 2 prima del build e ripristino profilo gestito. Verificato con `tests/test_flash_launcher.py` (21/21 OK).
+- **T39 (Frontend Agent)**. Aggiornati `agent/src/exmekh_agent/ui/settings/setup_pages.py`, `core_views.py`, `config/texts/system_settings.json`, `config/execution.py` e `exmekh_bridge/providers/provider_context.py` per mostrare il motivo della disattivazione MTP di Qwen4-35B nel wizard, il conteggio file e la conferma di rimozione per modelli multi-shard, e l'alias `reasoning_effort=off` allineato a `none` (insieme a `low`, `medium`, `high`, `xhigh`). Verificato con `agent/tests/test_core_setup_e2e.py` (22/22 Playwright E2E OK) e l'intera suite unitaria CPU `agent/tests/` (1.286 passed, 0 failed).
+- **T40 (Compatibilità ExMekh-Lib)**. Verificata live su RTX 3090 contro `ds4-server-suite` avviato da `start-ds4-server.sh --manual` (`DS4_MODEL_PROFILE=qwen4-35b`, `ctx=65536`, suite nativa attiva): `tests/test_qwen4_35b_exmekh_live.py` (4/4 OK in 33,6 s: contratto `/v1/models`, Responses API `none`/`low`, tool + multi-step roundtrip, vision + embedding nativi, cancellazione mid-stream e retry) e `tests/test_suite_exmekh_live.py` (2/2 OK in 107,6 s: tool registrato `DeepTools` `generate-image` con continuazione in cache e preview scaling). Nessuna modifica richiesta alla wheel `ExMekh-Lib`; invariata la compatibilità con `qwen27` e `flash`.
+
 # **M8 — Benchmark, qualificazione e release**
 
 Priorità P0 per i gate di correttezza · P3 per le ottimizzazioni avanzate
@@ -1220,6 +1229,10 @@ Per ciascun test registrare:
 - Acceptance rate MTP.
 - Consumo energetico.
 - Output e correttezza numerica.
+
+### Registro M8 (T41) · 2026-12-07
+
+- **T41 (Benchmark della gerarchia di memoria)**. Eseguita su RTX 3090 la matrice completa su `UD-Q6_K_XL` (`ctx=2048`, `chunk=512`, `gen=64`, cold/warm): Engram `pread` (`54,21 t/s` warm, ITL p50/p95 `18,32/19,27 ms`), `cached` (`54,63 t/s`, cold `+7,6%`), `mmap` (`55,28 t/s`, p50 `17,83 ms`), RAM streaming `4G/8G` (`22,0–22,5 t/s`, `3,46 MiB/tok` SSD, **15× meno traffico SSD** rispetto a `ssd-streamed`, peak VRAM `9.017 MiB`) e SSD streaming `4G/0` (`22,0 t/s`, `141 MiB` RAM pinned, `51,92 MiB/tok` SSD/PCIe). Parità numerica bit-exact (`max_abs_diff = 0.0e+00` su 248.320 logit) in tutte e 5 le configurazioni. Report completo in [memory-hierarchy.md](../performance/qwen4-35b/memory-hierarchy.md).
 
 ### **T42 — Qualificazione delle prestazioni RTX 3090**
 

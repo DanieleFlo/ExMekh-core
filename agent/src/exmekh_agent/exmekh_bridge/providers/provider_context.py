@@ -30,6 +30,10 @@ from exmekh_lib.utils.json import serialize_json
 from pydantic import BaseModel
 
 from exmekh_agent.config import config
+from exmekh_agent.config.execution import (
+    is_thinking_enabled,
+    normalize_reasoning_effort,
+)
 from exmekh_agent.config.provider import DEFAULT_QWEN_IMAGE_MAX_TOKENS
 from exmekh_agent.exmekh_bridge.models import ProviderContextUsage
 from exmekh_agent.exmekh_bridge.providers.context_usage import (
@@ -104,7 +108,7 @@ class ContextTrackingProvider(Provider):
     ) -> ContextTrackingProvider:
         ds4_qwen = config.uses_ds4_qwen_prompt(model, base_url)
         image_limit = config.get_qwen_image_max_tokens(model, base_url)
-        effort = reasoning_effort.strip().lower()
+        effort = normalize_reasoning_effort(reasoning_effort)
         origin = sha256(
             serialize_json(
                 (
@@ -129,7 +133,7 @@ class ContextTrackingProvider(Provider):
             context_id=context_id,
             agentic_only=True,
             ds4_qwen=ds4_qwen,
-            thinking=effort != "none",
+            thinking=is_thinking_enabled(effort),
             api_type=api_type,
         )
 
@@ -226,7 +230,7 @@ class ContextTrackingProvider(Provider):
     @staticmethod
     def _thinking_override(request: ProviderRequest) -> bool | None:
         effort = request.get_reasoning_effort_override()
-        return None if effort is None else effort != "none"
+        return None if effort is None else is_thinking_enabled(effort)
 
     def _observes(self, request: ProviderRequest) -> bool:
         agentic = self._agentic(request)

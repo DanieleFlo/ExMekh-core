@@ -58,6 +58,7 @@
   "connecting_to_core": "Connecting to Core",
   "view_startup": "View startup",
   "vision_with_encoder": "Vision with matching encoder",
+  "model_file_count": "{count} files",
   "pause": "Pause",
   "resume": "Resume",
   "cancel_keep_partial_files": "Cancel · keep partial files",
