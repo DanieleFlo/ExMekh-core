@@ -2337,6 +2337,8 @@ typedef struct {
     bool ignore_eos;
     int cache_read_tokens;
     int cache_write_tokens;
+    size_t system_prompt_end;
+    int system_prompt_tokens;
     int constrained_prefill_tokens;
     ds4_think_mode think_mode;
     bool has_tools;
@@ -2588,6 +2590,8 @@ static bool agentic_validate_registry(const request *r,
 
 static void request_init(request *r, req_kind kind, int max_tokens) {
     memset(r, 0, sizeof(*r));
+    r->system_prompt_end = SIZE_MAX;
+    r->system_prompt_tokens = -1;
     r->kind = kind;
     r->api = API_OPENAI;
     r->model_syntax = SERVER_MODEL_SYNTAX_DEEPSEEK;
@@ -5132,7 +5136,7 @@ static bool chat_history_uses_tool_context(const chat_msgs *msgs,
 
 static char *render_deepseek_chat_prompt_text(const chat_msgs *msgs, const char *tool_schemas,
                                               const tool_schema_orders *tool_orders,
-                                              ds4_think_mode think_mode) {
+                                              ds4_think_mode think_mode, size_t *system_end) {
     (void)tool_orders;
     const bool think = ds4_think_mode_enabled(think_mode);
     const bool tool_context = chat_history_uses_tool_context(msgs, tool_schemas);
@@ -5159,6 +5163,7 @@ static char *render_deepseek_chat_prompt_text(const chat_msgs *msgs, const char 
     buf_puts(&out, "<｜begin▁of▁sentence｜>");
     if (think_mode == DS4_THINK_MAX) buf_puts(&out, ds4_think_max_prefix());
     buf_puts(&out, system.ptr ? system.ptr : "");
+    if (system_end) *system_end = system.len || think_mode == DS4_THINK_MAX ? out.len : 0;
 
     bool pending_assistant = false;
     bool pending_tool_result = false;
@@ -5266,7 +5271,8 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs,
                                           const char *tool_schemas,
                                           const tool_schema_orders *tool_orders,
                                           ds4_think_mode think_mode,
-                                          ds4_think_mode generation_mode) {
+                                          ds4_think_mode generation_mode,
+                                          size_t *system_end) {
     (void)tool_orders;
     const bool think = ds4_think_mode_enabled(think_mode);
     const bool tool_context = chat_history_uses_tool_context(msgs, tool_schemas);
@@ -5290,6 +5296,7 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs,
         buf_puts(&out, system.ptr);
         buf_puts(&out, "<|im_end|>\n");
     }
+    if (system_end) *system_end = out.len;
 
     bool pending_assistant = false;
     bool tool_group_open = false;
@@ -5343,7 +5350,7 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs,
 static char *render_glm_chat_prompt_text(const chat_msgs *msgs,
                                          const char *tool_schemas,
                                          const tool_schema_orders *tool_orders,
-                                         ds4_think_mode think_mode) {
+                                         ds4_think_mode think_mode, size_t *system_end) {
     const bool think = ds4_think_mode_enabled(think_mode);
     const bool tool_context = chat_history_uses_tool_context(msgs, tool_schemas);
     int last_user_idx = -1;
@@ -5354,6 +5361,7 @@ static char *render_glm_chat_prompt_text(const chat_msgs *msgs,
 
     buf out = {0};
     buf_puts(&out, "[gMASK]<sop>");
+    const size_t preamble_end = out.len;
     if (think) {
         const char *effort = ds4_glm_reasoning_effort_text(think_mode);
         buf_puts(&out, "<|system|>");
@@ -5374,6 +5382,7 @@ static char *render_glm_chat_prompt_text(const chat_msgs *msgs,
         buf_puts(&out, "<|system|>");
         buf_puts(&out, m->content ? m->content : "");
     }
+    if (system_end) *system_end = out.len > preamble_end ? out.len : 0;
 
     bool pending_assistant = false;
     bool observation_open = false;
@@ -5513,7 +5522,8 @@ static const chat_msg **ds41_order_messages(const chat_msgs *msgs, const stop_li
 static char *render_deepseek41_chat_ordered(const chat_msgs *msgs, int start,
                                            const char *tool_schemas,
                                            ds4_think_mode mode, bool live_tail,
-                                           const stop_list *initial_order) {
+                                           const stop_list *initial_order,
+                                           size_t *system_end) {
     buf out = {0};
     chat_msgs fragments = {0};
     chat_msgs views = ds41_message_views(msgs, &fragments, &start);
@@ -5540,13 +5550,18 @@ static char *render_deepseek41_chat_ordered(const chat_msgs *msgs, int start,
                 append_tools_prompt_text(&out, tool_schemas, true);
         }
     }
+    if (system_end) *system_end = initial_system ? out.len : 0;
+    bool in_system_prefix = system_end && !live_tail;
     for (int i = start; msgs && i < msgs->len; i++) {
         const chat_msg *m = ordered[i];
-        if (role_is_system(m->role)) {
+        const bool system_message = role_is_system(m->role);
+        if (!system_message) in_system_prefix = false;
+        if (system_message) {
             if (i == 0 && initial_system) {
                 if (tool_schemas && tool_schemas[0]) buf_puts(&out, "\n\n");
             } else buf_puts(&out, "<｜System｜>");
             buf_puts(&out, m->content ? m->content : "");
+            if (in_system_prefix) *system_end = out.len;
             pending = i > 0 || live_tail;
             user_open = false;
         } else if (role_is_user_like(m->role)) {
@@ -5582,10 +5597,10 @@ static char *render_deepseek41_chat_ordered(const chat_msgs *msgs, int start,
     return buf_take(&out);
 }
 
-static char *render_deepseek41_chat(const chat_msgs *msgs, int start,
+static DS4_SERVER_MAYBE_UNUSED char *render_deepseek41_chat(const chat_msgs *msgs, int start,
                                    const char *tool_schemas,
                                    ds4_think_mode mode, bool live_tail) {
-    return render_deepseek41_chat_ordered(msgs, start, tool_schemas, mode, live_tail, NULL);
+    return render_deepseek41_chat_ordered(msgs, start, tool_schemas, mode, live_tail, NULL, NULL);
 }
 
 static void append_qwen4_tools_prompt_text(buf *b, const char *tool_schemas) {
@@ -5715,7 +5730,8 @@ static char *render_qwen4_chat_prompt_for_generation(const chat_msgs *msgs,
                                           const char *tool_schemas,
                                           const tool_schema_orders *tool_orders,
                                           ds4_think_mode think_mode,
-                                          ds4_think_mode generation_mode) {
+                                          ds4_think_mode generation_mode,
+                                          size_t *system_end) {
     const bool think = ds4_think_mode_enabled(think_mode);
     const char *effort = think ? ds4_qwen4_reasoning_effort_text(think_mode) : NULL;
     const bool have_tools = tool_schemas && tool_schemas[0];
@@ -5745,46 +5761,69 @@ static char *render_qwen4_chat_prompt_for_generation(const chat_msgs *msgs,
         }
         buf_puts(&out, "<|im_end|>\n");
     }
+    if (system_end) *system_end = out.len;
     buf_free(&system);
     append_qwen4_conversation(&out, msgs, 0, tool_orders,
                               ds4_think_mode_enabled(generation_mode));
     return buf_take(&out);
 }
 
-static char *render_qwen4_chat_prompt_text(const chat_msgs *msgs,
+static DS4_SERVER_MAYBE_UNUSED char *render_qwen4_chat_prompt_text(const chat_msgs *msgs,
                                           const char *tool_schemas,
                                           const tool_schema_orders *tool_orders,
                                           ds4_think_mode think_mode) {
     return render_qwen4_chat_prompt_for_generation(
-        msgs, tool_schemas, tool_orders, think_mode, think_mode);
+        msgs, tool_schemas, tool_orders, think_mode, think_mode, NULL);
 }
 
 #include "ds4_server_qwen4_prompt.inc"
 
-static char *render_responses_prompt(server *s, const request *r,
+static char *render_responses_prompt(server *s, request *r,
                                      const chat_msgs *msgs,
                                      const char *tool_schemas);
+
+static char *render_chat_prompt_text_with_system_end(server_model_syntax syntax,
+                                                const chat_msgs *msgs,
+                                                const char *tool_schemas,
+                                                const tool_schema_orders *tool_orders,
+                                                ds4_think_mode think_mode, size_t *system_end) {
+    if (syntax == SERVER_MODEL_SYNTAX_GLM) {
+        return render_glm_chat_prompt_text(msgs, tool_schemas,
+                                           tool_orders, think_mode, system_end);
+    }
+    if (syntax == SERVER_MODEL_SYNTAX_QWEN) {
+        return render_qwen_chat_prompt_text(msgs, tool_schemas,
+                                            tool_orders, think_mode, think_mode, system_end);
+    }
+    if (syntax == SERVER_MODEL_SYNTAX_DEEPSEEK41)
+        return render_deepseek41_chat_ordered(msgs, 0, tool_schemas, think_mode,
+                                             false, NULL, system_end);
+    if (syntax == SERVER_MODEL_SYNTAX_QWEN4) {
+        return render_qwen4_chat_prompt_for_generation(msgs, tool_schemas, tool_orders,
+                                                       think_mode, think_mode, system_end);
+    }
+    return render_deepseek_chat_prompt_text(msgs, tool_schemas,
+                                            tool_orders, think_mode, system_end);
+}
 
 static char *render_chat_prompt_text_for_syntax(server_model_syntax syntax,
                                                 const chat_msgs *msgs,
                                                 const char *tool_schemas,
                                                 const tool_schema_orders *tool_orders,
                                                 ds4_think_mode think_mode) {
-    if (syntax == SERVER_MODEL_SYNTAX_GLM) {
-        return render_glm_chat_prompt_text(msgs, tool_schemas,
-                                           tool_orders, think_mode);
+    return render_chat_prompt_text_with_system_end(syntax, msgs, tool_schemas,
+                                                  tool_orders, think_mode, NULL);
+}
+
+static char *render_request_chat_prompt(request *r, const chat_msgs *msgs,
+                                       const char *tool_schemas) {
+    if (r->qwen4_35b) {
+        char *text = render_qwen4_35b_chat(msgs, tool_schemas, r);
+        r->system_prompt_end = r->qwen4_prompt.system_prefix;
+        return text;
     }
-    if (syntax == SERVER_MODEL_SYNTAX_QWEN) {
-        return render_qwen_chat_prompt_text(msgs, tool_schemas,
-                                            tool_orders, think_mode, think_mode);
-    }
-    if (syntax == SERVER_MODEL_SYNTAX_DEEPSEEK41)
-        return render_deepseek41_chat(msgs, 0, tool_schemas, think_mode, false);
-    if (syntax == SERVER_MODEL_SYNTAX_QWEN4) {
-        return render_qwen4_chat_prompt_text(msgs, tool_schemas, tool_orders, think_mode);
-    }
-    return render_deepseek_chat_prompt_text(msgs, tool_schemas,
-                                            tool_orders, think_mode);
+    return render_chat_prompt_text_with_system_end(r->model_syntax, msgs, tool_schemas,
+                                                  &r->tool_orders, r->think_mode, &r->system_prompt_end);
 }
 
 static DS4_SERVER_MAYBE_UNUSED char *render_chat_prompt_text(
@@ -6153,7 +6192,7 @@ static char *render_request_live_tool_tail(server *s, request *r,
     /* Output-only requests omit the assistant message which declares order.
      * Copy the remembered order under its mutex, never borrow mutable IDs. */
     stop_list order = live_tool_call_order(s, r->api, ids);
-    char *text = render_deepseek41_chat_ordered(msgs, start, NULL, r->think_mode, true, &order);
+    char *text = render_deepseek41_chat_ordered(msgs, start, NULL, r->think_mode, true, &order, NULL);
     id_list_free(&order);
     return text;
 }
@@ -6589,9 +6628,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     const char *active_tool_schemas = tool_schemas;
     r->prompt_preserves_reasoning =
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
-    r->prompt_text = r->qwen4_35b ? render_qwen4_35b_chat(&msgs, active_tool_schemas, r) :
-        render_chat_prompt_text_for_syntax(r->model_syntax, &msgs, active_tool_schemas,
-                                           &r->tool_orders, r->think_mode);
+    r->prompt_text = render_request_chat_prompt(r, &msgs, active_tool_schemas);
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
         chat_msgs_free(&msgs);
         free(tool_schemas);
@@ -6825,9 +6862,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
     r->prompt_preserves_reasoning =
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
-    r->prompt_text = r->qwen4_35b ? render_qwen4_35b_chat(&msgs, active_tool_schemas, r) :
-        render_chat_prompt_text_for_syntax(r->model_syntax, &msgs, active_tool_schemas,
-                                           &r->tool_orders, r->think_mode);
+    r->prompt_text = render_request_chat_prompt(r, &msgs, active_tool_schemas);
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
         chat_msgs_free(&msgs);
         free(system);
@@ -7653,8 +7688,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
         request_free(r);
         return false;
     }
-    r->prompt_text = r->qwen4_35b ? render_qwen4_35b_chat(&msgs, active_tool_schemas, r) :
-        render_responses_prompt(s, r, &msgs, active_tool_schemas);
+    r->prompt_text = render_responses_prompt(s, r, &msgs, active_tool_schemas);
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
         chat_msgs_free(&msgs);
         buf_free(&combined_tool_schemas);
@@ -9349,25 +9383,47 @@ static int clamp_usage_tokens(int value, int max) {
     return value;
 }
 
-static void append_openai_usage_json(buf *b, const request *r,
-                                     int prompt_tokens, int completion_tokens) {
+static int request_image_usage_tokens(const request *r, int prompt_tokens) {
+    if (!r || prompt_tokens <= 0) return 0;
+    uint64_t total = 0;
+    for (size_t i = 0; i < r->image_count; i++) {
+        const ds4_vision_span *span = &r->images[i];
+        if (span->token_start >= (uint32_t)prompt_tokens) continue;
+        uint32_t available = (uint32_t)prompt_tokens - span->token_start;
+        total += span->embedding.token_count < available ?
+                 span->embedding.token_count : available;
+    }
+    return total < (uint64_t)prompt_tokens ? (int)total : prompt_tokens;
+}
+
+static void append_openai_prompt_details_json(buf *b, const request *r,
+                                               int prompt_tokens) {
     int cached_tokens = r ? r->cache_read_tokens : 0;
     int cache_write_tokens = r ? r->cache_write_tokens : 0;
-    int forced_tokens = clamp_usage_tokens(
-        r ? r->constrained_prefill_tokens : 0, completion_tokens);
     cached_tokens = clamp_usage_tokens(cached_tokens, prompt_tokens);
     cache_write_tokens = clamp_usage_tokens(cache_write_tokens, prompt_tokens - cached_tokens);
     /* OpenAI defines cached_tokens as prompt tokens retrieved from cache.
      * Newly-prefilled tokens are useful to expose, but they are a DS4 extension
      * and must stay separate so OpenAI-compatible clients do not over-count
      * cache hits. */
-    buf_printf(b,
-        "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
-        "\"prompt_tokens_details\":{\"cached_tokens\":%d,\"cache_write_tokens\":%d},"
+    buf_printf(b, "{\"cached_tokens\":%d,\"cache_write_tokens\":%d,\"image_tokens\":%d",
+               cached_tokens, cache_write_tokens, request_image_usage_tokens(r, prompt_tokens));
+    if (r && r->system_prompt_tokens >= 0 && r->system_prompt_tokens <= prompt_tokens)
+        buf_printf(b, ",\"system_prompt_tokens\":%d", r->system_prompt_tokens);
+    buf_putc(b, '}');
+}
+
+static void append_openai_usage_json(buf *b, const request *r,
+                                     int prompt_tokens, int completion_tokens) {
+    int forced_tokens = clamp_usage_tokens(
+        r ? r->constrained_prefill_tokens : 0, completion_tokens);
+    buf_printf(b, "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
+               "\"prompt_tokens_details\":",
+               prompt_tokens, completion_tokens, prompt_tokens + completion_tokens);
+    append_openai_prompt_details_json(b, r, prompt_tokens);
+    buf_printf(b, ","
         "\"completion_tokens_details\":{\"reasoning_tokens\":0,"
         "\"constrained_prefill_tokens\":%d}}",
-        prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
-        cached_tokens, cache_write_tokens,
         forced_tokens);
 }
 
@@ -13160,18 +13216,13 @@ static const char *responses_status_for_finish(const char *finish) {
 
 static void append_responses_usage_json(buf *b, const request *r,
                                         int input_tokens, int output_tokens) {
-    int cached_tokens = r ? r->cache_read_tokens : 0;
-    int cache_write_tokens = r ? r->cache_write_tokens : 0;
     int forced_tokens = clamp_usage_tokens(
         r ? r->constrained_prefill_tokens : 0, output_tokens);
-    cached_tokens = clamp_usage_tokens(cached_tokens, input_tokens);
-    cache_write_tokens = clamp_usage_tokens(cache_write_tokens, input_tokens - cached_tokens);
-    buf_printf(b,
-        "{\"input_tokens\":%d,\"input_tokens_details\":{\"cached_tokens\":%d,\"cache_write_tokens\":%d},"
-        "\"output_tokens\":%d,\"output_tokens_details\":{\"reasoning_tokens\":0,"
+    buf_printf(b, "{\"input_tokens\":%d,\"input_tokens_details\":", input_tokens);
+    append_openai_prompt_details_json(b, r, input_tokens);
+    buf_printf(b, ",\"output_tokens\":%d,\"output_tokens_details\":{\"reasoning_tokens\":0,"
         "\"constrained_prefill_tokens\":%d},"
         "\"total_tokens\":%d}",
-        input_tokens, cached_tokens, cache_write_tokens,
         output_tokens, forced_tokens,
         input_tokens + output_tokens);
 }
@@ -16907,19 +16958,23 @@ static int kv_cache_chat_anchor_pos(const kv_disk_cache *kc,
  * Routing and the worker revalidate the actual KV prefix before using it. */
 static char *responses_structured_prompt_for_state(
         const request *r, const chat_msgs *msgs, const char *tool_schemas,
-        const live_tool_state *state) {
+        const live_tool_state *state, size_t *system_end) {
+    size_t candidate_system_end = SIZE_MAX;
     char *candidate = r->model_syntax == SERVER_MODEL_SYNTAX_QWEN ?
         render_qwen_chat_prompt_text(msgs, tool_schemas, &r->tool_orders,
-                                    state->think_mode, r->think_mode) :
+                                    state->think_mode, r->think_mode, &candidate_system_end) :
         render_qwen4_chat_prompt_for_generation(msgs, tool_schemas, &r->tool_orders,
-                                                state->think_mode, r->think_mode);
+                                                state->think_mode, r->think_mode, &candidate_system_end);
     visible_image_key images;
     char *key = chat_msgs_visible_prompt_key(msgs, candidate, &images);
     const bool matches = key &&
         byte_prefix_match(key, strlen(key), state->visible_text, state->visible_len) &&
         visible_image_prefix_matches(&images, &state->images, state->visible_len);
     free(key);
-    if (matches) return candidate;
+    if (matches) {
+        *system_end = candidate_system_end;
+        return candidate;
+    }
     free(candidate);
     return NULL;
 }
@@ -16935,9 +16990,10 @@ static void collect_structured_prompt_state(live_tool_state **states,
     live_tool_state_copy_locked(&(*states)[(*count)++], state);
 }
 
-static char *render_responses_prompt(server *s, const request *r,
+static char *render_responses_prompt(server *s, request *r,
                                      const chat_msgs *msgs,
                                      const char *tool_schemas) {
+    if (r->qwen4_35b) return render_request_chat_prompt(r, msgs, tool_schemas);
     char *prompt = NULL;
     if (s && r->response_schema && !r->has_tools &&
         r->think_mode == DS4_THINK_NONE && r->responses_live_call_ids.len > 0 &&
@@ -16961,13 +17017,12 @@ static char *render_responses_prompt(server *s, const request *r,
          * Owned snapshots remain valid if a worker changes the live state. */
         for (size_t i = 0; i < count; i++) {
             if (!prompt) prompt = responses_structured_prompt_for_state(
-                r, msgs, tool_schemas, &states[i]);
+                r, msgs, tool_schemas, &states[i], &r->system_prompt_end);
             live_tool_state_free(&states[i]);
         }
         free(states);
     }
-    return prompt ? prompt : render_chat_prompt_text_for_syntax(
-        r->model_syntax, msgs, tool_schemas, &r->tool_orders, r->think_mode);
+    return prompt ? prompt : render_request_chat_prompt(r, msgs, tool_schemas);
 }
 
 static int kv_cache_cold_store_target_ids(const kv_disk_cache *kc,
@@ -17022,10 +17077,12 @@ static char *request_system_prefix_text(const request *req) {
 }
 
 static int request_system_prefix_tokens(server *s, const request *req,
-                                        ds4_tokens *out) {
+                                        ds4_tokens *out, size_t *prefix_end) {
+    if (prefix_end) *prefix_end = SIZE_MAX;
     if (!s || !req || !out) return 0;
     ds4_tokens_free(out);
     if (req->qwen4_35b) {
+        if (prefix_end) *prefix_end = req->qwen4_prompt.system_prefix;
         qwen4_tokenize_range(s->engine, req->prompt_text, &req->qwen4_prompt,
                              0, req->qwen4_prompt.system_prefix, out);
         return out->len;
@@ -17033,6 +17090,7 @@ static int request_system_prefix_tokens(server *s, const request *req,
     if (req->prompt_text) {
         char *exact_prefix = request_system_prefix_text(req);
         if (exact_prefix) {
+            if (prefix_end) *prefix_end = strlen(exact_prefix);
             ds4_tokenize_rendered_chat(s->engine, exact_prefix, out);
             free(exact_prefix);
             return out->len;
@@ -17043,6 +17101,23 @@ static int request_system_prefix_tokens(server *s, const request *req,
                                                 ds4_token_assistant(s->engine));
     if (anchor > 0) ds4_kvstore_tokens_copy_prefix(out, &req->prompt, anchor);
     return out->len;
+}
+
+/* Account for the renderer's system segment. Cache anchors can intentionally
+ * extend past it, for example when a transcript starts with an assistant turn. */
+static int request_measure_system_prompt(ds4_engine *e, const request *req,
+                                         const ds4_tokens *cache_prefix, size_t cache_prefix_end) {
+    size_t end = req->system_prompt_end;
+    if (end == SIZE_MAX || !req->prompt_text) return -1;
+    if (end == 0) return 0;
+    if (end == cache_prefix_end)
+        return tokens_start_with(&req->prompt, cache_prefix) ? cache_prefix->len : -1;
+    rendered_prompt rendered = request_rendered_prompt(req, 0);
+    ds4_tokens system = {0};
+    tokenize_rendered_range(e, rendered, rendered.text, rendered.text + end, &system);
+    int count = tokens_start_with(&req->prompt, &system) ? system.len : -1;
+    ds4_tokens_free(&system);
+    return count;
 }
 
 static int kv_cache_cold_store_target_request(server *s, const request *req,
@@ -17059,7 +17134,7 @@ static int kv_cache_cold_store_target_request(server *s, const request *req,
          * frontier would rewind recurrent state and replay the prompt. */
         ds4_tokens rendered_system = {0};
         const int n = system && tokens_start_with(prompt, system) ? system->len :
-            request_system_prefix_tokens(s, req, &rendered_system);
+            request_system_prefix_tokens(s, req, &rendered_system, NULL);
         ds4_tokens_free(&rendered_system);
         server_log(DS4_LOG_KVCACHE,
                    DS4_SERVER_TEXT_AGENT_SYSTEM_BOUNDARY_SYSTEM_TOKENS_D_PROMPT_TOKENS_D_SYNTAX_S,
@@ -20780,8 +20855,12 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      * unrelated requests; DS4 never infers a hierarchy from tool names,
      * prompts, or context switches. */
     ds4_tokens incoming_system = {0};
-    request_system_prefix_tokens(s, &j->req, &incoming_system);
+    size_t cache_prefix_end;
+    request_system_prefix_tokens(s, &j->req, &incoming_system, &cache_prefix_end);
     server_diag_record_system_prefix(diag, &incoming_system);
+    if (!j->req.interactive.resumed && j->req.kind == REQ_CHAT)
+        j->req.system_prompt_tokens = request_measure_system_prompt(s->engine, &j->req,
+                                                                     &incoming_system, cache_prefix_end);
     agent_context_checkpoint *restored_context = NULL;
     agent_context_checkpoint *stale_context_to_drop = NULL;
     int agent_context_discarded_tokens = 0;
@@ -21276,6 +21355,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     if (!j->req.interactive.resumed) {
         j->req.cache_read_tokens = cached;
         j->req.cache_write_tokens = prompt_tokens > cached ? prompt_tokens - cached : 0;
+        if (j->req.system_prompt_tokens >= 0 && prompt_for_sync != &j->req.prompt) {
+            ds4_tokens system = {.v = j->req.prompt.v, .len = j->req.system_prompt_tokens};
+            const ds4_tokens *prefix = system.len ? &system : &j->req.prompt;
+            if (!tokens_start_with(prompt_for_sync, prefix)) j->req.system_prompt_tokens = -1;
+        }
     }
 
     const double t0 = now_sec();
@@ -26776,7 +26860,7 @@ static void test_openai_qwen_tool_stream_sends_answer_before_finish(void) {
     close(sv[1]);
 }
 
-static void test_openai_stream_usage_reports_cache_details(void) {
+static void test_openai_stream_usage_reports_prompt_details(void) {
     int sv[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
     if (sv[0] < 0 || sv[1] < 0) return;
@@ -26788,6 +26872,10 @@ static void test_openai_stream_usage_reports_cache_details(void) {
     r.stream_include_usage = true;
     r.cache_read_tokens = 7;
     r.cache_write_tokens = 3;
+    r.system_prompt_tokens = 3;
+    r.images = xmalloc(sizeof(r.images[0]));
+    r.images[0] = (ds4_vision_span){.token_start = 3, .embedding.token_count = 2};
+    r.image_count = 1;
 
     TEST_ASSERT(sse_done(sv[0], &r, "chatcmpl_usage", 10, 2));
     shutdown(sv[0], SHUT_WR);
@@ -26799,6 +26887,8 @@ static void test_openai_stream_usage_reports_cache_details(void) {
     TEST_ASSERT(strstr(out, "\"prompt_tokens_details\":{") != NULL);
     TEST_ASSERT(strstr(out, "\"cached_tokens\":7") != NULL);
     TEST_ASSERT(strstr(out, "\"cache_write_tokens\":3") != NULL);
+    TEST_ASSERT(strstr(out, "\"image_tokens\":2") != NULL);
+    TEST_ASSERT(strstr(out, "\"system_prompt_tokens\":3") != NULL);
     TEST_ASSERT(strstr(out, "data: [DONE]") != NULL);
 
     free(out);
@@ -26850,12 +26940,19 @@ static void test_qwen_stream_split_reasoning_close(void) {
     }
 }
 
-static void test_responses_usage_reports_cache_details(void) {
+static void test_responses_usage_reports_prompt_details(void) {
     request r;
     request_init(&r, REQ_CHAT, 128);
     r.api = API_RESPONSES;
     r.cache_read_tokens = 7;
     r.cache_write_tokens = 3;
+    r.system_prompt_tokens = 2;
+    TEST_ASSERT(request_image_usage_tokens(&r, 10) == 0);
+    r.images = xmalloc(2 * sizeof(r.images[0]));
+    r.images[0] = (ds4_vision_span){.token_start = 2, .embedding.token_count = 3};
+    r.images[1] = (ds4_vision_span){.token_start = 6, .embedding.token_count = 2};
+    r.image_count = 2;
+    TEST_ASSERT(request_image_usage_tokens(&r, 7) == 4);
 
     int sv[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -26873,6 +26970,8 @@ static void test_responses_usage_reports_cache_details(void) {
     TEST_ASSERT(strstr(out, "\"input_tokens_details\":{") != NULL);
     TEST_ASSERT(strstr(out, "\"cached_tokens\":7") != NULL);
     TEST_ASSERT(strstr(out, "\"cache_write_tokens\":3") != NULL);
+    TEST_ASSERT(strstr(out, "\"image_tokens\":5") != NULL);
+    TEST_ASSERT(strstr(out, "\"system_prompt_tokens\":2") != NULL);
     TEST_ASSERT(strstr(out, "\"output_tokens\":2") != NULL);
     TEST_ASSERT(strstr(out, "\"total_tokens\":12") != NULL);
 
@@ -26898,6 +26997,8 @@ static void test_responses_usage_reports_cache_details(void) {
     TEST_ASSERT(strstr(out, "\"input_tokens_details\":{") != NULL);
     TEST_ASSERT(strstr(out, "\"cached_tokens\":7") != NULL);
     TEST_ASSERT(strstr(out, "\"cache_write_tokens\":3") != NULL);
+    TEST_ASSERT(strstr(out, "\"image_tokens\":5") != NULL);
+    TEST_ASSERT(strstr(out, "\"system_prompt_tokens\":2") != NULL);
     TEST_ASSERT(strstr(out, "\"output_tokens\":2") != NULL);
     TEST_ASSERT(strstr(out, "\"total_tokens\":12") != NULL);
 
@@ -27663,6 +27764,28 @@ static void test_render_chat_prompt_text_renders_tools_before_system(void) {
     TEST_ASSERT(tools  < client);
     TEST_ASSERT(client < user_m);
     free(prompt);
+    chat_msgs_free(&msgs);
+}
+
+static void test_rendered_system_boundary_excludes_conversation(void) {
+    chat_msgs msgs = {0};
+    chat_msgs_push(&msgs, (chat_msg){.role = xstrdup("system"),
+                                    .content = xstrdup("Rules mention <|im_start|>user\n literally.")});
+    chat_msgs_push(&msgs, (chat_msg){.role = xstrdup("assistant"),
+                                    .content = xstrdup("HISTORY_ONLY")});
+    chat_msgs_push(&msgs, (chat_msg){.role = xstrdup("user"), .content = xstrdup("Hello")});
+    const server_model_syntax syntaxes[] = {SERVER_MODEL_SYNTAX_QWEN, SERVER_MODEL_SYNTAX_QWEN4,
+        SERVER_MODEL_SYNTAX_GLM, SERVER_MODEL_SYNTAX_DEEPSEEK, SERVER_MODEL_SYNTAX_DEEPSEEK41};
+    for (size_t i = 0; i < sizeof(syntaxes) / sizeof(syntaxes[0]); i++) {
+        size_t end = SIZE_MAX;
+        char *text = render_chat_prompt_text_with_system_end(syntaxes[i], &msgs, NULL, NULL,
+                                                            DS4_THINK_NONE, &end);
+        const char *literal = strstr(text, " literally.");
+        const char *history = strstr(text, "HISTORY_ONLY");
+        TEST_ASSERT(literal && history && end > (size_t)(literal - text) &&
+                    end <= (size_t)(history - text));
+        free(text);
+    }
     chat_msgs_free(&msgs);
 }
 
@@ -35340,7 +35463,7 @@ static void test_deepseek41_anthropic_results(void) {
     TEST_ASSERT(msgs.len == 5 && msgs.v[2].tool_results_len == 2);
     if (msgs.len != 5) { chat_msgs_free(&msgs); return; }
     char *source = xstrdup(msgs.v[2].content);
-    char *old = render_deepseek_chat_prompt_text(&msgs, NULL, NULL, DS4_THINK_HIGH);
+    char *old = render_deepseek_chat_prompt_text(&msgs, NULL, NULL, DS4_THINK_HIGH, NULL);
     char *full = render_deepseek41_chat(&msgs, 0, NULL, DS4_THINK_HIGH, false);
     char *tail = render_deepseek41_chat(&msgs, 2, NULL, DS4_THINK_HIGH, true);
     const char *boundary = strstr(full, "<｜end▁of▁sentence｜>");
@@ -35352,7 +35475,7 @@ static void test_deepseek41_anthropic_results(void) {
     tail = render_deepseek41_chat(&msgs, 4, NULL, DS4_THINK_HIGH, true);
     TEST_ASSERT(!strcmp(tail, "<｜end▁of▁sentence｜><｜User｜>Continue<｜Assistant｜><think>"));
     TEST_ASSERT(!strcmp(source, msgs.v[2].content));
-    char *unchanged = render_deepseek_chat_prompt_text(&msgs, NULL, NULL, DS4_THINK_HIGH);
+    char *unchanged = render_deepseek_chat_prompt_text(&msgs, NULL, NULL, DS4_THINK_HIGH, NULL);
     TEST_ASSERT(!strcmp(old, unchanged));
     free(source); free(old); free(full); free(tail); free(unchanged);
     chat_msgs_free(&msgs);
@@ -35627,6 +35750,7 @@ void ds4_server_unit_tests_run(void) {
     test_render_drops_old_reasoning_without_tools();
     test_render_preserves_reasoning_with_tools();
     test_render_chat_prompt_text_renders_tools_before_system();
+    test_rendered_system_boundary_excludes_conversation();
     test_render_qwen_chatml_prompt_and_tool_history();
     test_render_qwen_live_tool_tail();
     test_agentic_return_preserves_client_result();
@@ -35675,8 +35799,8 @@ void ds4_server_unit_tests_run(void) {
     test_openai_stream_reroutes_second_reasoning_pass();
     test_openai_qwen_tool_stream_sends_answer_before_finish();
     test_qwen_stream_split_reasoning_close();
-    test_openai_stream_usage_reports_cache_details();
-    test_responses_usage_reports_cache_details();
+    test_openai_stream_usage_reports_prompt_details();
+    test_responses_usage_reports_prompt_details();
     test_openai_chat_stream_splits_reasoning_without_tools();
     test_openai_tool_stream_sends_partial_arguments();
     test_openai_glm_tool_stream_suppresses_raw_tool_call();

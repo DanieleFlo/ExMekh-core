@@ -16,6 +16,40 @@ def interface_server():
     yield from start_mock_server(0.0, "tests.run_interface_agent")
 
 
+async def test_context_breakdown_opens_above_both_counts(interface_server):
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(
+            executable_path=get_edge_executable(), headless=True
+        )
+        try:
+            page = await browser.new_page(viewport={"width": 420, "height": 860})
+            await page.goto(interface_server, wait_until="networkidle")
+            trigger = page.get_by_role("button", name="Context token breakdown")
+            popup = page.get_by_label("Context token breakdown").locator("dl")
+            for label in (".input-bar-context-percent", ".input-bar-context-tokens"):
+                await trigger.locator(label).click()
+                await expect(popup).to_be_visible()
+                await expect(popup.locator("dt")).to_have_text(
+                    ["Input", "System prompt", "Output", "Cache read", "Image tokens"]
+                )
+                await expect(popup.locator("dd")).to_have_text(
+                    ["7,000", "1,250", "100", "3,000", "80"]
+                )
+                anchor = await trigger.bounding_box()
+                bounds = await popup.bounding_box()
+                assert (
+                    anchor and bounds and bounds["y"] + bounds["height"] < anchor["y"]
+                )
+                await expect(trigger).to_have_attribute("aria-expanded", "true")
+                await page.keyboard.press("Escape")
+                await expect(popup).to_be_hidden()
+            await trigger.focus()
+            await trigger.press("Enter")
+            await expect(popup).to_be_visible()
+        finally:
+            await browser.close()
+
+
 async def test_copy_menu_hover_and_single_line_tool_arguments(
     interface_server, tmp_path
 ):

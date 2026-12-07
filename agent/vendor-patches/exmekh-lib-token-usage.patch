@@ -1,0 +1,118 @@
+diff --git a/src/exmekh_lib/core/models/model_usage.py b/src/exmekh_lib/core/models/model_usage.py
+index 5ad214b..f494788 100644
+--- a/src/exmekh_lib/core/models/model_usage.py
++++ b/src/exmekh_lib/core/models/model_usage.py
+@@ -8,6 +8,9 @@ class ModelUsage:
+     prompt_tokens: int | None = None
+     completion_tokens: int | None = None
+     total_tokens: int | None = None
++    cached_tokens: int | None = None
++    image_tokens: int | None = None
++    system_prompt_tokens: int | None = None
+ 
+     def __post_init__(self) -> None:
+         counts = (
+diff --git a/src/exmekh_lib/core/providers/from_openai_chat_completion_mapper.py b/src/exmekh_lib/core/providers/from_openai_chat_completion_mapper.py
+index 1addae1..bf83cc2 100644
+--- a/src/exmekh_lib/core/providers/from_openai_chat_completion_mapper.py
++++ b/src/exmekh_lib/core/providers/from_openai_chat_completion_mapper.py
+@@ -13,6 +13,7 @@ from openai.types.chat.chat_completion_message_custom_tool_call import (
+ from openai.types.chat.chat_completion_message_function_tool_call import (
+     ChatCompletionMessageFunctionToolCall,
+ )
++from openai.types.completion_usage import CompletionUsage
+ 
+ from exmekh_lib.config.provider_text import PROVIDER_TEXT
+ from exmekh_lib.core.models.assistant_message import (
+@@ -37,19 +38,20 @@ class FromOpenAIChatCompletionMapper:
+ 
+     @staticmethod
+     def extract_usage(response: ChatCompletion) -> ModelUsage:
+-        usage = response.usage
++        return FromOpenAIChatCompletionMapper.map_usage(response.usage)
+ 
++    @staticmethod
++    def map_usage(usage: CompletionUsage | None) -> ModelUsage:
+         if usage is None:
+-            return ModelUsage(
+-                prompt_tokens=None,
+-                completion_tokens=None,
+-                total_tokens=None,
+-            )
+-
++            return ModelUsage()
++        details = usage.prompt_tokens_details
+         return ModelUsage(
+             prompt_tokens=usage.prompt_tokens,
+             completion_tokens=usage.completion_tokens,
+             total_tokens=usage.total_tokens,
++            cached_tokens=getattr(details, "cached_tokens", None),
++            image_tokens=getattr(details, "image_tokens", None),
++            system_prompt_tokens=getattr(details, "system_prompt_tokens", None),
+         )
+ 
+     @classmethod
+diff --git a/src/exmekh_lib/core/providers/from_openai_chat_completion_stream_mapper.py b/src/exmekh_lib/core/providers/from_openai_chat_completion_stream_mapper.py
+index 0b421d5..d15cc04 100644
+--- a/src/exmekh_lib/core/providers/from_openai_chat_completion_stream_mapper.py
++++ b/src/exmekh_lib/core/providers/from_openai_chat_completion_stream_mapper.py
+@@ -5,11 +5,13 @@ from typing import ClassVar
+ from openai.types.chat import ChatCompletionChunk
+ 
+ from exmekh_lib.config.provider_text import PROVIDER_TEXT
+-from exmekh_lib.core.models.model_usage import ModelUsage
+ from exmekh_lib.core.models.provider_stream_event import (
+     ProviderStreamEvent,
+     ProviderStreamEventType,
+ )
++from exmekh_lib.core.providers.from_openai_chat_completion_mapper import (
++    FromOpenAIChatCompletionMapper,
++)
+ 
+ 
+ class FromOpenAIChatCompletionStreamMapper:
+@@ -48,11 +50,7 @@ class FromOpenAIChatCompletionStreamMapper:
+             events.append(
+                 ProviderStreamEvent(
+                     ProviderStreamEventType.TOTALS,
+-                    usage=ModelUsage(
+-                        prompt_tokens=chunk.usage.prompt_tokens,
+-                        completion_tokens=chunk.usage.completion_tokens,
+-                        total_tokens=chunk.usage.total_tokens,
+-                    ),
++                    usage=FromOpenAIChatCompletionMapper.map_usage(chunk.usage),
+                 )
+             )
+ 
+diff --git a/src/exmekh_lib/core/providers/from_openai_response_mapper.py b/src/exmekh_lib/core/providers/from_openai_response_mapper.py
+index abfc96c..76ffe43 100644
+--- a/src/exmekh_lib/core/providers/from_openai_response_mapper.py
++++ b/src/exmekh_lib/core/providers/from_openai_response_mapper.py
+@@ -30,10 +30,14 @@ class FromOpenAIResponseMapper:
+         usage = response.usage
+         if usage is None:
+             return ModelUsage()
++        details = getattr(usage, "input_tokens_details", None)
+         return ModelUsage(
+             prompt_tokens=usage.input_tokens,
+             completion_tokens=usage.output_tokens,
+             total_tokens=usage.total_tokens,
++            cached_tokens=getattr(details, "cached_tokens", None),
++            image_tokens=getattr(details, "image_tokens", None),
++            system_prompt_tokens=getattr(details, "system_prompt_tokens", None),
+         )
+ 
+     @staticmethod
+diff --git a/src/exmekh_lib/core/providers/interactive_openai.py b/src/exmekh_lib/core/providers/interactive_openai.py
+index 47465ac..3fc579a 100644
+--- a/src/exmekh_lib/core/providers/interactive_openai.py
++++ b/src/exmekh_lib/core/providers/interactive_openai.py
+@@ -547,7 +547,6 @@ class InteractiveResponseOpenAI(ResponseOpenAI):
+             details = usage.get("input_tokens_details")
+             if isinstance(details, dict):
+                 # SDK 3.3 requires this counter even when a compatible response
+-                # omits it. This unused placeholder does not claim cache behavior;
+-                # the library reports only aggregate input/output/total usage.
++                # omits it. The placeholder is only for SDK validation.
+                 details.setdefault("cache_write_tokens", 0)
+         return Response.model_validate(normalized)

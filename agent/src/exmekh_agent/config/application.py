@@ -276,9 +276,13 @@ class AppConfig:
             and PROVIDER_DEFAULTS["qwen_name_fragment"] in model.lower()
         )
 
-    def get_context_length(self, model: str | None = None) -> int:
+    def get_context_length(
+        self, model: str | None = None, *, base_url: str | None = None
+    ) -> int:
         return (
-            self.get_server_context_length(model or self.default_model, self.base_url)
+            self.get_server_context_length(
+                model or self.default_model, base_url or self.base_url
+            )
             or self.context_length
         )
 

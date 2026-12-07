@@ -5,6 +5,8 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Iterator
 from copy import deepcopy
+from dataclasses import dataclass
+from hashlib import sha256
 from typing import Any, Literal
 
 from exmekh_lib.config.runtime import RUNTIME
@@ -507,11 +509,52 @@ def ordered_execution_activity(
     )
 
 
+@dataclass(frozen=True)
+class ContextUsageSummary:
+    model_name: str
+    used_tokens: int
+    context_length: int
+    estimated: bool
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cached_tokens: int | None = None
+    image_tokens: int | None = None
+    image_tokens_estimated: bool = False
+    system_prompt_tokens: int | None = None
+    system_prompt_tokens_estimated: bool = False
+
+    @property
+    def percentage(self) -> float:
+        return (
+            max(0, self.used_tokens) / self.context_length * 100
+            if self.context_length > 0
+            else 0.0
+        )
+
+
+def _prompt_detail(
+    reported: int | None, estimate: int | None, prompt: int
+) -> tuple[int | None, bool]:
+    if type(reported) is int and 0 <= reported <= prompt:
+        return reported, False
+    if estimate is None:
+        return None, False
+    return min(estimate, prompt), True
+
+
 class ProviderContextUsage(BaseModel):
     """One model request's context, with authoritative totals when available."""
 
     prompt_tokens: int
     completion_tokens: int | None = None
+    cached_tokens: int | None = None
+    image_tokens: int | None = None
+    image_tokens_estimated: bool = False
+    system_prompt_tokens: int | None = None
+    system_prompt_tokens_estimated: bool = False
+    model_name: str | None = None
+    endpoint_id: str | None = None
+    prompt_estimated: bool = False
     return_call_id: str | None = None
     streamed_content: str = ""
     streamed_reasoning: str = ""
@@ -523,30 +566,55 @@ class ProviderContextUsage(BaseModel):
 
     @property
     def is_estimated(self) -> bool:
-        return self.completion_tokens is None
+        return self.prompt_estimated or self.completion_tokens is None
 
     @property
     def authoritative_total(self) -> int | None:
-        if self.completion_tokens is None:
+        if self.prompt_estimated or self.completion_tokens is None:
             return None
         return self.prompt_tokens + self.completion_tokens
 
+    @staticmethod
+    def endpoint_identity(base_url: str) -> str:
+        return sha256(base_url.rstrip("/").encode()).hexdigest()
+
+    def matches_source(
+        self, model_name: str, endpoint_id: str, *, legacy_model: str
+    ) -> bool:
+        return (self.model_name or legacy_model) == model_name and (
+            self.endpoint_id is None or self.endpoint_id == endpoint_id
+        )
+
+    def with_request_details(
+        self,
+        *,
+        model_name: str | None,
+        endpoint_id: str | None,
+        image_tokens: int,
+        system_prompt_tokens: int,
+    ) -> ProviderContextUsage:
+        return self.model_copy(
+            update={
+                "model_name": model_name,
+                "endpoint_id": endpoint_id,
+                "image_tokens": image_tokens,
+                "image_tokens_estimated": image_tokens > 0,
+                "system_prompt_tokens": system_prompt_tokens,
+                "system_prompt_tokens_estimated": True,
+            }
+        )
+
     def total_tokens(self, count_tokens: Callable[[str], int]) -> int:
         """Use provider totals when available, otherwise count this request's deltas."""
-        total = self.authoritative_total
-        if total is not None:
-            return total
-        if self.is_final and self.completion_estimate is not None:
-            return (
-                self.prompt_tokens
-                + self.completion_estimate
-                + count_tokens(self.streamed_reasoning)
-            )
-        return (
-            self.prompt_tokens
-            + count_tokens(self.streamed_reasoning)
-            + count_tokens(self.streamed_content)
-        )
+        return self.prompt_tokens + self.output_tokens(count_tokens)
+
+    def output_tokens(self, count_tokens: Callable[[str], int]) -> int:
+        if self.completion_tokens is not None:
+            return self.completion_tokens
+        content = self.completion_estimate if self.is_final else None
+        if content is None:
+            content = count_tokens(self.streamed_content)
+        return content + count_tokens(self.streamed_reasoning)
 
     def append_content(self, token: str) -> None:
         self.streamed_content += token
@@ -565,12 +633,34 @@ class ProviderContextUsage(BaseModel):
         )
 
     def with_provider_totals(
-        self, prompt: int, completion: int | None
+        self,
+        prompt: int | None,
+        completion: int | None,
+        *,
+        cached_tokens: int | None = None,
+        image_tokens: int | None = None,
+        system_prompt_tokens: int | None = None,
     ) -> ProviderContextUsage:
+        input_tokens = self.prompt_tokens if prompt is None else prompt
+        cached_tokens, _ = _prompt_detail(cached_tokens, None, input_tokens)
+        image_tokens, image_estimated = _prompt_detail(
+            image_tokens, self.image_tokens, input_tokens
+        )
+        system_prompt_tokens, system_estimated = _prompt_detail(
+            system_prompt_tokens, self.system_prompt_tokens, input_tokens
+        )
         return self.model_copy(
             update={
-                "prompt_tokens": prompt,
+                "prompt_tokens": input_tokens,
+                "prompt_estimated": prompt is None,
                 "completion_tokens": completion,
+                "cached_tokens": cached_tokens,
+                "image_tokens": image_tokens,
+                "image_tokens_estimated": image_estimated
+                and self.image_tokens_estimated,
+                "system_prompt_tokens": system_prompt_tokens,
+                "system_prompt_tokens_estimated": system_estimated
+                and self.system_prompt_tokens_estimated,
                 "is_final": True,
             }
         )

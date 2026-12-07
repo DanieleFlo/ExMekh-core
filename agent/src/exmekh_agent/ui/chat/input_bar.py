@@ -23,7 +23,7 @@ from exmekh_agent.exmekh_bridge.history.pasted_input import (
     create_staged_attachment_from_file,
     stage_pasted_text,
 )
-from exmekh_agent.exmekh_bridge.models import QueuedMessage
+from exmekh_agent.exmekh_bridge.models import ContextUsageSummary, QueuedMessage
 from exmekh_agent.state.temp_storage import TempStorage
 from exmekh_agent.ui.chat.image_attachment import render_image_attachment
 from exmekh_agent.ui.resources import presentation_config, render_html, ui_text
@@ -129,6 +129,9 @@ class InputBarComponent:
         self.context_percent_label: ui.label | None = None
         self.context_tokens_label: ui.label | None = None
         self.context_tooltip: ui.tooltip | None = None
+        self.context_menu: ui.menu | None = None
+        self.context_breakdown_heading: ui.label | None = None
+        self.context_breakdown_labels: dict[str, ui.label] = {}
         self.progress_container: ui.element | None = None
         self.neural_loader: NeuralLoader | None = None
         self.is_busy: bool = False
@@ -379,19 +382,7 @@ class InputBarComponent:
                         ui.label(ui_text("chat.input_bar.value")).classes(
                             UI_PRESENTATION["build.classes.text_zinc_600"]
                         )
-                        self.context_percent_label = ui.label(pct_str).classes(
-                            UI_PRESENTATION[
-                                "build.classes.input_bar_context_percent_font_semibold_text_"
-                            ]
-                        )
-                        ui.label(ui_text("chat.input_bar.value")).classes(
-                            UI_PRESENTATION["build.classes.text_zinc_600"]
-                        )
-                        self.context_tokens_label = ui.label(tokens_str).classes(
-                            UI_PRESENTATION[
-                                "build.classes.input_bar_context_tokens_text_zinc_400"
-                            ]
-                        )
+                        self._build_context_breakdown(pct_str, tokens_str)
                         self.context_tooltip = ui.tooltip(
                             ui_text(
                                 "chat.input_bar.model_context_tokens",
@@ -836,21 +827,68 @@ class InputBarComponent:
         if self.on_resume_queue:
             self.on_resume_queue()
 
-    def update_context_info(
-        self,
-        model_name: str,
-        used_tokens: int,
-        context_length: int,
-        estimated: bool = True,
-    ) -> None:
+    def _build_context_breakdown(self, percentage: str, tokens: str) -> None:
+        title = ui_text("chat.input_bar.context_breakdown")
+        unavailable = ui_text("chat.input_bar.context_breakdown_unavailable")
+        with (
+            ui.element("button")
+            .props(
+                UI_PRESENTATION["context_breakdown.props.trigger"].format(title=title)
+            )
+            .classes(UI_PRESENTATION["context_breakdown.classes.trigger"]) as trigger
+        ):
+            self.context_percent_label = ui.label(percentage).classes(
+                UI_PRESENTATION[
+                    "build.classes.input_bar_context_percent_font_semibold_text_"
+                ]
+            )
+            ui.label(ui_text("chat.input_bar.value")).classes(
+                UI_PRESENTATION["build.classes.text_zinc_600"]
+            )
+            self.context_tokens_label = ui.label(tokens).classes(
+                UI_PRESENTATION["build.classes.input_bar_context_tokens_text_zinc_400"]
+            )
+            with (
+                ui.menu()
+                .props(
+                    UI_PRESENTATION["context_breakdown.props.menu"].format(title=title)
+                )
+                .classes(UI_PRESENTATION["context_breakdown.classes.menu"]) as menu
+            ):
+                self.context_menu = menu
+                self.context_breakdown_heading = ui.label(title).classes(
+                    UI_PRESENTATION["context_breakdown.classes.heading"]
+                )
+                with ui.element("dl").classes(
+                    UI_PRESENTATION["context_breakdown.classes.rows"]
+                ):
+                    for key in ("input", "system_prompt", "output", "cache", "image"):
+                        with ui.element("dt"):
+                            ui.label(ui_text(f"chat.input_bar.context_breakdown_{key}"))
+                        with ui.element("dd").classes(
+                            UI_PRESENTATION["context_breakdown.classes.count"]
+                        ):
+                            self.context_breakdown_labels[key] = ui.label(unavailable)
+                ui.label(ui_text("chat.input_bar.context_breakdown_included")).classes(
+                    UI_PRESENTATION["context_breakdown.classes.note"]
+                )
+            menu.on_value_change(
+                lambda event: trigger.props(
+                    UI_PRESENTATION["context_breakdown.props.expanded"].format(
+                        expanded=str(event.value).lower()
+                    )
+                )
+            )
+
+    def update_context_info(self, usage: ContextUsageSummary) -> None:
         """Update the model name, context percentage, and token ratio in the bottom-left bar."""
-        self.model_name = model_name or config.default_model
-        self.used_tokens = max(0, int(used_tokens))
-        self.context_length = max(1, int(context_length))
+        self.model_name = usage.model_name or config.default_model
+        self.used_tokens = max(0, usage.used_tokens)
+        self.context_length = usage.context_length
 
         pct_str = format_context_percentage(self.used_tokens, self.context_length)
         tokens_str = f"{format_compact_tokens(self.used_tokens)}/{format_compact_tokens(self.context_length)}"
-        pct_val = (self.used_tokens / float(self.context_length)) * 100.0
+        pct_val = usage.percentage
 
         if self.model_label:
             self.model_label.text = self.model_name
@@ -873,10 +911,33 @@ class InputBarComponent:
                 )
         if self.context_tokens_label:
             self.context_tokens_label.text = tokens_str
+        if self.context_breakdown_heading:
+            self.context_breakdown_heading.text = ui_text(
+                "chat.input_bar.estimated_context_tokens"
+                if usage.estimated
+                else "chat.input_bar.context_tokens"
+            )
+        breakdown = {
+            "input": (usage.input_tokens, False),
+            "system_prompt": (
+                usage.system_prompt_tokens,
+                usage.system_prompt_tokens_estimated,
+            ),
+            "output": (usage.output_tokens, False),
+            "cache": (usage.cached_tokens, False),
+            "image": (usage.image_tokens, usage.image_tokens_estimated),
+        }
+        for key, (count, count_estimated) in breakdown.items():
+            if label := self.context_breakdown_labels.get(key):
+                if count is None:
+                    label.text = ui_text("chat.input_bar.context_breakdown_unavailable")
+                else:
+                    prefix = "≈" if count_estimated else ""
+                    label.text = f"{prefix}{count:,}"
         if self.context_tooltip:
             count_label = (
                 app_text("chat.input_bar.estimated_context_tokens")
-                if estimated
+                if usage.estimated
                 else app_text("chat.input_bar.context_tokens")
             )
             self.context_tooltip.text = ui_text(
@@ -890,6 +951,14 @@ class InputBarComponent:
 
     def _clear_context_info(self) -> None:
         self.used_tokens = 0
+        if self.context_menu:
+            self.context_menu.close()
+        if self.context_breakdown_heading:
+            self.context_breakdown_heading.text = ui_text(
+                "chat.input_bar.counting_context_tokens"
+            )
+        for label in self.context_breakdown_labels.values():
+            label.text = ui_text("chat.input_bar.context_breakdown_unavailable")
         if self.context_percent_label:
             self.context_percent_label.text = "—"
             self.context_percent_label.classes(

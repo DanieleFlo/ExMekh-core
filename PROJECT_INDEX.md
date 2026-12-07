@@ -1014,6 +1014,10 @@ l'interno. Ogni capitolo presuppone quelli precedenti.
   la stessa stima completa, con schema strutturato e override del thinking.
   Come il wrapper di cancellazione, delega la serializzazione dei tool all'API
   pubblica del provider concreto.
+- `agent/src/exmekh_agent/exmekh_bridge/models/execution.py` — attribuisce i
+  conteggi di contesto alla richiesta e al suo endpoint. Il menu riceve un
+  riepilogo unico. `ds4_server.c` contabilizza il blocco di sistema delimitato
+  dal renderer e verifica che sia presente nel prompt effettivo.
 - `agent/src/exmekh_agent/exmekh_bridge/providers/ds4_context.py`, `ds4_prompt.py` —
   stima del prompt letterale Qwen e checkpoint dei return skill: le query non
   aggiungono istruzioni operative rimosse dal server né modificano lo stato.

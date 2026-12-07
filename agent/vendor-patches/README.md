@@ -4,8 +4,9 @@ The current wheel is built from ExMekh Lib revision
 `a7c17a2cb82db10f74db9912f542f6cade0d25ff` plus
 [`exmekh-lib-agent-overlay-a7c17a2.patch`](exmekh-lib-agent-overlay-a7c17a2.patch),
 [`exmekh-lib-immediate-output-args.patch`](exmekh-lib-immediate-output-args.patch),
-[`exmekh-lib-exit-json.patch`](exmekh-lib-exit-json.patch)
-and [`exmekh-lib-skill-scope-guidance.patch`](exmekh-lib-skill-scope-guidance.patch).
+[`exmekh-lib-exit-json.patch`](exmekh-lib-exit-json.patch),
+[`exmekh-lib-skill-scope-guidance.patch`](exmekh-lib-skill-scope-guidance.patch)
+and [`exmekh-lib-token-usage.patch`](exmekh-lib-token-usage.patch).
 The overlay preserves the agent's typed compaction decisions, compaction audit
 details, persistent originals, and native image references. The SDK revision
 includes tool-output archives, skill previews, and HDS file-tool inheritance.
@@ -15,9 +16,10 @@ and saved executions.
 Exit validation accepts nested JSON in the handoff text.
 The shared system prompt teaches native skill entry and one-level returns
 with examples.
+The OpenAI adapters retain optional cache-read, image and system prompt counts from prompt usage.
 
 The wheel SHA-256 recorded in `agent/uv.lock` is
-`3eca7ea31908abc237d663dc967144c9bedd32372f1f3f037f06ffad1019ac78`.
+`d13280b200648fdbb7291a7b6ac65a55537186fc4ce04845f8eda15de11b5207`.
 Apply the patches in a clean SDK checkout at the pinned revision before running
 `./agent/sync_exmekh_lib.sh`. To reproduce the recorded binary with the same
 backend version, run the following from the repository root in Bash.
@@ -27,6 +29,7 @@ git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-agent-overlay-a7c1
 git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-immediate-output-args.patch"
 git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-exit-json.patch"
 git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-skill-scope-guidance.patch"
+git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-token-usage.patch"
 uv build exmekh_lib --force-pep517 --wheel \
   --build-constraint <(printf '%s\n' 'uv-build==0.11.33')
 ~~~

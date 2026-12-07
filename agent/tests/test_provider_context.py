@@ -27,12 +27,25 @@ from exmekh_lib.core.models.tool import Tool
 from exmekh_lib.core.models.tool_message import ToolMessage
 from exmekh_lib.core.models.tools import Tools
 from exmekh_lib.core.models.user_message import ImagesUserMessage, UserMessage
+from exmekh_lib.core.providers.from_openai_chat_completion_mapper import (
+    FromOpenAIChatCompletionMapper,
+)
+from exmekh_lib.core.providers.from_openai_chat_completion_stream_mapper import (
+    FromOpenAIChatCompletionStreamMapper,
+)
+from exmekh_lib.core.providers.from_openai_response_mapper import (
+    FromOpenAIResponseMapper,
+)
 from exmekh_lib.core.providers.openai_json_schema_mapper import OpenAIJSONSchemaMapper
 from exmekh_lib.core.providers.openai_response_tool_mapper import (
     OpenAIResponseToolMapper,
 )
 from exmekh_lib.interfaces.provider import Provider
 from exmekh_lib.tokenizers.qwen import QwenTokenizer
+from openai.types.chat import ChatCompletion, ChatCompletionChunk
+from openai.types.completion_usage import CompletionUsage
+from openai.types.responses import Response
+from openai.types.responses.response_usage import ResponseUsage
 from PIL import Image
 from pydantic import BaseModel
 
@@ -185,7 +198,9 @@ def test_nested_provider_wrappers_preserve_the_output_id_allocator():
         provider, on_context=None, context_id="root", ds4_qwen=True, thinking=False
     )
     guarded = CancellableProvider(tracker, Event())
-    with patch.object(provider, "generate_id", return_value="one_two_three") as generate:
+    with patch.object(
+        provider, "generate_id", return_value="one_two_three"
+    ) as generate:
         assert guarded.generate_id() == "one_two_three"
     generate.assert_called_once_with()
 
@@ -515,6 +530,133 @@ def test_live_context_deltas_reset_and_provider_totals_survive_save() -> None:
     assert (
         compute_session_context_usage(restored, sub_agent=sub_agent).used_tokens == 4400
     )
+
+
+def test_context_breakdown_prefers_server_details_and_tracks_model_changes():
+    model = "qwen4-35b-a3b"
+    base_url = "http://first.test/v1"
+    provider = StubProvider()
+    collector = TurnStreamCollector()
+    tracker = ContextTrackingProvider(
+        provider,
+        on_context=collector.set_provider_context,
+        context_id=None,
+        ds4_qwen=True,
+        thinking=False,
+        model_name=model,
+        endpoint_id=ProviderContextUsage.endpoint_identity(base_url),
+    )
+    image = Image.new("RGB", (64, 64))
+    system = "Answer in Italian."
+    request = ProviderRequest(
+        [SystemMessage(system), UserMessage(["inspect", ImagesUserMessage([image])])]
+    )
+    estimate = tracker.estimate_context(request)
+    assert estimate.image_tokens == 64 and estimate.image_tokens_estimated
+    assert estimate.cached_tokens is None
+    assert estimate.system_prompt_tokens == count_text_tokens(system)
+    assert estimate.system_prompt_tokens_estimated
+
+    provider.usage = ModelUsage(
+        prompt_tokens=7000,
+        completion_tokens=100,
+        cached_tokens=3000,
+        image_tokens=80,
+        system_prompt_tokens=1250,
+    )
+    tracker.call(request)
+    session = ChatSession(model=model, messages=[collector.build_message()])
+    restored = ChatSession.model_validate_json(session.model_dump_json())
+    result = compute_session_context_usage(
+        restored, model_override=model, base_url=base_url + "/"
+    )
+    assert (result.used_tokens, result.input_tokens, result.output_tokens) == (
+        7100,
+        7000,
+        100,
+    )
+    assert (result.cached_tokens, result.image_tokens) == (3000, 80)
+    assert (
+        result.system_prompt_tokens == 1250
+        and not result.system_prompt_tokens_estimated
+    )
+    assert not result.estimated and not result.image_tokens_estimated
+    other_server = compute_session_context_usage(
+        restored, model_override=model, base_url="http://second.test/v1"
+    )
+    assert other_server.estimated and other_server.cached_tokens is None
+
+    switched = compute_session_context_usage(
+        restored, model_override="glm-5.3", base_url=base_url
+    )
+    assert switched.estimated and switched.used_tokens != result.used_tokens
+    assert switched.cached_tokens is None and switched.image_tokens is None
+    assert (
+        switched.system_prompt_tokens != 1250
+        and switched.system_prompt_tokens_estimated
+    )
+
+    provider.usage = ModelUsage(prompt_tokens=7000, completion_tokens=100)
+    tracker.call(request)
+    legacy = collector.get_provider_context()
+    assert legacy is not None
+    assert legacy.cached_tokens is None
+    assert legacy.image_tokens == 64 and legacy.image_tokens_estimated
+    assert legacy.system_prompt_tokens == count_text_tokens(system)
+    assert legacy.system_prompt_tokens_estimated
+
+    provider.usage = ModelUsage(completion_tokens=10)
+    tracker.call(request)
+    partial = collector.get_provider_context()
+    assert partial is not None
+    assert partial.output_tokens(count_text_tokens) == 10
+    assert partial.is_estimated and partial.authoritative_total is None
+
+
+def test_openai_usage_mappers_preserve_optional_prompt_details():
+    details = {
+        "cached_tokens": 60,
+        "cache_write_tokens": 40,
+        "image_tokens": 40,
+        "system_prompt_tokens": 26,
+    }
+    chat_usage = CompletionUsage.model_validate(
+        dict(
+            prompt_tokens=100,
+            completion_tokens=5,
+            total_tokens=105,
+            prompt_tokens_details=details,
+        )
+    )
+    expected = ModelUsage(
+        100, 5, 105, cached_tokens=60, image_tokens=40, system_prompt_tokens=26
+    )
+    response = ChatCompletion.model_construct(usage=chat_usage)
+    assert FromOpenAIChatCompletionMapper.extract_usage(response) == expected
+    chunk = ChatCompletionChunk.model_construct(choices=[], usage=chat_usage)
+    assert FromOpenAIChatCompletionStreamMapper.map_chunk(chunk)[0].usage == expected
+
+    responses_usage = ResponseUsage.model_validate(
+        dict(
+            input_tokens=100,
+            output_tokens=5,
+            total_tokens=105,
+            input_tokens_details=details,
+            output_tokens_details={"reasoning_tokens": 0},
+        )
+    )
+    assert (
+        FromOpenAIResponseMapper.extract_usage(
+            Response.model_construct(usage=responses_usage)
+        )
+        == expected
+    )
+    legacy_usage = ResponseUsage.model_construct(
+        input_tokens=100, output_tokens=5, total_tokens=105
+    )
+    assert FromOpenAIResponseMapper.extract_usage(
+        Response.model_construct(usage=legacy_usage)
+    ) == ModelUsage(100, 5, 105)
 
 
 def test_nested_closure_counts_are_exact_and_do_not_follow_final_answer() -> None:
@@ -1076,9 +1218,9 @@ def test_qwen4_reasoning_effort_off_alias_and_ds4_qwen_detection(monkeypatch):
         on_context=None,
     )
     request = ProviderRequest([UserMessage("hello")])
-    assert off_tracker.count_request_tokens(request) == none_tracker.count_request_tokens(
+    assert off_tracker.count_request_tokens(
         request
-    )
+    ) == none_tracker.count_request_tokens(request)
     assert off_tracker.count_request_tokens(request) > low_tracker.count_request_tokens(
         request
     )

@@ -10,12 +10,16 @@ from dataclasses import dataclass
 
 from nicegui.client import Client
 
+from exmekh_agent.config import config
 from exmekh_agent.config.catalogs import message as app_text
 from exmekh_agent.config.execution import DEFAULTS as EXECUTION_DEFAULTS
 from exmekh_agent.exmekh_bridge.agents.collector import TurnStreamCollector
-from exmekh_agent.exmekh_bridge.models import ChatSession, SubAgentConversation
-from exmekh_agent.exmekh_bridge.providers.context_usage import (
+from exmekh_agent.exmekh_bridge.models import (
+    ChatSession,
     ContextUsageSummary,
+    SubAgentConversation,
+)
+from exmekh_agent.exmekh_bridge.providers.context_usage import (
     compute_session_context_usage,
 )
 
@@ -27,14 +31,16 @@ class ContextUsageRequest:
     session: ChatSession
     sub_agent: SubAgentConversation | None
     model_name: str
+    base_url: str
     generation: int
 
     @property
-    def target(self) -> tuple[str, str | None, str, int]:
+    def target(self) -> tuple[str, str | None, str, str, int]:
         return (
             self.session.id,
             self.sub_agent.id if self.sub_agent else None,
             self.model_name,
+            self.base_url,
             self.generation,
         )
 
@@ -43,6 +49,7 @@ class ContextUsageRequest:
             session=self.session,
             sub_agent=self.sub_agent,
             model_override=self.model_name,
+            base_url=self.base_url,
         )
 
 
@@ -77,6 +84,7 @@ class ContextUsageUpdater:
             snapshot,
             sub_agent.model_copy(deep=True) if sub_agent else None,
             model_name,
+            config.base_url,
             id(collector) if collector else 0,
         )
         if self._task is None or self._task.done():

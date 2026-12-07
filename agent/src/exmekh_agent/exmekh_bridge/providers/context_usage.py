@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
@@ -20,9 +19,11 @@ from exmekh_agent.exmekh_bridge.history.skill_history import skill_opening_call_
 from exmekh_agent.exmekh_bridge.models import (
     ChatMessage,
     ChatSession,
+    ProviderContextUsage,
     SkillNode,
     SubAgentConversation,
 )
+from exmekh_agent.exmekh_bridge.models import ContextUsageSummary as ContextUsageSummary
 from exmekh_agent.exmekh_bridge.resources import load_prompt
 from exmekh_agent.utils.formatting import format_compact_tokens as format_compact_tokens
 from exmekh_agent.utils.formatting import (
@@ -99,6 +100,16 @@ def count_message_dict_tokens(message: dict[str, Any]) -> int:
     if not parts:
         return 0
     return sum(count_text_tokens(part) for part in parts)
+
+
+def count_system_prompt_tokens(messages: list[dict[str, Any]]) -> int | None:
+    """Estimate the supplied system and developer instructions when present."""
+    counts = [
+        count_message_dict_tokens(message)
+        for message in messages
+        if message.get("role") in ("system", "developer")
+    ]
+    return sum(counts) if counts else None
 
 
 def _is_skill_tree_entry_open(
@@ -448,29 +459,17 @@ def build_compacted_context_messages(
     return context_messages
 
 
-@dataclass(frozen=True)
-class ContextUsageSummary:
-    model_name: str
-    used_tokens: int
-    context_length: int
-    estimated: bool
-
-    @property
-    def percentage(self) -> float:
-        if self.context_length <= 0:
-            return 0.0
-        return max(0.0, self.used_tokens / float(self.context_length) * 100.0)
-
-
 def compute_session_context_usage(
     session: ChatSession,
     collector: TurnStreamCollector | None = None,
     sub_agent: SubAgentConversation | None = None,
     model_override: str | None = None,
+    base_url: str | None = None,
 ) -> ContextUsageSummary:
     """Resolve the visible context and return all information needed to display it."""
     model_name = model_override or config.default_model or session.model
-    context_length = config.get_context_length(model_name)
+    base_url = base_url or config.base_url
+    context_length = config.get_context_length(model_name, base_url=base_url)
     tracked_messages = sub_agent.messages if sub_agent is not None else session.messages
     context = (
         collector.get_provider_context()
@@ -483,20 +482,52 @@ def compute_session_context_usage(
         and (collector is None or sub_agent is not None)
     ):
         context = tracked_messages[-1].context_usage
-    if context is not None:
-        used_tokens = context.total_tokens(count_text_tokens)
-    else:
-        visible_messages = build_compacted_context_messages(
-            session=session,
-            collector=collector,
-            sub_agent=sub_agent,
+    if context is not None and context.matches_source(
+        model_name,
+        ProviderContextUsage.endpoint_identity(base_url),
+        legacy_model=session.model,
+    ):
+        output_tokens = context.output_tokens(count_text_tokens)
+        system_prompt_tokens = context.system_prompt_tokens
+        system_prompt_tokens_estimated = context.system_prompt_tokens_estimated
+        if system_prompt_tokens is None:
+            system_prompt_tokens = count_system_prompt_tokens(
+                build_compacted_context_messages(session, collector, sub_agent)
+            )
+            system_prompt_tokens_estimated = system_prompt_tokens is not None
+            if system_prompt_tokens is not None:
+                system_prompt_tokens = min(context.prompt_tokens, system_prompt_tokens)
+        return ContextUsageSummary(
+            model_name=model_name,
+            used_tokens=context.prompt_tokens + output_tokens,
+            context_length=context_length,
+            estimated=context.is_estimated,
+            input_tokens=context.prompt_tokens,
+            output_tokens=output_tokens,
+            cached_tokens=context.cached_tokens,
+            image_tokens=context.image_tokens,
+            image_tokens_estimated=context.image_tokens_estimated,
+            system_prompt_tokens=system_prompt_tokens,
+            system_prompt_tokens_estimated=system_prompt_tokens_estimated,
         )
-        used_tokens = sum(count_message_dict_tokens(m) for m in visible_messages)
+
+    visible_messages = build_compacted_context_messages(
+        session=session, collector=collector, sub_agent=sub_agent
+    )
+    output_tokens = 0
+    if visible_messages and visible_messages[-1].get("role") == "assistant":
+        output_tokens = count_message_dict_tokens(visible_messages.pop())
+    input_tokens = sum(count_message_dict_tokens(m) for m in visible_messages)
+    system_prompt_tokens = count_system_prompt_tokens(visible_messages)
     return ContextUsageSummary(
         model_name=model_name,
-        used_tokens=used_tokens,
+        used_tokens=input_tokens + output_tokens,
         context_length=context_length,
-        estimated=context is None or context.is_estimated,
+        estimated=True,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        system_prompt_tokens=system_prompt_tokens,
+        system_prompt_tokens_estimated=system_prompt_tokens is not None,
     )
 
 

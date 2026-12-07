@@ -36,6 +36,7 @@ from exmekh_agent.exmekh_bridge.history.pasted_input import (
 from exmekh_agent.exmekh_bridge.models import (
     ChatMessage,
     ChatSession,
+    ContextUsageSummary,
     ProviderContextUsage,
     QueuedMessage,
     SkillNode,
@@ -45,7 +46,6 @@ from exmekh_agent.exmekh_bridge.models.inference_timing import InferenceTiming
 from exmekh_agent.exmekh_bridge.models.messages import ImageDestination
 from exmekh_agent.exmekh_bridge.models.sessions import SteeredTurnCheckpoint
 from exmekh_agent.exmekh_bridge.providers.context_usage import (
-    ContextUsageSummary,
     populate_skill_closure_tokens,
 )
 from exmekh_agent.exmekh_bridge.providers.core_management import (
@@ -127,7 +127,11 @@ class ChatPageController:
         self.sidebar: SidebarComponent | None = None
         self._core_profile: ActiveProfile | None = None
         self._core_paused = False
-        self._provider_model = (config.default_model, config.get_context_length())
+        self._provider_model = (
+            config.base_url,
+            config.default_model,
+            config.get_context_length(),
+        )
         self.project_settings_dialog: ProjectSettingsDialogComponent | None = None
         self.new_project_dialog: NewProjectDialogComponent | None = None
         self.chat_view: ChatViewComponent | None = None
@@ -425,12 +429,7 @@ class ChatPageController:
         self, session_id: str, result: ContextUsageSummary
     ) -> None:
         if self.input_bar and self.sessions.is_current_session(session_id):
-            self.input_bar.update_context_info(
-                model_name=result.model_name,
-                used_tokens=result.used_tokens,
-                context_length=result.context_length,
-                estimated=result.estimated,
-            )
+            self.input_bar.update_context_info(result)
 
     def _track_task(self, task: asyncio.Task) -> None:
         self._background_tasks.add(task)
@@ -453,7 +452,7 @@ class ChatPageController:
                 self.sessions.stash_draft_attachments(session_id, attachments)
 
     def follow_core(self, profile: ActiveProfile | None) -> None:
-        model = (config.default_model, config.get_context_length())
+        model = (config.base_url, config.default_model, config.get_context_length())
         if profile != self._core_profile or model != self._provider_model:
             self._core_profile = profile
             self._provider_model = model

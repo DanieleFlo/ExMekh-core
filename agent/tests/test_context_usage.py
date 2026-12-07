@@ -676,9 +676,7 @@ def test_input_bar_context_display_and_updates() -> None:
     assert ib.context_tokens_label is not None
 
     ib.update_context_info(
-        model_name="Qwen3.8-27B-UD-Q4_K_S",
-        used_tokens=1380,
-        context_length=32768,
+        cu.ContextUsageSummary("Qwen3.8-27B-UD-Q4_K_S", 1380, 32768, True)
     )
     assert ib.model_label.text == "Qwen3.8-27B-UD-Q4_K_S"
     assert ib.context_percent_label.text == "4.2%"
@@ -687,9 +685,7 @@ def test_input_bar_context_display_and_updates() -> None:
 
     # Medium usage (amber)
     ib.update_context_info(
-        model_name="Qwen3.8-27B-UD-Q4_K_S",
-        used_tokens=15000,
-        context_length=22000,
+        cu.ContextUsageSummary("Qwen3.8-27B-UD-Q4_K_S", 15000, 22000, True)
     )
     assert ib.context_percent_label.text == "68.2%"
     assert ib.context_tokens_label.text == "15.0k/22.0k"
@@ -697,9 +693,7 @@ def test_input_bar_context_display_and_updates() -> None:
 
     # High usage (rose)
     ib.update_context_info(
-        model_name="Qwen3.8-27B-UD-Q4_K_S",
-        used_tokens=20000,
-        context_length=22000,
+        cu.ContextUsageSummary("Qwen3.8-27B-UD-Q4_K_S", 20000, 22000, True)
     )
     assert ib.context_percent_label.text == "90.9%"
     assert ib.context_tokens_label.text == "20.0k/22.0k"

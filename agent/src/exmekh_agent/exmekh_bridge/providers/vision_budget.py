@@ -32,7 +32,7 @@ def qwen_image_tokens(width: int, height: int, max_tokens: int) -> int:
 def estimated_user_content(
     message: UserMessage, *, qwen_max_tokens: int | None
 ) -> tuple[str, int]:
-    """Return provider text and a separate image estimate for generic endpoints."""
+    """Return provider text and the estimated image tokens embedded in the prompt."""
     parts = []
     image_tokens = 0
     for part in message.iter_content_parts():
@@ -42,6 +42,7 @@ def estimated_user_content(
                 parts.extend(
                     ("<|vision_start|>", "<|image_pad|>" * positions, "<|vision_end|>")
                 )
+                image_tokens += positions
             else:
                 image_tokens += DEFAULT_QWEN_IMAGE_MAX_TOKENS + 2
         else:

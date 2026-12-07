@@ -6,7 +6,12 @@ from uuid import uuid4
 
 import pytest
 from dotenv import load_dotenv
+from exmekh_lib.core.models.assistant_message import AssistantMessage
+from exmekh_lib.core.models.provider_request import ProviderRequest
+from exmekh_lib.core.models.system_message import SystemMessage
+from exmekh_lib.core.models.user_message import UserMessage
 from exmekh_lib.core.models.xml_header import XmlHeader
+from exmekh_lib.providers.local import LocalProvider
 from PIL import Image, ImageDraw, ImageFont
 
 from exmekh_agent.config import config
@@ -23,6 +28,9 @@ from exmekh_agent.exmekh_bridge.models import (
     ToolEvent,
 )
 from exmekh_agent.exmekh_bridge.providers.context_usage import get_qwen_tokenizer
+from exmekh_agent.exmekh_bridge.providers.provider_context import (
+    ContextTrackingProvider,
+)
 from exmekh_agent.state.session_manager import SessionManager
 from exmekh_agent.ui.chat.chat_view import ChatViewComponent
 from exmekh_agent.ui.chat.input_bar import InputBarComponent
@@ -72,6 +80,47 @@ async def test_live_provider_health_check() -> None:
         "Expected at least one model to be returned by local provider"
     )
     safe_print(f"\n[LIVE] Detected models: {models}")
+
+
+@pytest.mark.parametrize("api", ["chat_completions", "responses"])
+def test_live_context_usage_excludes_assistant_history_from_system_prompt(api) -> None:
+    observed = []
+    with LocalProvider(
+        model=config.default_model,
+        api=api,
+        base_url=config.base_url,
+        api_key=config.api_key,
+    ) as provider:
+        tracker = ContextTrackingProvider(
+            provider,
+            on_context=observed.append,
+            context_id=None,
+            ds4_qwen=config.uses_ds4_qwen_prompt(config.default_model, config.base_url),
+            thinking=False,
+            api_type=api,
+        )
+        system = SystemMessage("Follow the user. Reply in plain text.")
+        user = UserMessage("Reply with OK.")
+        request = ProviderRequest(
+            [system, user],
+            reasoning_effort_override="none",
+            stream=True,
+        )
+        baseline = tracker.call(request)
+        history = AssistantMessage(
+            "A previous assistant answer, before the first user message."
+        )
+        with_history = tracker.call(request.with_messages([system, history, user]))
+
+    assert baseline.usage is not None and with_history.usage is not None
+    assert baseline.usage.system_prompt_tokens is not None
+    assert baseline.usage.system_prompt_tokens > 0
+    assert (
+        with_history.usage.system_prompt_tokens == baseline.usage.system_prompt_tokens
+    )
+    assert with_history.usage.prompt_tokens > baseline.usage.prompt_tokens
+    assert observed[-1].system_prompt_tokens == with_history.usage.system_prompt_tokens
+    assert observed[-1].authoritative_total == with_history.usage.get_total_tokens()
 
 
 @pytest.mark.no_server_audit

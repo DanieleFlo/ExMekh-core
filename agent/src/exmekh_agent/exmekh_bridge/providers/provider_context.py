@@ -38,6 +38,7 @@ from exmekh_agent.config.provider import DEFAULT_QWEN_IMAGE_MAX_TOKENS
 from exmekh_agent.exmekh_bridge.models import ProviderContextUsage
 from exmekh_agent.exmekh_bridge.providers.context_usage import (
     count_message_dict_tokens,
+    count_system_prompt_tokens,
     count_text_tokens,
 )
 from exmekh_agent.exmekh_bridge.providers.ds4_context import Ds4ContextEstimator
@@ -74,6 +75,8 @@ class ContextTrackingProvider(Provider):
         usage_origin: str | None = None,
         request_capacity: Callable[[], int | None] | None = None,
         qwen_image_max_tokens: int = DEFAULT_QWEN_IMAGE_MAX_TOKENS,
+        model_name: str | None = None,
+        endpoint_id: str | None = None,
     ) -> None:
         super().__init__(provider.get_tokenizer())
         self._provider = provider
@@ -82,6 +85,8 @@ class ContextTrackingProvider(Provider):
         self._context_id = context_id
         self._agentic_only = agentic_only
         self._usage_origin = usage_origin
+        self._model_name = model_name
+        self._endpoint_id = endpoint_id
         self._request_capacity = request_capacity
         self._qwen_image_max_tokens = qwen_image_max_tokens if ds4_qwen else None
         self._tool_mapper = (
@@ -127,6 +132,8 @@ class ContextTrackingProvider(Provider):
         return cls(
             provider,
             usage_origin=origin,
+            model_name=model,
+            endpoint_id=ProviderContextUsage.endpoint_identity(base_url),
             qwen_image_max_tokens=image_limit,
             request_capacity=lambda: config.get_server_context_length(model, base_url),
             on_context=on_context,
@@ -264,10 +271,7 @@ class ContextTrackingProvider(Provider):
             return
         usage = response.usage
         has_prompt_usage = usage is not None and usage.prompt_tokens is not None
-        prompt_tokens = (
-            usage.prompt_tokens if has_prompt_usage else context.prompt_tokens
-        )
-        completion_tokens = usage.completion_tokens if has_prompt_usage else None
+        completion_tokens = usage.completion_tokens if usage else None
         agentic = self._agentic(request)
         estimator = self._estimator(agentic)
         if estimator:
@@ -278,7 +282,15 @@ class ContextTrackingProvider(Provider):
                 schemas=self._tool_schemas(request),
                 thinking=self._thinking_override(request),
             )
-        final_context = context.with_provider_totals(prompt_tokens, completion_tokens)
+        final_context = context.with_provider_totals(
+            usage.prompt_tokens if has_prompt_usage else None,
+            completion_tokens,
+            cached_tokens=usage.cached_tokens if has_prompt_usage else None,
+            image_tokens=usage.image_tokens if has_prompt_usage else None,
+            system_prompt_tokens=usage.system_prompt_tokens
+            if has_prompt_usage
+            else None,
+        )
         if completion_tokens is None:
             # Recount the complete response, including tool arguments not streamed by
             # the library. Provider totals, when present, remain authoritative.
@@ -348,21 +360,28 @@ class ContextTrackingProvider(Provider):
             else None
         )
         if estimator:
-            return estimator.estimate_request(
+            context = estimator.estimate_request(
                 messages,
                 schemas,
                 agentic,
                 response_schema=response_schema,
                 thinking=self._thinking_override(request),
             )
-        prompt_tokens = image_tokens + sum(
-            count_message_dict_tokens(message) for message in messages
-        )
-        prompt_tokens += count_text_tokens(json.dumps(schemas, ensure_ascii=False))
-        if response_schema is not None:
-            prompt_tokens += count_text_tokens(serialize_json(response_schema))
-        return ProviderContextUsage(
-            prompt_tokens=prompt_tokens, return_call_id=agentic.get("skill_call_id")
+        else:
+            prompt_tokens = image_tokens + sum(
+                count_message_dict_tokens(message) for message in messages
+            )
+            prompt_tokens += count_text_tokens(json.dumps(schemas, ensure_ascii=False))
+            if response_schema is not None:
+                prompt_tokens += count_text_tokens(serialize_json(response_schema))
+            context = ProviderContextUsage(
+                prompt_tokens=prompt_tokens, return_call_id=agentic.get("skill_call_id")
+            )
+        return context.with_request_details(
+            model_name=self._model_name,
+            endpoint_id=self._endpoint_id,
+            image_tokens=image_tokens,
+            system_prompt_tokens=count_system_prompt_tokens(messages) or 0,
         )
 
     def _tool_schemas(self, request: ProviderRequest) -> list[dict]:

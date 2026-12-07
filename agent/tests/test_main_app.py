@@ -276,9 +276,23 @@ async def test_context_usage_is_counted_off_the_ui_thread(app_client: Client) ->
     ui_thread = threading.get_ident()
     calculation_threads: list[int] = []
 
+    summary = ContextUsageSummary(
+        "test-model",
+        12,
+        100,
+        estimated=True,
+        input_tokens=9,
+        output_tokens=3,
+        cached_tokens=2,
+        image_tokens=5,
+        image_tokens_estimated=True,
+        system_prompt_tokens=4,
+        system_prompt_tokens_estimated=True,
+    )
+
     def count_context(**kwargs):
         calculation_threads.append(threading.get_ident())
-        return ContextUsageSummary("test-model", 12, 100, estimated=True)
+        return summary
 
     with patch(
         "exmekh_agent.ui.chat.context_updates.compute_session_context_usage",
@@ -288,9 +302,7 @@ async def test_context_usage_is_counted_off_the_ui_thread(app_client: Client) ->
         await controller._context_updates.wait_idle()
 
     assert calculation_threads and calculation_threads[0] != ui_thread
-    controller.input_bar.update_context_info.assert_called_once_with(
-        model_name="test-model", used_tokens=12, context_length=100, estimated=True
-    )
+    controller.input_bar.update_context_info.assert_called_once_with(summary)
 
 
 @pytest.mark.asyncio

@@ -3,6 +3,7 @@
 from exmekh_agent.exmekh_bridge.history.recorded_history import extract_turn_raw_history
 from exmekh_agent.exmekh_bridge.models.execution import (
     ContentBlock,
+    ContextUsageSummary,
     ProviderContextUsage,
     ReasoningBlock,
     SkillNode,
@@ -36,6 +37,7 @@ __all__ = [
     "ContentBlock",
     "SkillNode",
     "ProviderContextUsage",
+    "ContextUsageSummary",
     "QueuedMessage",
     "SteeringInsertion",
     "ExecutionTimeline",

@@ -206,8 +206,8 @@ async def test_continuous_recounts_publish_intermediate_results():
     with client:
         controller = ChatPageController(client)
         controller.input_bar = MagicMock()
-        controller.input_bar.update_context_info.side_effect = lambda **kwargs: (
-            observed.append(kwargs["used_tokens"])
+        controller.input_bar.update_context_info.side_effect = lambda usage: (
+            observed.append(usage.used_tokens)
         )
 
     def count(**kwargs):
@@ -250,7 +250,7 @@ async def test_reopened_page_counts_the_active_stream():
             controller.update_context_usage(session)
         await asyncio.wait_for(controller._context_updates.wait_idle(), 5)
         assert (
-            controller.input_bar.update_context_info.call_args.kwargs["used_tokens"]
+            controller.input_bar.update_context_info.call_args.args[0].used_tokens
             > 1000
         )
     finally:
