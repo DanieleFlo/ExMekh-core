@@ -929,6 +929,29 @@ Qwen/Qwen4-35B-A3B at main
 
 **Gate M5:** lettura delle immagini nativa e operativa dall'agente, non soltanto dalla CLI.
 
+### Registro M5 · 2026-12-07
+
+- **T27**. Projector F16 congelato dal manifest T00, validato tramite
+  SHA-256 e caricato su CUDA alla prima immagine. Embedding da 2.048
+  valori confrontati con Transformers e llama.cpp a pesi GGUF identici.
+- **T28**. Riutilizzati preprocessing Qwen3-VL, posizioni mRoPE e cache
+  embedding. Il test live copre immagini singole, due aspect ratio e un
+  risultato tool con immagine. Il replay completo e la continuazione
+  live ora conservano lo stesso numero di token inclusi i delimitatori
+  visivi. I risultati tool con immagini seguono l'ordine delle
+  chiamate anche quando arrivano in ordine inverso.
+- **T30**. Preflight CUDA dello spazio per projector e workspace.
+  Parking del grafo solo sotto pressione, rilascio del projector prima
+  del restore e stato bit-exact in una prova con 7.000 token. Resta
+  aperta la liberazione selettiva degli expert in condizioni di
+  memoria più stretta.
+- **T29**. Verificato dall’agente un PDF di due pagine renderizzate
+  e inviate in ordine via Responses. Restano aperti estrazione
+  testuale, selezione pagine e video nativo.
+- **T31**. Resta aperta l’integrazione con l’ammissione della suite.
+
+[Fonti, numerica e test live](../diagnostics/qwen4-35b-vision.md).
+
 # **M6 — Generazione immagini e suite multimodale**
 
 Priorità P2 · Gestione unificata di modelli specializzati

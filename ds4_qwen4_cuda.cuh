@@ -4604,6 +4604,16 @@ extern "C" int ds4_gpu_qwen4_argmax_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *
     return launched();
 }
 
+extern "C" uint64_t ds4_gpu_qwen4_vision_scratch_bytes(
+        const ds4_qwen4_vision_weights *w, uint32_t patches) {
+    if (!w || !patches || patches > 65532u || patches % 4u ||
+        w->n_patch != 16u || w->n_merge != 2u || !w->n_embd || !w->n_ff || !w->n_out)
+        return UINT64_MAX;
+    /* patch, five hidden buffers, qkv, q/k/v/attention, FFN, merged and output. */
+    return ((uint64_t)patches * (3u * 16u * 16u + 13ull * w->n_embd + w->n_ff) +
+            (uint64_t)(patches / 4u) * w->n_out) * sizeof(float);
+}
+
 extern "C" int ds4_gpu_qwen4_vision_encode(float *out, const float *patches, const float *pos_embed,
         uint32_t N, uint32_t grid_w, const void *map, uint64_t size, const ds4_qwen4_vision_weights *w) {
     using namespace qwen4_cuda;

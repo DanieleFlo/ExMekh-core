@@ -1789,6 +1789,7 @@ static char *json_minify_raw_value(const char *json) {
 }
 
 #define SERVER_IMAGE_MARKER_BYTES 64
+enum { SERVER_IMAGE_LIMIT = 16 };
 
 typedef struct {
     char marker[SERVER_IMAGE_MARKER_BYTES];
@@ -2287,12 +2288,18 @@ static void interactive_request_free(interactive_request *ir) {
 }
 
 typedef struct {
+    char text[SERVER_IMAGE_MARKER_BYTES];
+    int token_begin, token_end;
+    uint32_t embedding_offset;
+} request_image_marker;
+
+typedef struct {
     req_kind kind;
     api_style api;
     server_model_syntax model_syntax;
     ds4_tokens prompt;
     ds4_vision_span *images;
-    char (*image_markers)[SERVER_IMAGE_MARKER_BYTES];
+    request_image_marker *image_markers;
     size_t image_count;
     uint64_t images_hash;
     int vision_cache_hits;
@@ -2606,13 +2613,20 @@ static bool request_validate_ignore_eos(const request *r,
     return false;
 }
 
-static void request_free(request *r) {
-    interactive_request_free(&r->interactive);
-    ds4_tokens_free(&r->prompt);
+static void request_clear_images(request *r) {
     for (size_t i = 0; i < r->image_count; i++)
         ds4_vision_embedding_free(&r->images[i].embedding);
     free(r->images);
     free(r->image_markers);
+    r->images = NULL;
+    r->image_markers = NULL;
+    r->image_count = 0;
+}
+
+static void request_free(request *r) {
+    interactive_request_free(&r->interactive);
+    ds4_tokens_free(&r->prompt);
+    request_clear_images(r);
     free(r->model);
     for (int i = 0; i < r->stops.len; i++) free(r->stops.v[i]);
     free(r->stops.v);
@@ -5783,60 +5797,112 @@ static DS4_SERVER_MAYBE_UNUSED char *render_chat_prompt_text(
                                               tool_orders, think_mode);
 }
 
-static void request_tokenize_prompt_range(ds4_engine *e, request *r,
-                                            size_t begin, size_t end) {
-    if (r->qwen4_35b) {
-        qwen4_tokenize_range(e, r->prompt_text, &r->qwen4_prompt, begin, end, &r->prompt);
-    } else if (!r->prompt_text[end]) {
-        ds4_tokenize_rendered_chat(e, r->prompt_text + begin, &r->prompt);
+typedef struct {
+    const char *text;
+    const qwen4_prompt_layout *layout;
+    size_t begin;
+} rendered_prompt;
+
+static rendered_prompt request_rendered_prompt(const request *r, size_t begin) {
+    return (rendered_prompt){r->prompt_text, r->qwen4_35b ? &r->qwen4_prompt : NULL, begin};
+}
+
+static rendered_prompt request_rendered_tool_tail(const request *r, const char *text) {
+    return (rendered_prompt){text, r->qwen4_35b ? &r->qwen4_tail : NULL, 0};
+}
+
+static void tokenize_rendered_range(ds4_engine *e, rendered_prompt prompt,
+                                     const char *begin, const char *end, ds4_tokens *out) {
+    if (prompt.layout) {
+        qwen4_tokenize_range(e, prompt.text, prompt.layout, (size_t)(begin - prompt.text),
+                             (size_t)(end - prompt.text), out);
+    } else if (!*end) {
+        ds4_tokenize_rendered_chat(e, begin, out);
     } else {
-        char *prefix = xstrndup(r->prompt_text + begin, end - begin);
-        ds4_tokenize_rendered_chat(e, prefix, &r->prompt);
-        free(prefix);
+        char *part = xstrndup(begin, (size_t)(end - begin));
+        ds4_tokenize_rendered_chat(e, part, out);
+        free(part);
     }
+}
+
+typedef struct {
+    const char *position;
+    size_t index;
+} prompt_image_match;
+
+/* The prompt may reorder tool results independently of the input messages. */
+static size_t match_image_markers(const char *text, const char *const *markers,
+                                  size_t count, prompt_image_match *matches) {
+    size_t found = 0;
+    for (size_t i = 0; i < count; i++) {
+        const char *position = markers[i] && markers[i][0] ? strstr(text, markers[i]) : NULL;
+        if (!position) continue;
+        size_t j = found++;
+        while (j > 0 && matches[j - 1].position > position) {
+            matches[j] = matches[j - 1];
+            j--;
+        }
+        matches[j] = (prompt_image_match){position, i};
+    }
+    for (size_t i = 1; i < found; i++) {
+        const prompt_image_match prev = matches[i - 1];
+        if (matches[i].position < prev.position + strlen(markers[prev.index]))
+            return SIZE_MAX;
+    }
+    return found;
+}
+
+static bool chat_collect_images(const chat_msgs *msgs, const server_image_input **inputs,
+                                size_t *count) {
+    *count = 0;
+    for (int i = 0; msgs && i < msgs->len; i++) {
+        const server_image_inputs *images = &msgs->v[i].images;
+        if (images->len > SERVER_IMAGE_LIMIT - *count) return false;
+        for (size_t j = 0; j < images->len; j++)
+            inputs[(*count)++] = &images->v[j];
+    }
+    return true;
 }
 
 static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
                                                request *r,
                                                const chat_msgs *msgs,
                                                char *err, size_t errlen) {
-    size_t count = 0;
-    for (int i = 0; msgs && i < msgs->len; i++) count += msgs->v[i].images.len;
-    if (count == 0) {
-        request_tokenize_prompt_range(e, r, 0, strlen(r->prompt_text));
-        return true;
-    }
-    if (count > 16) {
+    const server_image_input *inputs[SERVER_IMAGE_LIMIT];
+    size_t count;
+    if (!chat_collect_images(msgs, inputs, &count)) {
         snprintf(err, errlen, DS4_SERVER_TEXT_TOO_MANY_IMAGES_AT_MOST_ARE_ALLOWED);
         return false;
+    }
+    const rendered_prompt prompt = request_rendered_prompt(r, 0);
+    const char *end = prompt.text + strlen(prompt.text);
+    if (count == 0) {
+        tokenize_rendered_range(e, prompt, prompt.text, end, &r->prompt);
+        return true;
     }
     if (!e || !s || !ds4_engine_has_vision(e)) {
         snprintf(err, errlen, DS4_SERVER_TEXT_IMAGE_INPUT_REQUIRES_STARTING_DS4_SERVER_WITH_VISION_FILE);
         return false;
     }
 
-    server_image_input **inputs = xmalloc(count * sizeof(inputs[0]));
-    ds4_vision_embedding *embeddings = xmalloc(count * sizeof(embeddings[0]));
-    memset(embeddings, 0, count * sizeof(embeddings[0]));
-    size_t next = 0;
-    for (int i = 0; i < msgs->len; i++) {
-        for (size_t j = 0; j < msgs->v[i].images.len; j++)
-            inputs[next++] = &msgs->v[i].images.v[j];
+    const char *markers[SERVER_IMAGE_LIMIT];
+    for (size_t i = 0; i < count; i++) markers[i] = inputs[i]->marker;
+    prompt_image_match matches[SERVER_IMAGE_LIMIT];
+    if (match_image_markers(prompt.text, markers, count, matches) != count) {
+        snprintf(err, errlen, DS4_SERVER_TEXT_IMAGE_MARKER_WAS_LOST_WHILE_RENDERING_THE_REQUEST);
+        return false;
     }
-
+    ds4_vision_embedding embeddings[SERVER_IMAGE_LIMIT] = {0};
     bool ok = true;
     uint64_t img_hash = 0;
     const double vision_t0 = now_sec();
     server_inference_lock(s);
     for (size_t i = 0; i < count; i++) {
-        if (inputs[i] && inputs[i]->encoded && inputs[i]->encoded_len > 0) {
-            img_hash = server_fnv1a_update(img_hash, inputs[i]->encoded,
-                                           inputs[i]->encoded_len);
-            img_hash = server_fnv1a_update(img_hash, &inputs[i]->encoded_len,
-                                           sizeof(inputs[i]->encoded_len));
-        }
+        const server_image_input *input = inputs[matches[i].index];
+        img_hash = server_fnv1a_update(img_hash, input->encoded, input->encoded_len);
+        img_hash = server_fnv1a_update(img_hash, &input->encoded_len, sizeof(input->encoded_len));
         bool hit = false;
-        if (!server_encode_image(s, inputs[i], &embeddings[i], &hit, err, errlen)) {
+        if (!server_encode_image(s, input, &embeddings[i], &hit, err, errlen)) {
             ok = false;
             break;
         }
@@ -5845,48 +5911,35 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
     }
     server_inference_unlock(s);
     r->vision_encode_ms = (now_sec() - vision_t0) * 1000.0;
-    r->images_hash = count > 0 ? img_hash : 0;
-    if (!ok) goto done;
+    r->images_hash = img_hash;
 
-    r->images = xmalloc(count * sizeof(r->images[0]));
-    r->image_markers = xmalloc(count * sizeof(r->image_markers[0]));
-    memset(r->images, 0, count * sizeof(r->images[0]));
-    const char *cursor = r->prompt_text;
-    for (size_t i = 0; i < count; i++) {
-        const char *marker = strstr(cursor, inputs[i]->marker);
-        if (!marker) {
-            snprintf(err, errlen, DS4_SERVER_TEXT_IMAGE_MARKER_WAS_LOST_WHILE_RENDERING_THE_REQUEST);
-            ok = false;
-            break;
+    if (ok) {
+        r->images = xmalloc(count * sizeof(r->images[0]));
+        r->image_markers = xmalloc(count * sizeof(r->image_markers[0]));
+        const char *cursor = prompt.text;
+        for (size_t i = 0; i < count; i++) {
+            const char *marker = matches[i].position;
+            tokenize_rendered_range(e, prompt, cursor, marker, &r->prompt);
+            request_image_marker *image = &r->image_markers[i];
+            image->token_begin = r->prompt.len;
+            if (!ds4_prompt_append_vision(e, &r->prompt, &r->images[i],
+                                          &embeddings[i], err, errlen)) {
+                ok = false;
+                break;
+            }
+            r->image_count++;
+            memcpy(image->text, markers[matches[i].index], sizeof(image->text));
+            image->token_end = r->prompt.len;
+            image->embedding_offset = r->images[i].token_start - (uint32_t)image->token_begin;
+            cursor = marker + strlen(image->text);
         }
-        request_tokenize_prompt_range(e, r, (size_t)(cursor - r->prompt_text),
-                                      (size_t)(marker - r->prompt_text));
-        if (!ds4_prompt_append_vision(e, &r->prompt, &r->images[i],
-                                      &embeddings[i], err, errlen)) {
-            ok = false;
-            break;
-        }
-        r->image_count++;
-        memcpy(r->image_markers[i], inputs[i]->marker, sizeof(r->image_markers[i]));
-        cursor = marker + strlen(inputs[i]->marker);
+        if (ok) tokenize_rendered_range(e, prompt, cursor, end, &r->prompt);
     }
-    if (ok) request_tokenize_prompt_range(e, r, (size_t)(cursor - r->prompt_text),
-                                           strlen(r->prompt_text));
 
-done:
-    for (size_t i = 0; i < count; i++)
-        ds4_vision_embedding_free(&embeddings[i]);
-    free(embeddings);
-    free(inputs);
+    for (size_t i = 0; i < count; i++) ds4_vision_embedding_free(&embeddings[i]);
     if (!ok) {
         ds4_tokens_free(&r->prompt);
-        for (size_t i = 0; i < r->image_count; i++)
-            ds4_vision_embedding_free(&r->images[i].embedding);
-        free(r->images);
-        free(r->image_markers);
-        r->image_markers = NULL;
-        r->images = NULL;
-        r->image_count = 0;
+        request_clear_images(r);
     }
     return ok;
 }
@@ -14571,11 +14624,10 @@ typedef struct {
  * for visible-history matching, and retain their byte offsets so literal text
  * cannot impersonate an image. Full fingerprints are checked against live KV
  * before any prefix is reused. Normalization preserves all byte offsets. */
-enum { VISIBLE_IMAGE_MARKER_LIMIT = 16 };
 
 typedef struct {
     size_t count;
-    size_t offsets[VISIBLE_IMAGE_MARKER_LIMIT];
+    size_t offsets[SERVER_IMAGE_LIMIT];
 } visible_image_key;
 
 static char *visible_prompt_key_for_markers(const char *text,
@@ -14583,32 +14635,26 @@ static char *visible_prompt_key_for_markers(const char *text,
                                             size_t count,
                                             visible_image_key *images) {
     memset(images, 0, sizeof(*images));
-    if (!text || count > VISIBLE_IMAGE_MARKER_LIMIT || (count && !markers)) return NULL;
+    if (!text || count > SERVER_IMAGE_LIMIT || (count && !markers)) return NULL;
+    prompt_image_match matches[SERVER_IMAGE_LIMIT];
+    if (match_image_markers(text, markers, count, matches) != count) return NULL;
     char *key = xstrdup(text);
-    const char *cursor = text;
     for (size_t i = 0; i < count; i++) {
-        const char *marker = markers[i] && markers[i][0] ?
-            strstr(cursor, markers[i]) : NULL;
-        if (!marker) {
-            free(key);
-            return NULL;
-        }
-        size_t len = strlen(markers[i]);
-        images->offsets[images->count++] = (size_t)(marker - text);
-        memset(key + (marker - text), '\036', len);
-        cursor = marker + len;
+        const size_t offset = (size_t)(matches[i].position - text);
+        images->offsets[images->count++] = offset;
+        memset(key + offset, '\036', strlen(markers[matches[i].index]));
     }
     return key;
 }
 
 static char *visible_prompt_key(const request *req, const char *text,
                                  visible_image_key *images) {
-    const char *markers[VISIBLE_IMAGE_MARKER_LIMIT];
+    const char *markers[SERVER_IMAGE_LIMIT];
     memset(images, 0, sizeof(*images));
-    if (!req || req->image_count > VISIBLE_IMAGE_MARKER_LIMIT ||
+    if (!req || req->image_count > SERVER_IMAGE_LIMIT ||
         (req->image_count && !req->image_markers)) return NULL;
     for (size_t i = 0; i < req->image_count; i++)
-        markers[i] = req->image_markers[i];
+        markers[i] = req->image_markers[i].text;
     return visible_prompt_key_for_markers(
         text, req->image_count ? markers : NULL, req->image_count, images);
 }
@@ -14617,16 +14663,13 @@ static char *visible_prompt_key(const request *req, const char *text,
  * request.images. Prompt selection must use these original message markers. */
 static char *chat_msgs_visible_prompt_key(const chat_msgs *msgs, const char *text,
                                            visible_image_key *images) {
-    const char *markers[VISIBLE_IMAGE_MARKER_LIMIT];
-    size_t count = 0;
+    const char *markers[SERVER_IMAGE_LIMIT];
+    size_t count;
+    const server_image_input *inputs[SERVER_IMAGE_LIMIT];
     memset(images, 0, sizeof(*images));
-    for (int i = 0; i < msgs->len; i++) {
-        for (size_t j = 0; j < msgs->v[i].images.len; j++) {
-            if (count == VISIBLE_IMAGE_MARKER_LIMIT) return NULL;
-            markers[count++] = msgs->v[i].images.v[j].marker;
-        }
-    }
-    return visible_prompt_key_for_markers(text, count ? markers : NULL, count, images);
+    if (!chat_collect_images(msgs, inputs, &count)) return NULL;
+    for (size_t i = 0; i < count; i++) markers[i] = inputs[i]->marker;
+    return visible_prompt_key_for_markers(text, markers, count, images);
 }
 
 static bool visible_image_prefix_matches(const visible_image_key *incoming,
@@ -17327,63 +17370,65 @@ static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
  * block into the suffix. Historical image positions follow the live frontier,
  * which may retain reasoning omitted from a client's visible replay. */
 static bool build_live_prompt_suffix(server *s, server_slot *slot,
-                                      const request *req, const char *suffix,
+                                      request *req, rendered_prompt suffix,
                                       ds4_tokens *out) {
     const ds4_tokens *live = ds4_session_tokens(slot->session);
-    if (!live || !suffix || req->image_count > 16) return false;
-    ds4_vision_span spans[16];
-    size_t old_count = req->image_count;
-    for (size_t i = 0; i < req->image_count; i++) {
-        if (!req->image_markers) return false;
-        spans[i] = req->images[i];
-        if (old_count == req->image_count &&
-            strstr(suffix, req->image_markers[i])) old_count = i;
+    const size_t count = req->image_count;
+    if (!live || !suffix.text || count > SERVER_IMAGE_LIMIT ||
+        (count && !req->image_markers)) return false;
+
+    const char *cursor = suffix.text + suffix.begin;
+    const char *end = cursor + strlen(cursor);
+    const char *markers[SERVER_IMAGE_LIMIT];
+    for (size_t i = 0; i < count; i++) markers[i] = req->image_markers[i].text;
+    prompt_image_match matches[SERVER_IMAGE_LIMIT];
+    const size_t added = match_image_markers(cursor, markers, count, matches);
+    if (added == SIZE_MAX) return false;
+
+    ds4_vision_span spans[SERVER_IMAGE_LIMIT];
+    request_image_marker ordered[SERVER_IMAGE_LIMIT];
+    bool in_suffix[SERVER_IMAGE_LIMIT] = {0};
+    for (size_t i = 0; i < added; i++) in_suffix[matches[i].index] = true;
+    size_t previous = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (in_suffix[i]) continue;
+        ordered[previous] = req->image_markers[i];
+        spans[previous++] = req->images[i];
     }
-    if (!ds4_session_rebase_vision_state(slot->session, spans, old_count)) return false;
+    if (!ds4_session_rebase_vision_state(slot->session, spans, previous)) return false;
+
     ds4_tokens prompt = {0};
     ds4_tokens_copy(&prompt, live);
-    const char *cursor = suffix;
-    const int wrapper = ds4_engine_is_glm_dsa(s->engine) ? 1 : 0;
-    for (size_t i = old_count; i < req->image_count; i++) {
-        const char *marker = strstr(cursor, req->image_markers[i]);
-        int64_t start = (int64_t)req->images[i].token_start - wrapper;
-        uint64_t end = (uint64_t)req->images[i].token_start +
-                        req->images[i].embedding.token_count + wrapper;
-        if (!marker || start < 0 || end > (uint64_t)req->prompt.len) {
+    for (size_t i = 0; i < added; i++) {
+        const size_t original = matches[i].index;
+        const request_image_marker *image = &req->image_markers[original];
+        const char *marker = matches[i].position;
+        if (image->token_begin < 0 || image->token_end <= image->token_begin ||
+            image->token_end > req->prompt.len) {
             ds4_tokens_free(&prompt);
             return false;
         }
-        if (req->qwen4_35b) {
-            qwen4_tokenize_range(s->engine, suffix, &req->qwen4_tail,
-                                 (size_t)(cursor - suffix), (size_t)(marker - suffix), &prompt);
-        } else {
-            char *text = xstrndup(cursor, (size_t)(marker - cursor));
-            ds4_tokenize_rendered_chat(s->engine, text, &prompt);
-            free(text);
-        }
-        spans[i].token_start = (uint32_t)(prompt.len + wrapper);
-        for (int64_t p = start; p < (int64_t)end; p++)
+        tokenize_rendered_range(s->engine, suffix, cursor, marker, &prompt);
+        ordered[previous + i] = *image;
+        spans[previous + i] = req->images[original];
+        spans[previous + i].token_start = (uint32_t)prompt.len + image->embedding_offset;
+        for (int p = image->token_begin; p < image->token_end; p++)
             ds4_tokens_push(&prompt, req->prompt.v[p]);
-        cursor = marker + strlen(req->image_markers[i]);
+        cursor = marker + strlen(image->text);
     }
-    if (req->qwen4_35b) {
-        qwen4_tokenize_range(s->engine, suffix, &req->qwen4_tail,
-                             (size_t)(cursor - suffix), strlen(suffix), &prompt);
-    } else {
-        ds4_tokenize_rendered_chat(s->engine, cursor, &prompt);
-    }
-    if (!ds4_session_vision_prefix_matches(slot->session, spans, req->image_count)) {
+    tokenize_rendered_range(s->engine, suffix, cursor, end, &prompt);
+    if (!ds4_session_vision_prefix_matches(slot->session, spans, count)) {
         ds4_tokens_free(&prompt);
         return false;
     }
-    for (size_t i = 0; i < req->image_count; i++)
-        req->images[i].token_start = spans[i].token_start;
+    if (count) {
+        memcpy(req->images, spans, count * sizeof(spans[0]));
+        memcpy(req->image_markers, ordered, count * sizeof(ordered[0]));
+    }
     ds4_tokens_free(out);
     *out = prompt;
     return true;
 }
-
-
 
 /* =========================================================================
  * Live-state reuse probe.
@@ -20627,12 +20672,12 @@ static bool slot_deferred_canon_materialize(server *s, server_slot *slot,
  * suffix into a single batched prefill. Falls back cleanly to the sampled live
  * frontier if resident restore fails. */
 static bool slot_deferred_canon_fuse_continuation(server *s, server_slot *slot,
-                                                  const request *req,
-                                                  const char *next_suffix,
+                                                  request *req,
+                                                  rendered_prompt next_suffix,
                                                   ds4_tokens *effective_prompt,
                                                   int *cached_tokens_out) {
-    if (!s || !slot || !req || !next_suffix || !effective_prompt) return false;
-    if (slot->deferred_canon.valid) {
+    if (!s || !slot || !req || !next_suffix.text || !effective_prompt) return false;
+    if (!next_suffix.layout && slot->deferred_canon.valid) {
         slot_deferred_canon dc = slot->deferred_canon;
         memset(&slot->deferred_canon, 0, sizeof(slot->deferred_canon));
         const int live_pos = slot->session ? ds4_session_pos(slot->session) : 0;
@@ -20642,10 +20687,9 @@ static bool slot_deferred_canon_fuse_continuation(server *s, server_slot *slot,
                                              restore_err, sizeof(restore_err))) {
             buf combined = {0};
             buf_puts(&combined, dc.suffix_text);
-            buf_puts(&combined, next_suffix);
-            const bool ok = build_live_prompt_suffix(s, slot, req,
-                                                     combined.ptr ? combined.ptr : "",
-                                                     effective_prompt);
+            buf_puts(&combined, next_suffix.text + next_suffix.begin);
+            const rendered_prompt fused = {.text = combined.ptr ? combined.ptr : ""};
+            const bool ok = build_live_prompt_suffix(s, slot, req, fused, effective_prompt);
             buf_free(&combined);
             if (ok && cached_tokens_out) *cached_tokens_out = dc.frontier.tokens.len;
             slot_deferred_canon_clear(&dc);
@@ -21001,7 +21045,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     case REUSE_RESPONSES_VISIBLE:
         if (!slot_deferred_canon_fuse_continuation(
                 s, slot, &j->req,
-                j->req.prompt_text + reuse.suffix_off,
+                request_rendered_prompt(&j->req, reuse.suffix_off),
                 &effective_prompt, &cached)) {
             cached = 0;
             cache_source = "none";
@@ -21022,7 +21066,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     case REUSE_RESPONSES_TOOL_OUTPUT:
         if (!slot_deferred_canon_fuse_continuation(
                 s, slot, &j->req,
-                j->req.responses_live_suffix_text,
+                request_rendered_tool_tail(&j->req, j->req.responses_live_suffix_text),
                 &effective_prompt, &cached)) {
             cached = 0;
             cache_source = "none";
@@ -21037,7 +21081,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         break;
     case REUSE_ANTHROPIC_TOOL_OUTPUT:
         if (!build_live_prompt_suffix(s, slot, &j->req,
-            j->req.anthropic_live_suffix_text, &effective_prompt)) {
+            request_rendered_tool_tail(&j->req, j->req.anthropic_live_suffix_text),
+            &effective_prompt)) {
             cached = 0;
             cache_source = "none";
             break;
@@ -21085,7 +21130,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         break;
     case REUSE_THINKING_VISIBLE:
         if (!build_live_prompt_suffix(s, slot, &j->req,
-            j->req.prompt_text + reuse.suffix_off, &effective_prompt)) {
+            request_rendered_prompt(&j->req, reuse.suffix_off), &effective_prompt)) {
             cached = 0;
             cache_source = "none";
             break;
@@ -21097,7 +21142,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         break;
     case REUSE_MEMORY_TEXT:
         if (!build_live_prompt_suffix(s, slot, &j->req,
-            j->req.prompt_text + reuse.suffix_off, &effective_prompt)) {
+            request_rendered_prompt(&j->req, reuse.suffix_off), &effective_prompt)) {
             cached = 0;
             cache_source = "none";
             break;
@@ -25686,7 +25731,7 @@ static void test_slot_probe_vision_tiers(void) {
         j.req.api = API_OPENAI;
         j.req.prompt_text = xstrdup("see <M-BBB> now? and more");
         j.req.image_markers = xmalloc(sizeof(*j.req.image_markers));
-        snprintf(j.req.image_markers[0], sizeof(j.req.image_markers[0]),
+        snprintf(j.req.image_markers[0].text, sizeof(j.req.image_markers[0].text),
                  "<M-BBB>");
         j.req.images = calloc(1, sizeof(*j.req.images));
         j.req.images[0].token_start = 16;
@@ -34828,12 +34873,12 @@ static void test_responses_inline_image_content(void) {
 }
 
 static void test_visible_image_key(void) {
-    char markers[2][SERVER_IMAGE_MARKER_BYTES] = {"nonce_A", "nonce_B"};
+    request_image_marker markers[2] = {{.text = "nonce_A"}, {.text = "nonce_B"}};
     request req = {.image_count = 1, .image_markers = markers};
     visible_image_key first, next;
     char *a = visible_prompt_key(&req, "xnonce_Ay", &first);
     TEST_ASSERT(a && first.count == 1 && first.offsets[0] == 1);
-    memcpy(markers[0], "nonce_Z", 8);
+    memcpy(markers[0].text, "nonce_Z", 8);
     char *b = visible_prompt_key(&req, "xnonce_Zy", &next);
     TEST_ASSERT(a && b && !strcmp(a, b));
     TEST_ASSERT(visible_image_prefix_matches(&next, &first, strlen(a)));
@@ -34852,6 +34897,12 @@ static void test_visible_image_key(void) {
     free(b);
     free(a);
     TEST_ASSERT(visible_prompt_key(&req, "marker missing", &next) == NULL);
+    a = visible_prompt_key(&req, "xnonce_By-nextnonce_Z", &first);
+    b = visible_prompt_key(&req, "xnonce_Zy-nextnonce_B", &next);
+    TEST_ASSERT(a && b && !strcmp(a, b) && first.count == next.count);
+    TEST_ASSERT(first.offsets[0] == 1 && first.offsets[1] == next.offsets[1]);
+    free(a);
+    free(b);
 
     request glm = {.model_syntax = SERVER_MODEL_SYNTAX_GLM, .think_mode = DS4_THINK_HIGH,
                    .prompt_text = "<|user|>hello<|assistant|><think>"};

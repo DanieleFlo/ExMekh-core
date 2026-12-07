@@ -8551,7 +8551,27 @@ static void deepseek4_vision_weights_bind(
     }
 }
 
-/* Qwen3.8 vision: llama.cpp's Qwen3-VL mmproj (clip / qwen3vl_merger).
+#ifndef DS4_NO_GPU
+static bool qwen4_35b_vision_projector_matches(const ds4_model *model) {
+    /* Unsloth Qwen4-35B-A3B-GGUF, revision 85a51187d937d87d799be9a10fa30732ee31432c.
+     * Match the complete artifact before interpreting it as this tower. */
+    static const uint8_t expected[32] = {
+        0x38, 0x05, 0xde, 0x49, 0x14, 0x1d, 0x26, 0x95,
+        0xd7, 0xd3, 0x99, 0xec, 0x67, 0x76, 0x6b, 0x9f,
+        0x9d, 0x9b, 0x5f, 0x7b, 0x00, 0x05, 0x0c, 0x1f,
+        0x3e, 0x78, 0xb3, 0x79, 0x3b, 0xe7, 0x7a, 0xc6,
+    };
+    if (model->size != UINT64_C(899283200)) return false;
+    ds4_sha256 sha;
+    uint8_t actual[sizeof(expected)];
+    ds4_sha256_init(&sha);
+    ds4_sha256_update(&sha, model->map, (size_t)model->size);
+    ds4_sha256_final(&sha, actual);
+    return memcmp(actual, expected, sizeof(expected)) == 0;
+}
+#endif
+
+/* Qwen vision uses the Qwen3-VL mmproj (clip / qwen3vl_merger).
  * Matmul weights may be f32, f16 or q8_0; everything else is f32. */
 static uint64_t qwen4_vision_dense(const ds4_model *m, const char *name, uint64_t in_dim, uint64_t out_dim,
                                    uint32_t *type) {
@@ -8704,7 +8724,7 @@ static int qwen4_vision_encode_image(const ds4_model *vm, const ds4_qwen4_vision
     free(pos);
     if (!ok) {
         free(emb);
-        if (error && error_cap) snprintf(error, error_cap, "Qwen3.8 vision inference failed");
+        if (error && error_cap) snprintf(error, error_cap, "Qwen vision inference failed");
         return 0;
     }
     *out = emb;
@@ -76237,6 +76257,26 @@ int ds4_engine_create_with_gpu_config(ds4_engine **out,
     return ds4_engine_open_scoped(out, opt, gpu_cfg);
 }
 
+#ifndef DS4_NO_GPU
+static bool engine_vision_uses_transient_projector(void) {
+    return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN35 || ds4_model_is_qwen4_35b();
+}
+
+static bool engine_vision_map_projector(ds4_engine *e) {
+    if (e->vision_map_ready) return true;
+    const ds4_model *model = &e->vision_model;
+    const uint64_t offset = model->tensor_data_pos;
+#if defined(__APPLE__)
+    e->vision_map_ready = ds4_gpu_set_model_map_range(model->map, model->size,
+                                  offset, model->size - offset, model->max_tensor_bytes) != 0;
+#else
+    e->vision_map_ready = ds4_gpu_set_aux_model_map_range(model->map, model->size,
+                                  offset, model->size - offset) != 0;
+#endif
+    return e->vision_map_ready;
+}
+#endif
+
 static int ds4_engine_open_internal(ds4_engine **out,
                                      const ds4_engine_options *opt,
                                      const ds4_gpu_config *gpu_cfg) {
@@ -76268,7 +76308,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
         if (opt->backend != DS4_BACKEND_METAL &&
             opt->backend != DS4_BACKEND_CUDA) {
             fprintf(stderr,
-                    "ds4: GLM-5.3 vision requires --metal, --cuda, or --rocm\n");
+                    "ds4: --vision requires --metal or --cuda\n");
             free(e);
             *out = NULL;
             return 1;
@@ -76383,9 +76423,9 @@ static int ds4_engine_open_internal(ds4_engine **out,
         return 1;
     }
     if (ds4_model_is_qwen4_35b() &&
-        (load_slice || opt->vision_path || opt->mtp_path || opt->mtp_auto || opt->glm_mtp ||
+        (load_slice || opt->mtp_path || opt->mtp_auto || opt->glm_mtp ||
          (!opt->inspect_only && opt->backend != DS4_BACKEND_CUDA))) {
-        fprintf(stderr, "ds4: Qwen4-35B-A3B supports GGUF inspection and CUDA text inference with MTP disabled\n");
+        fprintf(stderr, "ds4: Qwen4-35B-A3B supports GGUF inspection and CUDA inference with MTP disabled\n");
         ds4_engine_close(e);
         *out = NULL;
         return 1;
@@ -76595,6 +76635,10 @@ static int ds4_engine_open_internal(ds4_engine **out,
             }
             e->vision_kind = DS4_VISION_GLM53;
         } else if (ds4_model_is_qwen4() || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN35) {
+            if (ds4_model_is_qwen4_35b() && !qwen4_35b_vision_projector_matches(&e->vision_model)) {
+                fprintf(stderr, "ds4: Qwen4-35B-A3B requires the verified Unsloth mmproj-F16.gguf (SHA-256 mismatch)\n");
+                ds4_engine_close(e); *out = NULL; return 1;
+            }
             qwen4_vision_weights_bind(&e->qwen4_vision_weights, &e->vision_model);
             config_expect_u32("vision projection_dim", e->qwen4_vision_weights.n_out, DS4_N_EMBD);
             e->vision_kind = DS4_VISION_QWEN4;
@@ -76918,12 +76962,16 @@ static int ds4_engine_open_internal(ds4_engine **out,
         vocab_load(&e->vocab, &e->model);
     }
     if (e->vocab.n_vocab > 0) vocab_decoded_piece_cache_init(&e->vocab);
-    if (e->vision_kind == DS4_VISION_QWEN4) {
+    if (e->vision_kind == DS4_VISION_QWEN4 && !opt->inspect_only) {
         e->vision_start_token = vocab_lookup(&e->vocab, "<|vision_start|>");
         e->vision_image_token = vocab_lookup(&e->vocab, "<|image_pad|>");
         e->vision_end_token = vocab_lookup(&e->vocab, "<|vision_end|>");
         if (e->vision_start_token < 0 || e->vision_image_token < 0 || e->vision_end_token < 0)
             ds4_die("Qwen vision markers are missing from the tokenizer");
+        if (ds4_model_is_qwen4_35b() &&
+            (e->vision_start_token != 248053 || e->vision_end_token != 248054 ||
+             e->vision_image_token != 248056))
+            ds4_die("unexpected Qwen4-35B-A3B vision token IDs");
     }
     if ((opt->glm_mtp || (opt->mtp_auto && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_QWEN35)) &&
         ((DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_GLM_DSA && !ds4_model_is_qwen4()) ||
@@ -77739,29 +77787,13 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     e->mtp_model.size - e->mtp_model.tensor_data_pos);
             }
         }
-        if (e->vision_ready && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_QWEN35) {
-#if defined(__APPLE__)
-            e->vision_map_ready = ds4_gpu_set_model_map_range(
-                    e->vision_model.map,
-                    e->vision_model.size,
-                    e->vision_model.tensor_data_pos,
-                    e->vision_model.size - e->vision_model.tensor_data_pos,
-                    e->vision_model.max_tensor_bytes) != 0;
-#else
-            e->vision_map_ready = ds4_gpu_set_aux_model_map_range(
-                    e->vision_model.map,
-                    e->vision_model.size,
-                    e->vision_model.tensor_data_pos,
-                    e->vision_model.size - e->vision_model.tensor_data_pos) != 0;
-#endif
-            if (!e->vision_map_ready) {
-                fprintf(stderr,
-                        "ds4: %s failed to map the GLM-5.3 vision encoder\n",
-                        ds4_backend_name(e->backend));
-                ds4_engine_close(e);
-                *out = NULL;
-                return 1;
-            }
+        if (e->vision_ready && !engine_vision_uses_transient_projector() &&
+            !engine_vision_map_projector(e)) {
+            fprintf(stderr, "ds4: %s failed to map the vision projector\n",
+                    ds4_backend_name(e->backend));
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
         }
         fprintf(stderr, "ds4: %s backend initialized for graph diagnostics\n",
                 ds4_backend_name(e->backend));
@@ -78335,32 +78367,9 @@ static int ds4_engine_vision_encode_image_internal(
         ds4_vision_embedding  *out,
         char                  *error,
         size_t                 error_cap) {
-    if (!e || !image || !out || !e->vision_ready) {
-        if (error && error_cap) snprintf(error, error_cap, "vision encoder is not loaded");
-        return 0;
-    }
-    memset(out, 0, sizeof(*out));
 #ifndef DS4_NO_GPU
-    if (!e->metal_ready) {
-        e->metal_ready = ds4_gpu_init() != 0;
-    }
-    if (e->metal_ready && !e->vision_map_ready) {
-#if defined(__APPLE__)
-        e->vision_map_ready = ds4_gpu_set_model_map_range(
-                e->vision_model.map,
-                e->vision_model.size,
-                e->vision_model.tensor_data_pos,
-                e->vision_model.size - e->vision_model.tensor_data_pos,
-                e->vision_model.max_tensor_bytes) != 0;
-#else
-        e->vision_map_ready = ds4_gpu_set_aux_model_map_range(
-                e->vision_model.map,
-                e->vision_model.size,
-                e->vision_model.tensor_data_pos,
-                e->vision_model.size - e->vision_model.tensor_data_pos) != 0;
-#endif
-    }
-    if (!e->metal_ready || !e->vision_map_ready) {
+    if (!e->metal_ready) e->metal_ready = ds4_gpu_init() != 0;
+    if (!e->metal_ready || !engine_vision_map_projector(e)) {
         if (error && error_cap) {
             snprintf(error, error_cap, "unable to map vision weights on %s",
                      ds4_backend_name(e->backend));
@@ -78512,27 +78521,77 @@ done:
 #endif
 }
 
+#if defined(DS4_HAS_QWEN4_GPU) && !defined(__APPLE__)
+static uint64_t qwen4_cuda_vision_required_bytes(const ds4_engine *e, const ds4_image *image) {
+    uint32_t width, height;
+    if (!ds4_image_qwen3vl_plan(image->width, image->height, 64u, qwen4_vision_max_tokens(),
+                               &width, &height))
+        return UINT64_MAX;
+    const uint32_t patches = (width / 16u) * (height / 16u);
+    const uint64_t scratch = ds4_gpu_qwen4_vision_scratch_bytes(&e->qwen4_vision_weights, patches);
+    const uint64_t projector = e->vision_model.size - e->vision_model.tensor_data_pos;
+    /* Shared cuBLAS workspace and the bounded dense weight conversion tile. */
+    const uint64_t workspace = 256ull * 1048576ull;
+    return ds4_add_sat_u64(ds4_add_sat_u64(projector, scratch), workspace);
+}
+#endif
+
+static bool engine_vision_prepare_output(ds4_engine *e, ds4_vision_embedding *out,
+                                         char *err, size_t errlen) {
+    if (!out) {
+        payload_set_err(err, errlen, "missing vision embedding output");
+        return false;
+    }
+    *out = (ds4_vision_embedding){0};
+    if (!e || !e->vision_ready) {
+        payload_set_err(err, errlen, "vision encoder is not loaded");
+        return false;
+    }
+    if (e->weights_evicted) {
+        payload_set_err(err, errlen, DS4_LIFECYCLE_NOT_RESIDENT);
+        return false;
+    }
+    return true;
+}
+
 static int ds4_engine_vision_encode_image(ds4_engine *e, const ds4_image *image,
         ds4_vision_embedding *out, char *err, size_t errlen) {
-    if (!e) return 0;
-    if (e->weights_evicted) {
-        payload_set_err(err, errlen, DS4_LIFECYCLE_NOT_RESIDENT); return 0;
+    bool suspend = true;
+#ifndef DS4_NO_GPU
+    const uint64_t before = ds4_gpu_tier_free_vram(0);
+    uint64_t required = 0;
+#if defined(DS4_HAS_QWEN4_GPU) && !defined(__APPLE__)
+    if (ds4_model_is_qwen4_35b()) {
+        required = qwen4_cuda_vision_required_bytes(e, image);
+        if (required == UINT64_MAX) {
+            payload_set_err(err, errlen, "Qwen4 image exceeds vision preprocessing limits");
+            return 0;
+        }
+        suspend = required > before;
     }
-#ifndef DS4_NO_GPU
-    uint64_t before = ds4_gpu_tier_free_vram(0);
 #endif
-    if (!engine_vision_suspend_sessions(e, err, errlen)) return 0;
-#ifndef DS4_NO_GPU
-    uint64_t parked = ds4_gpu_tier_free_vram(0);
 #endif
-    int ok = ds4_engine_vision_encode_image_internal(e, image, out, err, errlen);
+    if (suspend && !engine_vision_suspend_sessions(e, err, errlen)) return 0;
+    int ok;
+#ifndef DS4_NO_GPU
+    const uint64_t parked = suspend ? ds4_gpu_tier_free_vram(0) : before;
+    if (required > parked) {
+        payload_set_err(err, errlen, "Qwen4 vision projector and workspace exceed available CUDA memory");
+        ok = 0;
+    } else
+#endif
+    ok = ds4_engine_vision_encode_image_internal(e, image, out, err, errlen);
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN35 && e->vision_map_ready) {
-        if (ds4_gpu_release_aux_model_map(e->vision_model.map)) e->vision_map_ready = false;
-        else { ok = 0; snprintf(err, errlen, "unable to release vision weights before restoring text state"); }
+    if (engine_vision_uses_transient_projector() && e->vision_map_ready) {
+        if (ds4_gpu_release_aux_model_map(e->vision_model.map)) {
+            e->vision_map_ready = false;
+        } else if (ok) {
+            payload_set_err(err, errlen, "unable to release vision weights before restoring text state");
+            ok = 0;
+        }
     }
 #endif
-    if (!engine_vision_resume_sessions(e, err, errlen)) ok = 0;
+    if (!engine_vision_resume_sessions(e, ok ? err : NULL, ok ? errlen : 0)) ok = 0;
 #ifndef DS4_NO_GPU
     if (ds4_env_flag_enabled("DS4_VISION_TIMING", 0))
         fprintf(stderr, "VISION_MEMORY free_before=%" PRIu64 " free_parked=%" PRIu64 " free_restored=%" PRIu64 "\n",
@@ -78549,6 +78608,7 @@ int ds4_engine_vision_encode_file(
         char *error,
         size_t error_cap) {
     DS4_ENGINE_MAINTENANCE_SCOPE(e, 0);
+    if (!engine_vision_prepare_output(e, out, error, error_cap)) return 0;
     ds4_image image = {0};
     if (!ds4_image_decode_file(&image, path, error, error_cap)) return 0;
     int ok = ds4_engine_vision_encode_image(e, &image, out, error, error_cap);
@@ -78564,6 +78624,7 @@ int ds4_engine_vision_encode_memory(
         char *error,
         size_t error_cap) {
     DS4_ENGINE_MAINTENANCE_SCOPE(e, 0);
+    if (!engine_vision_prepare_output(e, out, error, error_cap)) return 0;
     ds4_image image = {0};
     if (!ds4_image_decode_memory(&image, encoded, encoded_len, error, error_cap)) return 0;
     int ok = ds4_engine_vision_encode_image(e, &image, out, error, error_cap);
@@ -81316,53 +81377,82 @@ static void ds4_session_note_prefill_progress(void *ud, const char *event, int c
  * preserves session identity/callbacks and never reuses a compact KV frontier. */
 #include "ds4_lifecycle.inc"
 
-static int engine_vision_resume_sessions(ds4_engine *e, char *err, size_t errlen) {
 #ifndef DS4_NO_GPU
-    if (lifecycle_weight_reclaim_supported(e)) {
-        for (ds4_session *s = e->sessions; s; s = s->engine_next) {
-            if (!s->vision_lifecycle_parked) continue;
-            ds4_status status = lifecycle_resume(s);
-            if (status != DS4_STATUS_OK) {
-                fprintf(stderr, DS4_LIFECYCLE_VISION_RESUME_FAILED,
-                        status, s->ctx_size, s->checkpoint.len);
-                payload_set_err(err, errlen, DS4_LIFECYCLE_RESTORE);
-                return 0;
-            }
-            s->vision_lifecycle_parked = false;
+static bool engine_vision_uses_session_parking(const ds4_engine *e) {
+    return lifecycle_weight_reclaim_supported(e) ||
+           (ds4_model_is_qwen4_35b() && lifecycle_session_supported(e));
+}
+#endif
+
+#ifndef DS4_NO_GPU
+static bool session_resume_vision_graph(ds4_session *s, char *err, size_t errlen) {
+    if (s->vision_lifecycle_parked) {
+        const ds4_status status = lifecycle_resume(s);
+        if (status != DS4_STATUS_OK) {
+            fprintf(stderr, DS4_LIFECYCLE_VISION_RESUME_FAILED,
+                    status, s->ctx_size, s->checkpoint.len);
+            payload_set_err(err, errlen, DS4_LIFECYCLE_RESTORE);
+            return false;
         }
-        return 1;
+        s->vision_lifecycle_parked = false;
+        return true;
     }
+    if (!s->vision_parked) return true;
+
+    ds4_resource_owner_scope owner __attribute__((cleanup(ds4_resource_owner_leave))) =
+        ds4_resource_owner_enter((uint64_t)(uintptr_t)s);
+    if (s->qwen_graph_ready) qwen_graph_free(&s->qwen_graph);
+    s->qwen_graph_ready = qwen_graph_alloc(&s->qwen_graph, (uint32_t)s->ctx_size, s->prefill_cap) &&
+        (!s->vision_parked_mtp ||
+         qwen_graph_enable_mtp(&s->qwen_graph, (uint32_t)s->engine->mtp_draft_tokens));
+    if (!s->qwen_graph_ready) {
+        payload_set_err(err, errlen, "unable to recreate text graph after vision; checkpoint retained");
+        goto fail;
+    }
+    const ds4_session_payload_file *payload = &s->vision_parked_payload;
+    if (payload->path) {
+        FILE *fp = fopen(payload->path, "rb");
+        if (!fp) {
+            payload_set_err(err, errlen, DS4_LIFECYCLE_RESTORE);
+            goto fail;
+        }
+        const int rc = ds4_session_load_payload(s, fp, payload->bytes, err, errlen);
+        fclose(fp);
+        if (rc) goto fail;
+        ds4_session_payload_file_free(&s->vision_parked_payload);
+    }
+    s->vision_parked = false;
+    return true;
+
+fail:
+    qwen_graph_free(&s->qwen_graph);
+    s->qwen_graph_ready = false;
+    return false;
+}
+#endif
+
+static int engine_vision_resume_sessions(ds4_engine *e, char *err, size_t errlen) {
+    bool ok = true;
+#ifndef DS4_NO_GPU
+    /* One failed restore leaves its checkpoint available and must not strand
+     * unrelated sessions that can still be restored. */
     for (ds4_session *s = e->sessions; s; s = s->engine_next) {
-        if (!s->vision_parked) continue;
-        if (s->qwen_graph_ready) qwen_graph_free(&s->qwen_graph);
-        if (!qwen_graph_alloc(&s->qwen_graph, (uint32_t)s->ctx_size, s->prefill_cap) ||
-            (s->vision_parked_mtp && !qwen_graph_enable_mtp(&s->qwen_graph, (uint32_t)e->mtp_draft_tokens))) {
-            qwen_graph_free(&s->qwen_graph); s->qwen_graph_ready = false;
-            snprintf(err, errlen, "unable to recreate text graph after vision; checkpoint retained"); return 0;
-        }
-        s->qwen_graph_ready = true;
-        if (s->vision_parked_payload.path) {
-            FILE *fp = fopen(s->vision_parked_payload.path, "rb");
-            int rc = !fp || ds4_session_load_payload(s, fp, s->vision_parked_payload.bytes, err, errlen);
-            if (fp) fclose(fp);
-            if (rc) return 0;
-            ds4_session_payload_file_free(&s->vision_parked_payload);
-        }
-        s->vision_parked = false;
+        if (!session_resume_vision_graph(s, ok ? err : NULL, ok ? errlen : 0))
+            ok = false;
     }
 #else
     (void)e; (void)err; (void)errlen;
 #endif
-    return 1;
+    return ok;
 }
 
 static int engine_vision_suspend_sessions(ds4_engine *e, char *err, size_t errlen) {
 #ifndef DS4_NO_GPU
-    if (lifecycle_weight_reclaim_supported(e)) {
+    if (engine_vision_uses_session_parking(e)) {
         for (ds4_session *s = e->sessions; s; s = s->engine_next) {
             if (s->lifecycle_parked) continue;
             if (lifecycle_park(s, "/tmp") != DS4_STATUS_OK) {
-                (void)engine_vision_resume_sessions(e, err, errlen);
+                (void)engine_vision_resume_sessions(e, NULL, 0);
                 payload_set_err(err, errlen, DS4_LIFECYCLE_CHECKPOINT); return 0;
             }
             s->vision_lifecycle_parked = true;
@@ -81373,7 +81463,7 @@ static int engine_vision_suspend_sessions(ds4_engine *e, char *err, size_t errle
     for (ds4_session *s = e->sessions; s; s = s->engine_next) {
         if (!s->qwen_graph_ready || s->vision_parked) continue;
         if (s->checkpoint_valid && ds4_session_stage_payload(s, &s->vision_parked_payload, err, errlen)) {
-            (void)engine_vision_resume_sessions(e, err, errlen); return 0;
+            (void)engine_vision_resume_sessions(e, NULL, 0); return 0;
         }
         s->vision_parked_mtp = s->qwen_graph.mtp_ready;
         qwen_graph_free(&s->qwen_graph); s->qwen_graph_ready = false; s->vision_parked = true;

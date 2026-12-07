@@ -241,7 +241,7 @@ static void qwen4_35b_conversation(buf *out, qwen4_prompt_layout *layout,
         int end = i;
         bool sortable = true;
         while (end < msgs->len && !strcmp(msgs->v[end].role, "tool")) {
-            if (qwen4_tool_result_rank(&msgs->v[end], &order) < 0 || msgs->v[end].images.len)
+            if (qwen4_tool_result_rank(&msgs->v[end], &order) < 0)
                 sortable = false;
             end++;
         }

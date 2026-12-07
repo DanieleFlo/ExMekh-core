@@ -19,6 +19,29 @@ static bool same_frontier(ds4_session *session, const ds4_tokens *tokens,
            !memcmp(expected, actual, (size_t)vocab * sizeof(float));
 }
 
+static bool check_visible_suffix_tokens(server *srv, server_slot *slot) {
+    request req = {.qwen4_35b = true};
+    buf rendered = {0};
+    qwen4_data(&rendered, &req.qwen4_prompt, "Discard this prefix.");
+    const size_t begin = rendered.len;
+    qwen4_scaffold(&rendered, &req.qwen4_prompt, "<|im_start|>user\n");
+    qwen4_data(&rendered, &req.qwen4_prompt, "<|im_end|>");
+    req.prompt_text = buf_take(&rendered);
+
+    ds4_tokens expected = {0}, actual = {0};
+    ds4_tokens_copy(&expected, ds4_session_tokens(slot->session));
+    ds4_tokenize_rendered_chat(srv->engine, "<|im_start|>user\n", &expected);
+    ds4_tokenize_text(srv->engine, "<|im_end|>", &expected);
+    const bool match = build_live_prompt_suffix(srv, slot, &req,
+                                                request_rendered_prompt(&req, begin), &actual) &&
+        actual.len == expected.len &&
+        !memcmp(actual.v, expected.v, (size_t)expected.len * sizeof(int));
+    ds4_tokens_free(&expected);
+    ds4_tokens_free(&actual);
+    request_free(&req);
+    return match;
+}
+
 /* Compare the recent ranking, excluding physical cache addresses/occupancy.
  * A child may leave useful weight bytes cached, but must not leave its history
  * in the restored parent's policy. */
@@ -49,7 +72,7 @@ static uint64_t expert_history_hash(void) {
 
 int main(int argc, char **argv) {
 
-    bool mtp = false, embedded_mtp = false;
+    bool mtp = false, embedded_mtp = false, vision_pressure = false;
     const char *vision = NULL, *image = NULL, *support = NULL;
     if (argc < 2) return 2;
     for (int i = 2; i < argc; i++) {
@@ -58,15 +81,20 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--embedded-mtp")) mtp = embedded_mtp = true;
         else if (!strcmp(argv[i], "--vision") && i + 1 < argc) vision = argv[++i];
         else if (!strcmp(argv[i], "--image") && i + 1 < argc) image = argv[++i];
-        else { fprintf(stderr, "usage: %s model [--mtp|--embedded-mtp] [--vision FILE --image FILE]\n", argv[0]); return 2; }
+        else if (!strcmp(argv[i], "--vision-pressure")) vision_pressure = true;
+        else { fprintf(stderr, "usage: %s model [--mtp|--embedded-mtp] [--vision FILE --image FILE [--vision-pressure]]\n", argv[0]); return 2; }
     }
-    if ((vision != NULL) != (image != NULL)) return 2;
+    if ((vision != NULL) != (image != NULL) || (vision_pressure && !image)) return 2;
     const char *ctx_env = getenv("DS4_TEST_CTX");
     int ctx = ctx_env ? parse_int_arg(ctx_env, "DS4_TEST_CTX") : 2048;
     const char *chunk_env = getenv("DS4_TEST_PREFILL_CHUNK");
     const int prefill_chunk = chunk_env ? parse_int_arg(chunk_env, "DS4_TEST_PREFILL_CHUNK") : 256;
     const char *prefix_env = getenv("DS4_TEST_PREFIX_TOKENS");
     int warm_prefix = prefix_env ? parse_int_arg(prefix_env, "DS4_TEST_PREFIX_TOKENS") : 0;
+    if (vision_pressure && !warm_prefix) {
+        fprintf(stderr, "--vision-pressure requires DS4_TEST_PREFIX_TOKENS\n");
+        return 2;
+    }
     ds4_engine *engine = NULL;
     ds4_session *session = NULL;
     ds4_engine_options options = {
@@ -115,9 +143,22 @@ int main(int argc, char **argv) {
             float *before = xmalloc((size_t)vocabulary * sizeof(float));
             float *after = xmalloc((size_t)vocabulary * sizeof(float));
             REQUIRE(ds4_session_copy_logits(session, before, vocabulary) == vocabulary);
-            REQUIRE(ds4_engine_vision_encode_file(engine, image, &embedding, err, sizeof(err)));
-            REQUIRE(same_frontier(session, &prefix, before, after, vocabulary));
+            ds4_gpu_tensor *pressure = NULL;
+            if (vision_pressure) {
+                const uint64_t headroom = 768ull * 1048576ull;
+                const uint64_t free_bytes = ds4_gpu_tier_free_vram(0);
+                if (free_bytes > headroom)
+                    pressure = ds4_gpu_tensor_alloc(free_bytes - headroom);
+                if (!pressure) {
+                    free(before); free(after);
+                    REQUIRE(pressure != NULL);
+                }
+            }
+            const bool encoded = ds4_engine_vision_encode_file(engine, image, &embedding, err, sizeof(err));
+            if (pressure) ds4_gpu_tensor_free(pressure);
+            const bool preserved = encoded && same_frontier(session, &prefix, before, after, vocabulary);
             free(before); free(after);
+            REQUIRE(preserved);
             fprintf(stderr, "PASS vision parking: %d populated text tokens, logits bit-exact\n", warm_prefix);
         } else
         REQUIRE(ds4_engine_vision_encode_file(engine, image, &embedding, err, sizeof(err)));
@@ -140,6 +181,14 @@ int main(int argc, char **argv) {
     expected = xmalloc((size_t)vocab * sizeof(float));
     actual = xmalloc((size_t)vocab * sizeof(float));
     REQUIRE(ds4_session_copy_logits(session, expected, vocab) == vocab);
+    if (!vision) {
+        ds4_vision_embedding output = {.token_count = 1};
+        REQUIRE(!ds4_engine_vision_encode_file(engine, NULL, &output, err, sizeof(err)));
+        REQUIRE(strstr(err, "vision encoder is not loaded") && !output.data && !output.token_count);
+        err[0] = '\0';
+        REQUIRE(same_frontier(session, &prefix, expected, actual, vocab));
+        if (ds4_engine_is_qwen4(engine)) REQUIRE(check_visible_suffix_tokens(&srv, &slot));
+    }
     /* Optional complete multimodal frontier for matched ordinary/experimental
      * runs. Include token IDs so a different MTP frontier cannot pass by
      * comparing distributions belonging to different histories. */

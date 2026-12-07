@@ -29,10 +29,13 @@ from tools.qwen_vision_reference import (
 def load_hf_model(snapshot, mmproj=None):
     from safetensors import safe_open
     from transformers import AutoConfig
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel
+    config = AutoConfig.from_pretrained(snapshot)
+    if config.model_type == "qwen4_moe":
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeVisionModel as VisionModel
+    else:
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel as VisionModel
 
-    cfg = AutoConfig.from_pretrained(snapshot).vision_config
-    model = Qwen4ExpVisionModel(cfg).float().eval()
+    model = VisionModel(config.vision_config).float().eval()
     model.set_attn_implementation("eager")
     if mmproj is not None:
         state = gguf_state(model, mmproj)
@@ -109,13 +112,17 @@ def main():
         action="store_true",
         help="also fail if GGUF-versus-original quality is below --min-cos",
     )
+    ap.add_argument("--gguf-only", action="store_true",
+                    help="run the independent HF tower with GGUF weights, without original shards")
     ap.add_argument("--json-report")
     args = ap.parse_args()
     if args.out and len(args.image) != 1:
         ap.error("--out requires exactly one image")
     if not 0 < args.min_cos <= 1 or not 0 < args.min_tokens <= args.max_tokens:
         ap.error("invalid cosine threshold or token limits")
-    original_model = load_hf_model(args.snapshot)
+    if args.gguf_only and args.require_quality:
+        ap.error("--require-quality needs original safetensors")
+    original_model = None if args.gguf_only else load_hf_model(args.snapshot)
     gguf_model = load_hf_model(args.snapshot, args.mmproj)
     results = []
     with tempfile.TemporaryDirectory(prefix="qwen4-vision-") as directory:
@@ -132,13 +139,6 @@ def main():
             quant, quant_grid = hf_embeddings(
                 args.snapshot, image_path, args.min_tokens, args.max_tokens, gguf_model
             )
-            original, original_grid = hf_embeddings(
-                args.snapshot,
-                image_path,
-                args.min_tokens,
-                args.max_tokens,
-                original_model,
-            )
             result = {
                 "image": image_path,
                 "image_sha256": sha256_file(image_path),
@@ -147,23 +147,32 @@ def main():
                 "implementation": compare(
                     actual, quant, grid, quant_grid, args.min_cos
                 ),
-                "quantization_quality": compare(
-                    quant, original, quant_grid, original_grid, args.min_cos
-                ),
-                "gpu_vs_original": compare(
-                    actual, original, grid, original_grid, args.min_cos
-                ),
             }
+            if original_model is not None:
+                original, original_grid = hf_embeddings(
+                    args.snapshot, image_path, args.min_tokens, args.max_tokens, original_model
+                )
+                result["quantization_quality"] = compare(
+                    quant, original, quant_grid, original_grid, args.min_cos
+                )
+                result["gpu_vs_original"] = compare(
+                    actual, original, grid, original_grid, args.min_cos
+                )
             results.append(result)
             print(json.dumps(result), flush=True)
+    import transformers
+
+    versions = {"transformers": transformers.__version__}
+    for name in ("numpy", "torch", "gguf", "pillow"):
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[name] = "source checkout"
     report = {
         "snapshot": args.snapshot,
         "mmproj": args.mmproj,
         "mmproj_sha256": sha256_file(args.mmproj),
-        "versions": {
-            name: importlib.metadata.version(name)
-            for name in ("numpy", "torch", "transformers", "gguf", "pillow")
-        },
+        "versions": versions,
         "min_cos": args.min_cos,
         "min_tokens": args.min_tokens,
         "max_tokens": args.max_tokens,
@@ -180,7 +189,7 @@ def main():
         for r in results
     ):
         sys.exit("FAIL")
-    print("ok: implementation parity; quantization quality reported separately")
+    print("ok: implementation parity")
 
 
 if __name__ == "__main__":

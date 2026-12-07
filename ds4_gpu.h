@@ -3783,12 +3783,10 @@ int ds4_gpu_qwen4_gdn_front_tensor(
 /* Encode one image: patches [n_patches][3*P*P] in 2x2 window order plus the
  * resampled position embedding [n_patches][n_embd]; out receives
  * [n_patches/4][n_out].  Weights are read from the mapped mmproj GGUF. */
-#ifdef __APPLE__
-/* Metal owns its encoder workspace layout. Invalid dimensions return
- * UINT64_MAX so preflight admission fails before allocating any buffers. */
+/* Device buffers owned by one encode, excluding model and shared CUDA workspace.
+ * Invalid dimensions return UINT64_MAX before any allocation. */
 uint64_t ds4_gpu_qwen4_vision_scratch_bytes(
         const ds4_qwen4_vision_weights *weights, uint32_t patches);
-#endif
 int ds4_gpu_qwen4_vision_encode(float *out, const float *patches, const float *pos_embed, uint32_t n_patches,
                                 uint32_t grid_w, const void *model_map, uint64_t model_size,
                                 const ds4_qwen4_vision_weights *w);
