@@ -297,14 +297,20 @@ class ChatMessage(MessageAttachments):
         }
         return [url for url in self.image_urls if url not in assigned]
 
+    def skill_prompt_for_call(self, call_id: str | None) -> str | None:
+        """Expose the recorded opening instructions for one exact skill invocation."""
+        return RecordedHistory(
+            self.raw_history, self.skill_history_tree
+        ).skill_prompt_for_call(call_id)
+
     def output_for_call(self, call_id: str | None) -> str | None:
         """Resolve one invocation without exposing how its transcripts are stored."""
-        output = RecordedHistory(
+        return RecordedHistory(
             self.raw_history, self.skill_history_tree
-        ).output_for_call(call_id)
-        if output is not None or call_id is None or self.model_context is None:
-            return output
-        return self.model_context.output_for_call(call_id)
+        ).output_for_call(
+            call_id,
+            fallback=self.model_context.output_for_call if self.model_context else None,
+        )
 
     def retained_output_ids(self) -> Iterator[str]:
         yield from RecordedHistory(

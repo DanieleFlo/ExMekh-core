@@ -73,11 +73,32 @@ async def test_user_opens_tool_and_skill_outputs_scrolls_and_closes(output_serve
                 has_text="analysis"
             )
             await expect(skill_header).to_have_attribute("aria-expanded", "false")
+            skill_prompt = skill_header.locator(
+                "+ .skill-activity > .skill-prompt:first-child"
+            )
+            prompt_toggle = skill_prompt.get_by_text("Skill prompt", exact=True)
+            prompt_panel = skill_prompt.locator(".skill-prompt-panel")
+            await expect(prompt_toggle).to_be_hidden()
             await skill_header.focus()
             await skill_header.press("Enter")
             await expect(skill_header).to_have_attribute("aria-expanded", "true")
+            await expect(prompt_toggle).to_be_visible()
+            await expect(prompt_panel).to_be_hidden()
+            await prompt_toggle.click()
+            await expect(prompt_panel).to_be_visible()
+            await expect(
+                prompt_panel.get_by_role("button", name="Copy prompt")
+            ).to_be_visible()
+            await expect(prompt_panel.locator(".output-header")).to_have_count(0)
+            assert await prompt_panel.locator(".output-text").text_content() == (
+                "<header><name>analysis</name><id>skill-instruction</id></header>\n"
+                "Analyze the rendered request.\n"
+                "<available-tools>calculate</available-tools>"
+            )
             await skill_header.press("Space")
             await expect(skill_header).to_have_attribute("aria-expanded", "false")
+            await expect(prompt_toggle).to_be_hidden()
+            await expect(prompt_panel).to_be_hidden()
             skill_result = skill_header.locator("~ .skill-result")
             await expect(skill_result).to_be_visible()
             assert await skill_result.evaluate(

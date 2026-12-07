@@ -301,11 +301,21 @@ async def test_live_e2e_deep_agent_tool_execution() -> None:
 
 
 async def _verify_interactive_file_creation(
-    tmp_path: Path, user_prompt: str, *, settings: ChatSettings | None = None
+    tmp_path: Path,
+    user_prompt: str,
+    *,
+    settings: ChatSettings | None = None,
+    expected_skill: str | None = None,
 ) -> None:
     """Verify the real runner, file effects, history and terminal tool events."""
     tool_events: list[ToolEvent] = []
     snapshots: list[ChatMessage] = []
+    opened_skills: dict[str, str] = {}
+
+    def observe_skill(node: SkillNode, action: str) -> None:
+        if action == "opened" and node.opening_tool_call_id:
+            opened_skills[node.name] = node.opening_tool_call_id
+
     response = await run_agent_turn(
         user_prompt=user_prompt,
         model=config.default_model,
@@ -314,6 +324,7 @@ async def _verify_interactive_file_creation(
         on_token=lambda _: None,
         on_reasoning=lambda *_: None,
         on_tool_event=tool_events.append,
+        on_skill_event=observe_skill,
         on_raw_history=lambda raw, tree: snapshots.append(
             ChatMessage(role="assistant", raw_history=raw, skill_history_tree=tree)
         ),
@@ -340,6 +351,12 @@ async def _verify_interactive_file_creation(
         event.tool_name == "new-file" and event.status == "completed"
         for event in tool_events
     ), tool_events
+    if expected_skill is not None:
+        opening_id = opened_skills.get(expected_skill)
+        assert opening_id is not None, opened_skills
+        prompt = snapshots[-1].skill_prompt_for_call(opening_id)
+        output = snapshots[-1].output_for_call(opening_id)
+        assert prompt and output and prompt != output
     assert response.strip()
 
 
@@ -368,6 +385,7 @@ async def test_live_e2e_single_skill_file_creation(tmp_path: Path) -> None:
         "items=[]. That returns to root and completes the skill invocation. "
         "At root, answer FRONTEND_INTERACTIVE_OK and stop. Never reopen a skill. "
         "Do not use bash, delegate, or create other files.",
+        expected_skill="file-processing",
     )
 
 

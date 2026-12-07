@@ -1004,6 +1004,9 @@ l'interno. Ogni capitolo presuppone quelli precedenti.
 - `agent/src/exmekh_agent/config/execution.py`, `agent/src/exmekh_agent/config/resources/execution.json` — policy dei titoli: sampling, budget, normalizzazione e fallback tramite metodi del tipo di configurazione.
 - `agent/src/exmekh_agent/exmekh_bridge/providers/output_ids.py` — riserva atomica degli ID tokenizer tra processi. `state/chat_store.py` legge le chat salvate per inizializzare la sequenza; messaggi e checkpoint espongono i propri ID conservati.
 - `agent/src/exmekh_agent/exmekh_bridge/history/recorded_history.py` — query pubbliche sulle trascrizioni, sugli output e sulle immagini; la correlazione degli ID legacy è condivisa e non modifica la cronologia. `history/tool_attachments.py` legge i riferimenti alle immagini senza decodificarle. ChatMessage espone raccolta e galleria, senza interpretazione duplicata nel collector o nella UI.
+  Il riquadro mostra le istruzioni registrate nel batch di apertura della
+  singola invocazione. Il risultato della skill viene letto dal suo record di
+  chiusura. I due pannelli mantengono controlli di espansione distinti.
 - `tools/check_product_text.py`, `tests/test_product_text_configuration.py` — gate contro prosa, messaggi, descrizioni, log e tooltip inline nel server di produzione e nei sorgenti Python di agente/libreria, incluse le capability. È eseguito da `make test-product-text` e dalla suite `make test`.
 - `docs/performance/text-configuration-20261014.json` — migrazione aggiuntiva dei testi, confronto dei token C preprocessati CPU/GPU e verifiche di server, agente e gate.
 - `docs/architecture/clean-code-live-review-20261014.md`, `docs/performance/clean-code-live-review-20261014.json` — revisione successiva con modifiche anche alla libreria, wheel verificata, copertura completa, test UI e qualifica CUDA live; include la regressione cancel/auxiliary/steering e il suo fix.

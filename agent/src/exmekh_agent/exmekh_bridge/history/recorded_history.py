@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass, field
-from itertools import chain
+from itertools import chain, takewhile
 from typing import Any
 
 from exmekh_agent.config.formatting import DEFAULTS as FORMAT_DEFAULTS
@@ -17,6 +17,7 @@ from exmekh_agent.exmekh_bridge.history.tool_attachments import (
 )
 from exmekh_agent.exmekh_bridge.history.tool_calls import (
     extract_tool_arguments,
+    parse_tool_calls,
     restore_tool_call_ids,
 )
 
@@ -103,22 +104,78 @@ class RecordedHistory:
 
     def _tool_messages(self) -> Iterator[dict[str, Any]]:
         for scope in self.scopes():
-            correlated = deepcopy(scope)
-            restore_tool_call_ids(correlated)
-            yield from filter(self._is_tool_message, correlated)
+            yield from self._correlated_tool_messages(scope)
+
+    @classmethod
+    def _correlated_tool_messages(
+        cls, scope: list[dict[str, Any]]
+    ) -> Iterator[dict[str, Any]]:
+        correlated = deepcopy(scope)
+        restore_tool_call_ids(correlated)
+        yield from filter(cls._is_tool_message, correlated)
 
     @staticmethod
     def _is_tool_message(message: dict[str, Any]) -> bool:
         return str(message.get("role", "")).lower() in {"tool", "function"}
 
-    def output_for_call(self, call_id: str | None) -> str | None:
+    def skill_prompt_for_call(self, call_id: str | None) -> str | None:
+        """Read the rendered instructions from the skill's opening tool batch."""
         if call_id is None:
             return None
+        skill = self._skill_for_call(call_id)
+        return self._opening_skill_prompt(skill, call_id) if skill is not None else None
+
+    def _skill_for_call(self, call_id: str) -> dict[str, Any] | None:
+        for skill in self._skill_entries():
+            if skill_opening_call_id(skill) == call_id:
+                return skill
+        return None
+
+    @classmethod
+    def _opening_skill_prompt(cls, skill: dict[str, Any], call_id: str) -> str | None:
+        history = iter(skill.get("history") or ())
+        opening = next(history, None)
+        if not opening or str(opening.get("role", "")).lower() != "assistant":
+            return None
+        calls = (
+            parse_tool_calls(opening.get("tool_calls"), generate_missing_ids=False)
+            or []
+        )
+        if not any(call.get_id() == call_id for call in calls):
+            return None
+        batch = [opening, *takewhile(cls._is_tool_message, history)]
+        for message in cls._correlated_tool_messages(batch):
+            content = message.get("content")
+            if (
+                message.get("tool_call_id") == call_id
+                and isinstance(content, str)
+                and content.strip()
+            ):
+                return content
+        return None
+
+    def output_for_call(
+        self,
+        call_id: str | None,
+        *,
+        fallback: Callable[[str], str | None] | None = None,
+    ) -> str | None:
+        if call_id is None:
+            return None
+        skill = self._skill_for_call(call_id)
+        prompt = None
+        if skill is not None:
+            output = skill.get("output")
+            if isinstance(output, str):
+                return output
+            if "output" in skill and output is None:
+                return None
+            prompt = self._opening_skill_prompt(skill, call_id)
         for message in self._tool_messages():
             if message.get("tool_call_id") != call_id:
                 continue
             content = message.get("content")
-            if content is not None:
+            if content is not None and content != prompt:
                 return (
                     content
                     if isinstance(content, str)
@@ -128,11 +185,8 @@ class RecordedHistory:
                         indent=FORMAT_DEFAULTS["indent_spaces"],
                     )
                 )
-        for skill in self._skill_entries():
-            output = skill.get("output")
-            if isinstance(output, str) and skill_opening_call_id(skill) == call_id:
-                return output
-        return None
+        output = fallback(call_id) if fallback is not None else None
+        return output if output != prompt else None
 
     def restored_snapshot(
         self, image_content: dict[str, list[dict[str, Any]]]

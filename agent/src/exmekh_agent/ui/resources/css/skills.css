@@ -182,4 +182,4 @@
     border: 1px solid var(--border-subtle);
     border-radius: 7px;
 }
-.skill-output-expansion > .q-expansion-item__container > .q-item { padding: 4px 0; min-height: 28px; color: var(--text-muted); }
+:is(.skill-output-expansion, .skill-prompt-expansion) > .q-expansion-item__container > .q-item { padding: 4px 0; min-height: 28px; color: var(--text-muted); }

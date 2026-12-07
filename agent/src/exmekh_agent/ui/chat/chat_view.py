@@ -1271,7 +1271,7 @@ class ChatViewComponent:
                 with ui.column().classes(
                     UI_PRESENTATION["render_skill_node.classes.output"]
                 ):
-                    self._render_scoped_output(
+                    self._render_scoped_text(
                         ui_text("chat.chat_view.skill_output"),
                         output_key,
                         self._output_for_call(node.opening_tool_call_id),
@@ -1314,6 +1314,7 @@ class ChatViewComponent:
                 )
 
     def _render_skill_activity(self, node: SkillNode) -> None:
+        self._render_skill_prompt(node)
         activities = (
             self._rendering_timeline.skill_activity(node)
             if self._rendering_timeline is not None
@@ -1442,7 +1443,7 @@ class ChatViewComponent:
                 else:
                     output = self._output_for_call(event.tool_call_id)
                     self._render_turn_activity(message, omit_answer=True)
-                    self._render_scoped_output(
+                    self._render_scoped_text(
                         ui_text("chat.chat_view.sub_agent_output"),
                         f"sub-agent-output:{message.id}",
                         output
@@ -1482,7 +1483,7 @@ class ChatViewComponent:
             header = render_applied_compaction(record).classes(
                 UI_PRESENTATION["render_tool_event.classes.tool_output_toggle"]
             )
-            panel = self._render_invocation_output(output, "compaction-output-panel")
+            panel = self._render_invocation_panel(output, "compaction-output-panel")
         key = f"compaction:{record.id}"
         Disclosure(
             header,
@@ -1496,39 +1497,65 @@ class ChatViewComponent:
         message = self._rendering_message
         return message.output_for_call(call_id) if message else None
 
-    def _render_scoped_output(self, title: str, key: str, output: str | None) -> None:
+    def _render_skill_prompt(self, node: SkillNode) -> None:
+        message = self._rendering_message
+        if message is None:
+            return
+        prompt = message.skill_prompt_for_call(node.opening_tool_call_id)
+        if prompt is None:
+            return
+        with ui.column().classes(UI_PRESENTATION["render_skill_node.classes.prompt"]):
+            self._render_scoped_text(
+                ui_text("chat.chat_view.skill_prompt"),
+                f"skill-prompt:{node.id}",
+                prompt,
+                kind="prompt",
+            )
+
+    def _render_scoped_text(
+        self,
+        title: str,
+        key: str,
+        text: str | None,
+        *,
+        kind: Literal["output", "prompt"] = "output",
+    ) -> None:
         with (
             ui.expansion(
                 title,
-                icon=UI_PRESENTATION["render_skill_node.icon.output"],
+                icon=UI_PRESENTATION[f"render_skill_node.icon.{kind}"],
                 value=self._disclosures.is_expanded(key),
                 on_value_change=lambda event: self._disclosures.set_expanded(
                     key, event.value
                 ),
             )
             .props(UI_PRESENTATION["render_skill_node.props.dense"])
-            .classes(
-                UI_PRESENTATION[
-                    "render_skill_node.classes.skill_output_expansion_w_full_text_xs"
-                ]
-            )
+            .classes(UI_PRESENTATION[f"render_skill_node.classes.{kind}_expansion"])
         ):
-            self._render_invocation_output(output, "skill-output-panel")
+            self._render_invocation_panel(text, f"skill-{kind}-panel", kind=kind)
 
     @staticmethod
-    def _render_invocation_output(output: str | None, panel_class: str) -> ui.column:
+    def _render_invocation_panel(
+        text: str | None,
+        panel_class: str,
+        *,
+        kind: Literal["output", "prompt"] = "output",
+    ) -> ui.column:
+        body = (
+            render_html("shared/raw_output.html", body=text)
+            if kind == "prompt" and text is not None
+            else format_output_html(text, show_response=True)
+        )
         with ui.column().classes(f"invocation-output-panel {panel_class}") as panel:
-            ui.html(format_output_html(output, show_response=True)).classes(
-                UI_PRESENTATION["render_output_panel.classes.w_full"]
-            )
-            if output is not None:
+            ui.html(body).classes(UI_PRESENTATION["render_output_panel.classes.w_full"])
+            if text is not None:
                 ui.button(
                     icon=UI_PRESENTATION["render_output_panel.icon.content_copy"],
-                    on_click=lambda: ui.clipboard.write(output),
+                    on_click=lambda: ui.clipboard.write(text),
                 ).props(
-                    UI_PRESENTATION[
-                        "render_output_panel.props.flat_round_dense_size_xs_aria_label_copy_outp"
-                    ]
+                    UI_PRESENTATION["render_output_panel.props.copy"].format(
+                        label=ui_text(f"chat.chat_view.copy_{kind}")
+                    )
                 ).classes(
                     UI_PRESENTATION["render_output_panel.classes.output_copy_button"]
                 )
@@ -1634,7 +1661,7 @@ class ChatViewComponent:
             with ui.column().classes(UI_PRESENTATION["tool_details.classes"]) as panel:
                 if arguments_json and not RecordedToolOutput.has_arguments(output):
                     self._render_tool_parameters(ev, arguments_json)
-                self._render_invocation_output(output, "tool-output-panel")
+                self._render_invocation_panel(output, "tool-output-panel")
             tool_row.classes(
                 UI_PRESENTATION["render_tool_event.classes.tool_output_toggle"]
             )

@@ -136,6 +136,12 @@ def seed() -> None:
     }
     inner_history = [
         history[-3],
+        {
+            "role": "tool",
+            "tool_call_id": "skill-call",
+            "name": "analysis",
+            "content": "<header><name>analysis</name><id>skill-instruction</id></header>\nAnalyze the rendered request.\n<available-tools>calculate</available-tools>",
+        },
         {"role": "user", "content": "Analyze"},
         {
             "role": "tool",

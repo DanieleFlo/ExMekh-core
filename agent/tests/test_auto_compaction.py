@@ -478,6 +478,15 @@ def test_nested_skills_keep_original_outputs_after_compaction_and_reload(
     assert message.model_context is not None
     timeline = message.execution_timeline(include_stream=True)
     skills = {node.path: node for root in message.skills for node in root.iter_nodes()}
+    for opening_id in ("open", "nested-open"):
+        prompt = message.skill_prompt_for_call(opening_id)
+        opening_request = next(
+            part
+            for request in probe.requests
+            for part in request.get_messages()
+            if isinstance(part, ToolMessage) and part.get_tool_call_id() == opening_id
+        )
+        assert prompt == opening_request.get_message()
     nested_records = [
         record for record in message.model_context.compactions if record.depth > 0
     ]

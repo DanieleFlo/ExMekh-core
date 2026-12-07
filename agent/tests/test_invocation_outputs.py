@@ -135,6 +135,82 @@ def test_compacted_skill_uses_saved_return_by_opening_call_id():
     assert message.output_for_call("unrelated") is None
 
 
+def test_skill_prompt_matches_the_opening_batch_in_legacy_nested_history():
+    final = "Completed research"
+    instructions = "Search within Europe.\n<tools>inspect-file</tools>"
+    message = ChatMessage(
+        role="assistant",
+        raw_history=[{"role": "tool", "tool_call_id": "nested", "content": final}],
+        skill_history_tree=[
+            {
+                "skill": "parent",
+                "children": [
+                    {
+                        "skill": "research",
+                        "history": [
+                            {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    {"id": "other", "name": "inspect-file"},
+                                    {"id": "nested", "name": "research"},
+                                ],
+                            },
+                            {"role": "tool", "content": "Other tool result"},
+                            {
+                                "role": "function",
+                                "name": "research",
+                                "content": instructions,
+                            },
+                        ],
+                        "output": final,
+                    },
+                    {
+                        "skill": "research",
+                        "opening_tool_call_id": "without-prompt",
+                        "history": [
+                            {
+                                "role": "tool",
+                                "tool_call_id": "without-prompt",
+                                "content": "A legacy tool record without an opening assistant message",
+                            }
+                        ],
+                        "output": final,
+                    },
+                ],
+            }
+        ],
+    )
+    assert message.skill_prompt_for_call("nested") == instructions
+    assert message.output_for_call("nested") == final
+    assert message.skill_prompt_for_call("without-prompt") is None
+    assert message.skill_prompt_for_call("other") is None
+    assert message.skill_prompt_for_call(None) is None
+
+
+@pytest.mark.parametrize(
+    "result", ["Return these instructions.", "Work finished.", None]
+)
+def test_skill_prompt_and_output_are_distinct_records(result):
+    opening = [
+        {"role": "assistant", "tool_calls": [{"id": "open", "name": "research"}]},
+        {
+            "role": "tool",
+            "tool_call_id": "open",
+            "content": "Return these instructions.",
+        },
+    ]
+    message = ChatMessage(
+        role="assistant",
+        raw_history=opening,
+        model_context=ModelContextCheckpoint(history=opening),
+        skill_history_tree=[
+            {"skill": "research", "history": opening, "output": result}
+        ],
+    )
+    assert message.skill_prompt_for_call("open") == "Return these instructions."
+    assert message.output_for_call("open") == result
+
+
 def test_invocation_details_can_be_recovered_from_checkpoint_replacements():
     message = ChatMessage(
         role="assistant",

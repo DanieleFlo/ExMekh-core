@@ -110,9 +110,12 @@ async def test_projects_show_more_chats_independently_and_have_jump_dots(tmp_pat
                 await expect(core.locator(".sidebar-item")).to_have_count(5)
 
                 await page.set_viewport_size({"width": 390, "height": 660})
-                menu = page.get_by_role("button", name="Open projects menu")
-                if not await rail.is_visible():
-                    await menu.click()
+                # The breakpoint watcher closes the desktop drawer asynchronously.
+                closed_mobile_drawer = page.locator(
+                    "aside.q-drawer--mobile.q-layout--prevent-focus .lm-sidebar"
+                )
+                await expect(closed_mobile_drawer).to_have_count(1)
+                await page.get_by_role("button", name="Open projects menu").click()
                 await expect(rail).to_be_visible()
                 await core_dot.click()
                 await page.wait_for_function(
