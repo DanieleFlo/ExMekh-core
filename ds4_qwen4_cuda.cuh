@@ -2367,7 +2367,8 @@ static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,
          * as logical quota, otherwise a full cold prefill can cache experts
          * before the dense projections fit. The reserve shrinks as they load. */
         dst = cuda_model_arena_alloc(bytes, "Qwen routed expert",
-                                    reserve > dense_reserved ? reserve - dense_reserved : 0);
+                                    reserve > dense_reserved ? reserve - dense_reserved : 0,
+                                    g_qwen4_reclaimable_experts);
     }
     if (!dst) {
         if ((stable_prefill && !stable_layers.empty()) || prefill_mode == EXPERT_PREFILL_ADMIT_FILL) return 1;
@@ -4772,6 +4773,7 @@ extern "C" int ds4_gpu_qwen4_expert_state_import(const void *buffer, uint64_t by
 #include "ds4_qwen4_tuning.cuh"
 #include "ds4_qwen4_hybrid.cuh"
 #include "ds4_qwen4_profile.cuh"
+#include "ds4_qwen4_reclaim.cuh"
 
 /* Low-level diagnostic used by the CUDA primitive gate. Exercise mixed
  * DMA, publication inside a batch and reuse beyond both 64 MiB buffers. */

@@ -702,12 +702,19 @@ typedef struct {
     const char *directory;
     ds4_session_checkpoint *checkpoint;
     bool released;
+#if !defined(__APPLE__) && !defined(DS4_NO_GPU) && !defined(DS4_ROCM_BUILD)
+    ds4_gpu_qwen4_expert_reclaim *experts;
+    size_t expert_group;
+#endif
 } lifecycle_reclaim_context;
 struct ds4_engine_reclaim {
     char *directory;
     size_t count;
     ds4_execution_victim victims[DS4_EXECUTOR_MAX_VICTIMS];
     lifecycle_reclaim_context contexts[DS4_EXECUTOR_MAX_VICTIMS];
+#if !defined(__APPLE__) && !defined(DS4_NO_GPU) && !defined(DS4_ROCM_BUILD)
+    ds4_gpu_qwen4_expert_reclaim *experts;
+#endif
 };
 static ds4_status lifecycle_reclaim_quiesce(void *opaque) {
     lifecycle_reclaim_context *c = opaque;
@@ -755,12 +762,52 @@ static void lifecycle_reclaim_discard(void *opaque) {
     ds4_session_checkpoint_free(c->checkpoint);
     c->checkpoint = NULL;
 }
+static uint64_t lifecycle_round_trip_cost(uint64_t bytes) {
+    return bytes <= UINT64_MAX / 2 ? bytes * 2 : UINT64_MAX;
+}
+#if !defined(__APPLE__) && !defined(DS4_NO_GPU) && !defined(DS4_ROCM_BUILD)
+/* Reserve slots for whole weights, the inactive adapter, and the three Image
+ * component caches used by its admission fallback. */
+enum { LIFECYCLE_EXPERT_VICTIM_RESERVE = 5 };
+
+static ds4_status lifecycle_reclaim_experts(void *opaque) {
+    lifecycle_reclaim_context *c = opaque;
+    DS4_ENGINE_MAINTENANCE_SCOPE(c->engine, DS4_STATUS_BUSY);
+    return ds4_gpu_qwen4_expert_reclaim_release(c->experts, c->expert_group);
+}
+
+static ds4_status lifecycle_add_expert_victims(ds4_engine_reclaim *a, ds4_engine *e) {
+    if (e->backend != DS4_BACKEND_CUDA) return DS4_STATUS_OK;
+    const size_t limit = DS4_EXECUTOR_MAX_VICTIMS - LIFECYCLE_EXPERT_VICTIM_RESERVE;
+    if (a->count >= limit) return DS4_STATUS_OK;
+    ds4_status status = ds4_gpu_qwen4_expert_reclaim_plan(&a->experts, limit - a->count);
+    if (status) return status;
+    uint64_t bytes, reload;
+    for (size_t group = 0; ds4_gpu_qwen4_expert_reclaim_query(a->experts, group, &bytes, &reload); group++) {
+        const size_t i = a->count++;
+        a->contexts[i] = (lifecycle_reclaim_context){
+            .engine = e, .experts = a->experts, .expert_group = group};
+        a->victims[i] = (ds4_execution_victim){
+            .kind = DS4_RECLAIM_CACHE,
+            .cost_reclaim = true,
+            .reclaimed.bytes = {[DS4_MEMORY_DEVICE] = bytes},
+            .cost = lifecycle_round_trip_cost(reload),
+            .context = &a->contexts[i],
+            .release = lifecycle_reclaim_experts};
+    }
+    return DS4_STATUS_OK;
+}
+#endif
+
 ds4_status ds4_engine_reclaim_close(ds4_engine_reclaim *a) {
     if (!a)
         return DS4_STATUS_OK;
     for (size_t i = 0; i < a->count; i++)
         if (a->contexts[i].released || a->contexts[i].checkpoint)
             return DS4_STATUS_BUSY;
+#if !defined(__APPLE__) && !defined(DS4_NO_GPU) && !defined(DS4_ROCM_BUILD)
+    ds4_gpu_qwen4_expert_reclaim_close(a->experts);
+#endif
     free(a->directory);
     free(a);
     return DS4_STATUS_OK;
@@ -823,7 +870,7 @@ ds4_status ds4_engine_reclaim_create(ds4_engine_reclaim **out, ds4_engine *e,
                                          ? memory.payload + DS4_CHECKPOINT_HEADER_BYTES
                                          : 0,
                                  [DS4_MEMORY_HOST] = DS4_SESSION_IO_CHUNK},
-            .cost = memory.payload <= UINT64_MAX / 2 ? memory.payload * 2 : UINT64_MAX,
+            .cost = lifecycle_round_trip_cost(memory.payload),
             .context = &a->contexts[i],
             .quiesce = lifecycle_reclaim_quiesce,
             .save = lifecycle_reclaim_save,
@@ -831,6 +878,13 @@ ds4_status ds4_engine_reclaim_create(ds4_engine_reclaim **out, ds4_engine *e,
             .restore = lifecycle_reclaim_restore,
             .discard = lifecycle_reclaim_discard};
     }
+#if !defined(__APPLE__) && !defined(DS4_NO_GPU) && !defined(DS4_ROCM_BUILD)
+    ds4_status status = lifecycle_add_expert_victims(a, e);
+    if (status) {
+        ds4_engine_reclaim_close(a);
+        return status;
+    }
+#endif
     if (!lifecycle_weight_reclaim_supported(e)) {
         *out = a;
         return DS4_STATUS_OK;

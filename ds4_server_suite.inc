@@ -379,6 +379,7 @@ struct suite_operation {
     ds4_engine_reclaim *reclaim;
     ds4_execution_victim victims[DS4_EXECUTOR_MAX_VICTIMS];
     size_t victim_count;
+    uint32_t expert_victim_mask;
     ds4_qwen_image_job *image;
     ds4_qwen_image_admission image_admission;
     ds4_gemma_multimodal_input *input;
@@ -393,6 +394,7 @@ struct suite_operation {
     bool media_decode_error;
     double load_seconds[3], phase_seconds[4];
     uint64_t media_tokens[3];
+    uint64_t reclaimed_device_bytes, reclaimed_expert_bytes;
 };
 /* Publish a coherent snapshot when a batch item or its work changes. */
 static void suite_progress_publish(job *j, const ds4_operation_progress *update,
@@ -544,9 +546,18 @@ static ds4_status suite_collect_victims(suite_operation *o) {
     size_t count = 0;
     const ds4_execution_victim *v = ds4_engine_reclaim_victims(o->reclaim, &count);
     for (size_t i = 0; i < count; i++) {
-        if (embedding && v[i].kind != DS4_RECLAIM_SESSION) continue;
+        const bool expert_cache = v[i].kind == DS4_RECLAIM_CACHE && v[i].cost_reclaim;
+        if (embedding && v[i].kind != DS4_RECLAIM_SESSION && !expert_cache) continue;
         if (o->victim_count == DS4_EXECUTOR_MAX_VICTIMS) return DS4_STATUS_UNSUPPORTED;
-        o->victims[o->victim_count++] = v[i];
+        const size_t slot = o->victim_count++;
+        o->victims[slot] = v[i];
+        if (expert_cache) {
+            o->expert_victim_mask |= UINT32_C(1) << slot;
+            if (ds4_env_flag_enabled("DS4_CUDA_QWEN4_CACHE_STATS", 0))
+                server_log(DS4_LOG_DEFAULT, "ds4-server: suite expert cache candidate=%zu bytes=%llu cost=%llu\n",
+                           i, (unsigned long long)v[i].reclaimed.bytes[DS4_MEMORY_DEVICE],
+                           (unsigned long long)v[i].cost);
+        }
     }
     if (handoff) return DS4_STATUS_OK;
     uint64_t bytes = 0;

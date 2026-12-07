@@ -890,7 +890,7 @@ ds4_cuda.o: ds4_cuda.cu ds4_read_queue.h ds4_qwen4_expert_cache.h ds4_qwen4_cpu.
 	$(NVCC) $(NVCCFLAGS) -c -o $@ ds4_cuda.cu
 
 ds4_cuda.o: ds4_qwen4_ranks.cuh
-ds4_cuda.o: ds4_qwen4_ring.cuh
+ds4_cuda.o: ds4_qwen4_ring.cuh ds4_qwen4_reclaim.cuh
 
 
 ds4_qwen4_cpu.o: ds4_qwen4_cpu.c ds4_qwen4_cpu.h ds4_qwen4_cpu_internal.h ds4_qwen4_cpu_sign_masks.inc ds4_iq2_tables_cuda.inc

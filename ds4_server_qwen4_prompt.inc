@@ -4,11 +4,12 @@
 static void qwen4_segment_append(buf *out, qwen4_prompt_layout *layout,
                                  const char *text, size_t len, bool control) {
     if (!len) return;
+    buf_append(out, text, len);
+    if (!layout) return;
     if (layout->len == layout->cap) {
         layout->cap = layout->cap ? layout->cap * 2 : 32;
         layout->v = xrealloc(layout->v, layout->cap * sizeof(layout->v[0]));
     }
-    buf_append(out, text, len);
     layout->v[layout->len++] = (qwen4_prompt_segment){out->len, control};
 }
 
@@ -35,6 +36,27 @@ static void qwen4_tokenize_range(ds4_engine *e, const char *text,
         }
         pos = seg.end;
     }
+}
+
+static bool qwen4_layout_has_control_boundary(const qwen4_prompt_layout *layout,
+                                              size_t offset) {
+    if (!layout) return false;
+    for (size_t i = 0, pos = 0; i < layout->len; i++) {
+        if (pos == offset) return layout->v[i].control;
+        if (pos > offset) break;
+        pos = layout->v[i].end;
+    }
+    return false;
+}
+
+static bool qwen4_layout_has_turn_end_boundary(const qwen4_prompt_layout *layout,
+                                               const char *text, size_t len,
+                                               size_t offset) {
+    static const char turn_end[] = "<|im_end|>\n";
+    const size_t turn_end_len = sizeof(turn_end) - 1;
+    return text && offset + turn_end_len <= len &&
+           qwen4_layout_has_control_boundary(layout, offset) &&
+           memcmp(text + offset, turn_end, turn_end_len) == 0;
 }
 
 /* Match the reference JSON separators while keeping the parser's number
@@ -115,6 +137,76 @@ static void qwen4_35b_call(buf *out, qwen4_prompt_layout *layout,
     buf_free(&body);
 }
 
+static const char *qwen4_find_raw_call_close(const char *body) {
+    static const char close_tag[] = "</tool_call>";
+    static const char fn_end[] = "</function>";
+    static const char param_start[] = "<parameter=";
+    static const char param_end[] = "</parameter>";
+    const char *scan = body;
+    while (*scan) {
+        const char *ps = strstr(scan, param_start);
+        const char *fe = strstr(scan, fn_end);
+        if (fe && (!ps || fe < ps))
+            return strstr(fe + sizeof(fn_end) - 1, close_tag);
+        if (!ps)
+            return strstr(scan, close_tag);
+        const char *pe = strstr(ps + sizeof(param_start) - 1, param_end);
+        if (!pe)
+            return strstr(ps, close_tag);
+        scan = pe + sizeof(param_end) - 1;
+    }
+    return NULL;
+}
+
+/* Replay a server-generated Qwen4 tool block from tool_memory verbatim while
+ * keeping only outer <tool_call> and </tool_call> tags as control segments. */
+static void qwen4_35b_raw_calls(buf *out, qwen4_prompt_layout *layout,
+                                const char *raw) {
+    static const char open_tag[] = "<tool_call>";
+    static const char close_tag[] = "</tool_call>";
+    const char *p = raw;
+    while (p && *p) {
+        const char *open = strstr(p, open_tag);
+        if (!open) {
+            qwen4_data(out, layout, p);
+            break;
+        }
+        if (open > p) qwen4_segment_append(out, layout, p, (size_t)(open - p), false);
+        qwen4_scaffold(out, layout, open_tag);
+        const char *body = open + sizeof(open_tag) - 1;
+        const char *close = qwen4_find_raw_call_close(body);
+        if (!close) {
+            qwen4_data(out, layout, body);
+            break;
+        }
+        if (close > body) qwen4_segment_append(out, layout, body, (size_t)(close - body), false);
+        qwen4_scaffold(out, layout, close_tag);
+        p = close + sizeof(close_tag) - 1;
+    }
+}
+
+static void qwen4_35b_append_calls(buf *out, qwen4_prompt_layout *layout,
+                                   const tool_calls *calls) {
+    if (!calls || calls->len <= 0) return;
+    if (calls->raw_tool_text && calls->raw_tool_text[0]) {
+        qwen4_35b_raw_calls(out, layout, calls->raw_tool_text);
+        return;
+    }
+    for (int i = 0; i < calls->len; i++) qwen4_35b_call(out, layout, &calls->v[i]);
+}
+
+/* Qwen4-35B stops before evaluating <|im_end|>, so the visible assistant suffix
+ * ends right before <|im_end|>\n on the next request's control boundary. */
+static char *qwen4_35b_visible_assistant_suffix(ds4_think_mode think_mode,
+                                                const char *content,
+                                                const tool_calls *calls) {
+    buf suffix = {0};
+    if (ds4_think_mode_enabled(think_mode)) buf_puts(&suffix, "</think>");
+    append_trimmed_text(&suffix, content);
+    qwen4_35b_append_calls(&suffix, NULL, calls);
+    return buf_take(&suffix);
+}
+
 static void qwen4_35b_system(buf *out, qwen4_prompt_layout *layout,
                              const char *content, const char *schemas) {
     qwen4_scaffold(out, layout, "<|im_start|>system\n");
@@ -166,7 +258,7 @@ static void qwen4_35b_message(buf *out, qwen4_prompt_layout *layout,
         buf_free(&value);
         qwen4_scaffold(out, layout, "</think>");
         qwen4_35b_content(out, layout, m, true);
-        for (int i = 0; i < m->calls.len; i++) qwen4_35b_call(out, layout, &m->calls.v[i]);
+        qwen4_35b_append_calls(out, layout, &m->calls);
         qwen4_scaffold(out, layout, "<|im_end|>");
         qwen4_scaffold(out, layout, "\n");
     } else if (strcmp(m->role, "user")) {

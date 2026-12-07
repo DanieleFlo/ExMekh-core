@@ -72,7 +72,7 @@ static uint64_t expert_history_hash(void) {
 
 int main(int argc, char **argv) {
 
-    bool mtp = false, embedded_mtp = false, vision_pressure = false;
+    bool mtp = false, embedded_mtp = false, vision_pressure = false, reclaim_experts = false;
     const char *vision = NULL, *image = NULL, *support = NULL;
     if (argc < 2) return 2;
     for (int i = 2; i < argc; i++) {
@@ -82,7 +82,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--vision") && i + 1 < argc) vision = argv[++i];
         else if (!strcmp(argv[i], "--image") && i + 1 < argc) image = argv[++i];
         else if (!strcmp(argv[i], "--vision-pressure")) vision_pressure = true;
-        else { fprintf(stderr, "usage: %s model [--mtp|--embedded-mtp] [--vision FILE --image FILE [--vision-pressure]]\n", argv[0]); return 2; }
+        else if (!strcmp(argv[i], "--reclaim-experts")) vision_pressure = reclaim_experts = true;
+        else { fprintf(stderr, "usage: %s model [--mtp|--embedded-mtp] [--vision FILE --image FILE [--vision-pressure|--reclaim-experts]]\n", argv[0]); return 2; }
     }
     if ((vision != NULL) != (image != NULL) || (vision_pressure && !image)) return 2;
     const char *ctx_env = getenv("DS4_TEST_CTX");
@@ -105,6 +106,7 @@ int main(int argc, char **argv) {
         .backend = DS4_BACKEND_CUDA,
 #endif
         .prefill_chunk = (uint32_t)prefill_chunk,
+        .qwen4_reclaimable_experts = reclaim_experts,
     };
     server srv = {0}; server_slot slot = {0};
     pthread_mutex_init(&srv.tool_mu, NULL);
@@ -154,12 +156,21 @@ int main(int argc, char **argv) {
                     REQUIRE(pressure != NULL);
                 }
             }
+            ds4_resource_totals weights_before = {0}, weights_after = {0};
+            ds4_resources *resources = ds4_engine_resources(engine);
+            if (reclaim_experts)
+                ds4_resources_totals(resources, DS4_RESOURCE_OWNER_LEGACY_WEIGHTS, &weights_before);
             const bool encoded = ds4_engine_vision_encode_file(engine, image, &embedding, err, sizeof(err));
+            if (reclaim_experts)
+                ds4_resources_totals(resources, DS4_RESOURCE_OWNER_LEGACY_WEIGHTS, &weights_after);
             if (pressure) ds4_gpu_tensor_free(pressure);
             const bool preserved = encoded && same_frontier(session, &prefix, before, after, vocabulary);
             free(before); free(after);
             REQUIRE(preserved);
-            fprintf(stderr, "PASS vision parking: %d populated text tokens, logits bit-exact\n", warm_prefix);
+            if (reclaim_experts)
+                REQUIRE(weights_after.allocated[DS4_MEMORY_DEVICE] <
+                        weights_before.allocated[DS4_MEMORY_DEVICE]);
+            fprintf(stderr, "PASS vision under pressure: %d populated text tokens, logits bit-exact\n", warm_prefix);
         } else
         REQUIRE(ds4_engine_vision_encode_file(engine, image, &embedding, err, sizeof(err)));
         const char *parts[] = {"Describe this image.", ""};

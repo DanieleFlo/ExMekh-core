@@ -67,6 +67,17 @@ void ds4_gpu_legacy_model_release(void);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
 /* Engine capability: select only for Flash on a single CUDA device. */
 int ds4_gpu_qwen4_set_tiered_cache(bool enabled);
+void ds4_gpu_qwen4_set_reclaimable_experts(bool enabled);
+
+/* The CUDA engine owns the cache. An idle engine can offer disjoint groups
+ * whose physical arenas outlive the plan until released under maintenance. */
+typedef struct ds4_gpu_qwen4_expert_reclaim ds4_gpu_qwen4_expert_reclaim;
+ds4_status ds4_gpu_qwen4_expert_reclaim_plan(ds4_gpu_qwen4_expert_reclaim **, size_t max_groups);
+bool ds4_gpu_qwen4_expert_reclaim_query(const ds4_gpu_qwen4_expert_reclaim *, size_t group,
+                                       uint64_t *device_bytes, uint64_t *reload_bytes);
+ds4_status ds4_gpu_qwen4_expert_reclaim_release(ds4_gpu_qwen4_expert_reclaim *, size_t group);
+void ds4_gpu_qwen4_expert_reclaim_close(ds4_gpu_qwen4_expert_reclaim *);
+ds4_status ds4_gpu_qwen4_expert_reclaim_idle(uint64_t shortfall, uint64_t *reclaimed);
 int ds4_gpu_device_memory_info(uint64_t *free_bytes, uint64_t *total_bytes);
 int ds4_gpu_qwen4_set_memory_plan(uint64_t weight_limit_bytes,
                                   uint64_t expert_budget_bytes,

@@ -70,7 +70,50 @@ static void budgets(ds4_resources *r, uint64_t bytes) {
     ds4_resource_budget budget = {.limit=bytes};
     assert(!ds4_resources_set_budget(r, DS4_MEMORY_DEVICE, &budget));
 }
+static void test_disposable_cache(void) {
+    ds4_resources *resources = NULL;
+    assert(!ds4_resources_create(&resources));
+    fixture session = {.resources=resources, .owner=10, .bytes=40};
+    fixture cache = {.resources=resources, .owner=11, .bytes=30};
+    assert(!load(&session) && !load(&cache));
+    budgets(resources, 100);
+
+    ds4_execution_step steps[] = {
+        {.id=17, .working.bytes={[DS4_MEMORY_DEVICE]=25}},
+        {.id=17, .working.bytes={[DS4_MEMORY_DEVICE]=55}},
+    };
+    ds4_execution_variant variants[] = {
+        {.steps=&steps[0], .step_count=1, .cost=20, .streamed=true},
+        {.steps=&steps[1], .step_count=1, .cost=1},
+    };
+    ds4_execution_victim victims[] = {
+        {.kind=DS4_RECLAIM_SESSION, .reclaimed.bytes={[DS4_MEMORY_DEVICE]=40},
+         .cost=5, .context=&session, .quiesce=ready, .save=save, .release=release,
+         .restore=restore, .discard=discard},
+        {.kind=DS4_RECLAIM_CACHE, .reclaimed.bytes={[DS4_MEMORY_DEVICE]=30},
+         .cost=4, .context=&cache, .release=release},
+    };
+    ds4_execution_request request = {
+        .variants=variants, .variant_count=2, .victims=victims, .victim_count=2,
+        .previous_victims=1, .hysteresis_cost=10,
+    };
+    ds4_execution_plan plan;
+    assert(!ds4_execution_plan_build(resources, &request, &plan));
+    assert(plan.variant == 0 && plan.victims == 0);
+    victims[1].cost_reclaim = true;
+    assert(!ds4_execution_plan_build(resources, &request, &plan));
+    assert(plan.variant == 1 && plan.victims == 2 && plan.cost == 5);
+    variants[0].cost = 5;
+    assert(!ds4_execution_plan_build(resources, &request, &plan));
+    assert(plan.variant == 0 && plan.victims == 0);
+    victims[0].cost_reclaim = true;
+    assert(ds4_execution_plan_build(resources, &request, &plan) == DS4_STATUS_INVALID);
+    assert(!release(&cache) && !release(&session));
+    assert(!ds4_resources_close(resources));
+}
+
 int main(void) {
+    test_disposable_cache();
     ds4_resources *resources = NULL;
     ds4_runtime *runtime = NULL;
     assert(!ds4_resources_create(&resources) && !ds4_runtime_create(&runtime, NULL, NULL));

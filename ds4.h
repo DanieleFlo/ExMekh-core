@@ -233,6 +233,7 @@ typedef struct {
     ds4_tp_options tp;
     const char *ple_path;       /* Optional Q8_0 table for Qwen4-35B-A3B GGUF inspection. */
     ds4_qwen4_memory_options qwen4_memory;
+    bool qwen4_reclaimable_experts; /* CUDA suite only; zero preserves the standalone cache layout. */
 } ds4_engine_options;
 
 typedef struct {

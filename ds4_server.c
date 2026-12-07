@@ -14961,6 +14961,7 @@ struct server {
     pthread_cond_t clients_cv;
     job *head;
     job *tail;
+    unsigned int priority_streak;
     bool stopping;
     int clients;
     FILE *trace;
@@ -15602,11 +15603,18 @@ static bool server_encode_image(server *s, const server_image_input *input,
 /* Jobs are stack-owned by the client thread.  A resident-slot worker signals
  * completion after it has written the response, so request data and the socket
  * remain valid without heap-allocating per-request job objects. */
+enum {
+    SERVER_JOB_PRIORITY_INTERACTIVE = 0,
+    SERVER_JOB_PRIORITY_BACKGROUND = 1,
+    SERVER_PRIORITY_JUMP_LIMIT = 3,
+};
+
 struct job {
 #ifdef DS4_NATIVE_SUITE
     suite_http *suite_request;
 #endif
     int fd;
+    uint8_t priority;
     request req;
     resident_kv_frontier response_frontier;
     bool done;
@@ -17503,6 +17511,45 @@ typedef struct {
     int matched_ids;    /* tool-output tiers: number of bound call ids */
 } slot_reuse;
 
+static bool visible_prefix_matches_request(bool valid, int state_tokens,
+                                           const char *visible_text, size_t visible_len,
+                                           const visible_image_key *state_images,
+                                           const request *req, int live_pos,
+                                           size_t *suffix_off_out) {
+    if (!valid || state_tokens != live_pos || !visible_text || !req || !req->prompt_text)
+        return false;
+    visible_image_key vimages;
+    char *vkey = visible_prompt_key(req, req->prompt_text, &vimages);
+    if (!vkey) return false;
+    const size_t vlen = strlen(vkey);
+    bool ok = visible_len < vlen &&
+              visible_image_prefix_matches(&vimages, state_images, visible_len) &&
+              byte_prefix_match(vkey, vlen, visible_text, visible_len);
+    if (ok && req->qwen4_35b)
+        ok = qwen4_layout_has_turn_end_boundary(&req->qwen4_prompt, vkey, vlen, visible_len);
+    free(vkey);
+    if (ok && suffix_off_out) *suffix_off_out = visible_len;
+    return ok;
+}
+
+static bool live_tool_state_matches_visible_prefix(const live_tool_state *state,
+                                                   const request *req,
+                                                   int live_pos,
+                                                   size_t *suffix_off_out) {
+    return state && visible_prefix_matches_request(
+        state->valid, state->live_tokens, state->visible_text, state->visible_len,
+        &state->images, req, live_pos, suffix_off_out);
+}
+
+static bool visible_live_state_matches_prefix(const visible_live_state *state,
+                                              const request *req,
+                                              int live_pos,
+                                              size_t *suffix_off_out) {
+    return state && visible_prefix_matches_request(
+        state->valid, state->live_tokens, state->visible_text, state->visible_len,
+        &state->images, req, live_pos, suffix_off_out);
+}
+
 static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
                                           const request *req) {
     slot_reuse pr = { REUSE_NONE, 0, 0, 0 };
@@ -17534,30 +17581,11 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
      * Compare in that normalized space and require image-offset prefix
      * match; raw memcmp would miss whenever nonces differ.  Normalization
      * preserves byte offsets, so suffix_off applies to the raw prompt_text. */
-    if (!req->qwen4_35b && req->api == API_RESPONSES && ptext) {
-        visible_image_key vimages;
-        char *vkey = visible_prompt_key(req, ptext, &vimages);
-        if (vkey) {
-            size_t vlen = strlen(vkey);
-            bool ok = slot->responses_live.valid &&
-                      slot->responses_live.live_tokens == live_pos &&
-                      slot->responses_live.visible_text &&
-                      slot->responses_live.visible_len < vlen &&
-                      visible_image_prefix_matches(&vimages,
-                          &slot->responses_live.images,
-                          slot->responses_live.visible_len) &&
-                      byte_prefix_match(vkey, vlen,
-                          slot->responses_live.visible_text,
-                          slot->responses_live.visible_len);
-            if (ok) {
-                pr.kind = REUSE_RESPONSES_VISIBLE;
-                pr.reuse_tokens = live_pos;
-                pr.suffix_off = slot->responses_live.visible_len;
-                free(vkey);
-                return pr;
-            }
-            free(vkey);
-        }
+    if (!req->qwen4_35b && req->api == API_RESPONSES &&
+        live_tool_state_matches_visible_prefix(&slot->responses_live, req, live_pos, &pr.suffix_off)) {
+        pr.kind = REUSE_RESPONSES_VISIBLE;
+        pr.reuse_tokens = live_pos;
+        return pr;
     }
 
     /* IDs bind output-only continuations. A full replay owns its entire prompt:
@@ -17605,30 +17633,19 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
         return pr;
     }
 
-    if (!req->qwen4_35b && req->kind == REQ_CHAT && req->api != API_RESPONSES && ptext) {
-        visible_image_key vimages;
-        char *vkey = visible_prompt_key(req, ptext, &vimages);
-        if (vkey) {
-            size_t vlen = strlen(vkey);
-            bool ok = slot->thinking_live.valid &&
-                      slot->thinking_live.live_tokens == live_pos &&
-                      slot->thinking_live.visible_text &&
-                      slot->thinking_live.visible_len < vlen &&
-                      visible_image_prefix_matches(&vimages,
-                          &slot->thinking_live.images,
-                          slot->thinking_live.visible_len) &&
-                      byte_prefix_match(vkey, vlen,
-                          slot->thinking_live.visible_text,
-                          slot->thinking_live.visible_len);
-            if (ok) {
-                pr.kind = REUSE_THINKING_VISIBLE;
-                pr.reuse_tokens = live_pos;
-                pr.suffix_off = slot->thinking_live.visible_len;
-                free(vkey);
-                return pr;
-            }
-            free(vkey);
-        }
+    if (req->qwen4_35b && req->api == API_RESPONSES &&
+        !req->responses_requires_live_tool_state &&
+        live_tool_state_matches_visible_prefix(&slot->responses_live, req, live_pos, &pr.suffix_off)) {
+        pr.kind = REUSE_RESPONSES_VISIBLE;
+        pr.reuse_tokens = live_pos;
+        return pr;
+    }
+
+    if (!req->qwen4_35b && req->kind == REQ_CHAT && req->api != API_RESPONSES &&
+        visible_live_state_matches_prefix(&slot->thinking_live, req, live_pos, &pr.suffix_off)) {
+        pr.kind = REUSE_THINKING_VISIBLE;
+        pr.reuse_tokens = live_pos;
+        return pr;
     }
 
     if (!req->qwen4_35b && ptext && slot->live_text && slot->live_text_pos == live_pos &&
@@ -19583,6 +19600,8 @@ static char *build_responses_visible_assistant_suffix(const request *r,
                                                       const char *content,
                                                       const char *reasoning,
                                                       const tool_calls *calls) {
+    if (r && r->qwen4_35b)
+        return qwen4_35b_visible_assistant_suffix(r->think_mode, content, calls);
     const server_model_syntax syntax =
         r ? r->model_syntax : SERVER_MODEL_SYNTAX_DEEPSEEK;
     if (syntax == SERVER_MODEL_SYNTAX_QWEN4) {
@@ -23492,14 +23511,65 @@ static void dispatch_jobs_locked(server *s) {
     }
 }
 
+static void server_queue_push_locked(server *s, job *j) {
+    j->next = NULL;
+    if (s->tail) s->tail->next = j;
+    else s->head = j;
+    s->tail = j;
+}
+
+static bool server_queue_remove_locked(server *s, job *target) {
+    job *prev = NULL;
+    for (job *it = s->head; it; prev = it, it = it->next) {
+        if (it != target) continue;
+        if (prev) prev->next = it->next;
+        else {
+            s->head = it->next;
+            s->priority_streak = 0;
+        }
+        if (s->tail == it) s->tail = prev;
+        it->next = NULL;
+        return true;
+    }
+    return false;
+}
+
+static job *server_queue_pop_locked(server *s) {
+    if (!s->head) return NULL;
+    /* Let interactive requests jump ahead of queued background image work,
+     * bounded by SERVER_PRIORITY_JUMP_LIMIT so older background jobs never starve. */
+    job *best_prev = NULL, *best = s->head;
+    if (s->head->priority > SERVER_JOB_PRIORITY_INTERACTIVE &&
+        s->priority_streak < SERVER_PRIORITY_JUMP_LIMIT) {
+        for (job *prev = s->head, *cur = s->head->next; cur; prev = cur, cur = cur->next) {
+            if (cur->priority < best->priority) {
+                best_prev = prev;
+                best = cur;
+                if (best->priority == SERVER_JOB_PRIORITY_INTERACTIVE) break;
+            }
+        }
+    }
+    if (best_prev) {
+        best_prev->next = best->next;
+        if (s->tail == best) s->tail = best_prev;
+        s->priority_streak++;
+    } else {
+        s->head = best->next;
+        if (!s->head) s->tail = NULL;
+        if (best->priority > SERVER_JOB_PRIORITY_INTERACTIVE || !s->head)
+            s->priority_streak = 0;
+    }
+    best->next = NULL;
+    return best;
+}
+
 static bool enqueue(server *s, job *j) {
     pthread_mutex_lock(&s->mu);
     if (s->stopping) {
         pthread_mutex_unlock(&s->mu);
         return false;
     }
-    if (s->tail) s->tail->next = j; else s->head = j;
-    s->tail = j;
+    server_queue_push_locked(s, j);
     if (s->batched_mode) {
         dispatch_jobs_locked(s);
         pthread_cond_broadcast(&s->cv);
@@ -23513,15 +23583,8 @@ static bool enqueue(server *s, job *j) {
 static job *dequeue(server *s) {
     pthread_mutex_lock(&s->mu);
     while (!s->head && !s->stopping) pthread_cond_wait(&s->cv, &s->mu);
-    if (!s->head) {
-        pthread_mutex_unlock(&s->mu);
-        return NULL;
-    }
-    job *j = s->head;
-    s->head = j->next;
-    if (!s->head) s->tail = NULL;
+    job *j = server_queue_pop_locked(s);
     pthread_mutex_unlock(&s->mu);
-    j->next = NULL;
     return j;
 }
 
@@ -23902,18 +23965,8 @@ static bool client_socket_disconnected(int fd) {
 static void server_cancel_job(server *s, job *j) {
     job_mark_cancelled(j);
 
-    bool detached = false;
     pthread_mutex_lock(&s->mu);
-    job *prev = NULL;
-    for (job *it = s->head; it; prev = it, it = it->next) {
-        if (it != j) continue;
-        if (prev) prev->next = it->next;
-        else s->head = it->next;
-        if (s->tail == it) s->tail = prev;
-        it->next = NULL;
-        detached = true;
-        break;
-    }
+    bool detached = server_queue_remove_locked(s, j);
     if (!detached && s->batched_mode) {
         for (int i = 0; i < s->slot_count; i++) {
             server_slot *slot = &s->slots[i];
@@ -24774,6 +24827,10 @@ int main(int argc, char **argv) {
     cfg.engine.placement_session_count_hint =
         cfg.batched_sessions > 0 ? cfg.batched_sessions : 1;
     cfg.engine.share_session_prefill_workspace = cfg.batched_sessions > 0;
+#ifdef DS4_NATIVE_SUITE
+    cfg.engine.qwen4_reclaimable_experts = cfg.suite_config != NULL &&
+        ds4_env_flag_enabled("DS4_CUDA_QWEN4_SUITE_EXPERT_RECLAIM", 1);
+#endif
     ds4_engine *engine = NULL;
     if (!managed_phase(managed_control, "opening_model\n")) return 1;
     if (cfg.gpu_vram_arg || cfg.gpu_devices_arg) {
@@ -30066,6 +30123,105 @@ static void test_qwen_non_thinking_responses_visible_text_matches_render(void) {
     chat_msgs_free(&history);
 }
 
+static void test_qwen4_35b_responses_visible_text_matches_render(void) {
+    const char *schema =
+        "{\"name\":\"search-web\",\"description\":\"Search\",\"parameters\":"
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},"
+        "\"max_results\":{\"type\":\"integer\"}}}}";
+    chat_msgs history = {0};
+    chat_msg sys = {.role = xstrdup("system"), .content = xstrdup("Remember code.")};
+    chat_msg user = {.role = xstrdup("user"), .content = xstrdup("Call search-web.")};
+    chat_msgs_push(&history, sys);
+    chat_msgs_push(&history, user);
+
+    for (int thinking = 0; thinking < 2; thinking++) {
+        request r;
+        request_init(&r, REQ_CHAT, 128);
+        r.api = API_RESPONSES;
+        r.model_syntax = SERVER_MODEL_SYNTAX_QWEN4;
+        r.qwen4_35b = true;
+        r.has_tools = true;
+        r.think_mode = thinking ? DS4_THINK_HIGH : DS4_THINK_NONE;
+        r.prompt_text = render_qwen4_35b_chat(&history, schema, &r);
+
+        tool_calls calls = {0};
+        tool_call tc1 = {.id = xstrdup("call_1"), .name = xstrdup("search-web"),
+                         .arguments = xstrdup("{\"query\":\"Alps\",\"max_results\":2}")};
+        tool_calls_push(&calls, tc1);
+        char *visible = build_responses_visible_text(&r, "", &calls);
+        TEST_ASSERT(visible != NULL);
+
+        chat_msgs next_history = {0};
+        chat_msg s2 = {.role = xstrdup("system"), .content = xstrdup("Remember code.")};
+        chat_msg u2 = {.role = xstrdup("user"), .content = xstrdup("Call search-web.")};
+        chat_msg a2 = {.role = xstrdup("assistant"), .content = xstrdup("")};
+        tool_call tc2 = {.id = xstrdup("call_1"), .name = xstrdup("search-web"),
+                         .arguments = xstrdup("{\"query\":\"Alps\",\"max_results\":2}")};
+        tool_calls_push(&a2.calls, tc2);
+        chat_msg t2 = {.role = xstrdup("tool"), .content = xstrdup("{\"ok\":true}"),
+                       .tool_call_id = xstrdup("call_1")};
+        chat_msgs_push(&next_history, s2);
+        chat_msgs_push(&next_history, u2);
+        chat_msgs_push(&next_history, a2);
+        chat_msgs_push(&next_history, t2);
+
+        request next;
+        request_init(&next, REQ_CHAT, 128);
+        next.api = API_RESPONSES;
+        next.model_syntax = SERVER_MODEL_SYNTAX_QWEN4;
+        next.qwen4_35b = true;
+        next.has_tools = true;
+        next.think_mode = r.think_mode;
+        next.prompt_text = render_qwen4_35b_chat(&next_history, schema, &next);
+
+        const size_t vlen = strlen(visible);
+        TEST_ASSERT(strlen(next.prompt_text) > vlen);
+        TEST_ASSERT(!memcmp(next.prompt_text, visible, vlen));
+        TEST_ASSERT(qwen4_layout_has_control_boundary(&next.qwen4_prompt, vlen));
+        TEST_ASSERT(!strncmp(next.prompt_text + vlen, "<|im_end|>\n", 11));
+
+        /* A modified prefix or non-control boundary must not match. */
+        TEST_ASSERT(!qwen4_layout_has_control_boundary(&next.qwen4_prompt, vlen - 1));
+
+        /* Verbatim tool_memory replay preserves sampled XML even if client
+         * reorders keys or formats floats, while keeping parameter data non-control. */
+        const char *sampled_raw =
+            "<tool_call>\n<function=search-web>\n<parameter=query>\nAlps </tool_call>\n</parameter>"
+            "<parameter=max_results>\n2\n</parameter></function>\n</tool_call>";
+        calls.raw_tool_text = xstrdup(sampled_raw);
+        char *raw_visible = build_responses_visible_text(&r, "", &calls);
+        TEST_ASSERT(raw_visible != NULL);
+        next_history.v[2].calls.raw_tool_text = xstrdup(sampled_raw);
+        request next_raw;
+        request_init(&next_raw, REQ_CHAT, 128);
+        next_raw.api = API_RESPONSES;
+        next_raw.model_syntax = SERVER_MODEL_SYNTAX_QWEN4;
+        next_raw.qwen4_35b = true;
+        next_raw.has_tools = true;
+        next_raw.think_mode = r.think_mode;
+        next_raw.prompt_text = render_qwen4_35b_chat(&next_history, schema, &next_raw);
+        const size_t rvlen = strlen(raw_visible);
+        TEST_ASSERT(strlen(next_raw.prompt_text) > rvlen);
+        TEST_ASSERT(!memcmp(next_raw.prompt_text, raw_visible, rvlen));
+        TEST_ASSERT(qwen4_layout_has_control_boundary(&next_raw.qwen4_prompt, rvlen));
+        TEST_ASSERT(!strncmp(next_raw.prompt_text + rvlen, "<|im_end|>\n", 11));
+        /* The literal </tool_call> inside the query parameter must NOT be a control segment. */
+        const char *lit = strstr(next_raw.prompt_text, "Alps </tool_call>");
+        TEST_ASSERT(lit != NULL);
+        TEST_ASSERT(!qwen4_layout_has_control_boundary(
+            &next_raw.qwen4_prompt, (size_t)(lit - next_raw.prompt_text) + 5));
+        free(raw_visible);
+        request_free(&next_raw);
+
+        free(visible);
+        tool_calls_free(&calls);
+        request_free(&next);
+        chat_msgs_free(&next_history);
+        request_free(&r);
+    }
+    chat_msgs_free(&history);
+}
+
 static void test_canonical_rewrite_accepts_only_matching_prompt_bytes(void) {
     request r;
     request_init(&r, REQ_CHAT, 128);
@@ -31016,6 +31172,52 @@ static void test_cancel_unlinks_queued_jobs(void) {
     test_cancel_job_destroy(&tail);
     test_cancel_job_destroy(&middle);
     test_cancel_job_destroy(&head);
+    test_cancel_server_destroy(&s);
+}
+
+static void test_priority_queue_bounds_background_deferral(void) {
+    server s;
+    job img1, img2, chat1, chat2, chat3, chat4;
+    test_cancel_server_init(&s);
+    test_cancel_job_init(&img1); img1.priority = SERVER_JOB_PRIORITY_BACKGROUND;
+    test_cancel_job_init(&img2); img2.priority = SERVER_JOB_PRIORITY_BACKGROUND;
+    test_cancel_job_init(&chat1); chat1.priority = SERVER_JOB_PRIORITY_INTERACTIVE;
+    test_cancel_job_init(&chat2); chat2.priority = SERVER_JOB_PRIORITY_INTERACTIVE;
+    test_cancel_job_init(&chat3); chat3.priority = SERVER_JOB_PRIORITY_INTERACTIVE;
+    test_cancel_job_init(&chat4); chat4.priority = SERVER_JOB_PRIORITY_INTERACTIVE;
+
+    TEST_ASSERT(enqueue(&s, &img1));
+    TEST_ASSERT(enqueue(&s, &img2));
+    TEST_ASSERT(enqueue(&s, &chat1));
+    TEST_ASSERT(enqueue(&s, &chat2));
+    TEST_ASSERT(enqueue(&s, &chat3));
+    TEST_ASSERT(enqueue(&s, &chat4));
+
+    /* Up to SERVER_PRIORITY_JUMP_LIMIT interactive jobs may precede the older
+     * background image job, after which anti-starvation dispatches img1 first. */
+    TEST_ASSERT(server_queue_pop_locked(&s) == &chat1);
+    TEST_ASSERT(server_queue_pop_locked(&s) == &chat2);
+    TEST_ASSERT(server_queue_pop_locked(&s) == &chat3);
+    TEST_ASSERT(server_queue_pop_locked(&s) == &img1);
+    TEST_ASSERT(server_queue_pop_locked(&s) == &chat4);
+    TEST_ASSERT(server_queue_pop_locked(&s) == &img2);
+    TEST_ASSERT(s.head == NULL && s.tail == NULL && s.priority_streak == 0);
+
+    /* Unlinking a tail interactive job preserves s.tail cleanly, and cancelling
+     * the head background job resets priority_streak so the next job starts fresh. */
+    TEST_ASSERT(enqueue(&s, &img1));
+    TEST_ASSERT(enqueue(&s, &chat1));
+    TEST_ASSERT(server_queue_pop_locked(&s) == &chat1);
+    TEST_ASSERT(s.head == &img1 && s.tail == &img1 && s.priority_streak == 1);
+    server_cancel_job(&s, &img1);
+    TEST_ASSERT(s.head == NULL && s.tail == NULL && s.priority_streak == 0);
+
+    test_cancel_job_destroy(&chat4);
+    test_cancel_job_destroy(&chat3);
+    test_cancel_job_destroy(&chat2);
+    test_cancel_job_destroy(&chat1);
+    test_cancel_job_destroy(&img2);
+    test_cancel_job_destroy(&img1);
     test_cancel_server_destroy(&s);
 }
 
@@ -35521,6 +35723,7 @@ void ds4_server_unit_tests_run(void) {
     test_responses_stateless_tool_replay_ignores_reasoning();
     test_responses_visible_suffix_matches_client_replay();
     test_qwen_non_thinking_responses_visible_text_matches_render();
+    test_qwen4_35b_responses_visible_text_matches_render();
     test_canonical_rewrite_accepts_only_matching_prompt_bytes();
     test_responses_input_filters_historical_reasoning();
     test_exact_dsml_tool_replay_can_be_disabled();
@@ -35559,6 +35762,7 @@ void ds4_server_unit_tests_run(void) {
     test_cancelled_progress_callback_is_inert();
     test_waiting_job_cancels_on_client_close();
     test_cancel_unlinks_queued_jobs();
+    test_priority_queue_bounds_background_deferral();
     test_cancel_detaches_assigned_job();
     test_cancel_running_job_keeps_worker_ownership();
     test_cancel_withdraws_only_pending_decode();

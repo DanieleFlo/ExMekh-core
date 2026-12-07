@@ -294,7 +294,11 @@ static bool suite_route(server *s, int fd, http_request *hr) {
     request.progress = suite_queued_progress();
     request.deadline = request.started + (s->suite ?
         (image && s->suite->image_timeout ? s->suite->image_timeout : s->suite->timeout) : 600);
-    job j = {.fd = fd, .suite_request = &request};
+    job j = {
+        .fd = fd,
+        .priority = image ? SERVER_JOB_PRIORITY_BACKGROUND : SERVER_JOB_PRIORITY_INTERACTIVE,
+        .suite_request = &request,
+    };
     pthread_mutex_init(&j.mu, NULL); pthread_cond_init(&j.cv, NULL);
     if (!s->suite) {
         suite_error(s, &j, 503, "model_not_ready", DS4_SUITE_MODEL, "model");

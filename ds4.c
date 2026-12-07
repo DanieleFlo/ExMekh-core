@@ -77676,6 +77676,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 fprintf(stderr, "ds4: invalid Flash CUDA cache configuration\n");
                 ds4_engine_close(e); *out = NULL; return 1;
             }
+            ds4_gpu_qwen4_set_reclaimable_experts(tiered && ds4_model_is_qwen4_35b() &&
+                                                   opt->qwen4_reclaimable_experts);
             if (tiered) {
                 const uint32_t plan_ctx = opt->context_size > 0 ? (uint32_t)opt->context_size
                     : (opt->placement_ctx_hint > 0 ? (uint32_t)opt->placement_ctx_hint : 512u);
@@ -78554,28 +78556,67 @@ static bool engine_vision_prepare_output(ds4_engine *e, ds4_vision_embedding *ou
     return true;
 }
 
+#ifndef DS4_NO_GPU
+typedef struct {
+    uint64_t free_before;
+    uint64_t free_available;
+    uint64_t required;
+    uint64_t reclaimed_experts;
+    bool suspend_sessions;
+} engine_vision_vram_plan;
+
+static bool engine_vision_prepare_vram(ds4_engine *e, const ds4_image *image,
+                                       engine_vision_vram_plan *plan,
+                                       char *err, size_t errlen) {
+    (void)e;
+    (void)image;
+    (void)err;
+    (void)errlen;
+    const uint64_t before = ds4_gpu_tier_free_vram(0);
+    *plan = (engine_vision_vram_plan){
+        .free_before = before,
+        .free_available = before,
+        .suspend_sessions = true,
+    };
+#if defined(DS4_HAS_QWEN4_GPU) && !defined(__APPLE__)
+    if (ds4_model_is_qwen4_35b()) {
+        plan->required = qwen4_cuda_vision_required_bytes(e, image);
+        if (plan->required == UINT64_MAX) {
+            payload_set_err(err, errlen, "Qwen4 image exceeds vision preprocessing limits");
+            return false;
+        }
+#ifndef DS4_ROCM_BUILD
+        if (plan->required > plan->free_available) {
+            const ds4_status status = ds4_gpu_qwen4_expert_reclaim_idle(
+                plan->required - plan->free_available, &plan->reclaimed_experts);
+            if (status != DS4_STATUS_OK) {
+                payload_set_err(err, errlen, "unable to reclaim CUDA expert cache for vision");
+                return false;
+            }
+            if (plan->reclaimed_experts)
+                plan->free_available = ds4_gpu_tier_free_vram(0);
+        }
+#endif
+        plan->suspend_sessions = plan->required > plan->free_available;
+    }
+#endif
+    return true;
+}
+#endif
+
 static int ds4_engine_vision_encode_image(ds4_engine *e, const ds4_image *image,
         ds4_vision_embedding *out, char *err, size_t errlen) {
     bool suspend = true;
 #ifndef DS4_NO_GPU
-    const uint64_t before = ds4_gpu_tier_free_vram(0);
-    uint64_t required = 0;
-#if defined(DS4_HAS_QWEN4_GPU) && !defined(__APPLE__)
-    if (ds4_model_is_qwen4_35b()) {
-        required = qwen4_cuda_vision_required_bytes(e, image);
-        if (required == UINT64_MAX) {
-            payload_set_err(err, errlen, "Qwen4 image exceeds vision preprocessing limits");
-            return 0;
-        }
-        suspend = required > before;
-    }
-#endif
+    engine_vision_vram_plan vram;
+    if (!engine_vision_prepare_vram(e, image, &vram, err, errlen)) return 0;
+    suspend = vram.suspend_sessions;
 #endif
     if (suspend && !engine_vision_suspend_sessions(e, err, errlen)) return 0;
     int ok;
 #ifndef DS4_NO_GPU
-    const uint64_t parked = suspend ? ds4_gpu_tier_free_vram(0) : before;
-    if (required > parked) {
+    const uint64_t parked = suspend ? ds4_gpu_tier_free_vram(0) : vram.free_available;
+    if (vram.required > parked) {
         payload_set_err(err, errlen, "Qwen4 vision projector and workspace exceed available CUDA memory");
         ok = 0;
     } else
@@ -78594,8 +78635,10 @@ static int ds4_engine_vision_encode_image(ds4_engine *e, const ds4_image *image,
     if (!engine_vision_resume_sessions(e, ok ? err : NULL, ok ? errlen : 0)) ok = 0;
 #ifndef DS4_NO_GPU
     if (ds4_env_flag_enabled("DS4_VISION_TIMING", 0))
-        fprintf(stderr, "VISION_MEMORY free_before=%" PRIu64 " free_parked=%" PRIu64 " free_restored=%" PRIu64 "\n",
-                before, parked, ds4_gpu_tier_free_vram(0));
+        fprintf(stderr, "VISION_MEMORY free_before=%" PRIu64 " free_parked=%" PRIu64 " free_restored=%" PRIu64
+                " reclaimed_experts=%" PRIu64 " parked_sessions=%d\n",
+                vram.free_before, parked, ds4_gpu_tier_free_vram(0),
+                vram.reclaimed_experts, suspend);
 #endif
     if (!ok) ds4_vision_embedding_free(out);
     return ok;

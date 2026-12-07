@@ -148,6 +148,16 @@ static ds4_status suite_plan_embedding(suite_operation *o) {
     o->step.working.bytes[DS4_MEMORY_HOST] = estimate.host_bytes;
     return DS4_STATUS_OK;
 }
+static void suite_record_reclaim(suite_operation *o, const ds4_execution_plan *plan) {
+    for (size_t i = 0; i < o->victim_count; i++) {
+        const uint32_t bit = UINT32_C(1) << i;
+        if (!(plan->victims & bit)) continue;
+        const uint64_t bytes = o->victims[i].reclaimed.bytes[DS4_MEMORY_DEVICE];
+        o->reclaimed_device_bytes += bytes;
+        if (o->expert_victim_mask & bit) o->reclaimed_expert_bytes += bytes;
+    }
+}
+
 static ds4_status suite_run_embedding(suite_operation *o, buf *body, sj *root,
                                        uint64_t usage, ds4_execution_plan *plan) {
     o->group = (ds4_execution_group){.context = o->model, .load = suite_noop, .release = suite_drop_gemma};
@@ -165,6 +175,7 @@ static ds4_status suite_run_embedding(suite_operation *o, buf *body, sj *root,
     if (!status) status = ds4_execution_run(o->execution);
     if (status) return status;
     *plan = *ds4_execution_get_plan(o->execution);
+    suite_record_reclaim(o, plan);
     ds4_gemma_result_view view = ds4_gemma_result_data(o->result);
     const char *encoding = suite_str(root, "encoding_format");
     buf_puts(body, "{\"object\":\"list\",\"model\":"); json_escape(body, ds4_bundle_model(o->model->bundle));
@@ -329,6 +340,7 @@ static ds4_status suite_run_images(suite_operation *o, const suite_image_request
         for (unsigned phase = 0; phase < 4; phase++) o->phase_seconds[phase] += report->phase_seconds[phase];
         for (unsigned phase = 0; phase < 3; phase++) o->load_seconds[phase] += report->load_seconds[phase];
         *plan = report->plan;
+        suite_record_reclaim(o, plan);
         suite_phase(o->client, "finalizing");
         for (uint32_t item = 0; item < active; item++) {
             if (suite_operation_cancel(o)) return DS4_STATUS_CANCELLED;
@@ -341,7 +353,7 @@ static ds4_status suite_run_images(suite_operation *o, const suite_image_request
         if (i < r->count) {
             status = ds4_engine_reclaim_close(o->reclaim);
             if (status) return status;
-            o->reclaim = NULL; o->victim_count = 0;
+            o->reclaim = NULL; o->victim_count = 0; o->expert_victim_mask = 0;
             memset(o->victims, 0, sizeof(o->victims));
             status = suite_collect_victims(o);
             if (status) return status;
@@ -514,13 +526,14 @@ static void suite_worker(server *s, job *j) {
     ds4_gemma_cache_stats cache = m->processor ? ds4_gemma_processor_cache(m->processor) : (ds4_gemma_cache_stats){0};
     uint64_t h2d_after, d2h_after;
     ds4_numeric_transfers(q->numeric, &h2d_after, &d2h_after);
-    uint64_t moved = 0;
-    for (size_t i = 0; i < o->victim_count; i++) if (plan.victims & (1u << i)) moved += o->victims[i].reclaimed.bytes[DS4_MEMORY_DEVICE];
     buf_printf(&body, ",\"plan\":{\"variant\":%zu,\"victims\":%u},\"reclaimed_device_bytes\":%llu,"
+        "\"reclaimed_expert_bytes\":%llu,"
         "\"cache_hits\":%llu,\"total_seconds\":%.9f,\"usage\":{\"processed_tokens\":%llu,"
         "\"image_soft_tokens\":%llu,\"video_soft_tokens\":%llu,\"audio_soft_tokens\":%llu},"
         "\"transfers\":{\"native_h2d_bytes\":%llu,\"native_d2h_bytes\":%llu}",
-        plan.variant, plan.victims, (unsigned long long)moved, (unsigned long long)(cache.hits - cache_before.hits),
+        plan.variant, plan.victims, (unsigned long long)o->reclaimed_device_bytes,
+        (unsigned long long)o->reclaimed_expert_bytes,
+        (unsigned long long)(cache.hits - cache_before.hits),
         now_sec() - start, (unsigned long long)usage,
         (unsigned long long)o->media_tokens[0], (unsigned long long)o->media_tokens[1], (unsigned long long)o->media_tokens[2],
         (unsigned long long)(h2d_after - h2d_before), (unsigned long long)(d2h_after - d2h_before));

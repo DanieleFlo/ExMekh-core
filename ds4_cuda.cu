@@ -502,6 +502,19 @@ struct cuda_model_arena {
     char *device_ptr;
     uint64_t bytes;
     uint64_t used;
+    bool reclaimable_experts;
+
+    bool contains(const void *ptr) const {
+        const uintptr_t address = (uintptr_t)ptr, base = (uintptr_t)device_ptr;
+        return address >= base && address - base < bytes;
+    }
+
+    char *try_alloc(uint64_t aligned, uint64_t align) {
+        const uint64_t offset = (used + align - 1u) & ~(align - 1u);
+        if (offset > bytes || aligned > bytes - offset) return NULL;
+        used = offset + aligned;
+        return device_ptr + offset;
+    }
 };
 
 struct cuda_q8_f16_range {
@@ -558,6 +571,11 @@ static void *g_aligned_q81_scratch;
 static uint64_t g_model_range_bytes;
 static uint64_t g_model_auto_cache_limit;
 static bool g_qwen4_tiered_cache;
+static bool g_qwen4_reclaimable_experts;
+
+extern "C" void ds4_gpu_qwen4_set_reclaimable_experts(bool enabled) {
+    g_qwen4_reclaimable_experts = enabled;
+}
 
 class qwen4_memory_plan_state {
     uint64_t weight_limit_bytes = 0;
@@ -2562,19 +2580,16 @@ static uint64_t cuda_model_arena_chunk_bytes(uint64_t need) {
     return mb * 1048576ull;
 }
 
-static char *cuda_model_arena_alloc(uint64_t bytes, const char *what, uint64_t extra_reserve = 0) {
+static char *cuda_model_arena_alloc(uint64_t bytes, const char *what,
+                                    uint64_t extra_reserve = 0, bool reclaimable_experts = false) {
     if (bytes == 0) return NULL;
     if (g_model_cache_full) return NULL;
     const uint64_t align = 256u;
     const uint64_t aligned = (bytes + align - 1u) & ~(align - 1u);
 
     for (cuda_model_arena &a : g_model_arenas) {
-        const uint64_t used = (a.used + align - 1u) & ~(align - 1u);
-        if (used <= a.bytes && aligned <= a.bytes - used) {
-            char *ptr = a.device_ptr + used;
-            a.used = used + aligned;
-            return ptr;
-        }
+        if (a.reclaimable_experts != reclaimable_experts) continue;
+        if (char *ptr = a.try_alloc(aligned, align)) return ptr;
     }
 
     const uint64_t limit = cuda_model_cache_limit_bytes();
@@ -2594,10 +2609,15 @@ static char *cuda_model_arena_alloc(uint64_t bytes, const char *what, uint64_t e
         const uint64_t reserve = 2ull * 1073741824ull + extra_reserve;
         if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess ||
             free_bytes <= reserve || aligned > free_bytes - reserve) return NULL;
-        /* A final tensor can fit even when a preferred 256 MiB arena cannot.
-         * Do not strand that tail or consume the outstanding dense reserve
-         * just to keep allocation granularity uniform. */
-        if (chunk > free_bytes - reserve) chunk = aligned;
+        /* Cap the final arena to available physical headroom and logical budget
+         * instead of collapsing to per-projection allocations near the reserve. */
+        uint64_t headroom = free_bytes - reserve;
+        const uint64_t budget_left = limit - g_model_range_bytes;
+        if (budget_left < headroom) headroom = budget_left;
+        if (chunk > headroom) {
+            chunk = headroom & ~(align - 1u);
+            if (chunk < aligned) chunk = aligned;
+        }
     }
     void *dev = NULL;
     cudaError_t err = cuda_model_malloc(&dev, (size_t)chunk);
@@ -2610,7 +2630,7 @@ static char *cuda_model_arena_alloc(uint64_t bytes, const char *what, uint64_t e
         g_model_cache_full = 1;
         return NULL;
     }
-    g_model_arenas.push_back({(char *)dev, chunk, aligned});
+    g_model_arenas.push_back({(char *)dev, chunk, aligned, reclaimable_experts});
     if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
         uint64_t arena_bytes = 0;
         for (const cuda_model_arena &a : g_model_arenas) arena_bytes += a.bytes;
@@ -3150,6 +3170,7 @@ extern "C" void ds4_gpu_legacy_model_release(void) {
 
     cuda_model_range_release_all();
     g_qwen4_tiered_cache = false;
+    g_qwen4_reclaimable_experts = false;
     g_qwen4_memory_plan.reset();
     cuda_derived_range_release_all();
     cuda_q8_f16_cache_release_all();

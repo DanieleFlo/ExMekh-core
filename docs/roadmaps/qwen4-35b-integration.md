@@ -941,14 +941,15 @@ Qwen/Qwen4-35B-A3B at main
   visivi. I risultati tool con immagini seguono l'ordine delle
   chiamate anche quando arrivano in ordine inverso.
 - **T30**. Preflight CUDA dello spazio per projector e workspace.
-  Parking del grafo solo sotto pressione, rilascio del projector prima
-  del restore e stato bit-exact in una prova con 7.000 token. Resta
-  aperta la liberazione selettiva degli expert in condizioni di
-  memoria più stretta.
+  Con la suite attiva prova prima la cache degli esperti e usa il parking
+  del grafo come fallback. In un test isolato sotto pressione libera
+  1,50 GiB di esperti, conserva la sessione e preserva tutti i 248.320
+  logit di un prefisso da 7.000 token.
 - **T29**. Verificato dall’agente un PDF di due pagine renderizzate
   e inviate in ordine via Responses. Restano aperti estrazione
   testuale, selezione pagine e video nativo.
-- **T31**. Resta aperta l’integrazione con l’ammissione della suite.
+- **T31**. L'ammissione della suite riceve stime separate per cache
+  ricaricabile e sessione con checkpoint. [Primi test e misure](../performance/qwen4-35b/native-suite.md).
 
 [Fonti, numerica e test live](../diagnostics/qwen4-35b-vision.md).
 
@@ -1078,6 +1079,39 @@ Distribuzione illustrativa, non misurata. La memoria effettiva è determinata da
 - Misurare transizioni ripetute e frammentazione della memoria.
 
 **Gate M6:** workflow multimodello ripetibili senza OOM, memory leak, perdita del contesto o riavvio del processo.
+
+### Registro M6 · 2026-12-07
+
+- **T31**. Il planner CUDA confronta il costo di ricaricare fino a quattro
+  gruppi freddi di esperti (512 MiB / 1 GiB / 2 GiB / 4 GiB, entro metà
+  della capacità eleggibile) con quello dei profili nativi, evitando la
+  frammentazione delle arene di coda (`eligible_arenas` stabile tra 57 e 91).
+  Nel giro live Image raggiunge la variante 4 liberando 5,37 GB per generare
+  e 5,97 GB per editare (7,52 GB sotto limite 20 GiB) senza parcheggiare la
+  sessione.
+- **T32**. Tool call per generazione ed editing verificate con Qwen4,
+  seed 17 e riferimento PNG tramite file ID. La generazione scende da
+  54,60 s (120,26 GB H2D) a 36,22 s (80,57 GB H2D, PNG identico) e l'edit
+  a 38,15 s (78,83 GB H2D). La ripresa dopo generazione riusa 2.793 token
+  e la ripresa dopo edit riusa 2.976 token in full replay.
+- **T33**. La variante DiT 4 riduce il trasferimento H2D del 33,0% rispetto
+  alla baseline a PNG identico. Restano aperti come ottimizzazioni ulteriori
+  del backend immagine il prefetch CUDA dei blocchi, il riuso dei conditioning
+  tra richieste e la qualifica di storage alternativo a BF16.
+- **T34**. Suite `tests.test_suite_embedding_tools_e2e` superata **8/8 OK**
+  sia a budget standard (27,85 s) sia con limite esplicito a 20 GiB
+  (29,70 s, zero HTTP 503). `test_07` riusa tutti i 530 token KV nel replay
+  completo grazie a `qwen4_35b_raw_calls` (da `tool_memory`) e a
+  `REUSE_RESPONSES_VISIBLE` sul confine di controllo `<|im_end|>\n`.
+- **T35–T36**. Qualificata la coda a priorità interattiva (chat/embedding/file
+  prima delle immagini in coda, con tetto anti-starvation di 3 sorpassi) sia
+  in unit test sia live su RTX 3090 (`embed` e `chat` completano 15–19 s prima
+  di una seconda generazione accodata). Qualificate transizioni ripetute
+  `LLM → Image → Vision → Embedding → LLM` a contesto 4K (3 cicli) e 16K
+  (2 cicli) senza OOM, leak, parking o frammentazione arene, con misure di
+  reload H2D (5,98–7,48 GB sul turno successivo) e PNG bit-exact.
+
+[Audit, configurazione e verifiche](../performance/qwen4-35b/native-suite.md).
 
 # **M7 — Integrazione nel prodotto ExMekh**
 

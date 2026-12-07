@@ -20,6 +20,20 @@ static void demand_max(ds4_demand *a, const ds4_demand *b) {
             a->bytes[i] = b->bytes[i];
 }
 static uint64_t group_mask(size_t n) { return n == 64 ? UINT64_MAX : (UINT64_C(1) << n) - 1; }
+static bool plan_is_disruptive(uint32_t victims, uint32_t disruptive_mask) {
+    return (victims & disruptive_mask) != 0;
+}
+/* Avoid parking sessions or discarding other owners' weights while any plan
+ * fits using only disposable caches; break ties in favor of zero victims. */
+static bool plan_beats(const ds4_execution_plan *candidate, const ds4_execution_plan *best,
+                       uint32_t disruptive_mask) {
+    const bool candidate_disruptive = plan_is_disruptive(candidate->victims, disruptive_mask);
+    const bool best_disruptive = plan_is_disruptive(best->victims, disruptive_mask);
+    if (candidate_disruptive != best_disruptive)
+        return !candidate_disruptive;
+    return candidate->cost < best->cost ||
+           (candidate->cost == best->cost && !candidate->victims && best->victims);
+}
 
 static bool valid(const ds4_execution_request *r) {
     if (!r || !r->variants || !r->variant_count || r->group_count > DS4_EXECUTOR_MAX_GROUPS ||
@@ -33,6 +47,7 @@ static bool valid(const ds4_execution_request *r) {
         const ds4_execution_victim *v = &r->victims[i];
         if (!v->release || (unsigned)v->kind > DS4_RECLAIM_WEIGHTS ||
             (v->kind != DS4_RECLAIM_CACHE && (!v->restore || !v->quiesce)) ||
+            (v->cost_reclaim && (v->kind != DS4_RECLAIM_CACHE || v->save || v->restore)) ||
             (v->save && !v->discard) || (v->kind == DS4_RECLAIM_SESSION && !v->save))
             return false;
     }
@@ -86,6 +101,10 @@ ds4_status ds4_execution_plan_build(ds4_resources *resources, const ds4_executio
         return DS4_STATUS_INVALID;
     bool found = false, previous_valid = false;
     ds4_execution_plan previous = {0};
+    uint32_t disruptive_victims = 0;
+    for (size_t i = 0; i < r->victim_count; i++)
+        if (!r->victims[i].cost_reclaim)
+            disruptive_victims |= UINT32_C(1) << i;
     for (size_t variant = 0; variant < r->variant_count; variant++) {
         ds4_execution_plan base = {.variant = variant};
         if (!phase_peak(r, variant, &base))
@@ -125,9 +144,7 @@ ds4_status ds4_execution_plan_build(ds4_resources *resources, const ds4_executio
                 return admission;
             if (admission)
                 continue;
-            /* Eviction-free execution always wins over an eviction plan. */
-            if (!found || (!mask && out->victims) ||
-                (((out->victims == 0) == (mask == 0)) && p.cost < out->cost)) {
+            if (!found || plan_beats(&p, out, disruptive_victims)) {
                 *out = p;
                 found = true;
             }
@@ -140,6 +157,8 @@ ds4_status ds4_execution_plan_build(ds4_resources *resources, const ds4_executio
     if (!found)
         return DS4_STATUS_NOMEM;
     if (out->victims && previous_valid && previous.cost >= out->cost &&
+        plan_is_disruptive(previous.victims, disruptive_victims) ==
+            plan_is_disruptive(out->victims, disruptive_victims) &&
         previous.cost - out->cost <= r->hysteresis_cost)
         *out = previous;
     return DS4_STATUS_OK;

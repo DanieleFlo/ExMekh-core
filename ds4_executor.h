@@ -39,6 +39,8 @@ typedef struct {
 typedef enum { DS4_RECLAIM_CACHE, DS4_RECLAIM_SESSION, DS4_RECLAIM_WEIGHTS } ds4_reclaim_kind;
 typedef struct {
     ds4_reclaim_kind kind;
+    /* A disposable cache may compete on cost with eviction-free variants. */
+    bool cost_reclaim;
     ds4_demand reclaimed, checkpoint, restore_extra;
     uint64_t cost;
     void *context;
