@@ -222,6 +222,110 @@ static int assert_unchanged(ds4_session *session, const ds4_tokens *tokens,
     return rc;
 }
 
+static int test_qwen4_portable_checkpoint(ds4_engine *engine, int ctx,
+                                          const char *directory, bool fast) {
+    ds4_session *live = NULL, *destination = NULL;
+    ds4_session_checkpoint *disk = NULL;
+    ds4_session_snapshot memory = {0};
+    ds4_tokens pattern = {0}, parent = {0}, child = {0}, result = {0};
+    FILE *invalid = NULL;
+    int rc = 1;
+    char err[256] = {0};
+    const int vocab = ds4_engine_vocab_size(engine);
+    float *parent_logits = malloc((size_t)vocab * sizeof(float));
+    float *result_logits = malloc((size_t)vocab * sizeof(float));
+    const int parent_rows = fast ? 128 : 10000;
+    const int child_rows = fast ? 64 : 2000;
+    const int result_rows = fast ? 16 : 200;
+    uint64_t rng = UINT64_C(0xe17a451c52d3b86f), restored_rng = 0;
+    size_t rng_size = sizeof(restored_rng);
+
+    CHECK(parent_logits && result_logits, "Qwen4 logit allocation failed");
+    CHECK(ds4_session_create(&live, engine, ctx) == 0, "Qwen4 source session create failed");
+    ds4_tokenize_text(engine, " checkpoint n-gram boundary", &pattern);
+    append_tokens(&parent, &pattern, parent_rows);
+    CHECK(sync_session(live, &parent, "Qwen4 parent") == 0, "Qwen4 parent sync failed");
+    CHECK(ds4_session_copy_logits(live, parent_logits, vocab) == vocab, "Qwen4 parent logits missing");
+    CHECK(ds4_session_save_snapshot(live, &memory, err, sizeof(err)) == 0,
+          "Qwen4 RAM snapshot failed: %s", err);
+    CHECK(ds4_session_checkpoint_capture(live, directory, &rng, sizeof(rng), &disk) == DS4_STATUS_OK,
+          "Qwen4 portable checkpoint capture failed");
+
+    ds4_tokens_copy(&child, &parent);
+    append_tokens(&child, &pattern, child_rows);
+    CHECK(sync_session(live, &child, "Qwen4 child") == 0, "Qwen4 child sync failed");
+    ds4_session_rewind(live, parent.len);
+    CHECK(ds4_session_load_snapshot(live, &memory, err, sizeof(err)) == 0,
+          "Qwen4 RAM restore failed after rewind: %s", err);
+    CHECK(assert_unchanged(live, &parent, parent_logits, vocab, "Qwen4 RAM") == 0,
+          "Qwen4 RAM restore changed the parent frontier");
+    CHECK(ds4_session_park(live, directory) == DS4_STATUS_OK, "Qwen4 park failed");
+    CHECK(ds4_session_resume(live) == DS4_STATUS_OK, "Qwen4 resume failed");
+    CHECK(assert_unchanged(live, &parent, parent_logits, vocab, "Qwen4 parking") == 0,
+          "Qwen4 park/resume changed the parent frontier");
+
+    CHECK(ds4_session_create(&destination, engine, ctx) == 0,
+          "Qwen4 destination session create failed");
+    CHECK(ds4_session_checkpoint_restore(destination, disk, &restored_rng, &rng_size) == DS4_STATUS_OK,
+          "Qwen4 cross-session SSD restore failed");
+    CHECK(rng_size == sizeof(rng) && restored_rng == rng, "Qwen4 caller RNG changed");
+    CHECK(assert_unchanged(destination, &parent, parent_logits, vocab, "Qwen4 SSD") == 0,
+          "Qwen4 SSD restore changed the parent frontier");
+
+    invalid = tmpfile();
+    CHECK(invalid, "Qwen4 invalid fingerprint test file missing");
+    const size_t fingerprint = DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t);
+    CHECK(memory.len > fingerprint + 32, "Qwen4 fingerprint field is missing");
+    memory.ptr[fingerprint] ^= 0x80;
+    CHECK(fwrite(memory.ptr, 1, (size_t)memory.len, invalid) == memory.len,
+          "Qwen4 invalid fixture write failed");
+    rewind(invalid);
+    CHECK(ds4_session_load_payload(destination, invalid, memory.len, err, sizeof(err)) != 0 &&
+          strstr(err, "model or quantization differs"), "Qwen4 accepted incompatible checkpoint: %s", err);
+    CHECK(assert_unchanged(destination, &parent, parent_logits, vocab, "Qwen4 foreign model") == 0,
+          "Qwen4 incompatible restore mutated the parent");
+    cancel_state cancel = {.cancelled = true};
+    ds4_session_set_cancel(destination, cancel_now, &cancel);
+    rewind(invalid);
+    CHECK(ds4_session_load_payload(destination, invalid, memory.len, err, sizeof(err)) ==
+          DS4_SESSION_SYNC_INTERRUPTED, "Qwen4 ignored restore cancellation");
+    CHECK(ds4_session_save_payload(destination, invalid, err, sizeof(err)) ==
+          DS4_SESSION_SYNC_INTERRUPTED, "Qwen4 ignored save cancellation");
+    ds4_session_checkpoint *cancelled = NULL;
+    CHECK(ds4_session_checkpoint_capture(destination, directory, NULL, 0, &cancelled) ==
+          DS4_STATUS_CANCELLED && !cancelled, "Qwen4 published a cancelled checkpoint");
+    CHECK(ds4_session_checkpoint_restore(destination, disk, &restored_rng, &rng_size) ==
+          DS4_STATUS_CANCELLED, "Qwen4 ignored portable restore cancellation");
+    ds4_session_set_cancel(destination, NULL, NULL);
+    CHECK(assert_unchanged(destination, &parent, parent_logits, vocab, "Qwen4 cancelled checkpoint") == 0,
+          "Qwen4 cancelled operation mutated the live state");
+
+    ds4_tokens_copy(&result, &parent);
+    append_tokens(&result, &pattern, result_rows);
+    CHECK(sync_session(live, &result, "Qwen4 RAM continuation") == 0 &&
+          sync_session(destination, &result, "Qwen4 SSD continuation") == 0,
+          "Qwen4 continuation sync failed");
+    CHECK(ds4_session_copy_logits(live, result_logits, vocab) == vocab &&
+          assert_unchanged(destination, &result, result_logits, vocab, "Qwen4 continuation") == 0,
+          "Qwen4 continuation after restore is not bit-exact");
+    printf("Qwen4 portable checkpoint PASS parent=%d child=%d result=%d logits=%d RAM=%llu bytes\n",
+           parent_rows, child_rows, result_rows, vocab, (unsigned long long)memory.len);
+    rc = 0;
+fail:
+    if (invalid) fclose(invalid);
+    ds4_session_checkpoint_free(disk);
+    ds4_session_snapshot_free(&memory);
+    ds4_session_free(destination);
+    ds4_session_free(live);
+    ds4_tokens_free(&result);
+    ds4_tokens_free(&child);
+    ds4_tokens_free(&parent);
+    ds4_tokens_free(&pattern);
+    free(result_logits);
+    free(parent_logits);
+    return rc;
+}
+
 int main(void) {
     const char *model = getenv("DS4_TEST_MODEL");
     const char *mtp = getenv("DS4_TEST_MTP");
@@ -264,6 +368,11 @@ int main(void) {
           "invalid Qwen test profile");
     if (options.backend == DS4_BACKEND_METAL) fast = true;
     CHECK(ds4_engine_open(&engine, &options) == 0, "engine open failed");
+    const ds4_model_descriptor *descriptor = ds4_engine_model_descriptor(engine);
+    if (descriptor && descriptor->kind == DS4_MODEL_QWEN4_35B_A3B) {
+        rc = test_qwen4_portable_checkpoint(engine, options.context_size, dir, fast);
+        goto fail;
+    }
     const bool mtp_enabled = ds4_engine_has_mtp(engine);
     const int parent_count = fast ? 128 : (mtp_enabled ? 256 : 10000);
     const int instruction_count = fast ? 32 : (mtp_enabled ? 64 : 500);
@@ -494,7 +603,7 @@ int main(void) {
     CHECK(ds4_kvstore_try_load_text(&store, engine, isolated, visible_text,
                                     &reloaded_prompt, &reload_result,
                                     NULL, true,
-                                    DS4_KVSTORE_REASON_ALL) == portable_live->len,
+                                    DS4_KVSTORE_REASON_ALL, NULL) == portable_live->len,
           "Qwen visible session cache reload failed");
     CHECK(reload_result.path && access(reload_result.path, F_OK) == 0,
           "persistent Qwen session cache was consumed on reload");

@@ -2021,6 +2021,27 @@ typedef enum {
     API_RESPONSES,
 } api_style;
 
+typedef struct {
+    size_t end;
+    bool control;
+} qwen4_prompt_segment;
+
+typedef struct {
+    qwen4_prompt_segment *v;
+    size_t len, cap;
+    size_t system_prefix;
+} qwen4_prompt_layout;
+
+typedef struct {
+    size_t offset;
+    bool opening;
+} qwen4_tool_marker;
+
+typedef struct {
+    qwen4_tool_marker *v;
+    size_t len, cap;
+} qwen4_tool_markers;
+
 typedef enum {
     SERVER_MODEL_SYNTAX_DEEPSEEK,
     SERVER_MODEL_SYNTAX_QWEN4,
@@ -2123,6 +2144,11 @@ typedef struct {
 } tool_result_span;
 
 typedef struct {
+    size_t *ends;
+    size_t len, cap;
+} chat_content_parts;
+
+typedef struct {
     char *role;
     char *content;
     server_image_inputs images;
@@ -2134,6 +2160,7 @@ typedef struct {
     tool_calls calls;
     tool_result_span *tool_results;
     int tool_results_len;
+    chat_content_parts parts;
 } chat_msg;
 
 typedef struct {
@@ -2276,6 +2303,11 @@ typedef struct {
     stop_list stops;
     char *raw_body;
     char *prompt_text;
+    bool qwen4_35b;
+    bool qwen4_preserve_thinking;
+    qwen4_prompt_layout qwen4_prompt;
+    qwen4_prompt_layout qwen4_tail;
+    qwen4_tool_markers qwen4_sampled_markers;
     tool_schema_orders tool_orders;
     char *response_schema_json;
     schema_json_value *response_schema;
@@ -2381,6 +2413,21 @@ static void chat_msg_add_tool_call_id(chat_msg *m, const char *id) {
     m->tool_call_ids[m->tool_call_ids_len++] = xstrdup(id);
 }
 
+static void chat_content_parts_free(chat_content_parts *parts) {
+    if (!parts) return;
+    free(parts->ends);
+    memset(parts, 0, sizeof(*parts));
+}
+
+static void chat_content_parts_append(chat_content_parts *parts, size_t end) {
+    if (!parts) return;
+    if (parts->len == parts->cap) {
+        parts->cap = parts->cap ? parts->cap * 2 : 4;
+        parts->ends = xrealloc(parts->ends, parts->cap * sizeof(parts->ends[0]));
+    }
+    parts->ends[parts->len++] = end;
+}
+
 static void chat_msg_free(chat_msg *m) {
     free(m->role);
     free(m->content);
@@ -2395,6 +2442,7 @@ static void chat_msg_free(chat_msg *m) {
         free(m->tool_results[i].content);
     }
     free(m->tool_results);
+    chat_content_parts_free(&m->parts);
     memset(m, 0, sizeof(*m));
 }
 
@@ -2570,6 +2618,9 @@ static void request_free(request *r) {
     free(r->stops.v);
     free(r->raw_body);
     free(r->prompt_text);
+    free(r->qwen4_prompt.v);
+    free(r->qwen4_tail.v);
+    free(r->qwen4_sampled_markers.v);
     free(r->response_schema_json);
     schema_json_free(r->response_schema);
     stop_list_clear(&r->responses_live_call_ids);
@@ -2841,15 +2892,21 @@ static bool parse_reasoning_effort_name(const char *s, ds4_think_mode *out) {
     return false;
 }
 
-static bool parse_reasoning_effort_value(const char **p, ds4_think_mode *out) {
+static bool parse_model_reasoning_effort(const char **p, ds4_think_mode *out, bool qwen4_35b) {
     json_ws(p);
     if (json_lit(p, "null")) return true;
     char *effort = NULL;
     if (!json_string(p, &effort)) return false;
-    bool ok = parse_reasoning_effort_name(effort, out) ||
-              ds4_think_mode_parse_level(effort, out);
+    bool ok = true;
+    if (qwen4_35b && !strcmp(effort, "off")) *out = DS4_THINK_NONE;
+    else if (qwen4_35b && !strcmp(effort, "xhigh")) *out = DS4_THINK_MAX;
+    else ok = parse_reasoning_effort_name(effort, out) || ds4_think_mode_parse_level(effort, out);
     free(effort);
     return ok;
+}
+
+static bool parse_reasoning_effort_value(const char **p, ds4_think_mode *out) {
+    return parse_model_reasoning_effort(p, out, false);
 }
 
 static bool parse_thinking_control_value(const char **p, bool *thinking_enabled) {
@@ -2894,7 +2951,7 @@ static bool parse_thinking_control_value(const char **p, bool *thinking_enabled)
 /* chat_template_kwargs as the Qwen3.8 model card documents them: enable_thinking
  * and reasoning_effort are applied, other keys are ignored */
 static bool parse_chat_template_kwargs(const char **p, bool *thinking_enabled, bool *got_thinking,
-                                       ds4_think_mode *effort) {
+                                       ds4_think_mode *effort, bool *preserve_thinking) {
     json_ws(p);
     if (json_lit(p, "null")) return true;
     if (**p != '{') return json_skip_value(p);
@@ -2912,10 +2969,15 @@ static bool parse_chat_template_kwargs(const char **p, bool *thinking_enabled, b
         json_ws(p);
         bool ok;
         if (!strcmp(key, "enable_thinking")) {
-            ok = json_bool(p, thinking_enabled);
-            if (ok) *got_thinking = true;
+            if (preserve_thinking && json_lit(p, "null")) ok = true;
+            else {
+                ok = json_bool(p, thinking_enabled);
+                if (ok) *got_thinking = true;
+            }
         } else if (!strcmp(key, "reasoning_effort")) {
-            ok = parse_reasoning_effort_value(p, effort);
+            ok = parse_model_reasoning_effort(p, effort, preserve_thinking != NULL);
+        } else if (preserve_thinking && !strcmp(key, "preserve_thinking")) {
+            ok = json_lit(p, "null") || json_bool(p, preserve_thinking);
         } else {
             ok = json_skip_value(p);
         }
@@ -2970,6 +3032,7 @@ static bool model_alias_disables_thinking(const char *model) {
             !strcmp(model, "qwen4-mini-chat") ||
             !strcmp(model, "qwen4-mini-no-think") ||
             !strcmp(model, "qwen4-mini-nothink") ||
+            !strcmp(model, "qwen4-35b-a3b-chat") ||
             !strcmp(model, "qwen3.8-flash-next-chat") ||
             !strcmp(model, "qwen3.8-flash-next-no-think") ||
             !strcmp(model, "qwen3.8-flash-next-nothink") ||
@@ -2988,6 +3051,7 @@ static bool model_alias_enables_thinking(const char *model) {
     return model &&
            (!strcmp(model, "deepseek-reasoner") ||
             !strcmp(model, "qwen4-mini-reasoner") ||
+            !strcmp(model, "qwen4-35b-a3b-reasoner") ||
             !strcmp(model, "qwen3.8-flash-next-reasoner") ||
             !strcmp(model, "qwen/qwen3.8-flash-next-reasoner") ||
             !strcmp(model, "glm-5.2-reasoner") ||
@@ -3017,6 +3081,19 @@ static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
 
 /* Flash uses the complete portable payload where Qwen 27B can use a compact
  * device frontier. Both can restore the exact pre-thinking/system boundary. */
+static void request_set_model_syntax(request *r, ds4_engine *engine) {
+    r->model_syntax = server_model_syntax_for_engine(engine);
+    const ds4_model_descriptor *model = ds4_engine_model_descriptor(engine);
+    r->qwen4_35b = model && model->kind == DS4_MODEL_QWEN4_35B_A3B;
+    r->qwen4_preserve_thinking = true;
+}
+
+static ds4_think_mode request_think_mode(const request *r, bool thinking,
+                                        ds4_think_mode effort, int ctx_size) {
+    ds4_think_mode mode = think_mode_from_enabled(thinking, effort);
+    return r->qwen4_35b ? mode : ds4_think_mode_for_context(mode, ctx_size);
+}
+
 static bool server_model_uses_resident_frontiers(server_model_syntax syntax) {
     return syntax == SERVER_MODEL_SYNTAX_QWEN ||
            syntax == SERVER_MODEL_SYNTAX_QWEN4;
@@ -3045,6 +3122,8 @@ static const char *server_model_id_from_engine(ds4_engine *engine) {
 static bool server_model_alias_known(const char *id) {
     return server_qwen_model_id_known(id) ||
            (id && (!strcmp(id, "qwen4-mini-chat") ||
+            !strcmp(id, "qwen4-35b-a3b-chat") ||
+            !strcmp(id, "qwen4-35b-a3b-reasoner") ||
             !strcmp(id, "qwen4-mini-no-think") ||
             !strcmp(id, "qwen4-mini-nothink") ||
             !strcmp(id, "qwen4-mini-reasoner") ||
@@ -4054,6 +4133,7 @@ static bool parse_openai_content(const char **p, chat_msg *msg,
             server_unsupported_content_error(err, errlen);
             return false;
         }
+        chat_content_parts_append(&msg->parts, msg->content ? strlen(msg->content) : 0);
         json_ws(p);
         if (**p == ',') (*p)++;
         json_ws(p);
@@ -4093,11 +4173,13 @@ static bool parse_messages(const char **p, chat_msgs *msgs,
                 free(msg.content);
                 msg.content = NULL;
                 server_image_inputs_free(&msg.images);
+                chat_content_parts_free(&msg.parts);
                 if (!parse_openai_content(p, &msg, err, errlen)) {
                     free(key);
                     goto fail;
                 }
-            } else if (!strcmp(key, "reasoning_content")) {
+            } else if (!strcmp(key, "reasoning_content") ||
+                       (!strcmp(key, "reasoning") && !msg.reasoning)) {
                 if (!json_content_replace(p, &msg.reasoning)) {
                     free(key);
                     goto fail;
@@ -5663,6 +5745,8 @@ static char *render_qwen4_chat_prompt_text(const chat_msgs *msgs,
         msgs, tool_schemas, tool_orders, think_mode, think_mode);
 }
 
+#include "ds4_server_qwen4_prompt.inc"
+
 static char *render_responses_prompt(server *s, const request *r,
                                      const chat_msgs *msgs,
                                      const char *tool_schemas);
@@ -5699,6 +5783,19 @@ static DS4_SERVER_MAYBE_UNUSED char *render_chat_prompt_text(
                                               tool_orders, think_mode);
 }
 
+static void request_tokenize_prompt_range(ds4_engine *e, request *r,
+                                            size_t begin, size_t end) {
+    if (r->qwen4_35b) {
+        qwen4_tokenize_range(e, r->prompt_text, &r->qwen4_prompt, begin, end, &r->prompt);
+    } else if (!r->prompt_text[end]) {
+        ds4_tokenize_rendered_chat(e, r->prompt_text + begin, &r->prompt);
+    } else {
+        char *prefix = xstrndup(r->prompt_text + begin, end - begin);
+        ds4_tokenize_rendered_chat(e, prefix, &r->prompt);
+        free(prefix);
+    }
+}
+
 static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
                                                request *r,
                                                const chat_msgs *msgs,
@@ -5706,7 +5803,7 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
     size_t count = 0;
     for (int i = 0; msgs && i < msgs->len; i++) count += msgs->v[i].images.len;
     if (count == 0) {
-        ds4_tokenize_rendered_chat(e, r->prompt_text, &r->prompt);
+        request_tokenize_prompt_range(e, r, 0, strlen(r->prompt_text));
         return true;
     }
     if (count > 16) {
@@ -5762,9 +5859,8 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
             ok = false;
             break;
         }
-        char *prefix = xstrndup(cursor, (size_t)(marker - cursor));
-        ds4_tokenize_rendered_chat(e, prefix, &r->prompt);
-        free(prefix);
+        request_tokenize_prompt_range(e, r, (size_t)(cursor - r->prompt_text),
+                                      (size_t)(marker - r->prompt_text));
         if (!ds4_prompt_append_vision(e, &r->prompt, &r->images[i],
                                       &embeddings[i], err, errlen)) {
             ok = false;
@@ -5774,7 +5870,8 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
         memcpy(r->image_markers[i], inputs[i]->marker, sizeof(r->image_markers[i]));
         cursor = marker + strlen(inputs[i]->marker);
     }
-    if (ok) ds4_tokenize_rendered_chat(e, cursor, &r->prompt);
+    if (ok) request_tokenize_prompt_range(e, r, (size_t)(cursor - r->prompt_text),
+                                           strlen(r->prompt_text));
 
 done:
     for (size_t i = 0; i < count; i++)
@@ -5984,9 +6081,19 @@ static DS4_SERVER_MAYBE_UNUSED char *render_live_tool_tail(
                                             msgs, start, NULL, think_mode);
 }
 
-static char *render_request_live_tool_tail(server *s, const request *r,
+static char *render_request_live_tool_tail(server *s, request *r,
                                            const chat_msgs *msgs, int start,
                                            const stop_list *ids) {
+    if (r->qwen4_35b) {
+        stop_list order = live_tool_call_order(s, r->api, ids);
+        buf out = {0};
+        qwen4_scaffold(&out, &r->qwen4_tail, "<|im_end|>");
+        qwen4_scaffold(&out, &r->qwen4_tail, "\n");
+        qwen4_35b_conversation(&out, &r->qwen4_tail, msgs, start, &order,
+                               r->qwen4_preserve_thinking, r->think_mode);
+        id_list_free(&order);
+        return buf_take(&out);
+    }
     if (r->model_syntax != SERVER_MODEL_SYNTAX_DEEPSEEK41)
         return render_live_tool_tail_for_syntax(r->model_syntax, msgs, start,
                                                  &r->tool_orders, r->think_mode);
@@ -6220,7 +6327,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
                                int ctx_size, request *r, char *err, size_t errlen) {
     if (err && errlen) err[0] = '\0';
     request_init(r, REQ_CHAT, def_tokens);
-    r->model_syntax = server_model_syntax_for_engine(e);
+    request_set_model_syntax(r, e);
     const char *p = body;
     bool got_messages = false;
     bool tool_choice_none = false;
@@ -6349,12 +6456,13 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
             }
             got_thinking = true;
         } else if (!strcmp(key, "reasoning_effort")) {
-            if (!parse_reasoning_effort_value(&p, &reasoning_effort)) {
+            if (!parse_model_reasoning_effort(&p, &reasoning_effort, r->qwen4_35b)) {
                 free(key);
                 goto bad;
             }
         } else if (!strcmp(key, "chat_template_kwargs")) {
-            if (!parse_chat_template_kwargs(&p, &thinking_enabled, &got_thinking, &reasoning_effort)) {
+            if (!parse_chat_template_kwargs(&p, &thinking_enabled, &got_thinking, &reasoning_effort,
+                                           r->qwen4_35b ? &r->qwen4_preserve_thinking : NULL)) {
                 free(key);
                 goto bad;
             }
@@ -6422,16 +6530,15 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     }
     if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
-    r->think_mode = ds4_think_mode_for_context(
-        think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
+    r->think_mode = request_think_mode(r, thinking_enabled, reasoning_effort, ctx_size);
     kv_cache_restore_tool_memory_for_messages(s, &msgs);
     tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
     const char *active_tool_schemas = tool_schemas;
     r->prompt_preserves_reasoning =
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
-    r->prompt_text = render_chat_prompt_text_for_syntax(
-        r->model_syntax, &msgs, active_tool_schemas,
-        &r->tool_orders, r->think_mode);
+    r->prompt_text = r->qwen4_35b ? render_qwen4_35b_chat(&msgs, active_tool_schemas, r) :
+        render_chat_prompt_text_for_syntax(r->model_syntax, &msgs, active_tool_schemas,
+                                           &r->tool_orders, r->think_mode);
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
         chat_msgs_free(&msgs);
         free(tool_schemas);
@@ -6454,7 +6561,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
     if (err && errlen) err[0] = '\0';
     request_init(r, REQ_CHAT, def_tokens);
     r->api = API_ANTHROPIC;
-    r->model_syntax = server_model_syntax_for_engine(e);
+    request_set_model_syntax(r, e);
     const char *p = body;
     bool got_messages = false;
     bool tool_choice_none = false;
@@ -6601,7 +6708,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
                 goto bad;
             }
         } else if (!strcmp(key, "reasoning_effort")) {
-            if (!parse_reasoning_effort_value(&p, &reasoning_effort)) {
+            if (!parse_model_reasoning_effort(&p, &reasoning_effort, r->qwen4_35b)) {
                 free(key);
                 goto bad;
             }
@@ -6648,8 +6755,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
     r->has_tools = tool_schemas && tool_schemas[0] && !tool_choice_none;
     if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
-    r->think_mode = ds4_think_mode_for_context(
-        think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
+    r->think_mode = request_think_mode(r, thinking_enabled, reasoning_effort, ctx_size);
     if (!anthropic_validate_tool_results(s, &msgs,
                                          &r->anthropic_requires_live_tool_state,
                                          err, errlen))
@@ -6666,9 +6772,9 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
     r->prompt_preserves_reasoning =
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
-    r->prompt_text = render_chat_prompt_text_for_syntax(
-        r->model_syntax, &msgs, active_tool_schemas,
-        &r->tool_orders, r->think_mode);
+    r->prompt_text = r->qwen4_35b ? render_qwen4_35b_chat(&msgs, active_tool_schemas, r) :
+        render_chat_prompt_text_for_syntax(r->model_syntax, &msgs, active_tool_schemas,
+                                           &r->tool_orders, r->think_mode);
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
         chat_msgs_free(&msgs);
         free(system);
@@ -6695,7 +6801,7 @@ bad:
  * level all reject so the client sees a 400 instead of an answer built on
  * silently dropped context. */
 static bool parse_responses_content_array(const char **p, char **out,
-                                          server_image_inputs *images,
+                                          server_image_inputs *images, chat_content_parts *parts,
                                           char *err, size_t errlen) {
     json_ws(p);
     if (**p == '"') return json_string(p, out);
@@ -6824,6 +6930,7 @@ static bool parse_responses_content_array(const char **p, char **out,
              * element must be either a string or a typed text object. */
             goto fail;
         }
+        chat_content_parts_append(parts, b.len);
         json_ws(p);
         if (**p == ',') (*p)++;
         json_ws(p);
@@ -6840,18 +6947,19 @@ fail:
 static bool parse_responses_content_array_replace(const char **p, char **dst,
                                                   char *err, size_t errlen) {
     char *tmp = NULL;
-    if (!parse_responses_content_array(p, &tmp, NULL, err, errlen)) return false;
+    if (!parse_responses_content_array(p, &tmp, NULL, NULL, err, errlen)) return false;
     free(*dst);
     *dst = tmp;
     return true;
 }
 
 static bool parse_responses_content_array_multimodal(
-        const char **p, char **dst, server_image_inputs *images,
+        const char **p, char **dst, server_image_inputs *images, chat_content_parts *parts,
         char *err, size_t errlen) {
     char *tmp = NULL;
     server_image_inputs_free(images);
-    if (!parse_responses_content_array(p, &tmp, images, err, errlen)) {
+    chat_content_parts_free(parts);
+    if (!parse_responses_content_array(p, &tmp, images, parts, err, errlen)) {
         server_image_inputs_free(images);
         return false;
     }
@@ -6929,6 +7037,7 @@ static bool parse_responses_input(const char **p, chat_msgs *msgs,
         char *tools_json = NULL;
         char *status_str = NULL;
         server_image_inputs content_images = {0}, output_images = {0};
+        chat_content_parts content_parts = {0}, output_parts = {0};
         json_ws(p);
         while (**p && **p != '}') {
             char *key = NULL;
@@ -6951,7 +7060,7 @@ static bool parse_responses_input(const char **p, chat_msgs *msgs,
                 }
             } else if (!strcmp(key, "content")) {
                 if (!parse_responses_content_array_multimodal(
-                        p, &content, &content_images, err, errlen)) {
+                        p, &content, &content_images, &content_parts, err, errlen)) {
                     free(key);
                     goto item_fail;
                 }
@@ -6988,9 +7097,10 @@ static bool parse_responses_input(const char **p, chat_msgs *msgs,
                 }
             } else if (!strcmp(key, "output")) {
                 server_image_inputs_free(&output_images);
+                chat_content_parts_free(&output_parts);
                 json_ws(p);
                 if (**p == '[') {
-                    if (!parse_responses_content_array_multimodal(p, &output, &output_images, err, errlen)) {
+                    if (!parse_responses_content_array_multimodal(p, &output, &output_images, &output_parts, err, errlen)) {
                         free(key);
                         goto item_fail;
                     }
@@ -7076,6 +7186,8 @@ item_fail:
             free(status_str);
             server_image_inputs_free(&content_images);
             server_image_inputs_free(&output_images);
+            chat_content_parts_free(&content_parts);
+            chat_content_parts_free(&output_parts);
             buf_free(&pending_reasoning);
             return false;
         }
@@ -7097,6 +7209,8 @@ item_fail:
             free(status_str);
             server_image_inputs_free(&content_images);
             server_image_inputs_free(&output_images);
+            chat_content_parts_free(&content_parts);
+            chat_content_parts_free(&output_parts);
             goto fail;
         }
         (*p)++;
@@ -7129,6 +7243,8 @@ item_fail:
             free(status_str);
             server_image_inputs_free(&content_images);
             server_image_inputs_free(&output_images);
+            chat_content_parts_free(&content_parts);
+            chat_content_parts_free(&output_parts);
             buf_free(&pending_reasoning);
             return false;
         }
@@ -7153,6 +7269,8 @@ item_fail:
             free(status_str);
             server_image_inputs_free(&content_images);
             server_image_inputs_free(&output_images);
+            chat_content_parts_free(&content_parts);
+            chat_content_parts_free(&output_parts);
             buf_free(&pending_reasoning);
             return false;
         }
@@ -7189,6 +7307,8 @@ item_fail:
             msg.content = content ? content : xstrdup("");
             content = NULL;
             msg.images = content_images;
+            msg.parts = content_parts;
+            content_parts = (chat_content_parts){0};
             memset(&content_images, 0, sizeof(content_images));
             if (!strcmp(msg.role, "assistant") && pending_reasoning.len) {
                 msg.reasoning = buf_take(&pending_reasoning);
@@ -7240,6 +7360,8 @@ item_fail:
             msg.content = output ? output : xstrdup("");
             output = NULL;
             msg.images = output_images;
+            msg.parts = output_parts;
+            output_parts = (chat_content_parts){0};
             memset(&output_images, 0, sizeof(output_images));
             if (call_id || item_id) {
                 chat_msg_add_tool_call_id(&msg, call_id ? call_id : item_id);
@@ -7313,6 +7435,8 @@ item_fail:
                     free(status_str);
                     server_image_inputs_free(&content_images);
                     server_image_inputs_free(&output_images);
+                    chat_content_parts_free(&content_parts);
+                    chat_content_parts_free(&output_parts);
                     buf_free(&pending_reasoning);
                     return false;
                 }
@@ -7355,6 +7479,8 @@ item_fail:
             free(status_str);
             server_image_inputs_free(&content_images);
             server_image_inputs_free(&output_images);
+            chat_content_parts_free(&content_parts);
+            chat_content_parts_free(&output_parts);
             buf_free(&pending_reasoning);
             return false;
         }
@@ -7376,6 +7502,8 @@ item_fail:
         free(status_str);
         server_image_inputs_free(&content_images);
         server_image_inputs_free(&output_images);
+        chat_content_parts_free(&content_parts);
+        chat_content_parts_free(&output_parts);
         json_ws(p);
         if (**p == ',') (*p)++;
         json_ws(p);
@@ -7407,7 +7535,7 @@ fail:
 static bool parse_responses_reasoning(const char **p, ds4_think_mode *effort,
                                       bool *summary_opted_in,
                                       bool *summary_specified,
-                                      bool *effort_seen) {
+                                      bool *effort_seen, bool qwen4_35b) {
     json_ws(p);
     if (json_lit(p, "null")) return true;
     if (**p != '{') return json_skip_value(p);
@@ -7430,7 +7558,7 @@ static bool parse_responses_reasoning(const char **p, ds4_think_mode *effort,
             if (json_lit(p, "null")) {
                 /* nothing */
             } else {
-                if (!parse_reasoning_effort_value(p, effort)) {
+                if (!parse_model_reasoning_effort(p, effort, qwen4_35b)) {
                     free(key);
                     return false;
                 }
@@ -7478,7 +7606,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
     if (err && errlen) err[0] = '\0';
     request_init(r, REQ_CHAT, def_tokens);
     r->api = API_RESPONSES;
-    r->model_syntax = server_model_syntax_for_engine(e);
+    request_set_model_syntax(r, e);
     const char *p = body;
     bool got_input = false;
     bool tool_choice_none = false;
@@ -7613,12 +7741,18 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
                 free(key);
                 goto bad;
             }
+        } else if (r->qwen4_35b && !strcmp(key, "chat_template_kwargs")) {
+            if (!parse_chat_template_kwargs(&p, &thinking_enabled, &got_thinking,
+                                            &reasoning_effort, &r->qwen4_preserve_thinking)) {
+                free(key);
+                goto bad;
+            }
         } else if (!strcmp(key, "reasoning")) {
             bool effort_seen = false;
             if (!parse_responses_reasoning(&p, &reasoning_effort,
                                            &r->reasoning_summary_emit,
                                            &r->reasoning_summary_specified,
-                                           &effort_seen)) {
+                                           &effort_seen, r->qwen4_35b)) {
                 free(key);
                 goto bad;
             }
@@ -7749,8 +7883,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
     }
     if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
-    r->think_mode = ds4_think_mode_for_context(
-        think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
+    r->think_mode = request_think_mode(r, thinking_enabled, reasoning_effort, ctx_size);
     if (r->stream && ds4_think_mode_enabled(r->think_mode) &&
         !r->reasoning_summary_specified) {
         r->reasoning_summary_emit = true;
@@ -7808,7 +7941,8 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
         request_free(r);
         return false;
     }
-    r->prompt_text = render_responses_prompt(s, r, &msgs, active_tool_schemas);
+    r->prompt_text = r->qwen4_35b ? render_qwen4_35b_chat(&msgs, active_tool_schemas, r) :
+        render_responses_prompt(s, r, &msgs, active_tool_schemas);
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
         chat_msgs_free(&msgs);
         buf_free(&combined_tool_schemas);
@@ -7867,7 +8001,7 @@ static bool parse_prompt(const char **p, char **out) {
 static bool parse_completion_request(ds4_engine *e, const char *body, int def_tokens,
                                      int ctx_size, request *r, char *err, size_t errlen) {
     request_init(r, REQ_COMPLETION, def_tokens);
-    r->model_syntax = server_model_syntax_for_engine(e);
+    request_set_model_syntax(r, e);
     const char *p = body;
     char *prompt = NULL;
     bool got_thinking = false;
@@ -7961,7 +8095,7 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
             }
             got_thinking = true;
         } else if (!strcmp(key, "reasoning_effort")) {
-            if (!parse_reasoning_effort_value(&p, &reasoning_effort)) {
+            if (!parse_model_reasoning_effort(&p, &reasoning_effort, r->qwen4_35b)) {
                 free(key);
                 goto bad;
             }
@@ -7993,8 +8127,7 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
     }
     if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
-    r->think_mode = ds4_think_mode_for_context(
-        think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
+    r->think_mode = request_think_mode(r, thinking_enabled, reasoning_effort, ctx_size);
     chat_msgs msgs = {0};
     chat_msg sys = {0};
     sys.role = xstrdup("system");
@@ -8874,12 +9007,34 @@ static bool qwen_param_declared_string(const tool_schema_orders *orders,
     return false;
 }
 
-static bool parse_qwen4_generated_message_ex(const char *text,
+static const char *qwen4_tool_marker_find(const qwen4_tool_markers *markers,
+                                         const char *text, size_t start, size_t end,
+                                         bool opening) {
+    const size_t width = opening ? sizeof("<tool_call>") - 1 : sizeof("</tool_call>") - 1;
+    for (size_t i = 0; i < markers->len; i++) {
+        const qwen4_tool_marker marker = markers->v[i];
+        if (marker.offset >= start && marker.offset <= end &&
+            width <= end - marker.offset && marker.opening == opening)
+            return text + marker.offset;
+    }
+    return NULL;
+}
+
+static void qwen4_tool_marker_push(qwen4_tool_markers *markers, size_t offset, bool opening) {
+    if (markers->len == markers->cap) {
+        markers->cap = markers->cap ? 2 * markers->cap : 8;
+        markers->v = xrealloc(markers->v, markers->cap * sizeof(markers->v[0]));
+    }
+    markers->v[markers->len++] = (qwen4_tool_marker){offset, opening};
+}
+
+static bool parse_qwen4_generated_message(const char *text,
                                             bool require_thinking_closed,
                                             char **content_out,
                                             char **reasoning_out,
                                             tool_calls *calls,
-                                            const tool_schema_orders *orders) {
+                                            const tool_schema_orders *orders,
+                                            const qwen4_tool_markers *markers) {
     static const char tool_start[] = "<tool_call>";
     static const char tool_end[] = "</tool_call>";
     static const char fn_start[] = "<function=";
@@ -8888,12 +9043,13 @@ static bool parse_qwen4_generated_message_ex(const char *text,
     static const char param_end[] = "</parameter>";
 
     text = text ? text : "";
+    const size_t len = strlen(text);
     const char *tool_search = text;
     bool recovered_unclosed_tool = false;
     if (require_thinking_closed) {
         const char *think_end = find_tool_structural_text(text, "</think>", true);
         if (!think_end) {
-            const char *candidate = strstr(text, tool_start);
+            const char *candidate = markers ? NULL : strstr(text, tool_start);
             if (!candidate || !strstr(candidate, tool_end)) {
                 fprintf(stderr, DS4_SERVER_TEXT_THINKING_NOT_CLOSED_IGNORING_INCOMPLETE_QWEN_TOOL_CALLS_IN);
                 ds4_local_unterminated_reasoning(text, content_out, reasoning_out);
@@ -8906,7 +9062,9 @@ static bool parse_qwen4_generated_message_ex(const char *text,
         }
     }
 
-    const char *start = strstr(tool_search, tool_start);
+    const char *start = markers ?
+        qwen4_tool_marker_find(markers, text, (size_t)(tool_search - text), len, true) :
+        strstr(tool_search, tool_start);
     if (!start) {
         split_reasoning_content(text, strlen(text), content_out, reasoning_out);
         qwen_trim_split(content_out, reasoning_out);
@@ -8979,7 +9137,8 @@ static bool parse_qwen4_generated_message_ex(const char *text,
             p = value_end + strlen(param_end);
         }
         p = skip_ascii_ws(p);
-        if (strncmp(p, tool_end, strlen(tool_end)) != 0) {
+        if (strncmp(p, tool_end, strlen(tool_end)) != 0 ||
+            (markers && p != qwen4_tool_marker_find(markers, text, (size_t)(p - text), len, false))) {
             free(name);
             buf_free(&args);
             return false;
@@ -8997,14 +9156,15 @@ static bool parse_qwen4_generated_message_ex(const char *text,
         buf_free(&args);
 
         const char *next = skip_ascii_ws(p);
-        if (strncmp(next, tool_start, strlen(tool_start)) != 0) {
+        if (strncmp(next, tool_start, strlen(tool_start)) != 0 ||
+            (markers && next != qwen4_tool_marker_find(markers, text, (size_t)(next - text), len, true))) {
             p = next;
             break;
         }
         p = next;
     }
 
-    if (calls->len == 0) return false;
+    if (calls->len == 0 || (markers && *p)) return false;
     free(calls->raw_tool_text);
     calls->raw_tool_text = xstrndup(raw_block_start, (size_t)(p - raw_block_start));
     if (recovered_unclosed_tool) {
@@ -9014,6 +9174,13 @@ static bool parse_qwen4_generated_message_ex(const char *text,
     }
     qwen_trim_split(content_out, reasoning_out);
     return true;
+}
+
+static DS4_SERVER_MAYBE_UNUSED bool parse_qwen4_generated_message_ex(
+        const char *text, bool require_thinking_closed, char **content, char **reasoning,
+        tool_calls *calls, const tool_schema_orders *orders) {
+    return parse_qwen4_generated_message(text, require_thinking_closed, content,
+                                         reasoning, calls, orders, NULL);
 }
 
 static bool parse_generated_message_ex_for_syntax(server_model_syntax syntax,
@@ -9133,7 +9300,7 @@ static const char *tool_parse_failure_recovery_finish(const char *finish) {
     return "stop";
 }
 
-static bool parse_generated_message_for_response_for_syntax(server_model_syntax syntax,
+static bool parse_generated_message_for_response_with_markers(server_model_syntax syntax,
                                                             const char *text,
                                                             bool has_tools,
                                                             bool saw_tool_start,
@@ -9145,12 +9312,13 @@ static bool parse_generated_message_for_response_for_syntax(server_model_syntax 
                                                             char **reasoning_out,
                                                             tool_calls *calls,
                                                             bool *recovered_out,
-                                                            const tool_schema_orders *orders) {
+                                                            const tool_schema_orders *orders,
+                                                            const qwen4_tool_markers *markers) {
     if (recovered_out) *recovered_out = false;
 
     bool parsed_ok = syntax == SERVER_MODEL_SYNTAX_QWEN4 ?
-        parse_qwen4_generated_message_ex(text, require_thinking_closed,
-                                         content_out, reasoning_out, calls, orders) :
+        parse_qwen4_generated_message(text, require_thinking_closed,
+                                      content_out, reasoning_out, calls, orders, markers) :
         parse_generated_message_ex_for_syntax(syntax,
                                                            text ? text : "",
                                                            require_thinking_closed,
@@ -9182,6 +9350,16 @@ static bool parse_generated_message_for_response_for_syntax(server_model_syntax 
         if (recovered_out) *recovered_out = true;
     }
     return false;
+}
+
+static DS4_SERVER_MAYBE_UNUSED bool parse_generated_message_for_response_for_syntax(
+        server_model_syntax syntax, const char *text, bool has_tools, bool saw_tool_start,
+        bool require_thinking_closed, const char **finish, char *err, size_t errlen,
+        char **content, char **reasoning, tool_calls *calls, bool *recovered,
+        const tool_schema_orders *orders) {
+    return parse_generated_message_for_response_with_markers(syntax, text, has_tools,
+        saw_tool_start, require_thinking_closed, finish, err, errlen,
+        content, reasoning, calls, recovered, orders, NULL);
 }
 
 static DS4_SERVER_MAYBE_UNUSED bool parse_generated_message_for_response(
@@ -12620,6 +12798,31 @@ static bool openai_tool_stream_update(int fd, server *s, const request *r, const
     return true;
 }
 
+static bool request_checks_qwen4_tool_markers(const request *r) {
+    return r->qwen4_35b && !r->interactive.count;
+}
+
+static const char *stream_tool_start(const request *r, const char *raw,
+                                     size_t pos, size_t len) {
+    if (!r->has_tools) return NULL;
+    if (request_checks_qwen4_tool_markers(r))
+        return qwen4_tool_marker_find(&r->qwen4_sampled_markers, raw, pos, len, true);
+    return find_any_tool_start(raw + pos);
+}
+
+static size_t stream_visible_limit(const request *r, const char *raw,
+                                   size_t pos, size_t len, const char *tool, bool final) {
+    if (request_checks_qwen4_tool_markers(r)) {
+        if (tool) {
+            len = trim_tool_separator_ws(raw, pos, (size_t)(tool - raw));
+        } else if (r->has_tools && !final) {
+            while (len > pos && isspace((unsigned char)raw[len - 1])) len--;
+        }
+        return utf8_stream_safe_len(raw, pos, len, final || tool != NULL);
+    }
+    return text_stream_safe_limit(raw, pos, len, r->has_tools, final);
+}
+
 static bool openai_sse_stream_update(int fd, server *s, const request *r, const char *id,
                                      openai_stream *st,
                                      const char *raw, size_t raw_len,
@@ -12640,8 +12843,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
         }
 
         const char *close = strstr(raw + st->emit_pos, "</think>");
-        const char *tool = r->has_tools ?
-            find_any_tool_start(raw + st->emit_pos) : NULL;
+        const char *tool = stream_tool_start(r, raw, st->emit_pos, raw_len);
         const bool tool_before_close = tool && (!close || tool < close);
         const bool complete_tool =
             tool_before_close && find_any_tool_end(tool) != NULL;
@@ -12689,8 +12891,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
     if (st->mode == OPENAI_STREAM_TEXT) {
         if (st->guard_second_reasoning) {
             const char *close = strstr(raw + st->emit_pos, "</think>");
-            const char *tool = r->has_tools ?
-                find_any_tool_start(raw + st->emit_pos) : NULL;
+            const char *tool = stream_tool_start(r, raw, st->emit_pos, raw_len);
             if (close && (!tool || close < tool)) {
                 const size_t limit = (size_t)(close - raw);
                 if (limit > st->emit_pos &&
@@ -12707,9 +12908,8 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
             }
         }
 
-        const char *tool = r->has_tools ? find_any_tool_start(raw + st->emit_pos) : NULL;
-        size_t limit = text_stream_safe_limit(raw, st->emit_pos, raw_len,
-                                              r->has_tools, final);
+        const char *tool = stream_tool_start(r, raw, st->emit_pos, raw_len);
+        size_t limit = stream_visible_limit(r, raw, st->emit_pos, raw_len, tool, final);
 
         if (limit > st->emit_pos) {
             if (!sse_chat_delta_n(fd, r, id, "content",
@@ -12721,7 +12921,8 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
 
         if (tool) {
             st->emit_pos = (size_t)(tool - raw);
-            if (openai_tool_stream_init(&st->tool, raw, raw_len, st->emit_pos)) {
+            if (!request_checks_qwen4_tool_markers(r) &&
+                openai_tool_stream_init(&st->tool, raw, raw_len, st->emit_pos)) {
                 st->mode = OPENAI_STREAM_TOOL;
             } else {
                 st->mode = OPENAI_STREAM_SUPPRESS;
@@ -13393,8 +13594,7 @@ static bool responses_sse_stream_update(int fd, const request *r,
         }
 
         const char *close = strstr(raw + st->emit_pos, "</think>");
-        const char *tool = r->has_tools ?
-            find_any_tool_start(raw + st->emit_pos) : NULL;
+        const char *tool = stream_tool_start(r, raw, st->emit_pos, raw_len);
         const bool tool_before_close = tool && (!close || tool < close);
         const bool complete_tool =
             tool_before_close && find_any_tool_end(tool) != NULL;
@@ -13453,9 +13653,8 @@ static bool responses_sse_stream_update(int fd, const request *r,
     }
 
     if (st->mode == RESP_STREAM_TEXT) {
-        const char *tool = r->has_tools ? find_any_tool_start(raw + st->emit_pos) : NULL;
-        size_t limit = text_stream_safe_limit(raw, st->emit_pos, raw_len,
-                                              r->has_tools, final);
+        const char *tool = stream_tool_start(r, raw, st->emit_pos, raw_len);
+        size_t limit = stream_visible_limit(r, raw, st->emit_pos, raw_len, tool, final);
 
         if (limit > st->emit_pos) {
             if (!st->message_item_opened) {
@@ -14289,8 +14488,7 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
         }
 
         const char *close = strstr(raw + st->emit_pos, "</think>");
-        const char *tool = r->has_tools ?
-            find_any_tool_start(raw + st->emit_pos) : NULL;
+        const char *tool = stream_tool_start(r, raw, st->emit_pos, raw_len);
         const bool tool_before_close = tool && (!close || tool < close);
         const bool complete_tool =
             tool_before_close && find_any_tool_end(tool) != NULL;
@@ -14343,8 +14541,7 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
     if (st->mode == ANTH_STREAM_TEXT) {
         if (st->guard_second_reasoning) {
             const char *close = strstr(raw + st->emit_pos, "</think>");
-            const char *tool = r->has_tools ?
-                find_any_tool_start(raw + st->emit_pos) : NULL;
+            const char *tool = stream_tool_start(r, raw, st->emit_pos, raw_len);
             if (close && (!tool || close < tool)) {
                 const size_t limit = (size_t)(close - raw);
                 if (limit > st->emit_pos) {
@@ -14364,9 +14561,8 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
             }
         }
 
-        const char *tool = r->has_tools ? find_any_tool_start(raw + st->emit_pos) : NULL;
-        size_t limit = text_stream_safe_limit(raw, st->emit_pos, raw_len,
-                                              r->has_tools, final);
+        const char *tool = stream_tool_start(r, raw, st->emit_pos, raw_len);
+        size_t limit = stream_visible_limit(r, raw, st->emit_pos, raw_len, tool, final);
 
         if (limit > st->emit_pos) {
             if (!anthropic_sse_open_block(fd, st, ANTH_BLOCK_TEXT)) return false;
@@ -14384,7 +14580,7 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
              * live tool_use projection as soon as the DSML block starts.  On
              * final catch-up from plain text, leave the block for the existing
              * final emitter so old non-incremental behavior stays unchanged. */
-            if (!final &&
+            if (!final && !request_checks_qwen4_tool_markers(r) &&
                 anthropic_tool_stream_init(&st->tool, raw, raw_len, st->emit_pos)) {
                 st->mode = ANTH_STREAM_TOOL;
             } else {
@@ -17104,6 +17300,8 @@ static int kv_cache_cold_store_target(server *s, const ds4_tokens *prompt,
  * system/user/assistant all begin with the same special token. */
 static char *request_system_prefix_text(const request *req) {
     if (!req || !req->prompt_text) return NULL;
+    if (req->qwen4_35b)
+        return xstrndup(req->prompt_text, req->qwen4_prompt.system_prefix);
     const char *marker = req->model_syntax == SERVER_MODEL_SYNTAX_GLM ?
                          "<|user|>" :
                          (req->model_syntax == SERVER_MODEL_SYNTAX_QWEN ||
@@ -17119,6 +17317,11 @@ static int request_system_prefix_tokens(server *s, const request *req,
                                         ds4_tokens *out) {
     if (!s || !req || !out) return 0;
     ds4_tokens_free(out);
+    if (req->qwen4_35b) {
+        qwen4_tokenize_range(s->engine, req->prompt_text, &req->qwen4_prompt,
+                             0, req->qwen4_prompt.system_prefix, out);
+        return out->len;
+    }
     if (req->prompt_text) {
         char *exact_prefix = request_system_prefix_text(req);
         if (exact_prefix) {
@@ -17423,7 +17626,7 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
                                   ds4_tokens *effective_prompt,
                                   char **loaded_path_out,
                                   uint8_t *loaded_ext_flags_out,
-                                  bool responses_protocol) {
+                                  bool responses_protocol, const ds4_tokens *exact_prompt) {
     if (!s || !slot) return 0;
     if (loaded_path_out) *loaded_path_out = NULL;
     if (loaded_ext_flags_out) *loaded_ext_flags_out = 0;
@@ -17445,7 +17648,7 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
     int loaded = ds4_kvstore_try_load_text(&s->kv, s->engine, slot->session,
                                            prompt_text, effective_prompt, &lr,
                                            &hooks, responses_protocol,
-                                           allowed_reasons);
+                                           allowed_reasons, exact_prompt);
     pthread_mutex_unlock(&s->kv_mu);
     server_inference_unlock(s);
     if (loaded > 0) {
@@ -17464,7 +17667,8 @@ static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
                                   effective_prompt,
                                   loaded_path_out,
                                   loaded_ext_flags_out,
-                                  req && req->api == API_RESPONSES);
+                                  req && req->api == API_RESPONSES,
+                                  req && req->qwen4_35b ? &req->prompt : NULL);
 }
 
 /* A text-only suffix tokenizer would turn image markers into literal text.
@@ -17498,15 +17702,25 @@ static bool build_live_prompt_suffix(server *s, server_slot *slot,
             ds4_tokens_free(&prompt);
             return false;
         }
-        char *text = xstrndup(cursor, (size_t)(marker - cursor));
-        ds4_tokenize_rendered_chat(s->engine, text, &prompt);
-        free(text);
+        if (req->qwen4_35b) {
+            qwen4_tokenize_range(s->engine, suffix, &req->qwen4_tail,
+                                 (size_t)(cursor - suffix), (size_t)(marker - suffix), &prompt);
+        } else {
+            char *text = xstrndup(cursor, (size_t)(marker - cursor));
+            ds4_tokenize_rendered_chat(s->engine, text, &prompt);
+            free(text);
+        }
         spans[i].token_start = (uint32_t)(prompt.len + wrapper);
         for (int64_t p = start; p < (int64_t)end; p++)
             ds4_tokens_push(&prompt, req->prompt.v[p]);
         cursor = marker + strlen(req->image_markers[i]);
     }
-    ds4_tokenize_rendered_chat(s->engine, cursor, &prompt);
+    if (req->qwen4_35b) {
+        qwen4_tokenize_range(s->engine, suffix, &req->qwen4_tail,
+                             (size_t)(cursor - suffix), strlen(suffix), &prompt);
+    } else {
+        ds4_tokenize_rendered_chat(s->engine, cursor, &prompt);
+    }
     if (!ds4_session_vision_prefix_matches(slot->session, spans, req->image_count)) {
         ds4_tokens_free(&prompt);
         return false;
@@ -17624,7 +17838,7 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
      * Compare in that normalized space and require image-offset prefix
      * match; raw memcmp would miss whenever nonces differ.  Normalization
      * preserves byte offsets, so suffix_off applies to the raw prompt_text. */
-    if (req->api == API_RESPONSES && ptext) {
+    if (!req->qwen4_35b && req->api == API_RESPONSES && ptext) {
         visible_image_key vimages;
         char *vkey = visible_prompt_key(req, ptext, &vimages);
         if (vkey) {
@@ -17695,7 +17909,7 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
         return pr;
     }
 
-    if (req->kind == REQ_CHAT && req->api != API_RESPONSES && ptext) {
+    if (!req->qwen4_35b && req->kind == REQ_CHAT && req->api != API_RESPONSES && ptext) {
         visible_image_key vimages;
         char *vkey = visible_prompt_key(req, ptext, &vimages);
         if (vkey) {
@@ -17721,7 +17935,7 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
         }
     }
 
-    if (ptext && slot->live_text && slot->live_text_pos == live_pos &&
+    if (!req->qwen4_35b && ptext && slot->live_text && slot->live_text_pos == live_pos &&
         slot->live_text_len <= plen &&
         byte_prefix_match(ptext, plen, slot->live_text, slot->live_text_len))
     {
@@ -17739,7 +17953,7 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
 static int live_text_prefix_prompt(server *s, server_slot *slot,
                                    const request *req,
                                    ds4_tokens *effective_prompt) {
-    if (!s || !slot || !req || !req->prompt_text || !effective_prompt) return 0;
+    if (!s || !slot || !req || req->qwen4_35b || !req->prompt_text || !effective_prompt) return 0;
     const ds4_tokens *live_tokens = ds4_session_tokens(slot->session);
     if (!live_tokens || live_tokens->len <= 0) return 0;
 
@@ -19466,6 +19680,7 @@ static bool should_remember_thinking_checkpoint(const request *r,
 
 static bool request_uses_prethinking_frontier(const request *r) {
     if (!r || r->kind != REQ_CHAT) return false;
+    if (r->qwen4_35b && !r->interactive.count) return false;
     if (r->api == API_RESPONSES) return true;
     return r->api == API_OPENAI &&
            (r->has_tools || ds4_think_mode_enabled(r->think_mode));
@@ -20079,7 +20294,7 @@ static bool canonicalize_tool_checkpoint(server *s, server_slot *slot,
         if (!restored_resident_system) {
             loaded = kv_cache_try_load_text(s, slot,
                                              rendered.ptr ? rendered.ptr : "",
-                                             &effective, &path, NULL, false);
+                                             &effective, &path, NULL, false, NULL);
         }
         if (loaded == 0) {
             server_inference_lock(s);
@@ -20794,6 +21009,24 @@ static bool slot_deferred_canon_fuse_continuation(server *s, server_slot *slot,
 
 #include "ds4_interactive_runtime.h"
 
+static bool request_validate_generated_call(const request *r, const tool_call *call,
+                                            bool *skill, char *error, size_t error_cap) {
+    *skill = r->agentic_present && id_list_contains(&r->allowed_skills, call->name);
+    const bool tool = r->agentic_present && id_list_contains(&r->allowed_tools, call->name);
+    const tool_schema_order *order = tool_schema_orders_find(&r->tool_orders, call->name);
+    if (!order || (r->agentic_present && tool == *skill)) {
+        snprintf(error, error_cap, DS4_SERVER_TEXT_GENERATED_CAPABILITY_IS_NOT_ALLOWED_S,
+                 call->name ? call->name : "(missing)");
+        return false;
+    }
+    if ((!order->schema && !r->agentic_present) ||
+        (order->schema && call->arguments && schema_json_validate_raw(order->schema, call->arguments)))
+        return true;
+    snprintf(error, error_cap, DS4_SERVER_TEXT_GENERATED_ARGUMENTS_DO_NOT_MATCH_SCHEMA_FOR_S,
+             call->name ? call->name : "(missing)");
+    return false;
+}
+
 static void generate_job_inner(server *s, server_slot *slot, job *j) {
     char err[160];
     err[0] = '\0';
@@ -21052,10 +21285,15 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                        err[0] ? err : DS4_AGENT_TEXT_AGENTIC_SKILL_CHECKPOINT_RESTORE_FAILED);
             return;
         }
-        build_prompt_from_exact_prefix_and_text_suffix(
-            s->engine, &return_frame->frontier,
-            j->req.responses_live_suffix_text,
-            &effective_prompt);
+        const char *suffix = j->req.responses_live_suffix_text;
+        if (j->req.qwen4_35b) {
+            ds4_tokens_copy(&effective_prompt, &return_frame->frontier);
+            qwen4_tokenize_range(s->engine, suffix, &j->req.qwen4_tail,
+                                 0, strlen(suffix), &effective_prompt);
+        } else {
+            build_prompt_from_exact_prefix_and_text_suffix(
+                s->engine, &return_frame->frontier, suffix, &effective_prompt);
+        }
         cached = return_frame->frontier.len;
         cache_source = "agentic-return";
         prompt_for_sync = &effective_prompt;
@@ -21716,8 +21954,20 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         rng = ((uint64_t)time(NULL) << 32) ^ (uint64_t)(uintptr_t)j;
     }
     if (!rng) rng = UINT64_C(0x9e3779b97f4a7c15);
+    const bool native_controls = request_checks_qwen4_tool_markers(&j->req);
+    int native_open = -1, native_close = -1;
+    if (native_controls && j->req.has_tools) {
+        ds4_tokens controls = {0};
+        ds4_tokenize_rendered_chat(s->engine, "<tool_call></tool_call>", &controls);
+        if (controls.len == 2) {
+            native_open = controls.v[0];
+            native_close = controls.v[1];
+        }
+        ds4_tokens_free(&controls);
+    }
 decode_again:
     ;
+    j->req.qwen4_sampled_markers.len = 0;
     buf text = {0};
     interactive_call *interactive_pause = NULL;
     interactive_generation_state generation = {
@@ -22279,7 +22529,16 @@ decode_again:
             }
 
             trace_piece(s, trace_id, piece, piece_len);
+            if (native_controls && !thinking.inside &&
+                (token == native_open || token == native_close)) {
+                qwen4_tool_marker_push(&j->req.qwen4_sampled_markers, text.len,
+                                       token == native_open);
+                if (token == native_open) saw_tool_start = true;
+                else if (saw_tool_start) saw_tool_end = true;
+            }
             buf_append(&text, piece, piece_len);
+            if (native_controls && dsml_tracker.mode == DSML_TRACK_SEARCH && token != native_open)
+                dsml_tracker.pos = text.len;
             generation_protocol_feed(&j->req, &thinking, &dsml_tracker,
                                      text.ptr, text.len, piece, piece_len);
             if (j->req.response_schema) {
@@ -22369,7 +22628,7 @@ decode_again:
                 break;
             }
 
-            if (j->req.kind == REQ_CHAT && j->req.has_tools) {
+            if (!native_controls && j->req.kind == REQ_CHAT && j->req.has_tools) {
                 if (thinking_gates_tool_markers && thinking.inside) {
                     /* Do not act on an opening marker alone: it can be quoted
                      * protocol text. A complete block is unambiguous enough to
@@ -22778,7 +23037,7 @@ decode_again:
     if (j->req.kind == REQ_CHAT) {
         bool parsed_ok = j->req.interactive.count ?
             interactive_parse_message(&j->req, text.ptr, &parsed_content, &parsed_reasoning, &parsed_calls) :
-            parse_generated_message_for_response_for_syntax(
+            parse_generated_message_for_response_with_markers(
             j->req.model_syntax,
             text.ptr ? text.ptr : "",
             j->req.has_tools,
@@ -22791,7 +23050,8 @@ decode_again:
             &parsed_reasoning,
             &parsed_calls,
             &recovered_tool_parse_failure,
-            &j->req.tool_orders);
+            &j->req.tool_orders,
+            native_controls ? &j->req.qwen4_sampled_markers : NULL);
         if (!parsed_ok && j->req.interactive.count) {
             final_finish = "error";
             tool_calls_free(&parsed_calls);
@@ -22903,37 +23163,14 @@ decode_again:
             pthread_mutex_lock(&s->tool_mu);
             skill_frame *skill_head_before = slot->skills;
             pthread_mutex_unlock(&s->tool_mu);
-            if (j->req.agentic_present) {
-                for (int i = 0; i < parsed_calls.len; i++) {
-                    tool_call *call = &parsed_calls.v[i];
-                    const bool is_tool =
-                        id_list_contains(&j->req.allowed_tools, call->name);
-                    const bool is_skill =
-                        id_list_contains(&j->req.allowed_skills, call->name);
-                    if (is_tool == is_skill) {
-                        snprintf(err, sizeof(err),
-                                 DS4_SERVER_TEXT_GENERATED_CAPABILITY_IS_NOT_ALLOWED_S,
-                                 call->name ? call->name : "(missing)");
-                        agentic_ok = false;
-                        break;
-                    }
-                    const tool_schema_order *order =
-                        tool_schema_orders_find(&j->req.tool_orders, call->name);
-                    if (!order || !order->schema || !call->arguments ||
-                        !schema_json_validate_raw(order->schema, call->arguments)) {
-                        snprintf(err, sizeof(err),
-                                 DS4_SERVER_TEXT_GENERATED_ARGUMENTS_DO_NOT_MATCH_SCHEMA_FOR_S,
-                                 call->name ? call->name : "(missing)");
-                        agentic_ok = false;
-                        break;
-                    }
-                    if (is_skill) {
+            if (j->req.agentic_present || j->req.qwen4_35b) {
+                for (int i = 0; agentic_ok && i < parsed_calls.len; i++) {
+                    const tool_call *call = &parsed_calls.v[i];
+                    bool skill = false;
+                    agentic_ok = request_validate_generated_call(&j->req, call, &skill, err, sizeof(err));
+                    if (agentic_ok && skill) {
                         server_diag_record_skill_call(diag);
-                        if (!skill_frame_save(s, slot, call, &j->req,
-                                              err, sizeof(err))) {
-                            agentic_ok = false;
-                            break;
-                        }
+                        agentic_ok = skill_frame_save(s, slot, call, &j->req, err, sizeof(err));
                     }
                 }
             }
@@ -22980,12 +23217,13 @@ decode_again:
                  parsed_content ? parsed_content : (text.ptr ? text.ptr : ""),
                  parsed_reasoning, &parsed_calls, now_sec() - t0);
 
-    const bool post_canonicalize_responses =
+    const bool remember_responses_frontier =
         j->req.api == API_RESPONSES &&
         strcmp(final_finish, "error") && strcmp(final_finish, "length");
+    const bool post_canonicalize_responses = remember_responses_frontier && !j->req.qwen4_35b;
     char *responses_visible_text = NULL;
     buf responses_visible = {0};
-    if (post_canonicalize_responses) {
+    if (remember_responses_frontier) {
         responses_visible_text =
             build_responses_visible_text(&j->req,
                 parsed_content ? parsed_content : "", &parsed_calls);
@@ -24117,8 +24355,7 @@ static void *client_main(void *arg) {
         goto done;
     }
     if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/agentic/capabilities")) {
-        server_model_syntax syntax = server_model_syntax_for_engine(s->engine);
-        char *capability = interactive_capabilities_body(syntax);
+        char *capability = interactive_capabilities_body(s);
         http_response(fd, s->enable_cors, 200, "application/json", capability);
         free(capability);
         http_request_free(&hr);
@@ -27502,7 +27739,7 @@ static void test_api_thinking_controls_parse(void) {
     const char *responses_reasoning = "{\"effort\":\"high\"}";
     TEST_ASSERT(parse_responses_reasoning(&responses_reasoning, &mode,
                                           &summary, &summary_specified,
-                                          &effort_seen));
+                                          &effort_seen, false));
     TEST_ASSERT(effort_seen);
     TEST_ASSERT(!summary);
     TEST_ASSERT(!summary_specified);
@@ -27510,7 +27747,7 @@ static void test_api_thinking_controls_parse(void) {
     responses_reasoning = "{\"summary\":null}";
     TEST_ASSERT(parse_responses_reasoning(&responses_reasoning, &mode,
                                           &summary, &summary_specified,
-                                          &effort_seen));
+                                          &effort_seen, false));
     TEST_ASSERT(summary_specified);
     TEST_ASSERT(!summary);
 
@@ -27518,7 +27755,7 @@ static void test_api_thinking_controls_parse(void) {
     responses_reasoning = "{\"summary\":\"auto\"}";
     TEST_ASSERT(parse_responses_reasoning(&responses_reasoning, &mode,
                                           &summary, &summary_specified,
-                                          &effort_seen));
+                                          &effort_seen, false));
     TEST_ASSERT(summary_specified);
     TEST_ASSERT(summary);
     const int levels[] = {0, 1, 25, 50, 99, 100};
@@ -27819,10 +28056,10 @@ static void test_qwen_reasoning_effort_levels(void) {
     bool enabled = true, got = false;
     ds4_think_mode mode = DS4_THINK_HIGH;
     const char *kwargs = "{\"enable_thinking\": false, \"reasoning_effort\": \"low\", \"preserve_thinking\": true}";
-    TEST_ASSERT(parse_chat_template_kwargs(&kwargs, &enabled, &got, &mode));
+    TEST_ASSERT(parse_chat_template_kwargs(&kwargs, &enabled, &got, &mode, NULL));
     TEST_ASSERT(!enabled && got && mode == DS4_THINK_LOW);
     kwargs = "null";
-    TEST_ASSERT(parse_chat_template_kwargs(&kwargs, &enabled, &got, &mode));
+    TEST_ASSERT(parse_chat_template_kwargs(&kwargs, &enabled, &got, &mode, NULL));
     TEST_ASSERT(!enabled && mode == DS4_THINK_LOW);
 
     chat_msgs msgs = {0};
@@ -33859,6 +34096,45 @@ static void test_agentic_tool_schema_masking(void) {
     request_free(&r);
 }
 
+static void test_qwen4_sampled_tool_markers(void) {
+    const char *literal = "<tool_call>\n<function=quoted>\n</function>\n</tool_call>";
+    const char *first = "<tool_call>\n<function=first>\n</function>\n</tool_call>";
+    const char *second = "<tool_call>\n<function=second>\n</function>\n</tool_call>";
+    buf text = {0};
+    qwen4_tool_markers sampled = {0};
+    tool_calls calls = {0};
+    char *content = NULL, *reasoning = NULL;
+    buf_puts(&text, literal);
+    TEST_ASSERT(parse_qwen4_generated_message(text.ptr, false, &content, &reasoning,
+                                              &calls, NULL, &sampled));
+    TEST_ASSERT(calls.len == 0 && content && !strcmp(content, literal));
+    free(content); content = NULL;
+    free(reasoning); reasoning = NULL;
+    const char *actual[] = {first, second};
+    for (size_t i = 0; i < sizeof(actual) / sizeof(actual[0]); i++) {
+        buf_putc(&text, '\n');
+        qwen4_tool_marker_push(&sampled, text.len, true);
+        qwen4_tool_marker_push(&sampled, text.len + strlen(actual[i]) - strlen("</tool_call>"), false);
+        buf_puts(&text, actual[i]);
+    }
+    TEST_ASSERT(parse_qwen4_generated_message(text.ptr, false, &content, &reasoning,
+                                              &calls, NULL, &sampled));
+    TEST_ASSERT(calls.len == 2 && !strcmp(calls.v[0].name, "first") &&
+                !strcmp(calls.v[1].name, "second"));
+    TEST_ASSERT(content && !strcmp(content, literal));
+    free(content); content = NULL;
+    free(reasoning); reasoning = NULL;
+    tool_calls_free(&calls);
+    sampled.len--; /* same rendered bytes, but the final close was ordinary text */
+    TEST_ASSERT(!parse_qwen4_generated_message(text.ptr, false, &content, &reasoning,
+                                               &calls, NULL, &sampled));
+    free(content);
+    free(reasoning);
+    tool_calls_free(&calls);
+    free(sampled.v);
+    buf_free(&text);
+}
+
 static void test_qwen4_generation_protocol_boundaries(void) {
     request r;
     request_init(&r, REQ_CHAT, 32);
@@ -34855,7 +35131,7 @@ static void test_responses_inline_image_content(void) {
     const char *p = json.ptr;
     char *content = NULL;
     server_image_inputs images = {0};
-    TEST_ASSERT(parse_responses_content_array_multimodal(&p, &content, &images, NULL, 0));
+    TEST_ASSERT(parse_responses_content_array_multimodal(&p, &content, &images, NULL, NULL, 0));
     TEST_ASSERT(images.len == 1);
     TEST_ASSERT(strstr(content, "describe ") == content);
     free(content);
@@ -35367,6 +35643,7 @@ void ds4_server_unit_tests_run(void) {
     test_qwen4_native_tool_schema_masking();
     test_qwen4_composite_parameter_schemas();
     test_qwen4_generation_protocol_boundaries();
+    test_qwen4_sampled_tool_markers();
     test_required_tool_choice_cannot_escape_to_text();
     test_agentic_search_static_partition_guard();
     test_agentic_incremental_free_string();

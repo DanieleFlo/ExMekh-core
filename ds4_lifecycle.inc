@@ -30,10 +30,11 @@ static bool lifecycle_session_supported(const ds4_engine *e) {
 #if !defined(DS4_NO_GPU) && !defined(DS4_ROCM_BUILD) && !defined(__APPLE__)
     /* Flash can park its private session graph independently of the tiered
      * weight bindings. The latter remain installed for graph recreation. */
-    if (e && e->backend == DS4_BACKEND_CUDA && e->shape.variant == DS4_VARIANT_QWEN4_EXP &&
+    if (e && e->backend == DS4_BACKEND_CUDA && (e->shape.variant == DS4_VARIANT_QWEN4_EXP || e->shape.variant == DS4_VARIANT_QWEN4_35B_A3B) &&
         !e->ssd_streaming && g_n_gpus == 1 && !e->multi_tier && !e->cuda_tensor_parallel &&
         !e->tp.active && e->distributed.role == DS4_DISTRIBUTED_NONE &&
-        ds4_env_flag_enabled("DS4_CUDA_QWEN4_TIERED_CACHE", 0))
+        ds4_env_flag_enabled("DS4_CUDA_QWEN4_TIERED_CACHE",
+                             e->shape.variant == DS4_VARIANT_QWEN4_35B_A3B))
         return true;
 #endif
     return lifecycle_weight_reclaim_supported(e);
@@ -51,63 +52,85 @@ ds4_resources *ds4_engine_resources(const ds4_engine *e) {
 #endif
 }
 
-static bool lifecycle_identity(ds4_engine *e) {
-    ds4_model *models[] = {&e->model, &e->mtp_model, &e->vision_model};
-    struct stat files[3] = {{0}};
-    for (unsigned i = 0; i < 3; i++) {
-        if (!models[i]->map)
-            continue;
-        if (fstat(models[i]->fd, &files[i]))
-            return false;
-        if (e->lifecycle_identity_ready) {
-            const struct stat *old = &e->lifecycle_files[i], *now = &files[i];
-            if (old->st_dev != now->st_dev || old->st_ino != now->st_ino ||
-                old->st_size != now->st_size || old->st_mtime != now->st_mtime ||
-                old->st_ctime != now->st_ctime ||
+static void lifecycle_stat_key(const struct stat *st, uint64_t key[7]) {
+    key[0] = (uint64_t)st->st_dev;
+    key[1] = (uint64_t)st->st_ino;
+    key[2] = (uint64_t)st->st_size;
+    key[3] = (uint64_t)st->st_mtime;
+    key[4] = (uint64_t)st->st_ctime;
 #ifdef __APPLE__
-                old->st_mtimespec.tv_nsec != now->st_mtimespec.tv_nsec ||
-                old->st_ctimespec.tv_nsec != now->st_ctimespec.tv_nsec)
+    key[5] = (uint64_t)st->st_mtimespec.tv_nsec;
+    key[6] = (uint64_t)st->st_ctimespec.tv_nsec;
 #else
-                old->st_mtim.tv_nsec != now->st_mtim.tv_nsec ||
-                old->st_ctim.tv_nsec != now->st_ctim.tv_nsec)
+    key[5] = (uint64_t)st->st_mtim.tv_nsec;
+    key[6] = (uint64_t)st->st_ctim.tv_nsec;
 #endif
+}
+
+static bool lifecycle_artifact_unchanged(int fd, const struct stat *original) {
+    struct stat now;
+    if (fstat(fd, &now)) return false;
+    uint64_t before[7], after[7];
+    lifecycle_stat_key(original, before);
+    lifecycle_stat_key(&now, after);
+    return memcmp(before, after, sizeof(before)) == 0;
+}
+
+static bool lifecycle_identity_locked(ds4_engine *e) {
+    const ds4_model *models[] = {&e->model, &e->mtp_model, &e->vision_model};
+    int fds[] = {e->model.map ? e->model.fd : -1,
+                 e->mtp_model.map ? e->mtp_model.fd : -1,
+                 e->vision_model.map ? e->vision_model.fd : -1,
+                 e->model.ngram_sidecar ? e->model.ngram_fd : -1};
+    if (e->lifecycle_identity_ready) {
+        for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); i++) {
+            if (fds[i] >= 0 && !lifecycle_artifact_unchanged(fds[i], &e->lifecycle_files[i]))
                 return false;
         }
-    }
-    if (e->lifecycle_identity_ready)
         return true;
+    }
+    struct stat files[sizeof(fds) / sizeof(fds[0])] = {{0}};
+    for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); i++) {
+        if (fds[i] >= 0 && fstat(fds[i], &files[i])) return false;
+    }
     ds4_sha256 sha;
     ds4_sha256_init(&sha);
-    for (unsigned i = 0; i < 3; i++) {
-        ds4_sha256_update(&sha, &models[i]->size, sizeof(models[i]->size));
-        if (!models[i]->map)
-            continue;
-        /* Bind to the opened artifact and its complete GGUF directory. Full
-         * content hashes belong to the artifact manifest; scanning 15 GiB on
-         * the first live vision request would defeat selective suspension.
-         * ctime (including nanoseconds) detects in-place writes even if mtime
-         * is reset. Relocated copies deliberately require a fresh checkpoint. */
-        if (models[i]->tensor_data_pos > models[i]->size)
-            return false;
-        uint64_t identity[] = {(uint64_t)files[i].st_dev,
-                               (uint64_t)files[i].st_ino,
-                               (uint64_t)files[i].st_size,
-                               (uint64_t)files[i].st_mtime,
-                               (uint64_t)files[i].st_ctime,
-#ifdef __APPLE__
-                               (uint64_t)files[i].st_mtimespec.tv_nsec,
-                               (uint64_t)files[i].st_ctimespec.tv_nsec};
-#else
-                               (uint64_t)files[i].st_mtim.tv_nsec,
-                               (uint64_t)files[i].st_ctim.tv_nsec};
-#endif
-        ds4_sha256_update(&sha, identity, sizeof(identity));
-        ds4_sha256_update(&sha, models[i]->map, models[i]->tensor_data_pos);
+    for (size_t i = 0; i < sizeof(models) / sizeof(models[0]); i++) {
+        const ds4_model *model = models[i];
+        ds4_sha256_update(&sha, &model->size, sizeof(model->size));
+        if (!model->map) continue;
+        /* Hash the GGUF directory and file identity. Nanosecond ctime covers
+         * in-place changes without streaming the entire weight file. */
+        if (model->tensor_data_pos > model->size) return false;
+        uint64_t key[7];
+        lifecycle_stat_key(&files[i], key);
+        ds4_sha256_update(&sha, key, sizeof(key));
+        ds4_sha256_update(&sha, model->map, model->tensor_data_pos);
+    }
+    if (fds[3] >= 0) {
+        uint64_t key[7];
+        lifecycle_stat_key(&files[3], key);
+        ds4_sha256_update(&sha, key, sizeof(key));
+        const ds4_tensor *ple = e->model.ngram_tensor;
+        ds4_sha256_update(&sha, &ple->type, sizeof(ple->type));
+        ds4_sha256_update(&sha, &ple->abs_offset, sizeof(ple->abs_offset));
+        ds4_sha256_update(&sha, &ple->bytes, sizeof(ple->bytes));
+    }
+    for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); i++) {
+        if (fds[i] >= 0 && !lifecycle_artifact_unchanged(fds[i], &files[i])) return false;
     }
     ds4_sha256_final(&sha, e->lifecycle_identity);
     memcpy(e->lifecycle_files, files, sizeof(files));
     e->lifecycle_identity_ready = true;
-    return lifecycle_identity(e); /* Detect a file changed during the scan. */
+    return true;
+}
+
+static bool lifecycle_identity(ds4_engine *e) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    const bool ok = lifecycle_identity_locked(e);
+    pthread_mutex_unlock(&lock);
+    return ok;
 }
 
 static void lifecycle_config(ds4_session *s, bool mtp, uint8_t hash[32]) {
@@ -153,6 +176,8 @@ static ds4_status lifecycle_checkpoint_capture(ds4_session *s, const char *direc
         return DS4_STATUS_NOT_RESIDENT;
     if (!s->checkpoint_valid)
         return DS4_STATUS_NOT_READY;
+    if (ds4_session_cancelled(s))
+        return DS4_STATUS_CANCELLED;
     if (!lifecycle_identity(s->engine))
         return DS4_STATUS_INVALID;
     uint64_t body = ds4_session_payload_bytes(s);
@@ -198,15 +223,21 @@ static ds4_status lifecycle_checkpoint_capture(ds4_session *s, const char *direc
     uint8_t config[32];
     lifecycle_config(s, p->mtp, config);
     status = DS4_STATUS_NOMEM;
-    if (fp && !fseeko(fp, DS4_CHECKPOINT_HEADER_BYTES, SEEK_SET) &&
-        !ds4_session_save_payload(s, fp, error, sizeof(error))) {
-        off_t end = ftello(fp);
-        if (end >= 0 && (uint64_t)end == body + DS4_CHECKPOINT_HEADER_BYTES)
-            status = ds4_checkpoint_seal(fp, s->engine->lifecycle_identity, config, body, metadata,
-                                         metadata_bytes);
+    if (fp && !fseeko(fp, DS4_CHECKPOINT_HEADER_BYTES, SEEK_SET)) {
+        const int rc = ds4_session_save_payload(s, fp, error, sizeof(error));
+        if (rc == DS4_SESSION_SYNC_INTERRUPTED || ds4_session_cancelled(s)) {
+            status = DS4_STATUS_CANCELLED;
+        } else if (rc == 0) {
+            off_t end = ftello(fp);
+            if (end >= 0 && (uint64_t)end == body + DS4_CHECKPOINT_HEADER_BYTES)
+                status = ds4_checkpoint_seal(fp, s->engine->lifecycle_identity, config, body, metadata,
+                                             metadata_bytes);
+        }
     }
-    if (fp && fclose(fp))
+    if (fp && fclose(fp) && !status)
         status = DS4_STATUS_NOMEM;
+    if (!status && ds4_session_cancelled(s))
+        status = DS4_STATUS_CANCELLED;
     if (!status) {
         int directory_fd = open(directory, O_RDONLY | O_DIRECTORY);
         if (directory_fd < 0 || fsync(directory_fd))
@@ -246,6 +277,8 @@ static ds4_status lifecycle_checkpoint_restore(ds4_session *s, const ds4_session
         return DS4_STATUS_INVALID;
     if (!lifecycle_session_supported(s->engine))
         return DS4_STATUS_UNSUPPORTED;
+    if (ds4_session_cancelled(s))
+        return DS4_STATUS_CANCELLED;
     if (s->engine->weights_evicted)
         return lifecycle_restore_failed(s, "weights", DS4_STATUS_NOT_RESIDENT, NULL);
     if (!lifecycle_identity(s->engine))
@@ -281,9 +314,12 @@ static ds4_status lifecycle_checkpoint_restore(ds4_session *s, const ds4_session
     if (!status) {
         if (!ds4_session_is_qwen4(s))
             candidate->qwen_graph.mtp_ready = p->mtp;
-        if (ds4_session_load_payload(candidate, fp, body, error, sizeof(error))) {
+        ds4_session_set_cancel(candidate, s->cancel, s->cancel_ud);
+        const int rc = ds4_session_load_payload(candidate, fp, body, error, sizeof(error));
+        if (rc == DS4_SESSION_SYNC_INTERRUPTED || ds4_session_cancelled(s))
+            status = DS4_STATUS_CANCELLED;
+        else if (rc != 0)
             status = lifecycle_restore_failed(s, "payload", DS4_STATUS_RESTORE, error);
-        }
     }
     /* Report the primary failure even if file cleanup also fails. */
     if (fclose(fp) && !status)

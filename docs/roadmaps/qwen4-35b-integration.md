@@ -834,6 +834,23 @@ Deve preservare tutti gli stati necessari alla ripresa esatta o numericamente eq
 
 **Gate M4:** superamento degli stessi workflow agentici già qualificati su Qwen3.8-27B.
 
+### Registro M4 · 2026-12-07
+
+- **T22**. Template Python ufficiale riprodotto per il testo negli endpoint
+  Chat Completions e Responses. Dodici casi live coincidono token per token.
+- **T23**. XML nativo con delimitatori riconosciuti per ID campionato,
+  validazione JSON Schema e allowlist. Superati i casi singoli, multipli,
+  letterali, non autorizzati e interrotti.
+- **T24**. Responses e SSE verificati con flussi separati, ripresa dopo
+  disconnessione e riuso del prefisso pubblico dopo riavvio. Le capability
+  dichiarano MTP disabilitato e la durata dei binding privati nel processo.
+- **T25**. Checkpoint completo con identità GGUF e PLE. Restore RAM e SSD
+  cross-session con una continuazione bit-exact su tutti i 248.320 logit.
+- **T26**. Delega, skill annidate, variazioni dell'allowlist, ritorno e
+  compaction verificati su CUDA. Quattro workflow live ExMekh-Lib superati.
+
+[Protocollo, riferimenti e verifiche](../diagnostics/qwen4-35b-agentic.md).
+
 # **M5 — Visione nativa e comprensione multimodale**
 
 Priorità P2 · Qwen4 Vision-Language

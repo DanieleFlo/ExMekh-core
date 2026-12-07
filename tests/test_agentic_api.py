@@ -678,5 +678,89 @@ class AgenticResponsesApiTests(unittest.TestCase):
         self.assertTrue(checkpoint.exists())
 
 
+def open_response_stream(payload: dict):
+    request = Request(
+        f"{BASE_URL}/v1/responses",
+        data=json.dumps({**payload, "stream": True}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        method="POST",
+    )
+    return urlopen(request, timeout=120)
+
+
+def response_events(response):
+    for line in response:
+        if line.startswith(b"data: ") and line.strip() != b"data: [DONE]":
+            yield json.loads(line[6:])
+
+
+@unittest.skipUnless(BASE_URL and os.getenv("DS4_AGENTIC_MODEL") == "qwen4-35b-a3b",
+                     "requires Qwen4-35B Responses live server")
+class Qwen4ResponsesStreamTests(unittest.TestCase):
+    def test_reasoning_and_text_have_separate_events(self):
+        payload = response_payload(
+            [user_item("What is 17 times 19? Compute it, then reply with only the number.")],
+            allowed_tools=[], allowed_skills=[], agent_context_id="qwen4-stream-reasoning",
+            max_output_tokens=256,
+        )
+        payload["reasoning"] = {"effort": "low", "summary": "auto"}
+        with open_response_stream(payload) as response:
+            events = list(response_events(response))
+        reasoning = [event for event in events if event["type"] == "response.reasoning_summary_text.delta"]
+        text = [event for event in events if event["type"] == "response.output_text.delta"]
+        self.assertTrue(reasoning, events)
+        self.assertEqual("".join(event["delta"] for event in text).strip(), "323")
+        self.assertEqual(events[-1]["type"], "response.completed")
+        self.assertEqual({event["output_index"] for event in text} &
+                         {event["output_index"] for event in reasoning}, set())
+
+    def test_tool_call_and_live_result_have_separate_turns(self):
+        context = "qwen4-stream-tool"
+        payload = response_payload(
+            [user_item("Call safe_tool. After its result, repeat only its exact value.")],
+            allowed_tools=["safe_tool"], allowed_skills=[], agent_context_id=context,
+            tool_choice="required",
+        )
+        payload["reasoning"] = {"effort": "off"}
+        with open_response_stream(payload) as response:
+            events = list(response_events(response))
+        self.assertEqual(events[-1]["type"], "response.completed")
+        call = require_single_call(events[-1]["response"], "safe_tool")
+        self.assertEqual(json.loads(call["arguments"]), {})
+        result = "LIME-291"
+        payload = response_payload(
+            [call_output(call["call_id"], result)], allowed_tools=[], allowed_skills=[],
+            agent_context_id=context, max_output_tokens=32,
+        )
+        payload["reasoning"] = {"effort": "off"}
+        with open_response_stream(payload) as response:
+            next_events = list(response_events(response))
+        self.assertEqual(next_events[-1]["type"], "response.completed")
+        text = "".join(event["delta"] for event in next_events
+                       if event["type"] == "response.output_text.delta")
+        self.assertIn(result, text)
+        self.assertFalse(function_calls(next_events[-1]["response"]))
+
+    def test_disconnect_releases_worker(self):
+        context = "qwen4-stream-disconnect"
+        payload = response_payload(
+            [user_item("Write at least 500 numbered facts about arithmetic without stopping.")],
+            allowed_tools=[], allowed_skills=[], agent_context_id=context, max_output_tokens=4096,
+        )
+        payload["reasoning"] = {"effort": "off"}
+        with open_response_stream(payload) as response:
+            self.assertEqual(next(response_events(response))["type"], "response.created")
+        followup = response_payload(
+            [user_item("Reply only OK.")], allowed_tools=[], allowed_skills=[],
+            agent_context_id=context, max_output_tokens=16,
+        )
+        followup["reasoning"] = {"effort": "off"}
+        started = time.monotonic()
+        continued = post_response(followup)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(continued["status"], "completed")
+        self.assertFalse(function_calls(continued))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -43728,7 +43728,7 @@ struct ds4_engine {
     bool weights_evicted;
     bool lifecycle_identity_ready;
     uint8_t lifecycle_identity[32];
-    struct stat lifecycle_files[3];
+    struct stat lifecycle_files[4];
     ds4_resource *storage_accounts[3];
     ds4_resource *engram_account;
     ds4_resource *resident_accounts[3];
@@ -67025,6 +67025,8 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
 #endif
 #ifdef DS4_HAS_QWEN4_GPU
 static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows);
+static bool lifecycle_identity(ds4_engine *e);
+static bool ds4_session_cancelled(ds4_session *s);
 #endif
 
 static uint64_t ds4_session_payload_body_bytes(ds4_session *s) {
@@ -67040,6 +67042,7 @@ static uint64_t ds4_session_payload_body_bytes(ds4_session *s) {
         const uint32_t rows = (uint32_t)s->checkpoint.len;
         const uint32_t mtp_rows = s->qwen4_graph.mtp_pos < rows ? s->qwen4_graph.mtp_pos : rows;
         bytes += qwen4_payload_tensor_bytes(rows, mtp_rows);
+        if (ds4_model_is_qwen4_35b()) bytes += sizeof(s->engine->lifecycle_identity);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
         if (s->engine->backend == DS4_BACKEND_CUDA) {
             const uint64_t cache_bytes = ds4_gpu_qwen4_expert_state_bytes();
@@ -67202,6 +67205,8 @@ int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
  * family tag so a DeepSeek payload is never read as a Qwen one. */
 #define DS4_QWEN4_PAYLOAD_TAG 0x51573802u
 #define DS4_QWEN4_CACHE_PAYLOAD_TAG 0x51573803u
+#define DS4_QWEN4_35B_PAYLOAD_TAG 0x51573804u
+#define DS4_QWEN4_35B_CACHE_PAYLOAD_TAG 0x51573805u
 
 static uint64_t qwen4_payload_lin_state_bytes(void) {
     return (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM * DS4_N_LIN_HEAD_DIM * sizeof(float);
@@ -67245,6 +67250,12 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
         payload_set_err(err, errlen, "Qwen3.8 snapshot requires sync or eval after rewind");
         return 1;
     }
+    const bool bound = ds4_model_is_qwen4_35b();
+    if (bound && ds4_session_cancelled(s)) return DS4_SESSION_SYNC_INTERRUPTED;
+    if (bound && !lifecycle_identity(s->engine)) {
+        payload_set_err(err, errlen, "cannot identify the Qwen4 checkpoint weights");
+        return 1;
+    }
     if (ds4_gpu_synchronize() == 0) {
         payload_set_err(err, errlen, "failed to synchronize accelerator before Qwen3.8 snapshot");
         return 1;
@@ -67272,11 +67283,15 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
         DS4_N_HEAD_DIM,
         DS4_N_INDEXER_HEAD_DIM,
         DS4_N_VOCAB,
-        cache_bytes ? DS4_QWEN4_CACHE_PAYLOAD_TAG : DS4_QWEN4_PAYLOAD_TAG,
+        bound ? (cache_bytes ? DS4_QWEN4_35B_CACHE_PAYLOAD_TAG : DS4_QWEN4_35B_PAYLOAD_TAG) :
+                (cache_bytes ? DS4_QWEN4_CACHE_PAYLOAD_TAG : DS4_QWEN4_PAYLOAD_TAG),
     };
     for (uint32_t i = 0; i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++) {
         if (payload_write_u32(fp, header[i], err, errlen) != 0) return 1;
     }
+    if (bound && payload_write_bytes(fp, s->engine->lifecycle_identity,
+                                    sizeof(s->engine->lifecycle_identity), err, errlen) != 0)
+        return 1;
     for (int i = 0; i < s->checkpoint.len; i++) {
         if (payload_write_u32(fp, (uint32_t)s->checkpoint.v[i], err, errlen) != 0) return 1;
     }
@@ -67286,6 +67301,10 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
     const uint32_t mtp_rows = g->mtp_pos < rows ? g->mtp_pos : rows;
     if (rc == 0) rc = payload_write_u32(fp, mtp_rows, err, errlen);
     for (uint32_t il = 0; rc == 0 && il < DS4_N_LAYER; il++) {
+        if (bound && ds4_session_cancelled(s)) {
+            rc = DS4_SESSION_SYNC_INTERRUPTED;
+            break;
+        }
         if (ds4_qwen4_layer_is_linear(il)) {
             rc = payload_write_tensor_span(fp, g->layer_lin_state[il], 0, qwen4_payload_lin_state_bytes(),
                                            buf, DS4_SESSION_IO_CHUNK, err, errlen);
@@ -67328,6 +67347,7 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
         free(cache);
     }
 #endif
+    if (!rc && bound && ds4_session_cancelled(s)) rc = DS4_SESSION_SYNC_INTERRUPTED;
     return rc;
 }
 
@@ -67339,7 +67359,10 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
     }
     ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
     const uint32_t rows = h[7];
-    if ((h[12] != DS4_QWEN4_PAYLOAD_TAG && h[12] != DS4_QWEN4_CACHE_PAYLOAD_TAG) || h[8] != DS4_N_LAYER || h[9] != DS4_N_HEAD_DIM ||
+    const bool bound = ds4_model_is_qwen4_35b();
+    const uint32_t tag = bound ? DS4_QWEN4_35B_PAYLOAD_TAG : DS4_QWEN4_PAYLOAD_TAG;
+    const uint32_t cache_tag = bound ? DS4_QWEN4_35B_CACHE_PAYLOAD_TAG : DS4_QWEN4_CACHE_PAYLOAD_TAG;
+    if ((h[12] != tag && h[12] != cache_tag) || h[8] != DS4_N_LAYER || h[9] != DS4_N_HEAD_DIM ||
         h[10] != DS4_N_INDEXER_HEAD_DIM || h[11] != DS4_N_VOCAB || h[6] != DS4_N_EMBD * DS4_N_HC) {
         payload_set_err(err, errlen, "KV checkpoint was written by a different model family or shape");
         return 1;
@@ -67347,6 +67370,17 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
     if (rows > g->ctx_cap || rows > (uint32_t)s->ctx_size) {
         payload_set_err(err, errlen, "KV checkpoint is longer than this session's context");
         return 1;
+    }
+    if (bound) {
+        if (ds4_session_cancelled(s)) return DS4_SESSION_SYNC_INTERRUPTED;
+        uint8_t identity[sizeof(s->engine->lifecycle_identity)];
+        if (payload_read_bytes(fp, identity, sizeof(identity), remaining, err, errlen) != 0)
+            return 1;
+        if (!lifecycle_identity(s->engine) ||
+            memcmp(identity, s->engine->lifecycle_identity, sizeof(identity)) != 0) {
+            payload_set_err(err, errlen, "Qwen4 checkpoint model or quantization differs");
+            return 1;
+        }
     }
     token_vec new_checkpoint = {0};
     for (uint32_t i = 0; i < rows; i++) {
@@ -67386,6 +67420,10 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
     }
     uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
     for (uint32_t il = 0; rc == 0 && il < DS4_N_LAYER; il++) {
+        if (bound && ds4_session_cancelled(s)) {
+            rc = DS4_SESSION_SYNC_INTERRUPTED;
+            break;
+        }
         if (ds4_qwen4_layer_is_linear(il)) {
             rc = payload_read_tensor_span(fp, g->layer_lin_state[il], 0, qwen4_payload_lin_state_bytes(),
                                           buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
@@ -67437,7 +67475,7 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
                                       buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
     }
     free(buf);
-    if (!rc && h[12] == DS4_QWEN4_CACHE_PAYLOAD_TAG) {
+    if (!rc && h[12] == cache_tag) {
         uint32_t n = 0;
         rc = payload_read_u32(fp, &n, remaining, err, errlen);
         if (!rc && (n < 32 || n > 16u * 1048576u || n > *remaining)) rc = 1;
@@ -67459,7 +67497,7 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
         token_vec_free(&new_checkpoint);
         qwen4_graph_reset(g);
         s->checkpoint.len = 0;
-        return 1;
+        return rc;
     }
     g->pos = rows;
     g->mtp_pos = g->mtp_R ? mtp_rows : 0u;

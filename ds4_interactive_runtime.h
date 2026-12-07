@@ -64,7 +64,10 @@ static bool interactive_active(const interactive_entry *e) {
 
 #include "ds4_interactive_checkpoint.h"
 
-static char *interactive_capabilities_body(server_model_syntax syntax) {
+static char *interactive_capabilities_body(const server *s) {
+    const server_model_syntax syntax = server_model_syntax_for_engine(s->engine);
+    const bool enabled = interactive_syntax_supported(syntax);
+    const bool mtp = enabled && ds4_engine_has_mtp(s->engine);
     buf body = {0};
     buf_puts(&body, "{\"interactive\":{\"version\":" INTERACTIVE_VERSION_TEXT ",\"apis\":[\"responses\"],\"behaviors\":[");
     for (size_t i = 0; i < sizeof(interactive_behaviors)/sizeof(interactive_behaviors[0]); i++) {
@@ -82,12 +85,20 @@ static char *interactive_capabilities_body(server_model_syntax syntax) {
         "\"tools\":%u,\"fields\":%u,\"records\":%u,\"active_continuations\":%u,\"exchanges\":%u,\"snapshot_budget_bytes\":%u,"
         "\"state_budget_bytes\":%u,\"edits_per_call\":%u,"
         "\"checkpoint_budget_bytes\":%llu,\"continuation_ttl_seconds\":%u,\"receipt_ttl_seconds\":%u},"
-        "\"mtp\":\"verified_parameter\",\"batched_mtp\":false,\"restart_resume\":false}}\n",
-        interactive_syntax_supported(syntax) ? "true" : "false", INTERACTIVE_MAX_SNAPSHOT,
+        "\"mtp\":\"%s\",\"batched_mtp\":false,\"restart_resume\":false}",
+        enabled ? "true" : "false", INTERACTIVE_MAX_SNAPSHOT,
         INTERACTIVE_MAX_TEXT, INTERACTIVE_MAX_VALUES, INTERACTIVE_MAX_TOOLS, INTERACTIVE_MAX_FIELDS,
         INTERACTIVE_MAX_RECORDS, INTERACTIVE_MAX_ACTIVE, INTERACTIVE_MAX_RECORDS, INTERACTIVE_SNAPSHOT_BUDGET,
         INTERACTIVE_STATE_BUDGET, INTERACTIVE_MAX_RECORDS,
-        (unsigned long long)INTERACTIVE_CHECKPOINT_BUDGET, INTERACTIVE_TTL, INTERACTIVE_RECEIPT_TTL);
+        (unsigned long long)INTERACTIVE_CHECKPOINT_BUDGET, INTERACTIVE_TTL, INTERACTIVE_RECEIPT_TTL,
+        mtp ? "verified_parameter" : "disabled");
+    const ds4_model_descriptor *model = ds4_engine_model_descriptor(s->engine);
+    if (model && model->kind == DS4_MODEL_QWEN4_35B_A3B) {
+        buf_printf(&body, ",\"hierarchical\":{\"model_supported\":%s,\"apis\":[\"responses\"],"
+                         "\"reasoning_efforts\":[\"off\",\"low\",\"high\",\"xhigh\"],\"restart_resume\":false}",
+                   s->skill_dir ? "true" : "false");
+    }
+    buf_puts(&body, "}\n");
     return buf_take(&body);
 }
 

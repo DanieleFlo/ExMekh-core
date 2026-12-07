@@ -1349,7 +1349,8 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                               ds4_kvstore_load_result *result,
                               const ds4_kvstore_trailer_hooks *hooks,
                               bool responses_protocol,
-                              uint32_t allowed_reasons) {
+                              uint32_t allowed_reasons,
+                              const ds4_tokens *exact_prompt) {
     if (result) memset(result, 0, sizeof(*result));
     if (effective_prompt) effective_prompt->len = 0;
     if (!kc->enabled || !prompt_text) return 0;
@@ -1410,8 +1411,21 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
     {
         const ds4_tokens *loaded_tokens = ds4_session_tokens(session);
         if (loaded_tokens && loaded_tokens->len == (int)hdr.tokens) {
+            if (exact_prompt && (exact_prompt->len < loaded_tokens->len ||
+                memcmp(exact_prompt->v, loaded_tokens->v,
+                       (size_t)loaded_tokens->len * sizeof(loaded_tokens->v[0])) != 0)) {
+                /* Equal bytes can encode different tokens. Leave this file
+                 * available for the requests that actually share its prefix. */
+                ds4_session_invalidate(session);
+                fclose(fp);
+                free(cached_text);
+                free(path);
+                return 0;
+            }
             loaded = (int)hdr.tokens;
-            if (effective_prompt) {
+            if (effective_prompt && exact_prompt) {
+                ds4_tokens_copy(effective_prompt, exact_prompt);
+            } else if (effective_prompt) {
                 /* The cache lookup was by bytes, but the graph state is still
                  * the exact token history stored in the payload.  Build the
                  * prompt from that exact history and tokenize only the text

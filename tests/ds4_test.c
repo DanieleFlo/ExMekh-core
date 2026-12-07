@@ -7633,7 +7633,55 @@ static void test_run_entry(const ds4_test_entry *entry) {
     fputc('\n', stderr);
 }
 
+static int test_qwen4_35b_prompt_ids(const char *model, api_style api) {
+    ds4_engine_options options = {.model_path = model, .context_size = 512};
+#ifdef __APPLE__
+    options.backend = DS4_BACKEND_METAL;
+#else
+    options.backend = DS4_BACKEND_CUDA;
+#endif
+    ds4_engine *engine = NULL;
+    if (ds4_engine_open(&engine, &options) != 0) return 1;
+    const ds4_model_descriptor *descriptor = ds4_engine_model_descriptor(engine);
+    if (!descriptor || descriptor->kind != DS4_MODEL_QWEN4_35B_A3B) {
+        ds4_engine_close(engine);
+        return 2;
+    }
+    char *line = NULL;
+    size_t capacity = 0;
+    int rc = 0;
+    while (getline(&line, &capacity, stdin) >= 0) {
+        request r;
+        char err[256] = {0};
+        const bool ok = api == API_RESPONSES ?
+            parse_responses_request(engine, NULL, line, 16, options.context_size, &r, err, sizeof(err)) :
+            parse_chat_request(engine, NULL, line, 16, options.context_size, &r, err, sizeof(err));
+        if (!ok) {
+            fprintf(stderr, "%s\n", err);
+            rc = 1;
+            break;
+        }
+        buf result = {0};
+        buf_puts(&result, "{\"text\":");
+        json_escape(&result, r.prompt_text);
+        buf_puts(&result, ",\"ids\":[");
+        for (int i = 0; i < r.prompt.len; i++)
+            buf_printf(&result, "%s%d", i ? "," : "", r.prompt.v[i]);
+        buf_puts(&result, "]}");
+        puts(result.ptr);
+        buf_free(&result);
+        request_free(&r);
+    }
+    free(line);
+    ds4_engine_close(engine);
+    return rc;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--qwen4-35b-prompt-ids"))
+        return test_qwen4_35b_prompt_ids(argv[2], API_OPENAI);
+    if (argc == 3 && !strcmp(argv[1], "--qwen4-35b-responses-ids"))
+        return test_qwen4_35b_prompt_ids(argv[2], API_RESPONSES);
     if (argc == 4 && (!strcmp(argv[1], "--ds41-render") ||
                       !strcmp(argv[1], "--ds41-render-anthropic"))) {
         ds4_think_mode mode;
