@@ -1353,7 +1353,7 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                               const ds4_tokens *exact_prompt) {
     if (result) memset(result, 0, sizeof(*result));
     if (effective_prompt) effective_prompt->len = 0;
-    if (!kc->enabled || !prompt_text) return 0;
+    if (!kc->enabled || !prompt_text || (exact_prompt && !ds4_engine_is_qwen4(engine))) return 0;
     const int quant_bits = kv_cache_engine_quant_bits(engine);
     if (!ds4_kvstore_quant_bits_supported(quant_bits)) return 0;
     const int model_id = ds4_engine_model_id(engine);
@@ -1406,22 +1406,15 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
     char err[160] = {0};
     int loaded = 0;
     bool discard_failed = false;
-    if (header_ok &&
-        ds4_session_load_payload(session, fp, hdr.payload_bytes, err, sizeof(err)) == 0)
-    {
+    int rc = 1;
+    if (header_ok) {
+        rc = exact_prompt ? ds4_session_load_payload_for_prompt(session, fp, hdr.payload_bytes,
+                                                               exact_prompt, err, sizeof(err)) :
+                            ds4_session_load_payload(session, fp, hdr.payload_bytes, err, sizeof(err));
+    }
+    if (rc == 0) {
         const ds4_tokens *loaded_tokens = ds4_session_tokens(session);
         if (loaded_tokens && loaded_tokens->len == (int)hdr.tokens) {
-            if (exact_prompt && (exact_prompt->len < loaded_tokens->len ||
-                memcmp(exact_prompt->v, loaded_tokens->v,
-                       (size_t)loaded_tokens->len * sizeof(loaded_tokens->v[0])) != 0)) {
-                /* Equal bytes can encode different tokens. Leave this file
-                 * available for the requests that actually share its prefix. */
-                ds4_session_invalidate(session);
-                fclose(fp);
-                free(cached_text);
-                free(path);
-                return 0;
-            }
             loaded = (int)hdr.tokens;
             if (effective_prompt && exact_prompt) {
                 ds4_tokens_copy(effective_prompt, exact_prompt);
@@ -1447,7 +1440,7 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                     responses_protocol ? "RESPPROTO" : "",
                     path);
         }
-    } else {
+    } else if (rc != DS4_SESSION_PAYLOAD_PREFIX_MISS && rc != DS4_SESSION_SYNC_INTERRUPTED) {
         if (header_ok) ds4_session_invalidate(session);
         discard_failed = true;
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,

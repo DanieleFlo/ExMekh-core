@@ -97,3 +97,24 @@ I gate congelati `tests/test_qwen4_35b_live.py --sparse` passano per
 prefill, decode greedy e il caso QSA oltre budget. La prova SSE ha
 esercitato la disconnessione del client. Il server usa il limite di stallo
 di scrittura già condiviso dagli endpoint.
+
+## Revisione del replay e dei checkpoint
+
+Il parser Responses possiede i campi di ciascun elemento fino al termine
+riducendo il rilascio delle risorse a un solo percorso. Solo gli elementi
+che contribuiscono alla conversazione vengono trasferiti nei messaggi.
+I riepiloghi di reasoning storico sono validati e scartati. Le chiamate
+consecutive, comprese quelle hosted, appartengono allo stesso turno
+assistant quando non c’è un messaggio intermedio.
+
+La sessione valida gli ID del prefisso Qwen4 testuale prima di caricare
+logit e stato GPU. Una mancata corrispondenza conserva la sessione e il
+file. Una cancellazione conserva il file e invalida la sessione solo se
+il restore aveva già iniziato a scrivere lo stato. Il test CUDA verifica
+il prefisso errato, l’interruzione prima della scrittura e il restore
+successivo con tutti i 248.320 logit identici.
+
+Il server valida le chiamate generate prima di preparare i checkpoint
+skill. Se la risposta finale non viene pubblicata, ritira i checkpoint
+del turno e libera lo spazio contabilizzato. Il test del server verifica
+che il rollback conservi i checkpoint delle chiamate padre.

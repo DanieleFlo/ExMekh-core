@@ -67352,7 +67352,7 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
 }
 
 static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *h, uint64_t *remaining,
-                                      char *err, size_t errlen) {
+                                      const ds4_tokens *prompt, char *err, size_t errlen) {
     if (!s->qwen4_graph_ready) {
         payload_set_err(err, errlen, "Qwen3.8 graph is not ready for restore");
         return 1;
@@ -67382,6 +67382,7 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
             return 1;
         }
     }
+    if (prompt && (uint32_t)prompt->len < rows) return DS4_SESSION_PAYLOAD_PREFIX_MISS;
     token_vec new_checkpoint = {0};
     for (uint32_t i = 0; i < rows; i++) {
         uint32_t tok;
@@ -67393,6 +67394,10 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
             token_vec_free(&new_checkpoint);
             payload_set_err(err, errlen, "KV checkpoint token id is outside the vocabulary");
             return 1;
+        }
+        if (prompt && prompt->v[i] != (int)tok) {
+            token_vec_free(&new_checkpoint);
+            return DS4_SESSION_PAYLOAD_PREFIX_MISS;
         }
         token_vec_push(&new_checkpoint, (int)tok);
     }
@@ -67869,7 +67874,11 @@ static int ds4_session_save_payload_body(ds4_session *s, FILE *fp, char *err, si
 #endif
 }
 
-static int ds4_session_load_payload_body(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
+static int ds4_session_load_payload_body(ds4_session *s, FILE *fp, uint64_t payload_bytes,
+                                         const ds4_tokens *prompt, char *err, size_t errlen) {
+#ifndef DS4_HAS_QWEN4_GPU
+    (void)prompt;
+#endif
     if (!s || !fp) {
         payload_set_err(err, errlen, "invalid session payload load");
         return 1;
@@ -67923,7 +67932,7 @@ static int ds4_session_load_payload_body(ds4_session *s, FILE *fp, uint64_t payl
         payload_set_err(err, errlen, "graph backend support is not compiled in");
         return 1;
 #else
-        return qwen4_session_load_payload(s, fp, h, &remaining, err, errlen);
+        return qwen4_session_load_payload(s, fp, h, &remaining, prompt, err, errlen);
 #endif
     }
     if (ds4_session_is_glm(s)) {
@@ -68560,10 +68569,16 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
     return ds4_session_save_payload_body(s, fp, err, errlen);
 }
 
-int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t bytes, char *err, size_t errlen) {
+static int session_load_payload(ds4_session *s, FILE *fp, uint64_t bytes,
+                                const ds4_tokens *prompt, char *err, size_t errlen) {
     DS4_ENGINE_SCOPE((s ? s->engine : NULL), -1);
     if (!s || !fp || bytes < 4u) {
         payload_set_err(err, errlen, "invalid checkpoint payload"); return 1;
+    }
+    if (prompt && (!ds4_session_is_qwen4(s) || s->distributed || s->engine->tp.active ||
+                   prompt->len < 0 || (prompt->len && !prompt->v))) {
+        payload_set_err(err, errlen, "matching a checkpoint against a prompt requires a local Qwen4 session");
+        return 1;
     }
     /* Lazy vision buffers restored below belong to the session just like its
      * initial graph. Charging the caller would undercount the next park/restore. */
@@ -68575,7 +68590,7 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t bytes, char *err
     if (start < 0 || payload_read_u32(fp, &h[0], &remaining, err, errlen)) return 1;
     if (h[0] != DS4_VISION_PAYLOAD_MAGIC) {
         if (fseeko(fp, start, SEEK_SET)) return 1;
-        int rc = ds4_session_load_payload_body(s, fp, bytes, err, errlen);
+        int rc = ds4_session_load_payload_body(s, fp, bytes, prompt, err, errlen);
         if (!rc) {
             free(s->checkpoint_images); s->checkpoint_images = NULL; s->checkpoint_image_count = 0;
 #ifndef DS4_NO_GPU
@@ -68584,6 +68599,7 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t bytes, char *err
         }
         return rc;
     }
+    if (prompt) return DS4_SESSION_PAYLOAD_PREFIX_MISS;
     for (unsigned i = 1; i < 8; i++)
         if (payload_read_u32(fp, &h[i], &remaining, err, errlen)) return 1;
     uint64_t body = (uint64_t)h[2] | ((uint64_t)h[3] << 32);
@@ -68609,7 +68625,7 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t bytes, char *err
     if (!rc && pos3) rc = payload_read_bytes(fp, pos3, (uint64_t)h[6] * 12u, &remaining, err, errlen);
     for (uint64_t i = 0; !rc && pos3 && i < (uint64_t)h[6] * 3u; i++)
         if (pos3[i] >= (uint32_t)s->ctx_size) rc = 1;
-    if (!rc) rc = ds4_session_load_payload_body(s, fp, body, err, errlen);
+    if (!rc) rc = ds4_session_load_payload_body(s, fp, body, NULL, err, errlen);
     if (!rc && s->checkpoint.len != (int)h[5]) rc = 1;
     if (!rc) {
         free(s->checkpoint_images); s->checkpoint_images = images; images = NULL;
@@ -68627,6 +68643,16 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t bytes, char *err
     free(images); free(pos3);
     if (rc) { ds4_session_invalidate(s); payload_set_err(err, errlen, "invalid multimodal checkpoint state"); }
     return rc;
+}
+
+int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t bytes,
+                             char *err, size_t errlen) {
+    return session_load_payload(s, fp, bytes, NULL, err, errlen);
+}
+
+int ds4_session_load_payload_for_prompt(ds4_session *s, FILE *fp, uint64_t bytes,
+                                        const ds4_tokens *prompt, char *err, size_t errlen) {
+    return session_load_payload(s, fp, bytes, prompt, err, errlen);
 }
 
 int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *err, size_t errlen) {

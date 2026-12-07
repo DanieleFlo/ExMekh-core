@@ -6944,40 +6944,6 @@ fail:
     return false;
 }
 
-static bool parse_responses_content_array_replace(const char **p, char **dst,
-                                                  char *err, size_t errlen) {
-    char *tmp = NULL;
-    if (!parse_responses_content_array(p, &tmp, NULL, NULL, err, errlen)) return false;
-    free(*dst);
-    *dst = tmp;
-    return true;
-}
-
-static bool parse_responses_content_array_multimodal(
-        const char **p, char **dst, server_image_inputs *images, chat_content_parts *parts,
-        char *err, size_t errlen) {
-    char *tmp = NULL;
-    server_image_inputs_free(images);
-    chat_content_parts_free(parts);
-    if (!parse_responses_content_array(p, &tmp, images, parts, err, errlen)) {
-        server_image_inputs_free(images);
-        return false;
-    }
-    free(*dst);
-    *dst = tmp;
-    return true;
-}
-
-/* Codex /v1/responses input items have a `type` discriminator (message,
- * function_call, function_call_output, reasoning, custom_tool_call,
- * custom_tool_call_output, ...). We collapse them into chat_msgs the same way
- * the chat completion / Anthropic parsers do, so the rest of the engine sees a
- * single conversation history shape.
- *
- * Protocol contract for stateless replay:
- *   - The client must replay response.output items before tool outputs.
- *   - Reasoning items are accepted but discarded. Visible messages and tool
- *     calls are the complete historical prompt surface. */
 static char *interactive_replay_text(const char *start, size_t length) {
     char *raw = xstrndup(start, length);
     schema_json_value *record = schema_json_parse(raw);
@@ -7006,526 +6972,219 @@ static char *interactive_replay_text(const char *start, size_t length) {
     return buf_take(&b);
 }
 
-static bool parse_responses_input(const char **p, chat_msgs *msgs,
-                                  buf *loaded_tool_schemas,
-                                  tool_schema_orders *orders,
-                                  char *err, size_t errlen) {
-    json_ws(p);
-    if (**p != '[') return false;
-    (*p)++;
+static bool parse_responses_message_content(const char **p, chat_msg *msg,
+                                             char *err, size_t errlen) {
+    char *text = NULL;
+    server_image_inputs_free(&msg->images);
+    chat_content_parts_free(&msg->parts);
+    if (!parse_responses_content_array(p, &text, &msg->images, &msg->parts, err, errlen))
+        return false;
+    free(msg->content);
+    msg->content = text;
+    return true;
+}
 
-    buf pending_reasoning = {0};
-
+static bool json_string_or_raw_replace(const char **p, char **out) {
     json_ws(p);
-    while (**p && **p != ']') {
-        if (**p != '{') goto fail;
-        const char *item_start = *p;
-        (*p)++;
-        char *type = NULL;
-        char *role = NULL;
-        char *content = NULL;
-        char *name = NULL;
-        char *namespace = NULL;
-        char *call_id = NULL;
-        char *item_id = NULL;
-        char *arguments = NULL;
-        char *output = NULL;
-        char *input_str = NULL;
-        char *summary = NULL;
-        char *action = NULL;
-        char *result = NULL;
-        char *tools_json = NULL;
-        char *status_str = NULL;
-        server_image_inputs content_images = {0}, output_images = {0};
-        chat_content_parts content_parts = {0}, output_parts = {0};
+    return **p == '"' ? json_string_replace(p, out) : json_raw_value_replace(p, out);
+}
+
+/* The wire item owns parsed fields until they are discarded or moved into a
+ * chat message. Both malformed input and a successful replay use one cleanup. */
+typedef struct {
+    char *type, *role, *name, *name_space, *call_id, *id, *status;
+    char *arguments, *input, *action, *result, *tools;
+    chat_msg content, output;
+} responses_input_item;
+
+static void responses_input_item_free(responses_input_item *item) {
+    free(item->type);
+    free(item->role);
+    free(item->name);
+    free(item->name_space);
+    free(item->call_id);
+    free(item->id);
+    free(item->status);
+    free(item->arguments);
+    free(item->input);
+    free(item->action);
+    free(item->result);
+    free(item->tools);
+    chat_msg_free(&item->content);
+    chat_msg_free(&item->output);
+}
+
+static bool parse_responses_input_field(const char **p, const char *key,
+                                         responses_input_item *item,
+                                         char *err, size_t errlen) {
+    const struct { const char *name; char **value; } strings[] = {
+        {"type", &item->type}, {"role", &item->role}, {"name", &item->name},
+        {"namespace", &item->name_space}, {"call_id", &item->call_id},
+        {"id", &item->id}, {"status", &item->status},
+    };
+    for (size_t i = 0; i < sizeof(strings) / sizeof(strings[0]); i++) {
+        if (!strcmp(key, strings[i].name)) return json_string_replace(p, strings[i].value);
+    }
+    if (!strcmp(key, "content"))
+        return parse_responses_message_content(p, &item->content, err, errlen);
+    if (!strcmp(key, "output")) {
         json_ws(p);
-        while (**p && **p != '}') {
-            char *key = NULL;
-            if (!json_string(p, &key)) goto item_fail;
-            json_ws(p);
-            if (**p != ':') {
-                free(key);
-                goto item_fail;
-            }
-            (*p)++;
-            if (!strcmp(key, "type")) {
-                if (!json_string_replace(p, &type)) {
-                    free(key);
-                    goto item_fail;
-                }
-            } else if (!strcmp(key, "role")) {
-                if (!json_string_replace(p, &role)) {
-                    free(key);
-                    goto item_fail;
-                }
-            } else if (!strcmp(key, "content")) {
-                if (!parse_responses_content_array_multimodal(
-                        p, &content, &content_images, &content_parts, err, errlen)) {
-                    free(key);
-                    goto item_fail;
-                }
-            } else if (!strcmp(key, "name")) {
-                if (!json_string_replace(p, &name)) {
-                    free(key);
-                    goto item_fail;
-                }
-            } else if (!strcmp(key, "namespace")) {
-                if (!json_string_replace(p, &namespace)) {
-                    free(key);
-                    goto item_fail;
-                }
-            } else if (!strcmp(key, "call_id")) {
-                if (!json_string_replace(p, &call_id)) {
-                    free(key);
-                    goto item_fail;
-                }
-            } else if (!strcmp(key, "id")) {
-                if (!json_string_replace(p, &item_id)) {
-                    free(key);
-                    goto item_fail;
-                }
-            } else if (!strcmp(key, "arguments")) {
-                json_ws(p);
-                if (**p == '"') {
-                    if (!json_string_replace(p, &arguments)) {
-                        free(key);
-                        goto item_fail;
-                    }
-                } else if (!json_raw_value_replace(p, &arguments)) {
-                    free(key);
-                    goto item_fail;
-                }
-            } else if (!strcmp(key, "output")) {
-                server_image_inputs_free(&output_images);
-                chat_content_parts_free(&output_parts);
-                json_ws(p);
-                if (**p == '[') {
-                    if (!parse_responses_content_array_multimodal(p, &output, &output_images, &output_parts, err, errlen)) {
-                        free(key);
-                        goto item_fail;
-                    }
-                } else if (**p == '"') {
-                    if (!json_string_replace(p, &output)) {
-                        free(key);
-                        goto item_fail;
-                    }
-                } else if (!json_raw_value_replace(p, &output)) {
-                    free(key);
-                    goto item_fail;
-                }
-            } else if (!strcmp(key, "input")) {
-                json_ws(p);
-                if (**p == '"') {
-                    if (!json_string_replace(p, &input_str)) {
-                        free(key);
-                        goto item_fail;
-                    }
-                } else if (!json_raw_value_replace(p, &input_str)) {
-                    free(key);
-                    goto item_fail;
-                }
-            } else if (!strcmp(key, "summary")) {
-                if (!parse_responses_content_array_replace(p, &summary, err, errlen)) {
-                    free(key);
-                    goto item_fail;
-                }
-            } else if (!strcmp(key, "action")) {
-                if (!json_raw_value_replace(p, &action)) {
-                    free(key);
-                    goto item_fail;
-                }
-            } else if (!strcmp(key, "result")) {
-                json_ws(p);
-                if (**p == '"') {
-                    if (!json_string_replace(p, &result)) {
-                        free(key);
-                        goto item_fail;
-                    }
-                } else if (!json_raw_value_replace(p, &result)) {
-                    free(key);
-                    goto item_fail;
-                }
-            } else if (!strcmp(key, "status")) {
-                if (!json_string_replace(p, &status_str)) {
-                    free(key);
-                    goto item_fail;
-                }
-            } else if (!strcmp(key, "tools")) {
-                /* tool_search_output items carry their discovered tool list
-                 * here instead of in `output` / `result`. Keep it separate
-                 * from the human-visible result body so malformed tool lists
-                 * never get mistaken for normal tool output. */
-                if (!json_raw_value_replace(p, &tools_json)) {
-                    free(key);
-                    goto item_fail;
-                }
-            } else if (!json_skip_value(p)) {
-                free(key);
-                goto item_fail;
-            }
+        if (**p == '[') return parse_responses_message_content(p, &item->output, err, errlen);
+        chat_msg_free(&item->output);
+        return json_string_or_raw_replace(p, &item->output.content);
+    }
+    if (!strcmp(key, "arguments")) return json_string_or_raw_replace(p, &item->arguments);
+    if (!strcmp(key, "input")) return json_string_or_raw_replace(p, &item->input);
+    if (!strcmp(key, "result")) return json_string_or_raw_replace(p, &item->result);
+    if (!strcmp(key, "action")) return json_raw_value_replace(p, &item->action);
+    if (!strcmp(key, "tools")) return json_raw_value_replace(p, &item->tools);
+    if (!strcmp(key, "summary")) {
+        char *summary = NULL;
+        const bool ok = parse_responses_content_array(p, &summary, NULL, NULL, err, errlen);
+        free(summary);
+        return ok;
+    }
+    return json_skip_value(p);
+}
+
+static bool parse_responses_input_item(const char **p, responses_input_item *item,
+                                        char *err, size_t errlen) {
+    if (**p != '{') return false;
+    (*p)++;
+    json_ws(p);
+    while (**p && **p != '}') {
+        char *key = NULL;
+        if (!json_string(p, &key)) return false;
+        json_ws(p);
+        if (**p != ':') {
             free(key);
-            json_ws(p);
-            if (**p == ',') (*p)++;
-            json_ws(p);
-            continue;
-item_fail:
-            free(type);
-            free(role);
-            free(content);
-            free(name);
-            free(namespace);
-            free(call_id);
-            free(item_id);
-            free(arguments);
-            free(output);
-            free(input_str);
-            free(summary);
-            free(action);
-            free(result);
-            free(tools_json);
-            free(status_str);
-            server_image_inputs_free(&content_images);
-            server_image_inputs_free(&output_images);
-            chat_content_parts_free(&content_parts);
-            chat_content_parts_free(&output_parts);
-            buf_free(&pending_reasoning);
             return false;
-        }
-        if (**p != '}') {
-            free(type);
-            free(role);
-            free(content);
-            free(name);
-            free(namespace);
-            free(call_id);
-            free(item_id);
-            free(arguments);
-            free(output);
-            free(input_str);
-            free(summary);
-            free(action);
-            free(result);
-            free(tools_json);
-            free(status_str);
-            server_image_inputs_free(&content_images);
-            server_image_inputs_free(&output_images);
-            chat_content_parts_free(&content_parts);
-            chat_content_parts_free(&output_parts);
-            goto fail;
         }
         (*p)++;
-
-        const char *t = type ? type : "message";
-        bool interactive_record = !strcmp(t, "interactive.rejected") ||
-            !strcmp(t, "interactive.cancelled") || !strcmp(t, "interactive.expired") ||
-            !strcmp(t, "interactive.failed");
-        /* Replayed items must be in a terminal "completed" state. in_progress,
-         * incomplete, and failed all represent partial model state the client
-         * never confirmed — feeding them back as history would let DS4 continue
-         * from a tool action that never finished. Reject explicitly. */
-        if (!interactive_record && status_str && status_str[0] &&
-            strcmp(status_str, "completed") != 0)
-        {
-            free(type);
-            free(role);
-            free(content);
-            free(name);
-            free(namespace);
-            free(call_id);
-            free(item_id);
-            free(arguments);
-            free(output);
-            free(input_str);
-            free(summary);
-            free(action);
-            free(result);
-            free(tools_json);
-            free(status_str);
-            server_image_inputs_free(&content_images);
-            server_image_inputs_free(&output_images);
-            chat_content_parts_free(&content_parts);
-            chat_content_parts_free(&output_parts);
-            buf_free(&pending_reasoning);
-            return false;
-        }
-        if ((content_images.len &&
-             (strcmp(t, "message") || (role && strcmp(role, "user")))) ||
-            (output_images.len && strcmp(t, "function_call_output") &&
-             strcmp(t, "custom_tool_call_output"))) {
-            free(type);
-            free(role);
-            free(content);
-            free(name);
-            free(namespace);
-            free(call_id);
-            free(item_id);
-            free(arguments);
-            free(output);
-            free(input_str);
-            free(summary);
-            free(action);
-            free(result);
-            free(tools_json);
-            free(status_str);
-            server_image_inputs_free(&content_images);
-            server_image_inputs_free(&output_images);
-            chat_content_parts_free(&content_parts);
-            chat_content_parts_free(&output_parts);
-            buf_free(&pending_reasoning);
-            return false;
-        }
-        /* Three classes of items:
-         *   1. consumes_reasoning: assistant message / function_call / hosted-tool
-         *      call. Attaches pending reasoning to its own assistant message.
-         *   2. is_bookkeeping: compaction / context_compaction etc. Semantically
-         *      transparent — passes through without touching pending_reasoning.
-         *   3. everything else (user message, tool output): forces pending
-         *      reasoning to flush in-position as an empty assistant message so it
-         *      stays before this item in the rendered history. */
-        bool consumes_reasoning =
-            (!strcmp(t, "message") && role && !strcmp(role, "assistant")) ||
-            !strcmp(t, "function_call") || !strcmp(t, "custom_tool_call") ||
-            !strcmp(t, "local_shell_call") || !strcmp(t, "web_search_call") ||
-            !strcmp(t, "tool_search_call") || !strcmp(t, "image_generation_call");
-        bool is_bookkeeping =
-            !strcmp(t, "compaction") || !strcmp(t, "context_compaction");
-        if (!consumes_reasoning && !is_bookkeeping && pending_reasoning.len) {
-            chat_msg flush_msg = {0};
-            flush_msg.role = xstrdup("assistant");
-            flush_msg.content = xstrdup("");
-            flush_msg.reasoning = buf_take(&pending_reasoning);
-            chat_msgs_push(msgs, flush_msg);
-        }
-        if (interactive_record) {
-            char *replay = interactive_replay_text(item_start, (size_t)(*p - item_start));
-            if (!replay) goto item_fail;
-            chat_msg msg = {.role = xstrdup("user"), .content = replay};
-            chat_msgs_push(msgs, msg);
-        } else if (!strcmp(t, "message")) {
-            chat_msg msg = {0};
-            msg.role = xstrdup(role ? role : "user");
-            msg.content = content ? content : xstrdup("");
-            content = NULL;
-            msg.images = content_images;
-            msg.parts = content_parts;
-            content_parts = (chat_content_parts){0};
-            memset(&content_images, 0, sizeof(content_images));
-            if (!strcmp(msg.role, "assistant") && pending_reasoning.len) {
-                msg.reasoning = buf_take(&pending_reasoning);
-            }
-            chat_msgs_push(msgs, msg);
-        } else if (!strcmp(t, "function_call") || !strcmp(t, "custom_tool_call")) {
-            tool_call tc = {0};
-            tc.id = xstrdup(call_id ? call_id : item_id ? item_id : "");
-            /* function_call uses `arguments` (JSON string); custom_tool_call uses
-             * `input` (free text). Treat both as the same on-wire argument blob —
-             * append_dsml_arguments_from_json will fall back to a single text param
-             * if the value isn't a JSON object. */
-            const char *args_src = arguments ? arguments :
-                                   input_str ? input_str : "{}";
-            tc.arguments = xstrdup(args_src);
-            if (strcmp(t, "custom_tool_call") && namespace && namespace[0] &&
-                name && name[0])
-            {
-                buf qualified = {0};
-                buf_puts(&qualified, namespace);
-                buf_puts(&qualified, name);
-                tc.name = buf_take(&qualified);
-            } else {
-                tc.name = xstrdup(name ? name : "");
-            }
-            /* A Responses turn that has both message text and tool calls splits
-             * them across separate output items; the chat template renders the
-             * second assistant record without an `<|Assistant|>` prefix, leaving
-             * the tool call bare. Merge into the previous assistant message
-             * when nothing user-like / tool-output-like came between them. */
-            chat_msg *last = msgs->len ? &msgs->v[msgs->len - 1] : NULL;
-            if (last && !strcmp(last->role, "assistant")) {
-                if (pending_reasoning.len && (!last->reasoning || !last->reasoning[0])) {
-                    free(last->reasoning);
-                    last->reasoning = buf_take(&pending_reasoning);
-                }
-                tool_calls_push(&last->calls, tc);
-            } else {
-                chat_msg msg = {0};
-                msg.role = xstrdup("assistant");
-                msg.content = xstrdup("");
-                if (pending_reasoning.len) msg.reasoning = buf_take(&pending_reasoning);
-                tool_calls_push(&msg.calls, tc);
-                chat_msgs_push(msgs, msg);
-            }
-        } else if (!strcmp(t, "function_call_output") || !strcmp(t, "custom_tool_call_output")) {
-            chat_msg msg = {0};
-            msg.role = xstrdup("tool");
-            msg.content = output ? output : xstrdup("");
-            output = NULL;
-            msg.images = output_images;
-            msg.parts = output_parts;
-            output_parts = (chat_content_parts){0};
-            memset(&output_images, 0, sizeof(output_images));
-            if (call_id || item_id) {
-                chat_msg_add_tool_call_id(&msg, call_id ? call_id : item_id);
-            }
-            chat_msgs_push(msgs, msg);
-        } else if (!strcmp(t, "reasoning")) {
-            /* Accept Responses reasoning items for wire compatibility, but do
-             * not expose prior chain-of-thought or summaries to the model. */
-        } else if (!strcmp(t, "local_shell_call") || !strcmp(t, "web_search_call") ||
-                   !strcmp(t, "tool_search_call") || !strcmp(t, "image_generation_call"))
-        {
-            /* Hosted-tool history isn't natively supported (DS4 doesn't register
-             * these tools), but a Codex client may still replay them when the
-             * model used them in a prior turn. Surface them as function_call
-             * shaped history so the next prompt retains the action that ran. */
-            tool_call tc = {0};
-            tc.id = xstrdup(call_id ? call_id : item_id ? item_id : "");
-            if (!strcmp(t, "tool_search_call")) {
-                tc.name = xstrdup("tool_search");
-            } else if (!strcmp(t, "local_shell_call")) {
-                tc.name = xstrdup("local_shell");
-            } else {
-                tc.name = xstrdup(t);
-            }
-            const char *args_src = action ? action :
-                                   arguments ? arguments :
-                                   input_str ? input_str : "{}";
-            tc.arguments = xstrdup(args_src);
-            chat_msg *last = msgs->len ? &msgs->v[msgs->len - 1] : NULL;
-            if (last && !strcmp(last->role, "assistant")) {
-                if (pending_reasoning.len && (!last->reasoning || !last->reasoning[0])) {
-                    free(last->reasoning);
-                    last->reasoning = buf_take(&pending_reasoning);
-                }
-                tool_calls_push(&last->calls, tc);
-            } else {
-                chat_msg msg = {0};
-                msg.role = xstrdup("assistant");
-                msg.content = xstrdup("");
-                if (pending_reasoning.len) msg.reasoning = buf_take(&pending_reasoning);
-                tool_calls_push(&msg.calls, tc);
-                chat_msgs_push(msgs, msg);
-            }
-        } else if (!strcmp(t, "local_shell_call_output") ||
-                   !strcmp(t, "web_search_call_output") ||
-                   !strcmp(t, "tool_search_output") ||
-                   !strcmp(t, "tool_search_call_output") ||
-                   !strcmp(t, "image_generation_call_output"))
-        {
-            if (!strcmp(t, "tool_search_output") && tools_json &&
-                loaded_tool_schemas && orders)
-            {
-                const char *tools_p = tools_json;
-                char *schemas = NULL;
-                if (!parse_tools_value(&tools_p, &schemas, orders)) {
-                    free(schemas);
-                    free(type);
-                    free(role);
-                    free(content);
-                    free(name);
-                    free(namespace);
-                    free(call_id);
-                    free(item_id);
-                    free(arguments);
-                    free(output);
-                    free(input_str);
-                    free(summary);
-                    free(action);
-                    free(result);
-                    free(tools_json);
-                    free(status_str);
-                    server_image_inputs_free(&content_images);
-                    server_image_inputs_free(&output_images);
-                    chat_content_parts_free(&content_parts);
-                    chat_content_parts_free(&output_parts);
-                    buf_free(&pending_reasoning);
-                    return false;
-                }
-                if (schemas && schemas[0]) {
-                    if (loaded_tool_schemas->len) buf_putc(loaded_tool_schemas, '\n');
-                    buf_puts(loaded_tool_schemas, schemas);
-                }
-                free(schemas);
-            }
-            chat_msg msg = {0};
-            msg.role = xstrdup("tool");
-            const char *body = output ? output :
-                               result ? result :
-                               tools_json ? tools_json : "";
-            msg.content = xstrdup(body);
-            if (call_id || item_id) {
-                chat_msg_add_tool_call_id(&msg, call_id ? call_id : item_id);
-            }
-            chat_msgs_push(msgs, msg);
-        } else if (!is_bookkeeping) {
-            /* Anything we don't have an explicit branch for would silently
-             * drop replay context. Fail the parse instead so the client sees
-             * the limitation rather than ending up with stale generation
-             * built on an incomplete history. Only compaction/context_compaction
-             * (true Codex bookkeeping) are allowed to pass through silently. */
-            free(type);
-            free(role);
-            free(content);
-            free(name);
-            free(namespace);
-            free(call_id);
-            free(item_id);
-            free(arguments);
-            free(output);
-            free(input_str);
-            free(summary);
-            free(action);
-            free(result);
-            free(tools_json);
-            free(status_str);
-            server_image_inputs_free(&content_images);
-            server_image_inputs_free(&output_images);
-            chat_content_parts_free(&content_parts);
-            chat_content_parts_free(&output_parts);
-            buf_free(&pending_reasoning);
-            return false;
-        }
-
-        free(type);
-        free(role);
-        free(content);
-        free(name);
-        free(namespace);
-        free(call_id);
-        free(item_id);
-        free(arguments);
-        free(output);
-        free(input_str);
-        free(summary);
-        free(action);
-        free(result);
-        free(tools_json);
-        free(status_str);
-        server_image_inputs_free(&content_images);
-        server_image_inputs_free(&output_images);
-        chat_content_parts_free(&content_parts);
-        chat_content_parts_free(&output_parts);
+        const bool ok = parse_responses_input_field(p, key, item, err, errlen);
+        free(key);
+        if (!ok) return false;
         json_ws(p);
         if (**p == ',') (*p)++;
         json_ws(p);
     }
-    if (**p != ']') goto fail;
+    if (**p != '}') return false;
     (*p)++;
-    /* Trailing reasoning with no following message/tool item: attach it to an
-     * empty assistant message so the next turn still renders a <think>...</think>
-     * block. Dropping it loses model state when a previous response ended with
-     * a reasoning-only incomplete turn and the client replays the history. */
-    if (pending_reasoning.len) {
-        chat_msg msg = {0};
-        msg.role = xstrdup("assistant");
-        msg.content = xstrdup("");
-        msg.reasoning = buf_take(&pending_reasoning);
-        chat_msgs_push(msgs, msg);
-    }
-    buf_free(&pending_reasoning);
     return true;
-fail:
-    buf_free(&pending_reasoning);
-    return false;
+}
+
+static void responses_replay_call(chat_msgs *msgs, tool_call call) {
+    /* One assistant turn may arrive as a text item followed by standalone calls. */
+    chat_msg *last = msgs->len ? &msgs->v[msgs->len - 1] : NULL;
+    if (last && !strcmp(last->role, "assistant")) {
+        tool_calls_push(&last->calls, call);
+        return;
+    }
+    chat_msg msg = {.role = xstrdup("assistant"), .content = xstrdup("")};
+    tool_calls_push(&msg.calls, call);
+    chat_msgs_push(msgs, msg);
+}
+
+static void responses_replay_message(chat_msgs *msgs, chat_msg *msg,
+                                      const char *role, const char *call_id) {
+    msg->role = xstrdup(role);
+    if (!msg->content) msg->content = xstrdup("");
+    if (call_id) chat_msg_add_tool_call_id(msg, call_id);
+    chat_msgs_push(msgs, *msg);
+    *msg = (chat_msg){0};
+}
+
+static bool responses_replay_input_item(responses_input_item *item, const char *raw, size_t raw_len,
+                                        chat_msgs *msgs, buf *loaded_tool_schemas, tool_schema_orders *orders) {
+    const char *type = item->type ? item->type : "message";
+    const char *call_id = item->call_id ? item->call_id : item->id;
+    const bool interactive = !strcmp(type, "interactive.rejected") ||
+        !strcmp(type, "interactive.cancelled") || !strcmp(type, "interactive.expired") ||
+        !strcmp(type, "interactive.failed");
+    if (!interactive && item->status && item->status[0] && strcmp(item->status, "completed")) return false;
+    const bool message = !strcmp(type, "message");
+    const bool function_output = !strcmp(type, "function_call_output") ||
+                                 !strcmp(type, "custom_tool_call_output");
+    if (item->content.images.len && (!message || (item->role && strcmp(item->role, "user")))) return false;
+    if (item->output.images.len && !function_output) return false;
+
+    if (interactive) {
+        char *text = interactive_replay_text(raw, raw_len);
+        if (!text) return false;
+        chat_msg msg = {.role = xstrdup("user"), .content = text};
+        chat_msgs_push(msgs, msg);
+    } else if (message) {
+        responses_replay_message(msgs, &item->content, item->role ? item->role : "user", NULL);
+    } else if (function_output) {
+        responses_replay_message(msgs, &item->output, "tool", call_id);
+    } else if (!strcmp(type, "function_call") || !strcmp(type, "custom_tool_call")) {
+        const char *args = item->arguments ? item->arguments : item->input;
+        const char *name = item->name ? item->name : "";
+        tool_call call = {.id = xstrdup(call_id ? call_id : ""), .arguments = xstrdup(args ? args : "{}")};
+        if (!strcmp(type, "function_call") && item->name_space && item->name_space[0] && name[0]) {
+            buf qualified = {0};
+            buf_puts(&qualified, item->name_space);
+            buf_puts(&qualified, name);
+            call.name = buf_take(&qualified);
+        } else {
+            call.name = xstrdup(name);
+        }
+        responses_replay_call(msgs, call);
+    } else if (!strcmp(type, "local_shell_call") || !strcmp(type, "web_search_call") ||
+               !strcmp(type, "tool_search_call") || !strcmp(type, "image_generation_call")) {
+        /* Hosted actions can appear in history from another provider. */
+        const char *name = !strcmp(type, "local_shell_call") ? "local_shell" :
+                           !strcmp(type, "tool_search_call") ? "tool_search" : type;
+        const char *args = item->action ? item->action : item->arguments ? item->arguments : item->input;
+        tool_call call = {.id = xstrdup(call_id ? call_id : ""), .name = xstrdup(name),
+                          .arguments = xstrdup(args ? args : "{}")};
+        responses_replay_call(msgs, call);
+    } else if (!strcmp(type, "local_shell_call_output") || !strcmp(type, "web_search_call_output") ||
+               !strcmp(type, "tool_search_output") || !strcmp(type, "tool_search_call_output") ||
+               !strcmp(type, "image_generation_call_output")) {
+        if (!strcmp(type, "tool_search_output") && item->tools && loaded_tool_schemas && orders) {
+            const char *tools = item->tools;
+            char *schemas = NULL;
+            const bool ok = parse_tools_value(&tools, &schemas, orders);
+            if (ok && schemas && schemas[0]) {
+                if (loaded_tool_schemas->len) buf_putc(loaded_tool_schemas, '\n');
+                buf_puts(loaded_tool_schemas, schemas);
+            }
+            free(schemas);
+            if (!ok) return false;
+        }
+        if (!item->output.content)
+            item->output.content = xstrdup(item->result ? item->result : item->tools ? item->tools : "");
+        responses_replay_message(msgs, &item->output, "tool", call_id);
+    } else {
+        /* Keep the stateless replay surface limited to visible messages and
+         * tool calls. The provider may also send reasoning or bookkeeping. */
+        return !strcmp(type, "reasoning") || !strcmp(type, "compaction") || !strcmp(type, "context_compaction");
+    }
+    return true;
+}
+
+static bool parse_responses_input(const char **p, chat_msgs *msgs,
+                                  buf *loaded_tool_schemas, tool_schema_orders *orders,
+                                  char *err, size_t errlen) {
+    json_ws(p);
+    if (**p != '[') return false;
+    (*p)++;
+    json_ws(p);
+    while (**p && **p != ']') {
+        responses_input_item item = {0};
+        const char *start = *p;
+        const bool ok = parse_responses_input_item(p, &item, err, errlen) &&
+            responses_replay_input_item(&item, start, (size_t)(*p - start), msgs, loaded_tool_schemas, orders);
+        responses_input_item_free(&item);
+        if (!ok) return false;
+        json_ws(p);
+        if (**p == ',') (*p)++;
+        json_ws(p);
+    }
+    if (**p != ']') return false;
+    (*p)++;
+    return true;
 }
 
 /* Responses API has `reasoning: {"effort": "...", "summary": "..."}`. effort
@@ -15511,22 +15170,29 @@ static void skill_frame_free(skill_frame *f, bool unlink_file) {
     free(f);
 }
 
-static void skill_frames_clear_locked(server *s, server_slot *slot) {
-    if (!slot) return;
-    while (slot->skills) {
-        skill_frame *next = slot->skills->next;
-        if (s) {
-            if (s->skill_checkpoint_live_bytes >=
-                slot->skills->checkpoint_bytes) {
-                s->skill_checkpoint_live_bytes -=
-                    slot->skills->checkpoint_bytes;
-            } else {
-                s->skill_checkpoint_live_bytes = 0;
-            }
-        }
-        skill_frame_free(slot->skills, true);
-        slot->skills = next;
+/* Remove a frame from the slot and its disk budget together. The caller
+ * holds tool_mu and owns the link being advanced. */
+static bool skill_frame_remove_locked(server *s, skill_frame **link) {
+    skill_frame *frame = *link;
+    *link = frame->next;
+    if (s) {
+        const uint64_t bytes = frame->checkpoint_bytes;
+        s->skill_checkpoint_live_bytes = s->skill_checkpoint_live_bytes >= bytes ?
+            s->skill_checkpoint_live_bytes - bytes : 0;
     }
+    const bool deleted = skill_checkpoint_unlink(frame->checkpoint_path);
+    skill_frame_free(frame, false);
+    return deleted;
+}
+
+static void skill_frames_discard_since_locked(server *s, server_slot *slot,
+                                                const skill_frame *previous_head) {
+    while (slot->skills && slot->skills != previous_head)
+        (void)skill_frame_remove_locked(s, &slot->skills);
+}
+
+static void skill_frames_clear_locked(server *s, server_slot *slot) {
+    if (slot) skill_frames_discard_since_locked(s, slot, NULL);
 }
 
 static skill_frame *skill_frame_find_locked(server_slot *slot, const char *call_id) {
@@ -15859,16 +15525,7 @@ static bool skill_frames_consume_through_locked(server *s, server_slot *slot,
             link = &f->next;
             continue;
         }
-        *link = f->next;
-        if (s->skill_checkpoint_live_bytes >= f->checkpoint_bytes) {
-            s->skill_checkpoint_live_bytes -= f->checkpoint_bytes;
-        } else {
-            s->skill_checkpoint_live_bytes = 0;
-        }
-        if (!skill_checkpoint_unlink(f->checkpoint_path)) {
-            deleted = false;
-        }
-        skill_frame_free(f, false);
+        if (!skill_frame_remove_locked(s, link)) deleted = false;
         if (done) break;
     }
     return deleted;
@@ -17633,12 +17290,6 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
     ds4_kvstore_load_result lr = {0};
     ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
     server_inference_lock(s);
-    /* Disk payloads intentionally carry no image identity. If this slot held
-     * vision state, discard it before restoring a text-only checkpoint so the
-     * next sync does not reject the fresh payload as a stale image match. */
-    if (ds4_session_has_vision_state(slot->session)) {
-        ds4_session_invalidate(slot->session);
-    }
     pthread_mutex_lock(&s->kv_mu);
     uint32_t allowed_reasons = DS4_KVSTORE_REASON_ALL;
     if (s->qwen_session_cache) {
@@ -21010,11 +20661,11 @@ static bool slot_deferred_canon_fuse_continuation(server *s, server_slot *slot,
 #include "ds4_interactive_runtime.h"
 
 static bool request_validate_generated_call(const request *r, const tool_call *call,
-                                            bool *skill, char *error, size_t error_cap) {
-    *skill = r->agentic_present && id_list_contains(&r->allowed_skills, call->name);
+                                            char *error, size_t error_cap) {
+    const bool skill = r->agentic_present && id_list_contains(&r->allowed_skills, call->name);
     const bool tool = r->agentic_present && id_list_contains(&r->allowed_tools, call->name);
     const tool_schema_order *order = tool_schema_orders_find(&r->tool_orders, call->name);
-    if (!order || (r->agentic_present && tool == *skill)) {
+    if (!order || (r->agentic_present && tool == skill)) {
         snprintf(error, error_cap, DS4_SERVER_TEXT_GENERATED_CAPABILITY_IS_NOT_ALLOWED_S,
                  call->name ? call->name : "(missing)");
         return false;
@@ -21025,6 +20676,15 @@ static bool request_validate_generated_call(const request *r, const tool_call *c
     snprintf(error, error_cap, DS4_SERVER_TEXT_GENERATED_ARGUMENTS_DO_NOT_MATCH_SCHEMA_FOR_S,
              call->name ? call->name : "(missing)");
     return false;
+}
+
+static void discard_unpublished_skills(server *s, server_slot *slot,
+                                       const skill_frame *previous_head,
+                                       server_diag_request *diag) {
+    pthread_mutex_lock(&s->tool_mu);
+    skill_frames_discard_since_locked(s, slot, previous_head);
+    pthread_mutex_unlock(&s->tool_mu);
+    server_diag_reset_skill_checkpoints(diag);
 }
 
 static void generate_job_inner(server *s, server_slot *slot, job *j) {
@@ -23030,6 +22690,8 @@ decode_again:
     }
 
     tool_calls parsed_calls = {0};
+    const skill_frame *skill_head_before = NULL;
+    bool staged_skill_frames = false;
     char *parsed_content = NULL;
     char *parsed_reasoning = NULL;
     const char *final_finish = finish;
@@ -23159,33 +22821,31 @@ decode_again:
             if (j->req.api == API_ANTHROPIC && j->req.stream)
                 apply_anthropic_stream_tool_ids(&parsed_calls, &anthropic_live);
             assign_tool_call_ids(s, &parsed_calls, j->req.api);
-            bool agentic_ok = strcmp(final_finish, "error") != 0;
-            pthread_mutex_lock(&s->tool_mu);
-            skill_frame *skill_head_before = slot->skills;
-            pthread_mutex_unlock(&s->tool_mu);
+            bool calls_ok = strcmp(final_finish, "error") != 0;
             if (j->req.agentic_present || j->req.qwen4_35b) {
-                for (int i = 0; agentic_ok && i < parsed_calls.len; i++) {
+                for (int i = 0; calls_ok && i < parsed_calls.len; i++)
+                    calls_ok = request_validate_generated_call(&j->req, &parsed_calls.v[i], err, sizeof(err));
+            }
+            if (calls_ok && j->req.agentic_present) {
+                pthread_mutex_lock(&s->tool_mu);
+                skill_head_before = slot->skills;
+                pthread_mutex_unlock(&s->tool_mu);
+                for (int i = 0; calls_ok && i < parsed_calls.len; i++) {
                     const tool_call *call = &parsed_calls.v[i];
-                    bool skill = false;
-                    agentic_ok = request_validate_generated_call(&j->req, call, &skill, err, sizeof(err));
-                    if (agentic_ok && skill) {
-                        server_diag_record_skill_call(diag);
-                        agentic_ok = skill_frame_save(s, slot, call, &j->req, err, sizeof(err));
-                    }
+                    if (!id_list_contains(&j->req.allowed_skills, call->name)) continue;
+                    server_diag_record_skill_call(diag);
+                    calls_ok = !job_cancelled(j) && skill_frame_save(s, slot, call, &j->req, err, sizeof(err));
+                    staged_skill_frames = staged_skill_frames || calls_ok;
                 }
             }
-            if (agentic_ok) {
+            if (calls_ok) {
                 tool_memory_remember(s, &parsed_calls);
                 final_finish = "tool_calls";
             } else {
-                pthread_mutex_lock(&s->tool_mu);
-                while (slot->skills != skill_head_before) {
-                    skill_frame *failed = slot->skills;
-                    slot->skills = failed->next;
-                    skill_frame_free(failed, true);
+                if (staged_skill_frames) {
+                    discard_unpublished_skills(s, slot, skill_head_before, diag);
+                    staged_skill_frames = false;
                 }
-                pthread_mutex_unlock(&s->tool_mu);
-                server_diag_reset_skill_checkpoints(diag);
                 final_finish = "error";
                 tool_calls_free(&parsed_calls);
             }
@@ -23194,6 +22854,7 @@ decode_again:
         }
     }
     if (job_cancelled(j)) {
+        if (staged_skill_frames) discard_unpublished_skills(s, slot, skill_head_before, diag);
         request_live_state_clear(s, slot);
         trace_event(s, trace_id, DS4_SERVER_TEXT_CANCELLED_BEFORE_PUBLISHING_RESPONSE_STATE);
         free(parsed_content);
@@ -23330,7 +22991,6 @@ decode_again:
                                      &parsed_calls, final_finish,
                                      prompt_tokens, completion);
     }
-    if (job_cancelled(j)) response_ok = false;
     if (response_ok) {
         /* From this point on the complete HTTP body or terminal SSE event is
          * visible to the client.  Cleanup prefill must not delay delivery, and
@@ -23340,6 +23000,7 @@ decode_again:
         server_diag_record_published(diag);
     }
     if (!response_ok) {
+        if (staged_skill_frames) discard_unpublished_skills(s, slot, skill_head_before, diag);
         job_mark_cancelled(j);
         final_finish = "error";
         snprintf(err, sizeof(err), DS4_SERVER_TEXT_CLIENT_DISCONNECTED);
@@ -35006,6 +34667,34 @@ static void test_schema_replacement_and_response_formats(void) {
     request_free(&r);
 }
 
+static void test_unpublished_skill_rollback(void) {
+    const uint64_t parent_bytes = 12;
+    server s = {.skill_checkpoint_live_bytes = parent_bytes};
+    pthread_mutex_init(&s.tool_mu, NULL);
+    server_slot slot = {0};
+    skill_frame *parent = xmalloc(sizeof(*parent));
+    *parent = (skill_frame){.checkpoint_bytes = parent_bytes};
+    slot.skills = parent;
+    char path[] = "/tmp/ds4-unpublished-skill.XXXXXX";
+    int fd = mkstemp(path);
+    TEST_ASSERT(fd >= 0);
+    if (fd >= 0) {
+        close(fd);
+        skill_frame *staged = xmalloc(sizeof(*staged));
+        *staged = (skill_frame){.checkpoint_bytes = 25, .checkpoint_path = xstrdup(path), .next = parent};
+        slot.skills = staged;
+        s.skill_checkpoint_live_bytes += staged->checkpoint_bytes;
+        discard_unpublished_skills(&s, &slot, parent, NULL);
+        TEST_ASSERT(slot.skills == parent);
+        TEST_ASSERT(s.skill_checkpoint_live_bytes == parent_bytes);
+        TEST_ASSERT(access(path, F_OK) == -1 && errno == ENOENT);
+        (void)unlink(path);
+    }
+    skill_frames_clear_locked(&s, &slot);
+    TEST_ASSERT(!slot.skills && s.skill_checkpoint_live_bytes == 0);
+    pthread_mutex_destroy(&s.tool_mu);
+}
+
 static void test_agentic_orphan_checkpoint_cleanup(void) {
     char base[] = "/tmp/ds4-agentic-unit.XXXXXX";
     TEST_ASSERT(mkdtemp(base) != NULL);
@@ -35129,13 +34818,12 @@ static void test_responses_inline_image_content(void) {
     buf_puts(&json, test_inline_png_base64);
     buf_puts(&json, "\"}]");
     const char *p = json.ptr;
-    char *content = NULL;
-    server_image_inputs images = {0};
-    TEST_ASSERT(parse_responses_content_array_multimodal(&p, &content, &images, NULL, NULL, 0));
-    TEST_ASSERT(images.len == 1);
-    TEST_ASSERT(strstr(content, "describe ") == content);
-    free(content);
-    server_image_inputs_free(&images);
+    chat_msg msg = {0};
+    TEST_ASSERT(parse_responses_message_content(&p, &msg, NULL, 0));
+    TEST_ASSERT(msg.images.len == 1);
+    TEST_ASSERT(msg.parts.len == 2);
+    TEST_ASSERT(strstr(msg.content, "describe ") == msg.content);
+    chat_msg_free(&msg);
     buf_free(&json);
 }
 
@@ -35655,6 +35343,7 @@ void ds4_server_unit_tests_run(void) {
     test_schema_replacement_and_response_formats();
     test_response_schema_local_references();
     test_agentic_orphan_checkpoint_cleanup();
+    test_unpublished_skill_rollback();
 
     test_deepseek41_server_stream();
     test_deepseek41_server_tools();

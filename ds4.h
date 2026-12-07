@@ -947,6 +947,11 @@ int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,
 void ds4_session_payload_file_free(ds4_session_payload_file *payload);
 int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen);
 int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
+/* Load a Qwen4 text checkpoint only when its saved IDs prefix the prompt.
+ * A prefix miss leaves the current session unchanged. */
+#define DS4_SESSION_PAYLOAD_PREFIX_MISS 3
+int ds4_session_load_payload_for_prompt(ds4_session *s, FILE *fp, uint64_t payload_bytes,
+                                        const ds4_tokens *prompt, char *err, size_t errlen);
 int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *err, size_t errlen);
 int ds4_session_load_snapshot(ds4_session *s, const ds4_session_snapshot *snap, char *err, size_t errlen);
 void ds4_session_snapshot_free(ds4_session_snapshot *snap);

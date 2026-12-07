@@ -222,6 +222,62 @@ static int assert_unchanged(ds4_session *session, const ds4_tokens *tokens,
     return rc;
 }
 
+static int test_qwen4_exact_disk_prefix(ds4_engine *engine, ds4_session *source,
+                                       ds4_session *destination, const ds4_tokens *parent,
+                                       const ds4_tokens *other, const float *parent_logits,
+                                       int vocab, const char *directory) {
+    ds4_kvstore cache = {0};
+    ds4_kvstore_options options = ds4_kvstore_default_options();
+    options.min_tokens = 1;
+    ds4_tokens expected = {0}, loaded = {0};
+    ds4_kvstore_load_result entry = {0};
+    float *other_logits = malloc((size_t)vocab * sizeof(float));
+    char *text = ds4_kvstore_render_tokens_text(engine, parent, NULL);
+    cancel_state cancel = {.cancelled = true};
+    int rc = 1;
+    CHECK(other_logits && text && text[0], "Qwen4 disk prefix fixture is empty");
+    CHECK(ds4_kvstore_open(&cache, directory, 1024, true, options,
+                          "Qwen4 exact cache test", NULL, NULL), "Qwen4 disk cache open failed");
+    CHECK(ds4_kvstore_store_live_prefix(&cache, engine, source, parent, parent->len,
+                                        "agent-session", NULL, NULL, 0), "Qwen4 disk cache store failed");
+    CHECK(sync_session(destination, other, "Qwen4 different live prefix") == 0 &&
+          ds4_session_copy_logits(destination, other_logits, vocab) == vocab,
+          "Qwen4 destination fixture failed");
+
+    ds4_tokens_copy(&expected, parent);
+    expected.v[parent->len - 1] = (expected.v[parent->len - 1] + 1) % vocab;
+    CHECK(ds4_kvstore_try_load_text(&cache, engine, destination, text, &loaded, NULL,
+                                    NULL, true, DS4_KVSTORE_REASON_ALL, &expected) == 0 && !loaded.len,
+          "Qwen4 disk cache accepted a different token prefix");
+    CHECK(assert_unchanged(destination, other, other_logits, vocab, "Qwen4 disk prefix miss") == 0,
+          "Qwen4 disk prefix miss replaced the live state");
+
+    ds4_session_set_cancel(destination, cancel_now, &cancel);
+    CHECK(ds4_kvstore_try_load_text(&cache, engine, destination, text, &loaded, NULL,
+                                    NULL, true, DS4_KVSTORE_REASON_ALL, parent) == 0 && !loaded.len,
+          "Qwen4 disk cache ignored an interrupted restore");
+    CHECK(assert_unchanged(destination, other, other_logits, vocab, "Qwen4 interrupted disk restore") == 0,
+          "Qwen4 interrupted disk restore changed the live state");
+    ds4_session_set_cancel(destination, NULL, NULL);
+    CHECK(ds4_kvstore_try_load_text(&cache, engine, destination, text, &loaded, &entry,
+                                    NULL, true, DS4_KVSTORE_REASON_ALL, parent) == parent->len,
+          "Qwen4 cache entry was lost after a prefix miss or cancellation");
+    CHECK(tokens_equal(&loaded, parent) &&
+          assert_unchanged(destination, parent, parent_logits, vocab, "Qwen4 exact disk restore") == 0,
+          "Qwen4 exact disk restore changed the tokens or logits");
+    rc = 0;
+fail:
+    ds4_session_set_cancel(destination, NULL, NULL);
+    if (entry.path) unlink(entry.path);
+    ds4_kvstore_load_result_free(&entry);
+    ds4_kvstore_close(&cache);
+    ds4_tokens_free(&expected);
+    ds4_tokens_free(&loaded);
+    free(other_logits);
+    free(text);
+    return rc;
+}
+
 static int test_qwen4_portable_checkpoint(ds4_engine *engine, int ctx,
                                           const char *directory, bool fast) {
     ds4_session *live = NULL, *destination = NULL;
@@ -299,6 +355,10 @@ static int test_qwen4_portable_checkpoint(ds4_engine *engine, int ctx,
     ds4_session_set_cancel(destination, NULL, NULL);
     CHECK(assert_unchanged(destination, &parent, parent_logits, vocab, "Qwen4 cancelled checkpoint") == 0,
           "Qwen4 cancelled operation mutated the live state");
+
+    CHECK(test_qwen4_exact_disk_prefix(engine, live, destination, &parent, &child,
+                                      parent_logits, vocab, directory) == 0,
+          "Qwen4 exact disk prefix contract failed");
 
     ds4_tokens_copy(&result, &parent);
     append_tokens(&result, &pattern, result_rows);
