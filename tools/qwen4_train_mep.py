@@ -2,6 +2,7 @@
 """Train expert forecasts with PyTorch from collected traces alone."""
 import argparse
 from dataclasses import dataclass
+import hashlib
 import math
 import json
 from pathlib import Path
@@ -37,10 +38,25 @@ def causal_context(hidden, window):
     return ((prefix[stop] - prefix[start]) / (stop - start)[:, None]).astype(np.float16)
 
 
-def read_dataset(root, window):
+def validation_groups(manifest, seed):
+    groups = {}
+    for shard in manifest["shards"]:
+        for record in shard["sequences"]:
+            if record["rows"] > 2:
+                groups.setdefault(record["domain"], set()).add(record["id"])
+    validation = set()
+    for ids in groups.values():
+        ordered = sorted(ids, key=lambda group: hashlib.sha256(f"{seed}:{group}".encode()).digest())
+        count = min(len(ordered) - 1, max(1, round(0.2 * len(ordered))))
+        validation.update(ordered[:count])
+    return validation
+
+
+def read_dataset(root, window, split_policy, seed):
     manifest_path = root / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     splits = {key: [] for key in ("train", "val", "test")}
+    validation = validation_groups(manifest, seed) if split_policy == "80-20" else None
     seen_ids, seen_hashes = {}, {}
     for shard in manifest["shards"]:
         path = root / shard["file"]
@@ -50,7 +66,8 @@ def read_dataset(root, window):
         for meta, (tokens, routes, drafts, hidden) in with_data:
             if len(tokens) != meta["rows"] or hidden is None:
                 raise ValueError(f"{path}: missing or misaligned MTP features")
-            split = meta["split"]
+            split = meta["split"] if validation is None else (
+                "val" if meta["id"] in validation else "train")
             for key, seen in (("id", seen_ids), ("hash", seen_hashes)):
                 if seen.setdefault(meta[key], split) != split:
                     raise ValueError(f"prompt {key} crosses splits")
@@ -236,15 +253,16 @@ def evaluate(model, sequences, horizons, layers, device, priors=None, blends=Non
 
 
 def train(args):
-    splits, manifest_sha = read_dataset(args.dataset, args.window)
-    if any(not sequences for sequences in splits.values()):
-        raise ValueError("the training, validation and test splits must all contain sequences")
+    splits, manifest_sha = read_dataset(args.dataset, args.window, args.split, args.seed)
+    required = ("train", "val") if args.split == "80-20" else ("train", "val", "test")
+    if any(not splits[key] for key in required):
+        raise ValueError(f"{', '.join(required)} must all contain sequences")
     max_horizon = max(args.horizons)
     layers = args.layers
     if args.linear and (len(args.horizons) != 1 or args.window != 1):
         raise ValueError("the linear control fits one horizon from the current feature")
-    for split, sequences in splits.items():
-        if not any(len(s.tokens) > max_horizon for s in sequences):
+    for split in required:
+        if not any(len(s.tokens) > max_horizon for s in splits[split]):
             raise ValueError(f"{split} has no examples at horizon {max_horizon}")
     args.output.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
@@ -262,6 +280,9 @@ def train(args):
     checkpoint = args.output / "head.pt"
     history = []
     best = -1.0
+    stale = 0
+    stopped_early = False
+    selection = args.selection_horizons or args.horizons
     start = time.monotonic()
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -289,16 +310,27 @@ def train(args):
             loss_total += loss.detach().item() * len(x)
         model.eval()
         validation = evaluate(model, splits["val"], args.horizons, layers, device)
-        score = float(np.mean([item["all"]["recall"]["head"][1] for item in validation.values()]))
+        score = float(np.mean([validation[str(h)]["all"]["recall"]["head"][1] for h in selection]))
         row = dict(epoch=epoch, train_loss=loss_total / fitted, samples=fitted, mean_recall_at_10=score,
                    validation={h: group["all"]["recall"]["head"] for h, group in validation.items()})
         history.append(row)
         print(json.dumps(row), flush=True)
         if score > best:
             best = score
+            stale = 0
+            pending = checkpoint.with_suffix(".tmp")
             torch.save({"state_dict": model.state_dict(), "manifest_sha256": manifest_sha,
                         "horizons": candidates.tolist(), "layers": layers, "linear": args.linear,
-                        "rank": args.rank, "window": args.window, "epoch": epoch}, checkpoint)
+                        "rank": args.rank, "window": args.window, "epoch": epoch,
+                        "validation_recall_at_10": best, "selection_horizons": selection,
+                        "split": args.split, "seed": args.seed}, pending)
+            pending.replace(checkpoint)
+        else:
+            stale += 1
+            if args.patience and stale >= args.patience:
+                stopped_early = True
+                print(f"Early stop at epoch {epoch}; restoring best recall@10 {best:.6f}", flush=True)
+                break
     saved = torch.load(checkpoint, weights_only=True, map_location=device)
     model.load_state_dict(saved["state_dict"])
     blends = {h: {str(w): w for w in BLEND_WEIGHTS} for h in args.horizons}
@@ -308,14 +340,21 @@ def train(args):
         scores = calibration[str(h)]["all"]["recall"]
         combination[h] = max(BLEND_WEIGHTS, key=lambda w: scores[str(w)][1])
     selected = {h: {"combined": w} for h, w in combination.items()}
-    test = evaluate(model, splits["test"], args.horizons, layers, device, prior, selected)
+    evaluation_split = "val" if args.split == "80-20" else "test"
+    evaluation = evaluate(model, splits[evaluation_split], args.horizons, layers, device, prior, selected)
     report = dict(manifest_sha256=manifest_sha, horizons=args.horizons,
+                  split_policy=args.split, selection_horizons=selection, patience=args.patience,
+                  epochs_requested=args.epochs, epochs_run=len(history), stopped_early=stopped_early,
+                  best_validation_recall_at_10=saved["validation_recall_at_10"],
+                  evaluation_split=evaluation_split, evaluation=evaluation,
                   trained_horizons=candidates.tolist(), layers=layers,
-                  recall_k=RECALL_K, blend_weights=combination, window=args.window, best_epoch=saved["epoch"], epochs=history, test=test,
+                  recall_k=RECALL_K, blend_weights=combination, window=args.window, best_epoch=saved["epoch"], epochs=history,
                   sequences={key: len(value) for key, value in splits.items()},
                   torch=torch.__version__, device=str(device), elapsed_seconds=time.monotonic() - start)
+    if evaluation_split == "test":
+        report["test"] = evaluation
     write_json(args.output / "metrics.json", report)
-    print(json.dumps({h: block["all"]["recall"] for h, block in test.items()}), flush=True)
+    print(json.dumps({h: block["all"]["recall"] for h, block in evaluation.items()}), flush=True)
 
 
 def main():
@@ -328,6 +367,9 @@ def main():
     parser.add_argument("--linear", action="store_true")
     parser.add_argument("--window", type=int, default=1)
     parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--patience", type=int, default=0, help="stop after this many non-improving epochs")
+    parser.add_argument("--split", choices=("80-10-10", "80-20"), default="80-10-10")
+    parser.add_argument("--selection-horizons", nargs="+", type=int)
     parser.add_argument("--batch", type=int, default=256)
     parser.add_argument("--lr", type=float, default=0.001)
     parser.add_argument("--seed", type=int, default=35)
@@ -336,6 +378,10 @@ def main():
     args.horizons = sorted(set(args.horizons))
     if args.horizons[0] < 2 or args.horizons[-1] > 30 or not 1 <= args.layers <= LAYERS:
         parser.error("horizons must be in 2..30 and layers in 1..40")
+    if args.selection_horizons and set(args.selection_horizons) - set(args.horizons):
+        parser.error("selection horizons must also appear in --horizons")
+    if args.patience < 0:
+        parser.error("patience cannot be negative")
     if min(args.rank, args.epochs, args.batch, args.lr, args.window) <= 0:
         parser.error("rank, epochs, batch size, learning rate and window must be positive")
     train(args)

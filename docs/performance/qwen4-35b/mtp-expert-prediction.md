@@ -62,3 +62,16 @@ Il peso della combinazione è stato scelto per orizzonte sullo split di validazi
 Nel replay ideale, per i primi quattro layer il trasferimento simulato copre quasi tutti i miss idonei ai tre orizzonti. Sui 40 layer, con staging condiviso di 128 MiB, la copertura teorica in byte SSD è 36,1% a +2, 33,4% a +20 e 33,2% a +30. Il replay usa miss di riferimento e capacità ipotetiche. Questi numeri quantificano il margine per i trasferimenti sotto le assunzioni esplicitate, senza misurare latenza o throughput.
 
 Per l’esperimento esteso si riutilizzano gli shard del pilota. Budget iniziale 500.000 posizioni, circa 2,21 GB di payload. Il trainer ripete testa MTP, variante temporale e controllo lineare. La directory locale dei risultati è `.test-tmp/qwen4-mep-20261208/` del checkout WSL.
+
+## Protocollo per il corpus esteso
+
+Lo split finale è 80/20 training e validazione, per gruppi di richiesta e stratificato per fonte. Il trainer applica uno split deterministico con seed 35, arrotondato al numero intero di gruppi in ogni dominio, sui dati raccolti. Il test indipendente del pilota resta nei suoi artefatti. Le metriche del corpus esteso selezionano il checkpoint e vanno interpretate come risultati di validazione.
+
+Le tre configurazioni estese usano fino a 100 epoche e patience 5. Per i modelli multi-orizzonte si sceglie il checkpoint dal recall@10 medio di validazione a +20 e +30. Il controllo lineare usa il recall@10 a +2. Ogni miglioramento strettamente positivo azzera la patience e salva atomicamente `head.pt`. Dopo cinque epoche consecutive senza miglioramenti, anche a parità di recall, il trainer ricarica il checkpoint migliore prima della valutazione finale.
+
+```bash
+python tools/qwen4_train_mep.py --dataset "$DATASET" --output "$OUT/full-mtp" \
+  --split 80-20 --epochs 100 --patience 5 --selection-horizons 20 30
+```
+
+Verifica del controllo di flusso sul pilota: learning rate `1e-20` per forzare un plateau, 43 gruppi train e 11 gruppi validation. Il run si è fermato all’epoca 6, ha ricaricato l’epoca 1 e ha scritto nel JSON il medesimo recall del checkpoint. L’orchestratore locale `train-after-collection.py` attende le quote di raccolta, poi lancia e verifica i tre training con la nuova configurazione.
