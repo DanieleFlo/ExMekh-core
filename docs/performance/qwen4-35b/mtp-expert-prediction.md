@@ -44,7 +44,7 @@ Il replay usa dimensioni reali degli esperti e le ipotesi dichiarate nel JSON. I
 
 ## Risultati del pilota
 
-Il pilota contiene 10.415 posizioni in 54 sequenze, per 46.146.832 byte inclusi metadati. Provenienza delle posizioni: 4.718 UltraChat, 3.608 Codeforces, 2.089 GSM8K. Ripartizione per sequenza: 43 training, 5 validazione, 6 test. Le 8 invocazioni del collector hanno impiegato circa 6,5 minuti nel grafo, con throughput variabile fra domini e su piccoli shard.
+Il pilota contiene 10.415 posizioni in 54 sequenze, per 46.146.832 byte inclusi metadati. Provenienza delle posizioni: 4.718 UltraChat, 3.608 Codeforces, 2.089 GSM8K. Ripartizione per sequenza: 43 training, 5 validazione, 6 test. Le 8 invocazioni del collector hanno impiegato 465,4 secondi nel grafo, pari a 22,4 posizioni/s, con throughput variabile fra domini e su piccoli shard.
 
 Recall@10 è la frazione degli otto esperti effettivi presente fra dieci candidati. Le celle sono medie per layer e posizione del test.
 
