@@ -9,6 +9,7 @@ from pathlib import Path
 import random
 import re
 import struct
+from qwen4_mep4_format import CYCLE, FUTURE, STEPS, paired_mtp4
 import subprocess
 import time
 import urllib.request
@@ -181,6 +182,7 @@ def collect(args):
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
+    env.pop("DS4_QWEN4_MEP4_OUT", None)
     env.update(DS4_QWEN4_GPU="1", DS4_CUDA_QWEN4_TIERED_CACHE="1",
                DS4_CUDA_WEIGHT_CACHE_LIMIT_GB="auto", DS4_CUDA_QWEN4_RAM_CACHE_MB="auto",
                DS4_CUDA_QWEN4_EXPERT_POLICY="recent128",
@@ -195,8 +197,10 @@ def collect(args):
         "sources": {key: {"repo": s[0], "revision": s[1], "license": s[4], "quota": s[5]}
                     for key, s in SOURCES.items()},
     }
+    if args.mtp4:
+        provenance["mtp4"] = {"steps": STEPS, "committed_horizon": FUTURE}
     state = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {
-        "format": 1, "provenance": provenance, "shards": [],
+        "format": 2 if args.mtp4 else 1, "provenance": provenance, "shards": [],
     }
     if state["provenance"] != provenance:
         raise ValueError("resume requires the original model, binary and sampling settings")
@@ -206,9 +210,23 @@ def collect(args):
     for entry in state["shards"]:
         if digest(out / entry["file"]) != entry["sha256"]:
             raise ValueError(f"checksum mismatch for {entry['file']}")
-        counts[entry["domain"]] += entry["rows"]
+        if args.mtp4:
+            if digest(out / entry["mtp4_file"]) != entry["mtp4_sha256"]:
+                raise ValueError(f"checksum mismatch for {entry['mtp4_file']}")
+            counts[entry["domain"]] += entry["origins"]
+        else:
+            counts[entry["domain"]] += entry["rows"]
         seen.update(item["id"] for item in entry["sequences"])
         seen_hashes.update(item["hash"] for item in entry["sequences"])
+    if args.mtp4:
+        pending_names = ("pending.mep", "pending.mtp4", "pending.prompts", "pending-plan.json")
+        leftovers = [out / name for name in pending_names if (out / name).exists()]
+        if leftovers:
+            archive = out / f"interrupted-{time.time_ns()}"
+            archive.mkdir()
+            for item in leftovers:
+                item.replace(archive / item.name)
+            print(f"Preserved unfinished shard inputs and output in {archive}", flush=True)
     target = {key: args.rows * s[5] // 100 for key, s in SOURCES.items()}
     streams = {key: stream_prompts(key, args.seed) for key in SOURCES}
     print(f"Starting with {counts}, target {target}", flush=True)
@@ -219,12 +237,17 @@ def collect(args):
             break
         pending = out / "pending.mep"
         prompt_path = out / "pending.prompts"
+        pending_mtp4 = out / "pending.mtp4"
         # Inputs and an uncommitted shard occupy space at the same time.
-        existing = sum(path.stat().st_size for path in out.iterdir() if path.is_file())
+        existing = sum(path.stat().st_size for path in out.rglob("*") if path.is_file())
         metadata_copy = manifest.stat().st_size if manifest.exists() else 0
         # New prompt text can be written twice, once in the binary input and once in JSON.
         maximum = args.tokens * ROW_BYTES + 2 * 12004 + U32.size + 2048
-        jobs = min(args.batch, (args.max_bytes - existing - metadata_copy - 1024 * 1024) // maximum,
+        if args.mtp4:
+            maximum += FUTURE * ROW_BYTES + (args.tokens + FUTURE) * LAYERS * TOP_K * 2
+            maximum += args.tokens * CYCLE.itemsize + 14000
+        batch_limit = min(args.batch, 2) if args.mtp4 and not state["shards"] else args.batch
+        jobs = min(batch_limit, (args.max_bytes - existing - metadata_copy - 1024 * 1024) // maximum,
                    (target[key] - counts[key] + args.tokens - 1) // args.tokens)
         if jobs < 1:
             print("Reached the disk budget", flush=True)
@@ -243,21 +266,40 @@ def collect(args):
         prompt_file(prompt_path, prompts)
         env.update(DS4_QWEN4_MEP_INPUT=str(prompt_path), DS4_QWEN4_MEP_OUT=str(pending),
                    DS4_QWEN4_MEP_TOKENS=str(args.tokens))
+        if args.mtp4:
+            write_json(out / "pending-plan.json", {"domain": key, "prompts": prompts})
+            env["DS4_QWEN4_MEP4_OUT"] = str(pending_mtp4)
         subprocess.run([str(args.binary), "--cuda", "-m", str(args.model), "--no-mtp",
                         "--ctx", "4096", "--prefill-chunk", "128",
                         "--first-token-test", "-p", "mep"], env=env, check=True)
-        lengths = [len(tokens) for tokens, _, _, _ in records(pending, validate=True)]
-        if len(lengths) != len(prompts):
+        base_records = records(pending, validate=True)
+        if args.mtp4:
+            sizes = [(len(base[0]), len(side[1])) for base, side in paired_mtp4(base_records, pending_mtp4)]
+        else:
+            sizes = [(len(tokens), 0) for tokens, _, _, _ in base_records]
+        if len(sizes) != len(prompts):
             raise ValueError("prompt/shard length mismatch")
-        filename = f"trace-{len(state['shards']):05}.mep"
-        entry = {"file": filename, "domain": key, "rows": sum(lengths), "sha256": digest(pending),
-                 "sequences": [dict(item, rows=length) for item, length in zip(prompts, lengths)]}
+        stem = f"trace-{len(state['shards']):05}"
+        filename = f"{stem}.mep"
+        entry = {"file": filename, "domain": key, "rows": sum(rows for rows, _ in sizes),
+                 "sha256": digest(pending),
+                 "sequences": [dict(item, rows=rows) for item, (rows, _) in zip(prompts, sizes)]}
+        if args.mtp4:
+            entry["origins"] = sum(origins for _, origins in sizes)
+            entry["mtp4_file"] = f"{stem}.mtp4"
+            entry["mtp4_sha256"] = digest(pending_mtp4)
+            for record, (_, origins) in zip(entry["sequences"], sizes):
+                record["future40_origins"] = origins
+            pending_mtp4.replace(out / entry["mtp4_file"])
         pending.replace(out / filename)
-        prompt_path.unlink()
         state["shards"].append(entry)
         write_json(manifest, state)
-        counts[key] += entry["rows"]
-        print(f"Collected {sum(counts.values()):,} rows {counts}", flush=True)
+        prompt_path.unlink()
+        if args.mtp4:
+            (out / "pending-plan.json").unlink()
+        counts[key] += entry["origins"] if args.mtp4 else entry["rows"]
+        unit = "origins with 40 labels" if args.mtp4 else "rows"
+        print(f"Collected {sum(counts.values()):,} {unit} {counts}", flush=True)
 
 
 def main():
@@ -266,7 +308,8 @@ def main():
     parser.add_argument("--model", required=True, type=lambda s: Path(s).resolve())
     parser.add_argument("--shard2", required=True, type=lambda s: Path(s).resolve())
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--rows", type=int, default=750000)
+    parser.add_argument("--rows", type=int, default=750000, help="target rows or complete MTP4 origins")
+    parser.add_argument("--mtp4", action="store_true", help="capture four draft states and forty committed horizons")
     parser.add_argument("--tokens", type=int, default=256, choices=range(32, 1025), metavar="32..1024")
     parser.add_argument("--batch", type=int, default=64)
     parser.add_argument("--max-bytes", type=int, default=5_000_000_000)
@@ -275,6 +318,8 @@ def main():
     args = parser.parse_args()
     if args.rows < 100 or args.batch < 1 or args.max_bytes < 2 * 1024 * 1024:
         parser.error("need at least 100 rows, a positive batch and 2 MiB of space")
+    if args.mtp4 and args.tokens > 1024 - FUTURE:
+        parser.error("MTP4 collection requires room for the 40-token tail")
     collect(args)
 
 

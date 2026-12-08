@@ -59770,6 +59770,7 @@ typedef struct ds4_qwen4_gpu_graph {
     uint32_t ple_future_tokens;
 #endif
     ds4_gpu_tensor *mep_routes;
+    ds4_gpu_tensor *mep_route_weights;
     ds4_gpu_tensor *mep_feature;
 } ds4_qwen4_gpu_graph;
 
@@ -61540,6 +61541,11 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
         if (ok && g->mep_routes) {
             const uint64_t bytes = DS4_N_EXPERT_USED * sizeof(int32_t);
             ok = T == 1u && ds4_gpu_tensor_copy(g->mep_routes, il * bytes, g->selected, 0, bytes);
+            if (ok && g->mep_route_weights) {
+                const uint64_t weight_bytes = DS4_N_EXPERT_USED * sizeof(float);
+                ok = ds4_gpu_tensor_copy(g->mep_route_weights, il * weight_bytes,
+                                         g->weights, 0, weight_bytes) != 0;
+            }
         }
         if (ok && g->dump_prompt_rows)
             metal_graph_debug_dump_tensor("qwen_router", g->router,
@@ -61990,6 +61996,7 @@ static bool qwen4_graph_mtp_chain_step_inner(ds4_qwen4_gpu_graph *g, const ds4_m
         last = ds4_gpu_tensor_view(g->mtp_R, 0, hc * emb_bytes);
         g->R = last;
         ok = last && qwen4_graph_hc_mix(g, m, l->nextn_hc_head_norm, l->nextn_hc_head_down, l->nextn_hc_head_up, NULL, 1) &&
+             (!g->mep_feature || ds4_gpu_tensor_copy(g->mep_feature, 0, g->mixed, 0, emb_bytes)) &&
              qwen4_gemv_rows(g->logits, m, w->output, g->mixed, 1, chain_head_rows);
     }
     g->R = R_save;
