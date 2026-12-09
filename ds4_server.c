@@ -9232,11 +9232,11 @@ static const char *context_length_error_param(const request *r) {
     return r->kind == REQ_COMPLETION ? "prompt" : "messages";
 }
 
-static bool request_exceeds_context(const request *r, int ctx_size) {
+static bool prompt_exceeds_context(const ds4_tokens *prompt, int ctx_size) {
     /* ds4_session_sync() rejects prompt->len >= ctx_size because generation
      * needs at least one free context slot.  Catch the same boundary here so
      * clients get a normal protocol error instead of a later backend failure. */
-    return r && r->prompt.len >= ctx_size;
+    return prompt && prompt->len >= ctx_size;
 }
 
 static bool http_error_context_length_exceeded(int fd, bool enable_cors,
@@ -15565,11 +15565,11 @@ static bool skill_frame_save(server *s, server_slot *slot,
     return true;
 }
 
-static bool skill_frame_restore(server_slot *slot, skill_frame *target,
+static bool skill_frame_restore(server *s, server_slot *slot, skill_frame *target,
                                 ds4_skill_state_metrics *metrics,
                                 char *err, size_t errlen) {
     if (metrics) memset(metrics, 0, sizeof(*metrics));
-    if (!slot || !target || !target->checkpoint_path) {
+    if (!s || !slot || !target || !target->checkpoint_path) {
         snprintf(err, errlen, DS4_AGENT_TEXT_INVALID_SKILL_RESTORE_REQUEST);
         return false;
     }
@@ -15588,8 +15588,10 @@ static bool skill_frame_restore(server_slot *slot, skill_frame *target,
         return false;
     }
     const double verified = now_sec();
+    server_inference_lock(s);
     int rc = ds4_session_load_payload(slot->session, fp,
                                       target->checkpoint_bytes, err, errlen);
+    server_inference_unlock(s);
     if (metrics) {
         metrics->checkpoint_bytes = target->checkpoint_bytes;
         metrics->read_ms = (verified - t0) * 1000.0;
@@ -18693,15 +18695,22 @@ static int server_session_sync_multimodal(server *s, server_slot *slot,
  * text-only sync API would discard image identities and rebuild placeholders
  * without their embeddings. Decode the new rows under the ordinary executor
  * lock instead; this also works for tool continuations with no replay pixels. */
-static bool append_vision_suffix(server *s, server_slot *slot,
+static int append_vision_suffix(server *s, server_slot *slot,
                                  const int *tokens, int count,
                                  char *err, size_t errlen) {
-    if (!server_prefill_enter(s, slot)) return false;
-    bool ok = true;
-    for (int i = 0; ok && i < count; i++)
-        ok = ds4_session_eval(slot->session, tokens[i], err, errlen) == 0;
+    if (!server_prefill_enter(s, slot)) return DS4_SESSION_SYNC_INTERRUPTED;
+    int rc = 0;
+    for (int i = 0; rc == 0 && i < count; i++) {
+        if (g_stop_requested || slot_job_cancelled(slot)) {
+            rc = DS4_SESSION_SYNC_INTERRUPTED;
+            break;
+        }
+        rc = ds4_session_eval(slot->session, tokens[i], err, errlen);
+    }
     server_prefill_leave(s);
-    return ok;
+    if (rc == 0 && (g_stop_requested || slot_job_cancelled(slot)))
+        return DS4_SESSION_SYNC_INTERRUPTED;
+    return rc;
 }
 
 static bool append_rendered_suffix_to_live_session(server *s, server_slot *slot,
@@ -18720,7 +18729,7 @@ static bool append_rendered_suffix_to_live_session(server *s, server_slot *slot,
     build_prompt_from_exact_prefix_and_text_suffix(s->engine, live, suffix, &target);
     const int before = ds4_session_pos(slot->session);
     bool ok = ds4_session_has_vision_state(slot->session) ?
-        append_vision_suffix(s, slot, target.v + live->len, target.len - live->len, err, errlen) :
+        append_vision_suffix(s, slot, target.v + live->len, target.len - live->len, err, errlen) == 0 :
         server_session_sync(s, slot, &target, err, errlen) == 0;
     if (ok && tokens_appended) {
         int delta = ds4_session_pos(slot->session) - before;
@@ -18739,12 +18748,12 @@ static bool append_exact_tokens_to_live_session(server *s, server_slot *slot,
         if (err && errlen) snprintf(err, errlen, DS4_SERVER_TEXT_LIVE_SESSION_IS_UNAVAILABLE);
         return false;
     }
+    if (ds4_session_has_vision_state(slot->session))
+        return append_vision_suffix(s, slot, tokens, count, err, errlen) == 0;
     ds4_tokens target = {0};
     ds4_tokens_copy(&target, live);
     for (int i = 0; i < count; i++) ds4_tokens_push(&target, tokens[i]);
-    bool ok = ds4_session_has_vision_state(slot->session) ?
-        append_vision_suffix(s, slot, target.v + live->len, target.len - live->len, err, errlen) :
-        server_session_sync(s, slot, &target, err, errlen) == 0;
+    bool ok = server_session_sync(s, slot, &target, err, errlen) == 0;
     ds4_tokens_free(&target);
     return ok;
 }
@@ -20019,7 +20028,7 @@ static bool canonicalize_tool_checkpoint(server *s, server_slot *slot,
     }
     free(live_text);
 
-    if (j->req.image_count != 0) {
+    if (j->req.image_count != 0 || ds4_session_has_vision_state(slot->session)) {
         /* Rebuilding through the text-only disk cache would either lose the
          * vision embeddings or restore rows for an unverified image. Keep the
          * correctly conditioned sampled frontier instead. */
@@ -20825,6 +20834,38 @@ static void discard_unpublished_skills(server *s, server_slot *slot,
     server_diag_reset_skill_checkpoints(diag);
 }
 
+static bool prepare_skill_return_prompt(server *s, server_slot *slot, job *j,
+                                        skill_frame *frame,
+                                        ds4_skill_state_metrics *metrics,
+                                        ds4_tokens *prompt, bool *vision_suffix) {
+    char err[160] = {0};
+    slot_deferred_canon_clear(&slot->deferred_canon);
+    if (!skill_frame_restore(s, slot, frame, metrics, err, sizeof(err))) {
+        http_error(j->fd, s->enable_cors, 409,
+                   err[0] ? err : DS4_AGENT_TEXT_AGENTIC_SKILL_CHECKPOINT_RESTORE_FAILED);
+        return false;
+    }
+
+    const rendered_prompt tail =
+        request_rendered_tool_tail(&j->req, j->req.responses_live_suffix_text);
+    if (j->req.image_count != 0) {
+        if (build_live_prompt_suffix(s, slot, &j->req, tail, prompt)) return true;
+        /* Discard bindings to the previous frontier. The skill frame remains
+         * available when the caller retries with the historical images. */
+        request_live_state_clear(s, slot);
+        http_error(j->fd, s->enable_cors, 409,
+                   DS4_SERVER_TEXT_RESPONSES_CONTINUATION_STATE_IS_NOT_AVAILABLE_RETRY_BY_REPLAYING);
+        return false;
+    }
+
+    /* A text result can extend the caller's image-conditioned frontier. */
+    *vision_suffix = ds4_session_has_vision_state(slot->session);
+    ds4_tokens_copy(prompt, &frame->frontier);
+    tokenize_rendered_range(s->engine, tail, tail.text,
+                            tail.text + strlen(tail.text), prompt);
+    return true;
+}
+
 static void generate_job_inner(server *s, server_slot *slot, job *j) {
     char err[160];
     err[0] = '\0';
@@ -21043,6 +21084,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                         &j->req.prompt, old_pos, common);
     ds4_tokens effective_prompt = {0};
     const ds4_tokens *prompt_for_sync = &j->req.prompt;
+    bool vision_suffix = false;
     const bool responses_protocol = j->req.api == API_RESPONSES;
     bool responses_live_continuation = false;
     bool anthropic_live_continuation = false;
@@ -21079,22 +21121,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                                   old_pos - return_frame->frontier.len : 0;
     }
     if (restore_skill) {
-        slot_deferred_canon_clear(&slot->deferred_canon);
-        if (!skill_frame_restore(slot, return_frame, &return_metrics,
-                                 err, sizeof(err))) {
+        if (!prepare_skill_return_prompt(s, slot, j, return_frame, &return_metrics,
+                                         &effective_prompt, &vision_suffix)) {
             ds4_tokens_free(&effective_prompt);
-            http_error(j->fd, s->enable_cors, 409,
-                       err[0] ? err : DS4_AGENT_TEXT_AGENTIC_SKILL_CHECKPOINT_RESTORE_FAILED);
             return;
-        }
-        const char *suffix = j->req.responses_live_suffix_text;
-        if (j->req.qwen4_35b) {
-            ds4_tokens_copy(&effective_prompt, &return_frame->frontier);
-            qwen4_tokenize_range(s->engine, suffix, &j->req.qwen4_tail,
-                                 0, strlen(suffix), &effective_prompt);
-        } else {
-            build_prompt_from_exact_prefix_and_text_suffix(
-                s->engine, &return_frame->frontier, suffix, &effective_prompt);
         }
         cached = return_frame->frontier.len;
         cache_source = "agentic-return";
@@ -21337,6 +21367,18 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             prompt_for_sync = &effective_prompt;
         }
     }
+    const int context_size = ds4_session_ctx(slot->session);
+    if (prompt_exceeds_context(prompt_for_sync, context_size)) {
+        /* An admission failure after restoring the caller leaves the skill
+         * frame available for retry, but invalidates the previous bindings. */
+        if (restore_skill) request_live_state_clear(s, slot);
+        http_error_context_length_exceeded(j->fd, s->enable_cors, &j->req,
+                                           prompt_for_sync->len, context_size);
+        ds4_tokens_free(&effective_prompt);
+        free(disk_cache_path);
+        return;
+    }
+    const bool prompt_uses_vision = multimodal || vision_suffix;
     const bool responses_reasoning_state_preserved =
         cached > 0 &&
         ((!strcmp(cache_source, "responses-visible") ||
@@ -21447,7 +21489,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
 
     bool cold_store_is_system = false;
     int cold_store_len = 0;
-    if (!multimodal && (cached == 0 || s->qwen_session_cache)) {
+    if (!prompt_uses_vision && (cached == 0 || s->qwen_session_cache)) {
         const int candidate = kv_cache_cold_store_target_request(
             s, &j->req, prompt_for_sync, &slot->active_system_prefix,
             &cold_store_is_system);
@@ -21511,11 +21553,18 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         ds4_tokens_free(&prefix);
     }
 
-    int prompt_sync_rc = multimodal ?
-        server_session_sync_multimodal(s, slot, prompt_for_sync,
-                                       j->req.images, j->req.image_count,
-                                       err, sizeof(err)) :
-        server_session_sync(s, slot, prompt_for_sync, err, sizeof(err));
+    int prompt_sync_rc;
+    if (vision_suffix) {
+        prompt_sync_rc = append_vision_suffix(s, slot, prompt_for_sync->v + cached,
+                                             prompt_for_sync->len - cached,
+                                             err, sizeof(err));
+    } else if (multimodal) {
+        prompt_sync_rc = server_session_sync_multimodal(s, slot, prompt_for_sync,
+                                                        j->req.images, j->req.image_count,
+                                                        err, sizeof(err));
+    } else {
+        prompt_sync_rc = server_session_sync(s, slot, prompt_for_sync, err, sizeof(err));
+    }
     if (prompt_sync_rc != 0) {
         ds4_tokens_free(&effective_prompt);
         ds4_session_set_progress(slot->session, NULL, NULL);
@@ -21524,11 +21573,12 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                                          cold_store_len);
         kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
         free(disk_cache_path);
-        if (job_cancelled(j)) {
+        if (prompt_sync_rc == DS4_SESSION_SYNC_INTERRUPTED || job_cancelled(j)) {
             request_live_state_clear(s, slot);
             trace_event(s, trace_id, DS4_SERVER_TEXT_CANCELLED_DURING_PREFILL);
             return;
         }
+        if (restore_skill) request_live_state_clear(s, slot);
         trace_event(s, trace_id, DS4_SERVER_TEXT_PREFILL_FAILED_S, err);
         send_prefill_failure_response(s, j, &progress, ctx_span, req_flags, err);
         return;
@@ -21613,7 +21663,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     if (!thinking_live_continuation) thinking_live_clear(s, slot);
     ds4_session_set_progress(slot->session, NULL, NULL);
     ds4_session_set_display_progress(slot->session, NULL, NULL);
-    if (!multimodal) kv_cache_maybe_store_continued(s, slot);
+    if (!prompt_uses_vision) kv_cache_maybe_store_continued(s, slot);
     const double prefill_sec = now_sec() - t0;
     server_diag_record_prefill_done(diag, prefill_sec);
     server_log(DS4_LOG_PREFILL,
@@ -21625,7 +21675,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                prefill_sec);
     if (cold_store_len == prompt_for_sync->len) {
         const char *cold_reason = kv_cache_cold_reason(cold_store_is_system);
-        if (!multimodal && kv_cache_store_live_prefix(s, slot, prompt_for_sync,
+        if (!prompt_uses_vision && kv_cache_store_live_prefix(s, slot, prompt_for_sync,
                                        cold_store_len, cold_reason)) {
             kv_cache_slot_note_store(slot, cold_store_len);
             suppressed_continued_last = -1;
@@ -21855,7 +21905,7 @@ decode_again:
             dsml_tracker.decode : DSML_DECODE_OUTSIDE;
         const bool in_tool_call = dsml_decode_state_is_tool(dsml_state);
         if (!(j->req.kind == REQ_CHAT && j->req.has_tools && (saw_tool_start || in_tool_call))) {
-            if (!multimodal) kv_cache_maybe_store_continued(s, slot);
+            if (!prompt_uses_vision) kv_cache_maybe_store_continued(s, slot);
         }
         float temperature = j->req.temperature;
         int top_k = j->req.top_k;
@@ -24265,7 +24315,7 @@ static void *client_main(void *arg) {
         free(req.model);
         req.model = xstrdup(server_model_id_from_engine(s->engine));
     }
-    if (request_exceeds_context(&req, ctx_size)) {
+    if (prompt_exceeds_context(&req.prompt, ctx_size)) {
         http_error_context_length_exceeded(fd, s->enable_cors, &req, req.prompt.len, ctx_size);
         interactive_finish_request(s, &req, false);
         request_free(&req);
@@ -26321,8 +26371,8 @@ static void test_context_length_error_uses_protocol_standard_shape(void) {
     request_init(&r, REQ_CHAT, 128);
     r.api = API_OPENAI;
     r.prompt.len = 16;
-    TEST_ASSERT(request_exceeds_context(&r, 16));
-    TEST_ASSERT(!request_exceeds_context(&r, 17));
+    TEST_ASSERT(prompt_exceeds_context(&r.prompt, 16));
+    TEST_ASSERT(!prompt_exceeds_context(&r.prompt, 17));
 
     int sv[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);

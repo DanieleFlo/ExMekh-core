@@ -125,6 +125,53 @@ python tests/test_qwen4_35b_vision_live.py --url http://127.0.0.1:18845 \
   --diagnostics "$diagnostics"
 ```
 
+## Gate CUDA Q8 per visione e ritorno dalle skill
+
+```sh
+make test-qwen4-35b-vision-live CUDA_ARCH=sm_86 \
+  QWEN4_35B_MODEL=gguf/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  QWEN4_35B_VISION=gguf/mmproj-Qwen4-35B-A3B-F16.gguf
+```
+
+Il target avvia un server locale isolato con checkpoint temporanei e lo
+chiude al termine. Controlla immagini singole, risultati paralleli ordinati
+per ID, riuso degli embedding e ritorno da una skill dopo un cambio del
+contesto agente. Il replay completo con immagini viene confrontato col
+prefill da zero. La fixture verifica anche il ritorno solo testo con KV vision
+esistente, il rifiuto della coda con pixel storici mancanti, il limite sul
+prompt effettivo e la disponibilità del checkpoint per il retry. Per
+ripetere alla capacità dell’incidente usare `QWEN4_35B_VISION_CONTEXT=131072`.
+
+### Ammissione dopo la ricostruzione del prompt
+
+Sul diff di partenza di `6881cd4`, il gate CUDA Q8 a 8.192 passa.
+Un probe Responses distinto apre un tool dopo un prefisso di oltre 1.024
+token e invia soltanto il risultato. Il risultato rientra nel limite di
+ammissione iniziale. Il prefisso live porta il prompt effettivo a **8.902
+token** e il server restituisce **HTTP 500** dalla prefill.
+
+Il protocollo di replay in `antirez/ds4` a
+`68112aaa8e8edefd8657d7f7a648c8f98666ed12`, `misc/RESPONSE_API.md`,
+distingue la coda legata all'ID del tool dalla cronologia completa.
+La nota T01 della [roadmap Strata](../roadmaps/qwen4-35b-cuda-strata-20261209.md)
+documenta analogamente il prefisso ripristinato come una frontiera separata.
+Questi riferimenti motivano il controllo dopo la scelta della frontiera.
+Le revisioni Transformers e llama.cpp nella tabella iniziale restano il
+riferimento del tower e del rendering delle immagini.
+
+Il server usa lo stesso limite e lo stesso errore di protocollo sul prompt
+ricevuto e su quello ricostruito, prima della prefill. Per il ritorno da
+skill, il caricamento del payload usa il lock del motore come il restore del
+contesto agente. Il percorso solo testo con KV vision conserva l'identità
+visiva durante l'append e distingue un'interruzione da un errore del motore.
+
+Verificato su RTX 3090 con Q8_0 e projector F16. A 8.192 il risultato
+troppo lungo riceve HTTP 400 `context_length_exceeded` sia in JSON sia
+con streaming richiesto. Il retry più corto riusa almeno 1.024 token.
+A 8.192 e 131.072 i tre ritorni da skill producono lo stesso testo del
+replay completo e consumano il checkpoint solo dopo la prefill riuscita.
+Passa anche `make -j4 test CUDA_ARCH=sm_86`.
+
 ## Revisione dell'ordine dei contenuti
 
 Con gli stessi shard e il projector F16, un replay di due risultati

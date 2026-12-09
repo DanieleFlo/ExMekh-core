@@ -304,6 +304,7 @@ help:
 	@echo "  make cpu                 Build CPU-only ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval"
 	@echo "  make test                Build and run tests"
 	@echo "  make test-qwen38-perf    Run the opt-in Qwen3.8 CLI/server MTP VRAM-safe context gate"
+	@echo "  make test-qwen4-35b-vision-live  Run the Qwen4 Q8 vision and skill-return gate (set QWEN4_35B_MODEL and QWEN4_35B_VISION)"
 	@echo "  make test-constrained-json-live  Run opt-in live DSML/JSON Schema adversarial API tests"
 	@echo "  make test-server-interactive  Run interactive protocol and text-constraint fixtures"
 	@echo "  make test-interactive-api-live Run interactive HTTP tests (DS4_INTERACTIVE_BASE_URL)"
@@ -513,6 +514,13 @@ test-qwen4-cuda: tests/test_qwen4_cuda
 test-qwen4-35b: ds4
 	@test -n "$(QWEN4_35B_MODEL)" || { echo "Set QWEN4_35B_MODEL to the first Unsloth Q8_0 GGUF shard."; exit 2; }
 	python3 tests/test_qwen4_35b_live.py --model "$(QWEN4_35B_MODEL)"
+
+QWEN4_35B_VISION_CONTEXT ?= 8192
+.PHONY: test-qwen4-35b-vision-live
+test-qwen4-35b-vision-live: ds4-server
+	@test -n "$(QWEN4_35B_MODEL)" && test -n "$(QWEN4_35B_VISION)" || { echo "Set QWEN4_35B_MODEL and QWEN4_35B_VISION to the Q8_0 backbone and F16 projector."; exit 2; }
+	python3 tests/test_qwen4_35b_vision_live.py --model "$(QWEN4_35B_MODEL)" \
+		--vision "$(QWEN4_35B_VISION)" --context "$(QWEN4_35B_VISION_CONTEXT)"
 endif
 
 perf-doctor:
