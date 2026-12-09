@@ -176,6 +176,25 @@ Queste regole sono vincolanti per tutti i macro-task.
 - righe 139–146: **Ultima verifica model-backed** — Chat e Responses con thinking, tool senza argomenti e tentativi adversariali
 - righe 147–170: **Verifica Flash Next del 3 ottobre 2026** — preservando `const`/`enum`, required, nullable e i vincoli dei sibling.
 
+## [Avvio guidato e impostazioni di sistema di ExMekh](core-setup-system-settings-20261111.md)
+
+Al primo avvio `./start-ds4-server.sh` rende Core raggiungibile con zero modelli caricati.
+
+- righe 5–12: **Esperienza prevista** — Al primo avvio `./start-ds4-server.sh` rende Core raggiungibile con zero modelli caricati.
+- righe 13–41: **Navigazione e contenuto delle pagine** — L'intestazione mostra il server connesso e il passaggio corrente.
+  - righe 15–27: **Percorso guidato** — L'intestazione mostra il server connesso e il passaggio corrente.
+  - righe 28–41: **Impostazioni dopo l'avvio** — Da desktop una navigazione laterale identifica la pagina attiva.
+- righe 42–62: **Stati che governano la navigazione** — Core applica il vincolo anche alle API di inferenza.
+  - righe 56–62: **Download, verifica e caricamento** — Sezione strutturale; consultare il contenuto locale indicato.
+- righe 63–102: **Confine tra Core e Agent** — Il launcher documentato entra in **modalità gestita** per default e accetta una modalità manuale esplicita per chi usa già gli argomenti del server o gli script di qualifica.
+  - righe 70–77: **Avvio del processo** — Il launcher documentato entra in **modalità gestita** per default e accetta una modalità manuale esplicita per chi usa già gli argomenti del server o gli script di qualifica.
+  - righe 78–94: **Contratto HTTP proposto** — Un prefisso separato `/v1/manage` distingue il provisioning dal contratto di inferenza esistente.
+  - righe 95–102: **Catalogo, stime e persistenza** — 1.
+- righe 103–114: **Fasi di implementazione e accettazione** — Il primo rilascio utile comprende le fasi 1–4 per la chat.
+- righe 115–129: **Implementazione e verifiche** — Sezione strutturale; consultare il contenuto locale indicato.
+  - righe 122–129: **Riesame delle responsabilità** — Sezione strutturale; consultare il contenuto locale indicato.
+- righe 130–135: **Riferimenti nel checkout** — Sezione strutturale; consultare il contenuto locale indicato.
+
 ## [Roadmap: tempi morti CPU/GPU nell'inferenza Qwen](inference-idle-time-roadmap.md)
 
 Migliorare il tempo end-to-end a contesti diversi tramite scheduling, senza
@@ -261,16 +280,16 @@ Il piano copre i modelli LLM, image ed embedding e i flussi fondamentali di ExMe
 e ms/token; per embedding latenza/throughput e per image tempi delle fasi e
 
 - righe 84–105: **1. Regole permanenti** — e ms/token; per embedding latenza/throughput e per image tempi delle fasi e
-- righe 106–122: **2. Ordine e avanzamento** — Si mantiene la priorità Flash → Qwen27 della roadmap.
-- righe 123–157: **3. Ciclo da ripetere per ciascun intervento** — 1.
-- righe 158–182: **4. Scheda delle fonti obbligatoria, per esperimento** — La scheda precede il codice nel report dell'esperimento e contiene:
-- righe 183–241: **5. Baseline e strumenti della prima campagna Flash** — Profilo iniziale qualificato: Flash Metal streamed,
-- righe 242–270: **6. Piccoli incrementi, pacchetti e dispatch per caso** — Ogni incremento positivo credibile entra nel registro, anche sotto l'1–2%.
-- righe 271–286: **7. Backlog Flash iniziale: ipotesi, non classifica misurata** — Prima attivare soltanto l'ID giustificato dalla baseline.
-- righe 287–349: **8. Ricognizione del 2 novembre e fonti di ingresso** — Checkout iniziale pulito: `1544bb91eafaefefe32862ab408c412f0beed354`.
-- righe 350–569: **9. Registro da aggiornare a ogni iterazione** — Artefatti per esperimento in
-  - righe 422–437: **Continuazione Qwen27: cache adattiva e pack per layer** — Sezione strutturale; consultare il contenuto locale indicato.
-  - righe 438–569: **Qwen Image 2.1 Turbo** — Sezione strutturale; consultare il contenuto locale indicato.
+- righe 106–130: **2. Ordine e avanzamento** — Riesame del 12 novembre sul prefill di Core gestito.
+- righe 131–165: **3. Ciclo da ripetere per ciascun intervento** — 1.
+- righe 166–190: **4. Scheda delle fonti obbligatoria, per esperimento** — La scheda precede il codice nel report dell'esperimento e contiene:
+- righe 191–249: **5. Baseline e strumenti della prima campagna Flash** — Profilo iniziale qualificato: Flash Metal streamed,
+- righe 250–278: **6. Piccoli incrementi, pacchetti e dispatch per caso** — Ogni incremento positivo credibile entra nel registro, anche sotto l'1–2%.
+- righe 279–294: **7. Backlog Flash iniziale: ipotesi, non classifica misurata** — Prima attivare soltanto l'ID giustificato dalla baseline.
+- righe 295–357: **8. Ricognizione del 2 novembre e fonti di ingresso** — Checkout iniziale pulito: `1544bb91eafaefefe32862ab408c412f0beed354`.
+- righe 358–584: **9. Registro da aggiornare a ogni iterazione** — Artefatti per esperimento in
+  - righe 430–445: **Continuazione Qwen27: cache adattiva e pack per layer** — Sezione strutturale; consultare il contenuto locale indicato.
+  - righe 446–584: **Qwen Image 2.1 Turbo** — Sezione strutturale; consultare il contenuto locale indicato.
 
 ## [Piano di implementazione: suite multimodale nativa DS4](native-multimodal-suite-implementation-20261020.md)
 
@@ -349,6 +368,164 @@ Il report del 1 ottobre 2026
 - righe 186–207: **Fase 5 — Ottimizzazioni opzionali comuni** — Valutare soltanto dopo la parita' funzionale del 3.8:
 - righe 208–244: **Registro breve di decisioni e risultati** — Sezione strutturale; consultare il contenuto locale indicato.
 - righe 245–266: **Comandi e risultati da compilare durante il lavoro** — Sezione strutturale; consultare il contenuto locale indicato.
+
+## [Roadmap CUDA per Qwen4-35B-A3B da Strata 0.2.29](qwen4-35b-cuda-strata-20261209.md)
+
+<a id="t00"></a>
+
+- righe 18–25: **1. Fonti e limiti del confronto** — Sezione strutturale; consultare il contenuto locale indicato.
+- righe 26–109: **2. Baseline e gate comuni** — <a id="t00"></a>
+  - righe 36–109: **T00 · Congelare e riprodurre** — I comandi sono per Bash nella radice del checkout Linux.
+    - righe 43–95: **T00.1 · Preparare un controllo riproducibile** — I comandi sono per Bash nella radice del checkout Linux.
+    - righe 96–109: **T00.2 · Definire i casi e leggere le misure** — Il TTFT HTTP dell'harness scatta sul primo `delta.content` non vuoto.
+- righe 110–356: **3. Sequenza degli esperimenti Qwen4** — <a id="t01"></a>
+  - righe 114–141: **T01 · Salvare il prefisso che il turno successivo potrà riusare** — Strata protegge la radice della conversazione, sceglie i checkpoint periodici su una griglia ancorata al prefisso ripristinato e può conservare una frontiera vicino alla coda a fine chunk.
+    - righe 122–127: **T01.1 · Ricostruire una decisione della cache** — 1.
+    - righe 128–141: **T01.2 · Sperimentare una sola politica alla volta** — Costruire due rami `P+A` e `P+B`, con P identico, e una terza richiesta con una modifica *dentro* P.
+  - righe 142–179: **T02 · Ridurre la pausa di capture, scrittura e restore** — In Strata `conversation_checkpoint_save` può mettere in staging lo stato GDN.
+    - righe 151–160: **T02.1 · Trovare la copia ridondante prima di introdurre un worker** — Nel kvstore la pubblicazione visibile passa per `fflush`, chiusura e `rename`.
+    - righe 161–179: **T02.2 · Proprietà dei buffer e comportamento al guasto** — 1.
+  - righe 180–209: **T03 · Scegliere chunk e trasferimenti per il prefill del Q6** — Il planner Strata stima insieme chunk, spazio preso in prestito dalla cache esperti, ring, velocità H2D/SSD e capacità della page cache.
+    - righe 189–201: **T03.1 · Capire cosa attraversa davvero PCIe** — 1.
+    - righe 202–209: **T03.2 · Scegliere la variante di calcolo e il gate** — Per un collo di bottiglia MoE a pesi caldi congelare una singola chiamata con input FP32, `selected`, pesi routing, liste per esperto e blocchi GGUF originali.
+  - righe 210–230: **T04 · Decode senza drafter e costo dei miss MoE** — Strata distingue l'ammissione in VRAM dal calcolo: nel percorso Blackwell per `.strata` deduplica gli ID routed sul device e pubblica una tabella di puntatori effettivi dopo il trasferimento.
+    - righe 218–230: **T04.1 · Seguire un token attraverso il grafo** — Seguire `qwen4_graph_decode_island` → `ds4_gpu_qwen4_router_topk_tensor` → `stage_experts_tiered` per gate/up → calcolo → staging down.
+  - righe 231–264: **T05 · QSA a contesto lungo e memoria KV** — DS4_TEST_QWEN4_IDX_PREFILTER_ONLY=1 ./tests/test_qwen4_cuda
+    - righe 237–249: **T05.1 · Trovare il primo indice che cambia** — DS4_TEST_QWEN4_IDX_PREFILTER_ONLY=1 ./tests/test_qwen4_cuda
+    - righe 250–264: **T05.2 · Valutare il KV elastico senza cambiare precisione** — `ds4_gpu_qwen4_kv_alloc` crea già due copie host logiche FP16 e un insieme limitato di slot device con mappe `page_slot`/`slot_page`.
+  - righe 265–298: **T06 · Qualificare il verifier e misurare il nuovo MTP** — Nel pilot DS4 il NextN incorporato ha ridotto la latenza HTTP a caldo su due prompt, con vantaggi diversi per prosa e conteggio.
+    - righe 273–289: **T06.1 · Verificare separatamente il forward a più righe e il rewind** — Il loader controlla `ds4_model_is_qwen4_35b()` all'apertura e rifiuta, fra l'altro, `mtp_path`, `mtp_auto` e `glm_mtp` su questo modello.
+    - righe 290–298: **T06.2 · Cambiare il solo drafter e contare il costo reale** — 1.
+  - righe 299–326: **T07 · Lookup per edit e DFlash2 per codice e tool** — Per lookup costruire una fixture di edit con intervallo copiato e una singola sostituzione.
+    - righe 305–310: **T07.1 · Integrare la sorgente di proposte nella frontiera qualificata** — Per lookup costruire una fixture di edit con intervallo copiato e una singola sostituzione.
+    - righe 311–326: **T07.2 · Riprodurre il drafter DFlash2 prima di collegarlo al decode** — La configurazione pubblicata da RadixArk a `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7` dà cinque layer draft, GQA 16/2, head dim **128**, finestra 2.048, blocchi da 8, mask ID `248077` e tap target `[19,23,27,31,35]`.
+  - righe 327–356: **T08 · Avvio, residenza vision e interattività del server** — Seguire `PinnedStore.inspect`, `_matches_receipt`, `ensure` e `_verify` in `tools/managed_assets.py`, poi gli eventi del worker e il caricamento reale nel server.
+    - righe 333–338: **T08.1 · Separare cold start e riavvio con modello già predisposto** — Seguire `PinnedStore.inspect`, `_matches_receipt`, `ensure` e `_verify` in `tools/managed_assets.py`, poi gli eventi del worker e il caricamento reale nel server.
+    - righe 339–344: **T08.2 · Verificare l'intero giro testo → vision → testo** — 1.
+    - righe 345–356: **T08.3 · Misurare la latenza del secondo client** — Il server ha già `server_prefill_enter`, `server_prefill_leave`, `server_prefill_quantum_for` e `server_session_sync`.
+- righe 357–413: **4. Modelli secondari e registro decisioni** — **Registro iniziale.** T00–T08 sono **DA ESEGUIRE**.
+  - righe 366–378: **Primo ciclo di lavoro sulla 3090** — 1.
+  - righe 379–402: **Come prendere in carico il task successivo** — Per riprendere il lavoro usare il report della precedente prova sotto performance Qwen4 e aggiungere i dati al report pertinente.
+  - righe 403–413: **Prove riprese nella migrazione Q8** — Registro Q8 · Misure CUDA e riferimenti DS4/Strata
+
+## [**ExMekh-core — Roadmap di integrazione Qwen4-35B-A3B**](qwen4-35b-integration.md)
+
+Qwen4-35B-A3B appartiene alla stessa famiglia architetturale introdotta con Qwen3.8-Flash-Next.
+
+- righe 25–266: ****Parte I — Analisi tecnica e implementazioni di riferimento**** — Qwen4-35B-A3B appartiene alla stessa famiglia architetturale introdotta con Qwen3.8-Flash-Next.
+- righe 27–81: ****1. Struttura ufficiale di Qwen4**** — Qwen4-35B-A3B appartiene alla stessa famiglia architetturale introdotta con Qwen3.8-Flash-Next.
+  - righe 39–73: ****Specifiche del modello**** — Fonti primarie: model card ufficiale, config.json, documentazione NVIDIA.&#x20;
+  - righe 74–81: ****Implicazioni per ExMekh-core**** — Le componenti da gestire separatamente sono il backbone, gli esperti routed, l'Engram, lo stato ricorrente GDN, la cache QSA, il modulo MTP e il vision encoder.
+- righe 82–120: ****2. Parametri interni da utilizzare nel porting**** — Questi valori, estratti dal `config.json` ufficiale, sono particolarmente importanti per dimensionare correttamente i kernel CUDA, le allocazioni e gli stati persistenti.
+- righe 121–256: ****3. Repository esterni da utilizzare come riferimento**** — Ho individuato un ulteriore progetto particolarmente pertinente: **InferSSD**, che dichiara già il supporto per Qwen4-35B-A3B con streaming degli esperti da SSD.
+  - righe 137–152: ****R01 — Qwen ufficiale**** — QwenLM/Qwen4
+  - righe 153–174: ****R02 — llama.cpp**** — ggml-org/llama.cpp
+  - righe 175–180: ****R03 — Unsloth**** — Repository Unsloth · Guida Qwen4 · GGUF · Engram intercambiabili
+  - righe 181–202: ****R04 — vLLM**** — vllm-project/vllm · Recipe Qwen4 · Implementazione Engram offloading
+  - righe 203–228: ****R05 — InferSSD**** — **wici-ai/inferssd**
+  - righe 229–244: ****R06 — Strata**** — Niko1221/Strata
+  - righe 245–256: ****R07 — DS4 upstream**** — antirez/ds4 · SSD Streaming
+- righe 257–266: ****4. Unica quantizzazione supportata**** — **`UD-Q6_K_XL` di Unsloth è l’unica variante GGUF di Qwen4-35B-A3B prevista per ExMekh-core.** Il vincolo vale per loader, test, benchmark, downloader, catalogo, launcher e release.
+- righe 267–476: ****Parte II — TODO list implementativa**** — La seguente roadmap è organizzata per milestone.
+- righe 271–330: ****M0 — Preparazione, audit e baseline**** — Priorità P0 · Prerequisito per tutto lo sviluppo
+  - righe 275–288: ****T00 — Congelamento dell'ambiente e delle sorgenti**** — **Deliverable proposto:** `docs/architecture/qwen4-35b-compatibility.md`.
+  - righe 289–302: ****T01 — Audit completo del codice Flash già implementato**** — Un punto di partenza fondamentale è la documentazione Flash Next interna.
+  - righe 303–316: ****T02 — Costruzione degli oracle esterni**** — Per partire sulla RTX 3090, usare `UD-Q6_K_XL` con contesto ridotto, streaming dei pesi e MTP inizialmente disabilitato.
+  - righe 317–330: ****T03 — Baseline dei modelli attuali**** — Prima di qualsiasi modifica, acquisire nuove misure omogenee per Qwen3.8-27B e Flash-Next.
+- righe 331–476: ****M1 — Loader GGUF e inferenza nativa**** — Priorità P0 · Obiettivo: prima generazione testuale accelerata
+  - righe 335–379: ****T04 — Generalizzazione della famiglia architetturale Qwen4**** — Non duplicare integralmente il motore Flash.
+  - righe 380–395: ****T05 — Loader GGUF multishard Unsloth**** — **Fonte:** converter llama.cpp, GGUF Unsloth, gestione file di InferSSD.
+  - righe 396–412: ****T06 — Tipi di tensore presenti in UD-Q6_K_XL**** — Non assumere che un GGUF Q6 contenga esclusivamente tensori Q6_K.
+  - righe 413–424: ****T07 — Gated DeltaNet**** — **Gate:** confronto con oracle dello stato ricorrente dopo prefill, decode e continuazione.
+  - righe 425–440: ****T08 — Qwen Sparse Attention**** — La cache NVFP4 nativa descritta da vLLM va studiata, ma sulla RTX 3090 non si può presupporre la disponibilità delle accelerazioni hardware Blackwell.
+  - righe 441–451: ****T09 — HyperConnections**** — **Gate:** equivalenza delle attivazioni per layer con l'oracle.
+  - righe 452–464: ****T10 — MoE router ed expert execution**** — **Gate:** cambiare la residenza fisica degli esperti non deve alterare il routing o perdere contributi.
+  - righe 465–476: ****T11 — Prima inferenza completa**** — **Gate M1:** inferenza testuale nativa corretta, con percorso CUDA effettivo e senza dipendenze runtime da Python, llama.cpp o vLLM.
+- righe 477–623: ****M2 — Motore di memoria SSD/RAM/VRAM**** — Priorità P1 · Milestone strategica per la RTX 3090
+- righe 483–623: ****Architettura target**** — Interfaccia concettuale proposta:
+  - righe 485–518: ****T12 — Inventario e classificazione delle risorse**** — Interfaccia concettuale proposta:
+  - righe 519–539: ****T13 — Engram storage engine**** — Riutilizzare il più possibile `ds4_engram.c` e `ds4_engram.h`.
+  - righe 540–555: ****T14 — Expert storage engine**** — **Fonte prioritaria:** InferSSD, oltre al percorso SSD streaming Metal già presente in ExMekh.
+  - righe 556–570: ****T15 — Cache GPU adattiva**** — Metriche obbligatorie: hit rate per layer, byte trasferiti, eviction, costo dei miss e tempo di decode.
+  - righe 571–586: ****T16 — Pipeline asincrona SSD → RAM → GPU**** — Pipeline ideale con sovrapposizione delle operazioni.
+  - righe 587–599: ****T17 — Placement planner e profili hardware**** — Valutare le modalità full-resident, hybrid e SSD-streamed con lo stesso `UD-Q6_K_XL`, nei limiti del budget hardware.
+  - righe 600–623: ****Simulatore del budget VRAM**** — RAM installata
+- righe 624–629: ****16.5 GB**** — 62% degli esperti per byte
+- righe 630–635: ****10.1 GB**** — Cache intermedia
+- righe 636–643: ****0.0 GB**** — Cold experts
+- righe 644–740: ****M3 — Ottimizzazione dell'inferenza CUDA**** — Priorità P1 · Massimizzare le prestazioni reali su sm_86
+  - righe 648–661: ****T18 — Ottimizzazione del decode**** — **Gate:** ogni ottimizzazione deve essere accompagnata da misure A/B e controlli numerici.
+  - righe 662–676: ****T19 — Ottimizzazione del prefill**** — Il repository ExMekh ha già sperimentato strategie di prefetch ispirate a Strata, riscontrando anche regressioni sul primo prefill dovute ai trasferimenti inutilizzati.
+  - righe 677–695: ****T20 — Multi-Token Prediction**** — Usare la testa MTP incorporata in `UD-Q6_K_XL`.
+  - righe 696–707: ****T21 — Compressione e streaming della cache QSA**** — **Gate M3:** scegliere automaticamente il profilo di inferenza più efficiente tra quelli qualificati, senza deteriorare il comportamento numerico.
+  - righe 708–740: **Progressi M3 · 4 dicembre 2026** — prefill routed Q6_K con operandi FP16.
+- righe 741–855: ****M4 — Integrazione delle funzionalità agentiche**** — Priorità P1 · Riutilizzare il contratto Qwen3.8-27B già verificato
+  - righe 755–767: ****T22 — Tokenizer e chat template**** — **Gate:** equivalenza dei token ID per tutti i template e i casi speciali previsti.
+  - righe 768–783: ****T23 — Tool calling nativo Qwen4**** — La scelta fra protocollo nativo Qwen4 e adattamento DSML deve essere basata su equivalenza e successo agentico, non sulla sola comodità implementativa.
+  - righe 784–796: ****T24 — Responses API e modalità streaming**** — **Gate:** l'agente esistente può utilizzare Qwen4 senza modificare la propria semantica operativa.
+  - righe 797–825: ****T25 — Checkpoint completo dello stato Qwen4**** — Il checkpoint non deve contenere soltanto il KV.
+  - righe 826–838: ****T26 — Skill gerarchiche e nested execution**** — **Gate M4:** superamento degli stessi workflow agentici già qualificati su Qwen3.8-27B.
+  - righe 839–855: **Registro M4 · 2026-12-07** — Chat Completions e Responses.
+- righe 856–957: ****M5 — Visione nativa e comprensione multimodale**** — Priorità P2 · Qwen4 Vision-Language
+- righe 860–957: ****5. Struttura del vision encoder**** — Fonte: config.json ufficiale.&#x20;
+  - righe 883–894: ****T27 — Loader del vision encoder**** — **Gate:** embeddings visivi confrontabili con quelli di llama.cpp e del processor ufficiale.
+  - righe 895–907: ****T28 — Image preprocessing e integrazione nel grafo**** — **Gate:** confronto numerico e funzionale su immagini, screenshot, grafici e documenti.
+  - righe 908–920: ****T29 — PDF, documenti e video**** — **Gate:** analisi affidabile degli input multimodali, con risorse limitate e senza perdita dello stato agentico.
+  - righe 921–933: ****T30 — Parking e ripristino per la visione**** — **Gate M5:** lettura delle immagini nativa e operativa dall'agente, non soltanto dalla CLI.
+  - righe 934–957: **Registro M5 · 2026-12-07** — SHA-256 e caricato su CUDA alla prima immagine.
+- righe 958–1117: ****M6 — Generazione immagini e suite multimodale**** — Priorità P2 · Gestione unificata di modelli specializzati
+  - righe 970–980: ****T31 — Integrazione Qwen4 con il memory planner della suite**** — Sezione strutturale; consultare il contenuto locale indicato.
+  - righe 981–995: ****T32 — Generazione e editing tramite Qwen-Image-2.1-Turbo**** — **Gate:** workflow completo generazione → analisi → eventuale correzione → risposta finale.
+  - righe 996–1008: ****T33 — Streaming dei pesi Qwen-Image**** — La priorità non è ottenere il massimo numero di iterazioni al secondo sacrificando qualità, ma ridurre il costo complessivo del workflow multimodale.
+  - righe 1009–1020: ****T34 — EmbeddingGemma-2**** — **Gate:** ricerca multimodale funzionante senza necessità di riavviare il server LLM.
+  - righe 1021–1051: ****T35 — Scheduler unificato multimodello**** — Introdurre un contratto comune di esecuzione per tutte le operazioni native.
+  - righe 1052–1084: ****T36 — Ottimizzazione delle transizioni fra modelli**** — Esempio di workflow su una singola RTX 3090
+  - righe 1085–1117: **Registro M6 · 2026-12-07** — gruppi freddi di esperti (512 MiB / 1 GiB / 2 GiB / 4 GiB, entro metà
+- righe 1118–1215: ****M7 — Integrazione nel prodotto ExMekh**** — Priorità P2 · Rendere utilizzabili le nuove capacità
+  - righe 1122–1139: ****T37 — Downloader e catalogo modelli**** — Profili CLI proposti, da implementare:
+  - righe 1140–1181: ****T38 — Configurazione e launcher**** — Esempio del contratto configurabile desiderato, non ancora implementato:
+  - righe 1182–1194: ****T39 — Frontend Agent**** — Sezione strutturale; consultare il contenuto locale indicato.
+  - righe 1195–1206: ****T40 — Compatibilità ExMekh-Lib**** — **Nota:** il repository distribuisce ExMekh-Lib come wheel sotto `agent/wheels/`, ma non contiene il suo intero sorgente di sviluppo.
+  - righe 1207–1215: **Registro M7 · 2026-12-07** — Integrazione di `Qwen4-35B-A3B` (`UD-Q6_K_XL` come unica variante GGUF) nel prodotto ExMekh completata (T37–T40):
+- righe 1216–1313: ****M8 — Benchmark, qualificazione e release**** — Priorità P0 per i gate di correttezza · P3 per le ottimizzazioni avanzate
+  - righe 1220–1234: ****T41 — Benchmark della gerarchia di memoria**** — A parità di prompt e contesto, misurare `UD-Q6_K_XL` con Engram su SSD e RAM, cache degli esperti fredda e calda e streaming da RAM e SSD.
+  - righe 1235–1238: **Registro M8 (T41) · 2026-12-07** — Sezione strutturale; consultare il contenuto locale indicato.
+  - righe 1239–1262: ****T42 — Qualificazione delle prestazioni RTX 3090**** — Come obiettivi esplorativi iniziali, non come prestazioni già raggiunte:
+  - righe 1263–1276: ****T43 — Benchmark agentici**** — La metrica principale dovrebbe diventare il **tempo necessario per completare correttamente un task**, non soltanto i token al secondo.
+  - righe 1277–1289: ****T44 — Benchmark multimodali**** — Sezione strutturale; consultare il contenuto locale indicato.
+  - righe 1290–1302: ****T45 — Stress test e regressioni**** — Sezione strutturale; consultare il contenuto locale indicato.
+  - righe 1303–1313: ****T46 — Release e documentazione**** — Sezione strutturale; consultare il contenuto locale indicato.
+- righe 1314–1399: ****Parte III — Ordine di esecuzione**** — I test numerici e di regressione accompagnano tutte le milestone; M8 raccoglie la qualificazione finale.
+- righe 1316–1319: ****6. Dipendenze fra milestone**** — I test numerici e di regressione accompagnano tutte le milestone; M8 raccoglie la qualificazione finale.
+- righe 1320–1353: ****7. Tracker operativo**** — Il gate T45 verifica l'uguaglianza bit per bit del fronte di inferenza e la
+  - righe 1334–1353: **Registro T42–T46 · 2026-12-07** — Il gate T45 verifica l'uguaglianza bit per bit del fronte di inferenza e la
+- righe 1354–1373: ****8. Priorità delle fonti da analizzare durante lo sviluppo**** — Sezione strutturale; consultare il contenuto locale indicato.
+- righe 1374–1399: ****9. Documentazione interna da produrre**** — Suggerisco questa organizzazione dei nuovi documenti, mantenendo le convenzioni già presenti nel repository:
+- righe 1400–1410: ****Considerazioni progettuali finali**** — Le tre innovazioni che prioritizzerei nello sviluppo di ExMekh sono:
+
+## [Roadmap ExMekh per Qwen4-35B-A3B Unsloth Q8_0 su CUDA](qwen4-35b-q8-integration-20261209.md)
+
+La scelta iniziale è **`Q8_0` standard**.
+
+- righe 7–23: **1. Artefatti e decisione sul profilo** — La scelta iniziale è **`Q8_0` standard**.
+- righe 24–45: **2. Cosa ereditiamo dal Q6** — La base dell’audit è `feature/qwen4-35b` a `3531f716216aeadbaeca0fcd26a7e66b25137354`, con i report M8, il harness HTTP e le modifiche locali visibili il 9 dicembre.
+- righe 46–75: **3. DS4 di antirez, Strata e riferimenti numerici** — Revisione letta `807d81acad0eef16bf07fd2b15bc2c502b68e5e3`.
+  - righe 48–60: **DS4 di antirez** — Revisione letta `807d81acad0eef16bf07fd2b15bc2c502b68e5e3`.
+  - righe 61–68: **Strata** — Base `v0.2.29` alla revisione `3f72fa282604d2405e00a73c928c5076bc0c0df0`.
+  - righe 69–75: **Transformers e llama.cpp/ggml** — Per ogni intervento e per ogni nuova discrepanza si ripete l’audit sui simboli effettivi di Transformers, Strata, llama.cpp/ggml, DS4 upstream e sul codice e i report locali prima della modifica.
+- righe 76–201: **4. Fasi di implementazione** — <a id="q8-00"></a>
+  - righe 93–104: **Q8-00 · Congelare tre controlli e i dati** — **Gate.** Riproduzione A/A documentata, manifest Q8 verificato a revisione fissata, comandi R8 e corpus congelati.
+  - righe 105–115: **Q8-01 · Loader, tipi e diagnostica** — **Gate.** Modello Q8 riconosciuto da inspect e CLI, coppia di shard provata, contratti del Q6 conservati.
+  - righe 116–127: **Q8-02 · Percorso corretto e oracle indipendente** — **Gate.** CUDA decode/prefill Q8 e restore passano riferimento indipendente, casi di storage e risposta testuale a CLI e HTTP.
+  - righe 128–139: **Q8-03 · Planner, I/O e profilo della 3090** — **Gate.** Policy, chunk e contesto operativo dichiarati con memoria osservata e margine riproducibile, niente swap nel profilo target e fallback verificato a budget ridotto.
+  - righe 140–149: **Q8-04 · Turni nuovi, restore, edit e traffico di checkpoint** — **Gate.** In un ripristino Q8 omogeneo la frontiera produce gli stessi logit e ID del replay.
+  - righe 150–161: **Q8-05 · Prefill e decode CUDA guidati dal profilo** — **Gate.** I contatori provano che il dispatch candidato è entrato in funzione.
+  - righe 162–171: **Q8-06 · QSA a contesto lungo** — **Gate.** Stessa frontiera replay/restore e nessun superamento del budget al contesto di prodotto.
+  - righe 172–181: **Q8-07 · Verifier, nuovo MTP, lookup e DFlash2** — **Gate.** Qualifica indipendente del target dopo rifiuto e rewind.
+  - righe 182–193: **Q8-08 · Prodotto, visione, agent e rollback** — **Gate.** Aggiornamento reale Q6 → Q8 con history, vision e strumenti disponibili, avvio CLI e servizi verificati, prova di rollback con continuazione ricostruita dalla conversazione e usabilità confermata sulla 3090.
+  - righe 194–201: **Q8-09 · Pubblicare il bundle e spostare l’alias** — **Gate.** Esiste una configurazione QA riproducibile RTX 3090 con log e manifest, correttezza R8 verificata, qualità e prestazioni misurate contro A6, miglioramenti attribuiti contro A8, migrazione e rollback eseguiti.
+- righe 202–225: **5. Protocollo e registro** — Usare due bracci A/A prima di attribuire miglioramenti.
+- righe 226–240: **6. Registro di implementazione** — Audit e gate numerici Q8 · Misure CUDA e confronti A/B
 
 ## [TODO — Prestazioni del server agentico e constrained decoding](todo-agentic-server-performance.md)
 

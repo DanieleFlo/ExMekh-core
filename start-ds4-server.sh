@@ -22,6 +22,9 @@ elif [[ $# -eq 0 ]]; then
 fi
 SERVER_PORT="${DS4_SERVER_PORT:-8080}"
 profile="${DS4_MODEL_PROFILE:-qwen27}"
+case "$profile" in
+    qwen4|qwen4-q8) profile=qwen4-35b ;;
+esac
 backend="${DS4_BACKEND:-auto}"
 if [[ "$backend" == auto ]]; then
     if [[ "$(uname -s)" == Darwin ]]; then backend=metal; else backend=cuda; fi
@@ -31,7 +34,7 @@ case "$backend" in
     *) echo "Unknown DS4_BACKEND: $backend (use auto, metal, cuda, or cpu)" >&2; exit 2 ;;
 esac
 # Small native defaults fit the qualification profile; explicit capacities win.
-if [[ "$backend" == cuda && "$profile" != qwen4-35b && "$profile" != qwen4 ]]; then
+if [[ "$backend" == cuda && "$profile" != qwen4-35b ]]; then
     default_mtp=1
 else
     default_mtp=0
@@ -110,8 +113,8 @@ case "$profile" in
             esac
         fi
         ;;
-    qwen4-35b|qwen4)
-        model="${DS4_MODEL:-$gguf_dir/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf}"
+    qwen4-35b)
+        model="${DS4_MODEL:-$gguf_dir/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf}"
         vision_model="${DS4_VISION_MODEL-}"
         context="${DS4_CTX:-512}"
         prefill_args=(--prefill-chunk "${DS4_PREFILL_CHUNK:-64}")
@@ -120,9 +123,9 @@ case "$profile" in
             context="${DS4_CTX:-65536}"
             load_cuda_env_file config/qwen4-35b-cuda-standard.env
             if [[ -z "${DS4_PREFILL_CHUNK:-}" && "$context" =~ ^[0-9]+$ ]]; then
-                if (( context > 131072 )); then
+                if (( 10#$context > 131072 )); then
                     prefill_args=(--prefill-chunk 512)
-                elif (( context > 65536 )); then
+                elif (( 10#$context > 65536 )); then
                     prefill_args=(--prefill-chunk 1024)
                 fi
             fi
@@ -155,7 +158,11 @@ if [[ -n "$vision_model" && ( -f "$vision_model" || -n "${DS4_VISION_MODEL+x}" )
     vision_args=(--vision "$vision_model")
 fi
 kv_args=()
-kv_dir="${DS4_KV_DISK_DIR-${HOME}/.ds4/server-kv}"
+default_kv_dir="${HOME}/.ds4/server-kv"
+if [[ "$profile" == qwen4-35b ]]; then
+    default_kv_dir="${default_kv_dir}/qwen4-q8"
+fi
+kv_dir="${DS4_KV_DISK_DIR-$default_kv_dir}"
 if [[ -n "$kv_dir" ]]; then
     kv_args=(--kv-disk-dir "$kv_dir" --kv-disk-space-mb "${DS4_KV_DISK_SPACE_MB:-8192}")
 fi

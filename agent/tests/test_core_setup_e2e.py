@@ -697,6 +697,89 @@ async def test_mtp_switch_recalculates_context_and_survives_skipping_features(
                 await browser.close()
 
 
+async def test_qwen4_35b_setup_exposes_disabled_mtp_reason_and_keeps_mtp_off(
+    tmp_path, core_http
+):
+    base_url, state, _, catalog = core_http
+    reason = "Embedded MTP is disabled in production for Qwen4-35B-A3B."
+    catalog["models"] = [
+        {
+            "id": "qwen4-35b",
+            "name": "Qwen4-35B-A3B Q8_0",
+            "filename": "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+            "files": [
+                "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+                "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+            ],
+            "size_bytes": 59993231392,
+            "installed": False,
+            "importable": False,
+            "features": FEATURES,
+            "modes": [
+                {
+                    "mode_id": "tiered",
+                    "label": "CUDA streaming (VRAM, RAM and SSD)",
+                    "available": True,
+                    "reason": None,
+                    "recommended_context_tokens": 65536,
+                    "estimated_max_context_tokens": 262144,
+                    "estimated_max_context_tokens_with_vision": 262144,
+                }
+            ],
+            "mtp": {
+                "available_modes": [],
+                "embedded": True,
+                "reason": reason,
+            },
+        }
+    ]
+    state["expected_profile"] = {
+        "model_id": "qwen4-35b",
+        "mode_id": "tiered",
+        "context_tokens": 65536,
+        "features": [],
+        "mtp": False,
+    }
+    with BrowserTestServer(tmp_path, environment={"BASE_URL": base_url}) as agent_url:
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch()
+            try:
+                page = await browser.new_page()
+                await page.goto(f"{agent_url.rstrip('/')}/setup/model")
+                await expect(
+                    page.get_by_text("Qwen4-35B-A3B Q8_0", exact=True)
+                ).to_be_visible()
+                await page.get_by_role(
+                    "button", name="Configure memory and context"
+                ).click()
+                switch = page.get_by_role(
+                    "switch", name="Multi-token prediction (MTP)"
+                )
+                await expect(switch).to_have_attribute("aria-disabled", "true")
+                await expect(switch).to_have_attribute("aria-checked", "false")
+                await expect(page.get_by_text(reason, exact=True)).to_be_visible()
+                await expect(page.get_by_role("spinbutton")).to_have_value("65536")
+
+                # Even an explicit mtp=1 query parameter must keep MTP disabled and off.
+                await page.goto(
+                    f"{agent_url.rstrip('/')}/setup/runtime?model=qwen4-35b&mode=tiered&mtp=1"
+                )
+                await expect(switch).to_have_attribute("aria-disabled", "true")
+                await expect(switch).to_have_attribute("aria-checked", "false")
+                await page.get_by_role("button", name="Continue", exact=True).click()
+                await page.get_by_role(
+                    "button", name="Continue with chat only", exact=True
+                ).click()
+                await expect(
+                    page.get_by_role("button", name="Download and start")
+                ).to_be_visible()
+                await expect(
+                    page.get_by_text("Multi-token prediction (MTP)", exact=True)
+                ).to_have_count(0)
+            finally:
+                await browser.close()
+
+
 async def test_cancelled_startup_shows_its_final_download_queue(tmp_path, core_http):
     base_url, _, jobs, _ = core_http
     jobs["load-1"] = {

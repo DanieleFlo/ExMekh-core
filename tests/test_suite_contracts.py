@@ -62,6 +62,11 @@ class SuiteContracts(unittest.TestCase):
             ],
         }
         Draft202012Validator(schema).validate(request)
+        recovering = copy.deepcopy(request)
+        recovering["data"][0]["ds4"]["accepting_requests"] = False
+        Draft202012Validator(schema).validate(recovering)
+        recovering["data"][0]["ds4"]["accepting_requests"] = "false"
+        self.assertFalse(Draft202012Validator(schema).is_valid(recovering))
         unqualified = copy.deepcopy(request)
         unqualified["data"][0]["ds4"].update(
             ready=False, qualified_backends=[],
@@ -71,6 +76,20 @@ class SuiteContracts(unittest.TestCase):
         Draft202012Validator(schema).validate(unqualified)
         unqualified["data"][0]["ds4"]["limits"]["memory_reserve_bytes"] = 0
         Draft202012Validator(schema).validate(unqualified)
+        image_ref = copy.deepcopy(request)
+        image_ref["data"][0]["ds4"]["limits"] = {
+            "image_reference": {
+                "dimension_multiple": 16,
+                "max_dimension": 2048,
+                "min_pixels": 256,
+                "max_pixels": 4194304,
+            }
+        }
+        Draft202012Validator(schema).validate(image_ref)
+        image_ref["data"][0]["ds4"]["limits"]["image_reference"]["max_pixels"] = 0
+        self.assertFalse(Draft202012Validator(schema).is_valid(image_ref))
+        del image_ref["data"][0]["ds4"]["limits"]["image_reference"]["max_pixels"]
+        self.assertFalse(Draft202012Validator(schema).is_valid(image_ref))
         bad = copy.deepcopy(request)
         bad["data"][0]["ds4"]["qualified_backends"] = []
         self.assertFalse(Draft202012Validator(schema).is_valid(bad))

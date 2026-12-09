@@ -1,5 +1,5 @@
 /* Optional CUDA qualification against the pinned external ggml library.
- * The Q6_K_XL backbone path is the only argument. It need not map on GPU. */
+ * The Q8_0 backbone path is the only argument. It need not map on GPU. */
 #include "ds4_gpu.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -10,8 +10,8 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 
-enum { EXPERTS = 3, SLOTS = 2, EMBED = 2048, FF = 512, TOKENS = 40 };
-enum { ARENA_BYTES = 32 * 1024 * 1024 };
+enum { EXPERTS = 9, SLOTS = 8, EMBED = 2048, FF = 512, TOKENS = 40 };
+enum { ARENA_BYTES = 64 * 1024 * 1024 };
 
 typedef struct {
     const struct ggml_type_traits *trait;
@@ -62,7 +62,7 @@ static void read_experts(const arena *a, matrix m, const struct gguf_context *gg
     const int64_t *ne = gguf_get_tensor_ne(gguf, t);
     check(gguf_get_tensor_type(gguf, t) == m.type && ne[0] == m.cols && ne[1] == m.rows
           && ne[2] == 256, name);
-    const int selected[EXPERTS] = {7, 29, 193};
+    const int selected[EXPERTS] = {7, 29, 51, 83, 107, 129, 165, 193, 239};
     const uint64_t bytes = m.row_bytes * m.rows;
     const uint64_t base = gguf_get_data_offset(gguf) + gguf_get_tensor_offset(gguf, t);
     for (uint32_t i = 0; i < EXPERTS; i++) {
@@ -184,11 +184,11 @@ static void verify(const struct gguf_context *gguf, FILE *file, enum ggml_type m
 }
 
 int main(int argc, char **argv) {
-    check(argc == 2, "provide the Q6_K_XL backbone");
+    check(argc == 2, "provide the Q8_0 backbone");
     FILE *file = fopen(argv[1], "rb");
     struct gguf_context *gguf = gguf_init_from_file(argv[1], (struct gguf_init_params){true, NULL});
-    check(file && gguf, "open Q6_K_XL backbone");
-    verify(gguf, file, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, "blk.0");
+    check(file && gguf, "open Q8_0 backbone");
+    verify(gguf, file, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "blk.0");
     verify(gguf, file, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "blk.40");
     fclose(file);
     gguf_free(gguf);

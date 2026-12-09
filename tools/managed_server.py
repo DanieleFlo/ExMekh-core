@@ -48,13 +48,26 @@ class ProfilePlan:
     profile: dict
     files: list[dict]
 
+    @staticmethod
+    def _file_disk_bytes(item):
+        return item.get("disk_bytes", item["missing_bytes"])
+
+    @classmethod
+    def required_disk_bytes(cls, files):
+        return sum(cls._file_disk_bytes(item) for item in files)
+
     def is_current(self, revision, now):
         return self.revision == revision and self.expires_at > now
 
     def requires_more_download(self, files):
-        reviewed = {item["name"]: item["missing_bytes"] for item in self.files}
+        reviewed_missing = {item["name"]: item["missing_bytes"] for item in self.files}
+        reviewed_disk = {
+            item["name"]: self._file_disk_bytes(item) for item in self.files
+        }
         return any(
-            item["missing_bytes"] > reviewed.get(item["name"], 0) for item in files
+            item["missing_bytes"] > reviewed_missing.get(item["name"], 0)
+            or self._file_disk_bytes(item) > reviewed_disk.get(item["name"], 0)
+            for item in files
         )
 
 
@@ -274,7 +287,8 @@ class Core:
         self._catalog.validate(profile, host)
         files = self._catalog.inspect_profile_files(profile)
         missing = sum(item["missing_bytes"] for item in files)
-        if missing > host["disk_free_bytes"]:
+        disk_needed = ProfilePlan.required_disk_bytes(files)
+        if disk_needed > host["disk_free_bytes"]:
             raise Problem(
                 "DISK_SPACE_REQUIRED",
                 "The model drive does not have enough free space.",

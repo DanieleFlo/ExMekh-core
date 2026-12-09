@@ -80,16 +80,16 @@ class ObservedLocalProvider(LocalProvider):
     """Observe real requests without replacing model or tool execution."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(
-            *args,
-            http_client=HTTPClient(
-                timeout=float(os.getenv("DS4_SUITE_HTTP_TIMEOUT_SECONDS", "600")),
-                event_hooks={
-                    "request": [record_request],
-                },
-            ),
-            **kwargs,
-        )
+        http_client = kwargs.get("http_client")
+        if http_client is None:
+            http_client = HTTPClient(
+                timeout=float(os.getenv("DS4_SUITE_HTTP_TIMEOUT_SECONDS", "600"))
+            )
+            kwargs["http_client"] = http_client
+        hooks = http_client.event_hooks.setdefault("request", [])
+        if record_request not in hooks:
+            hooks.append(record_request)
+        super().__init__(*args, **kwargs)
         self.client.max_retries = 0
 
     def native_suite(self) -> NativeSuiteClient:

@@ -347,12 +347,12 @@ class ServerLauncherTests(unittest.TestCase):
         self.assertIn("Vision model not found:", result.stderr)
         self.assertNotIn("Checking", result.stdout)
 
-    def qwen4_command(self, **overrides):
+    def qwen4_command(self, *, cwd=ROOT, **overrides):
         env = launcher_environment(DS4_BACKEND="cuda", DS4_MODEL_PROFILE="qwen4-35b")
         env.update(overrides)
         result = subprocess.run(
             ["bash", str(ROOT / "start-ds4-server.sh"), "--manual", "--print-command"],
-            cwd=ROOT,
+            cwd=cwd,
             env=env,
             text=True,
             capture_output=True,
@@ -372,19 +372,36 @@ class ServerLauncherTests(unittest.TestCase):
             model_dir = Path(directory)
             vision = model_dir / "mmproj-Qwen4-35B-A3B-F16.gguf"
             vision.touch()
-            args, env = self.qwen4_command(DS4_GGUF_DIR=directory)
-            self.assertEqual(
-                args[args.index("-m") + 1],
-                str(model_dir / "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"),
+            for profile in ("qwen4-35b", "qwen4-q8", "qwen4"):
+                with self.subTest(profile=profile):
+                    args, env = self.qwen4_command(
+                        cwd="/tmp", DS4_MODEL_PROFILE=profile, DS4_GGUF_DIR=directory
+                    )
+                    self.assertEqual(
+                        args[args.index("-m") + 1],
+                        str(model_dir / "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"),
+                    )
+                    self.assertEqual(args[args.index("--vision") + 1], str(vision))
+                    self.assertEqual(args[args.index("--ctx") + 1], "65536")
+                    self.assertEqual(args[args.index("--prefill-chunk") + 1], "2048")
+                    self.assertIn("--no-mtp", args)
+                    self.assertNotIn("--mtp", args)
+                    self.assertEqual(env["DS4_CUDA_QWEN4_TIERED_CACHE"], "1")
+                    self.assertEqual(env["DS4_CUDA_QWEN4_KV_STREAMING"], "1")
+                    self.assertEqual(env["DS4_CUDA_QWEN4_EXPERT_POLICY"], "stable")
+                    self.assertEqual(env["DS4_CUDA_QWEN4_SUITE_EXPERT_RECLAIM"], "1")
+
+            # Explicit DS4_MODEL and expert-policy overrides remain supported.
+            model_override = str(model_dir / "custom-Q8_0-00001-of-00002.gguf")
+            args, env = self.qwen4_command(
+                DS4_MODEL=model_override, DS4_CUDA_QWEN4_EXPERT_POLICY="recent128"
             )
-            self.assertEqual(args[args.index("--vision") + 1], str(vision))
-            self.assertEqual(args[args.index("--ctx") + 1], "65536")
-            self.assertEqual(args[args.index("--prefill-chunk") + 1], "2048")
+            self.assertEqual(args[args.index("-m") + 1], model_override)
+            self.assertEqual(env["DS4_CUDA_QWEN4_EXPERT_POLICY"], "recent128")
             self.assertIn("--no-mtp", args)
-            self.assertNotIn("--mtp", args)
-            self.assertEqual(env["DS4_CUDA_QWEN4_TIERED_CACHE"], "1")
-            self.assertEqual(env["DS4_CUDA_QWEN4_KV_STREAMING"], "1")
-            self.assertEqual(env["DS4_CUDA_QWEN4_SUITE_EXPERT_RECLAIM"], "1")
+
+        args, _ = self.qwen4_command(DS4_CTX="080000")
+        self.assertEqual(args[args.index("--prefill-chunk") + 1], "1024")
 
         # Long-context auto prefill chunk scaling and explicit budget/MTP/SSD overrides.
         args_long, _ = self.qwen4_command(
@@ -405,7 +422,7 @@ class ServerLauncherTests(unittest.TestCase):
     def test_qwen4_35b_missing_second_shard_fails_before_building(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            shard1 = root / "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
+            shard1 = root / "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
             shard1.touch()
             result = subprocess.run(
                 ["bash", str(ROOT / "start-ds4-server.sh"), "--manual"],
@@ -421,8 +438,45 @@ class ServerLauncherTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 2)
             self.assertIn("Model shard not found:", result.stderr)
-            self.assertIn("00002-of-00002.gguf", result.stderr)
+            self.assertIn("Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf", result.stderr)
             self.assertNotIn("Checking", result.stdout)
+
+    def test_manual_kv_disk_dir_namespace_and_overrides(self):
+        fake_home = "/tmp/ds4-test-home"
+        for profile in ("qwen4-35b", "qwen4-q8", "qwen4"):
+            with self.subTest(profile=profile):
+                args, _ = self.qwen4_command(
+                    HOME=fake_home, DS4_MODEL_PROFILE=profile
+                )
+                self.assertEqual(
+                    args[args.index("--kv-disk-dir") + 1],
+                    f"{fake_home}/.ds4/server-kv/qwen4-q8",
+                )
+                self.assertEqual(args[args.index("--kv-disk-space-mb") + 1], "8192")
+
+        # Explicit DS4_KV_DISK_DIR override (including whitespace) is preserved.
+        args_custom, _ = self.qwen4_command(
+            HOME=fake_home, DS4_KV_DISK_DIR="/tmp/custom kv"
+        )
+        self.assertEqual(
+            args_custom[args_custom.index("--kv-disk-dir") + 1], "/tmp/custom kv"
+        )
+
+        # Explicit empty DS4_KV_DISK_DIR disables disk KV caching cleanly.
+        args_empty, _ = self.qwen4_command(HOME=fake_home, DS4_KV_DISK_DIR="")
+        self.assertNotIn("--kv-disk-dir", args_empty)
+        self.assertNotIn("--kv-disk-space-mb", args_empty)
+
+        # Other model families keep the existing shared manual KV directory.
+        for profile in ("flash", "qwen27"):
+            with self.subTest(other_profile=profile):
+                args_other, _ = self.qwen4_command(
+                    HOME=fake_home, DS4_MODEL_PROFILE=profile
+                )
+                self.assertEqual(
+                    args_other[args_other.index("--kv-disk-dir") + 1],
+                    f"{fake_home}/.ds4/server-kv",
+                )
 
     def test_invalid_memory_mode_is_rejected(self):
         with self.assertRaises(subprocess.CalledProcessError):

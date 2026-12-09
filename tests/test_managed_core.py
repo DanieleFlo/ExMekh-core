@@ -24,29 +24,31 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from managed_assets import Artifact, PinnedStore, Problem  # noqa: E402
-from managed_catalog import (  # noqa: E402
+from managed_assets import Artifact, PinnedStore, Problem
+from managed_catalog import (
     MODELS,
     SUITE_MANIFESTS,
     ModelCatalog,
     modes,
 )
-from managed_checkpoints import HEADER, CheckpointStore  # noqa: E402
-from managed_hardware import HardwareProbe, cuda_device  # noqa: E402
-from managed_http import ManagedHTTP  # noqa: E402
-from managed_memory import (  # noqa: E402
+from managed_checkpoints import HEADER, CheckpointStore
+from managed_hardware import HardwareProbe, cuda_device
+from managed_http import ManagedHTTP
+from managed_memory import (
     CUDA_RESERVE,
     GIB,
     MODEL_MEMORY,
     PREFILL_ROWS,
+    QWEN4_35B_DENSE_RESERVE,
     ReplacementMemory,
     context_bytes,
     max_context,
+    prefill_rows,
 )
-from managed_server import Core  # noqa: E402
-from managed_startup import StartupEstimate  # noqa: E402
-from managed_worker import NativeLaunch, NativeModel, NativeWorker  # noqa: E402
-from qwen_flash_launcher import (  # noqa: E402
+from managed_server import Core
+from managed_startup import StartupEstimate
+from managed_worker import NativeLaunch, NativeModel, NativeWorker
+from qwen_flash_launcher import (
     FLASH_CUDA_STANDARD,
     QWEN4_35B_CUDA_STANDARD,
 )
@@ -175,8 +177,27 @@ class ManagedMemoryTests(unittest.TestCase):
         host = {**self.cuda_host(), "ram_available_bytes": 24 * GIB}
         shards = ModelCatalog.model_files("qwen4-35b")
         self.assertEqual(len(shards), 2)
+        self.assertEqual(ModelCatalog.model_name("qwen4-35b"), "Qwen4-35B-A3B Q8_0")
         self.assertEqual(
-            ModelCatalog.model_size("qwen4-35b"), 30450999392 + 21760487616
+            [shard.path for shard in shards],
+            [
+                "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+                "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+            ],
+        )
+        self.assertEqual(
+            shards[1].reuse_paths,
+            ("Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",),
+        )
+        self.assertEqual(
+            ModelCatalog.model_size("qwen4-35b"), 38232743776 + 21760487616
+        )
+        # Measured Q8_0 vram_dense_fixed (2,600,234,496 B) + planner staging
+        # (320,864,256 B) + min active experts (26,738,688 B) must stay below
+        # the conservative tiered dense reserve.
+        self.assertEqual(QWEN4_35B_DENSE_RESERVE, 13 * GIB // 4)
+        self.assertGreater(
+            QWEN4_35B_DENSE_RESERVE, 2600234496 + 320864256 + 26738688
         )
         option = next(
             item for item in modes("qwen4-35b", host) if item["mode_id"] == "tiered"
@@ -186,6 +207,68 @@ class ManagedMemoryTests(unittest.TestCase):
         self.assertEqual(option["recommended_context_tokens"], 65536)
         self.assertEqual(option["estimated_max_context_tokens_with_vision"], 262144)
         self.assertNotIn("estimated_max_context_tokens_with_mtp", option)
+
+        # Boundary assertions: exact VRAM ceiling, threshold monotonicity, and RAM ceiling.
+        weights = ModelCatalog.model_size("qwen4-35b")
+        boundary_32k = (
+            QWEN4_35B_DENSE_RESERVE
+            + CUDA_RESERVE
+            + context_bytes("qwen4-35b", "tiered", 32768)
+        )
+        tight_32k_host = {
+            **self.cuda_host(boundary_32k),
+            "ram_available_bytes": 24 * GIB,
+        }
+        self.assertEqual(
+            max_context("qwen4-35b", "tiered", tight_32k_host, weights), 32768
+        )
+        # Just below the 65536 (rows=2048) peak must not advertise a larger limit
+        # from the rows=1024 segment that would admit an OOM at 65536.
+        below_64k_host = {
+            **self.cuda_host(
+                QWEN4_35B_DENSE_RESERVE
+                + CUDA_RESERVE
+                + context_bytes("qwen4-35b", "tiered", 65536)
+                - 1
+            ),
+            "ram_available_bytes": 24 * GIB,
+        }
+        self.assertEqual(
+            max_context("qwen4-35b", "tiered", below_64k_host, weights), 65535
+        )
+        boundary_free = (
+            QWEN4_35B_DENSE_RESERVE
+            + CUDA_RESERVE
+            + context_bytes("qwen4-35b", "tiered", 65536)
+        )
+        tight_vram_host = {
+            **self.cuda_host(boundary_free),
+            "ram_available_bytes": 24 * GIB,
+        }
+        vram_limit = max_context("qwen4-35b", "tiered", tight_vram_host, weights)
+        self.assertGreater(vram_limit, 65536)
+        vram_budget = boundary_free - QWEN4_35B_DENSE_RESERVE - CUDA_RESERVE
+        self.assertLessEqual(
+            context_bytes("qwen4-35b", "tiered", 65536), vram_budget
+        )
+        self.assertLessEqual(
+            context_bytes("qwen4-35b", "tiered", vram_limit), vram_budget
+        )
+        self.assertGreater(
+            context_bytes("qwen4-35b", "tiered", vram_limit + 1), vram_budget
+        )
+        zero_budget_host = {
+            **self.cuda_host(QWEN4_35B_DENSE_RESERVE + CUDA_RESERVE),
+            "ram_available_bytes": 24 * GIB,
+        }
+        self.assertEqual(
+            max_context("qwen4-35b", "tiered", zero_budget_host, weights), 0
+        )
+        tight_ram_host = {**self.cuda_host(), "ram_available_bytes": 4 * GIB}
+        self.assertEqual(
+            max_context("qwen4-35b", "tiered", tight_ram_host, weights),
+            ((2 * GIB) // (10 * 4 * 2048)) * 4,
+        )
 
         with tempfile.TemporaryDirectory() as directory:
             media = Path(directory) / "gemma-media.ds4p"
@@ -201,6 +284,13 @@ class ManagedMemoryTests(unittest.TestCase):
             )
             self.assertFalse(profile["mtp"])
             catalog.validate(profile, host)
+            catalog.validate({**profile, "features": []}, tight_vram_host)
+            with self.assertRaises(Problem) as over_boundary:
+                catalog.validate(
+                    {**profile, "features": [], "context_tokens": vram_limit + 1},
+                    tight_vram_host,
+                )
+            self.assertEqual(over_boundary.exception.code, "CONTEXT_LIMIT")
             with self.assertRaises(Problem) as mtp_blocked:
                 catalog.validate({**profile, "mtp": True}, host)
             self.assertEqual(mtp_blocked.exception.code, "MTP_UNAVAILABLE")
@@ -1618,16 +1708,17 @@ with socket.socket(fileno=int(os.environ["DS4_MANAGED_LISTENER_FD"])) as listene
         shard1_data = b"qwen4-backbone-shard-1"
         shard2_data = b"qwen4-engram-shard-2"
         shard1 = Artifact(
-            "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+            "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
             "https://example.test/shard1",
             len(shard1_data),
             hashlib.sha256(shard1_data).hexdigest(),
         )
         shard2 = Artifact(
-            "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+            "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
             "https://example.test/shard2",
             len(shard2_data),
             hashlib.sha256(shard2_data).hexdigest(),
+            reuse_paths=("Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",),
         )
         payloads = {shard1.path: shard1_data, shard2.path: shard2_data}
         host = {
@@ -1722,6 +1813,284 @@ with socket.socket(fileno=int(os.environ["DS4_MANAGED_LISTENER_FD"])) as listene
                 self.assertFalse((root / "gguf" / shard1.path).exists())
                 self.assertFalse((root / "gguf" / shard2.path).exists())
                 self.assertFalse(model_entry()["has_files"])
+            finally:
+                core.close()
+
+    def test_qwen4_35b_reuses_q6_ple_safely_across_upgrade_import_and_source_removal(
+        self,
+    ):
+        shard1_data = b"qwen4-q8-backbone-shard-1"
+        ple_data = b"qwen4-shared-engram-ple-shard-2"
+        q6_ple_name = "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+        shard1 = Artifact(
+            "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+            "https://example.test/q8-shard1",
+            len(shard1_data),
+            hashlib.sha256(shard1_data).hexdigest(),
+        )
+        shard2 = Artifact(
+            "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+            "https://example.test/q8-shard2",
+            len(ple_data),
+            hashlib.sha256(ple_data).hexdigest(),
+            reuse_paths=(q6_ple_name,),
+        )
+        host = {
+            "backend": "cuda",
+            "system": "Linux",
+            "ram_bytes": 64 * GIB,
+            "ram_available_bytes": 32 * GIB,
+            "disk_free_bytes": 200 * GIB,
+            "execution_device_uuid": "GPU-test",
+            "devices": [
+                {
+                    "uuid": "GPU-test",
+                    "compute": "8.6",
+                    "free_bytes": 22 * GIB,
+                    "total_bytes": 24 * GIB,
+                }
+            ],
+        }
+        downloads = []
+
+        def fake_download(_store, artifact, partial, _offset, _report, _check):
+            downloads.append(artifact.path)
+            partial.write_bytes(shard1_data if artifact == shard1 else ple_data)
+
+        def wait_job(core, job_id):
+            deadline = time.monotonic() + 5
+            while core.get_jobs(job_id)["state"] not in {"completed", "failed"}:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+            return core.get_jobs(job_id)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(Core, "host", return_value=host),
+            patch.dict(
+                MODELS["qwen4-35b"], artifact=shard1, shards=(shard1, shard2)
+            ),
+            patch.object(
+                PinnedStore, "_download", autospec=True, side_effect=fake_download
+            ),
+        ):
+            root = Path(directory)
+            state, models = root / "state", root / "gguf"
+            state.mkdir()
+            models.mkdir()
+            # Pre-existing saved profile from Q6 installation + Q6 shards on disk.
+            (state / "profile.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "revision": 1,
+                        "profile": {
+                            "model_id": "qwen4-35b",
+                            "mode_id": "tiered",
+                            "context_tokens": 32768,
+                            "features": [],
+                            "mtp": False,
+                        },
+                    }
+                )
+            )
+            q6_shard1 = models / "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
+            q6_ple = models / q6_ple_name
+            q6_shard1.write_bytes(b"q6-backbone")
+            q6_ple.write_bytes(ple_data)
+
+            core = Core(state, models, "cuda")
+            try:
+                def model_entry():
+                    return next(
+                        item
+                        for item in core.catalog()["models"]
+                        if item["id"] == "qwen4-35b"
+                    )
+
+                # With only Q6 files present, Q8 is not installed, not importable,
+                # has_files is False, and plan only counts shard 1 as missing bytes.
+                entry = model_entry()
+                self.assertFalse(entry["installed"])
+                self.assertFalse(entry["importable"])
+                self.assertFalse(entry["has_files"])
+                plan = core.plan(
+                    {
+                        "model_id": "qwen4-35b",
+                        "mode_id": "tiered",
+                        "context_tokens": 32768,
+                    }
+                )
+                self.assertEqual(plan["missing_bytes"], len(shard1_data))
+
+                # Startup restore with only Q6 files fails cleanly without deleting Q6.
+                restore = core.submit({"kind": "restore"})
+                restored = wait_job(core, restore["id"])
+                self.assertEqual(restored["state"], "failed")
+                self.assertEqual(restored["error"]["code"], "ARTIFACT_MISSING")
+                self.assertTrue(q6_shard1.is_file() and q6_ple.is_file())
+
+                # Once Q8 shard 1 is placed locally, Q8 becomes importable using Q6 PLE.
+                q8_shard1 = models / shard1.path
+                q8_shard2 = models / shard2.path
+                q8_shard1.write_bytes(shard1_data)
+                entry = model_entry()
+                self.assertTrue(entry["importable"])
+                self.assertTrue(entry["has_files"])
+                q8_profile = {
+                    "model_id": "qwen4-35b",
+                    "mode_id": "tiered",
+                    "context_tokens": 32768,
+                }
+                # Non-CoW preflight: download missing_bytes is 0, but disk_bytes
+                # charges the copy size so insufficient free space is caught in plan().
+                with patch.object(
+                    PinnedStore, "_supports_reflink", return_value=False
+                ):
+                    non_cow_plan = core.plan(q8_profile)
+                    self.assertEqual(non_cow_plan["missing_bytes"], 0)
+                    self.assertEqual(
+                        non_cow_plan["files"][1]["disk_bytes"], len(ple_data)
+                    )
+                    tight_host = {**host, "disk_free_bytes": len(ple_data) - 1}
+                    with (
+                        patch.object(Core, "host", return_value=tight_host),
+                        self.assertRaises(Problem) as preflight_full,
+                    ):
+                        core.plan(q8_profile)
+                    self.assertEqual(
+                        preflight_full.exception.code, "DISK_SPACE_REQUIRED"
+                    )
+                # CoW preflight: reflink needs 0 extra disk bytes even with 0 free space.
+                with (
+                    patch.object(PinnedStore, "_supports_reflink", return_value=True),
+                    patch.object(Core, "host", return_value={**host, "disk_free_bytes": 0}),
+                ):
+                    cow_plan = core.plan(q8_profile)
+                    self.assertEqual(cow_plan["missing_bytes"], 0)
+                    self.assertEqual(cow_plan["files"][1]["disk_bytes"], 0)
+
+                imported = wait_job(
+                    core, core.submit({"kind": "import", "model_id": "qwen4-35b"})["id"]
+                )
+                self.assertEqual(imported["state"], "completed", imported)
+                self.assertEqual(downloads, [])
+                self.assertTrue(model_entry()["installed"])
+                self.assertTrue(q8_shard2.is_file() and not q8_shard2.is_symlink())
+                st_q6 = q6_ple.lstat()
+                st_q8_before = q8_shard2.lstat()
+                self.assertNotEqual(st_q6.st_ino, st_q8_before.st_ino)
+                self.assertEqual(st_q8_before.st_nlink, 1)
+
+                # Removing Q6 source files must leave Q8 installed with stable ctime.
+                q6_shard1.unlink()
+                q6_ple.unlink()
+                st_q8_after = q8_shard2.lstat()
+                self.assertEqual(st_q8_after.st_ctime_ns, st_q8_before.st_ctime_ns)
+                self.assertTrue(model_entry()["installed"])
+                self.assertEqual(q8_shard2.read_bytes(), ple_data)
+
+                # Store-level guards: symlinked or corrupt Q6 PLE, disk full, and CoW clone.
+                store = PinnedStore(models)
+                store.remove(shard2)
+                external = root / "external-ple.gguf"
+                external.write_bytes(ple_data)
+                q6_ple.symlink_to(external)
+                self.assertFalse(store.inspect(shard2).reusable)
+                with self.assertRaises(Problem) as missing:
+                    store.ensure(
+                        shard2, lambda *_: None, lambda: None, import_only=True
+                    )
+                self.assertEqual(missing.exception.code, "ARTIFACT_MISSING")
+
+                q6_ple.unlink()
+                corrupt = b"!" * len(ple_data)
+                q6_ple.write_bytes(corrupt)
+                with self.assertRaises(Problem) as bad_sha:
+                    store.ensure(
+                        shard2, lambda *_: None, lambda: None, import_only=True
+                    )
+                self.assertEqual(bad_sha.exception.code, "CHECKSUM_MISMATCH")
+                self.assertEqual(q6_ple.read_bytes(), corrupt)
+                self.assertFalse(q8_shard2.exists())
+                # Download mode falls back to upstream if legacy Q6 PLE is corrupt.
+                store.ensure(shard2, lambda *_: None, lambda: None, import_only=False)
+                self.assertEqual(downloads, [shard2.path])
+                self.assertTrue(store.installed(shard2))
+
+                # Insufficient free space for non-CoW fallback copy fails cleanly.
+                store.remove(shard2)
+                q6_ple.write_bytes(ple_data)
+                no_space = type("Usage", (), {"total": 1, "used": 1, "free": 0})()
+                with (
+                    patch.object(PinnedStore, "_try_ficlone", return_value=False),
+                    patch("managed_assets.shutil.disk_usage", return_value=no_space),
+                    self.assertRaises(Problem) as full,
+                ):
+                    store.ensure(
+                        shard2, lambda *_: None, lambda: None, import_only=True
+                    )
+                self.assertEqual(full.exception.code, "DISK_SPACE_REQUIRED")
+                self.assertFalse(q8_shard2.exists())
+                self.assertFalse((models / (shard2.path + ".reuse.tmp")).exists())
+
+                # When CoW clone succeeds, reuse succeeds even without full copy headroom.
+                def fake_ficlone(src_fd, dst_fd):
+                    os.lseek(src_fd, 0, os.SEEK_SET)
+                    os.write(dst_fd, os.read(src_fd, len(ple_data) + 1))
+                    return True
+
+                with (
+                    patch.object(
+                        PinnedStore, "_try_ficlone", side_effect=fake_ficlone
+                    ),
+                    patch("managed_assets.shutil.disk_usage", return_value=no_space),
+                ):
+                    store.ensure(
+                        shard2, lambda *_: None, lambda: None, import_only=True
+                    )
+                self.assertTrue(store.installed(shard2))
+                self.assertEqual(q8_shard2.read_bytes(), ple_data)
+
+                # FD leak guard via public API: errors after opening src_fd still close it.
+                store.remove(shard2)
+                opened_src_fds = []
+                closed_fds = []
+                real_open = os.open
+                real_close = os.close
+                real_mkdir = Path.mkdir
+
+                def track_open(path, *args, **kwargs):
+                    fd = real_open(path, *args, **kwargs)
+                    if Path(path) == q6_ple:
+                        opened_src_fds.append(fd)
+                    return fd
+
+                def track_close(fd):
+                    closed_fds.append(fd)
+                    real_close(fd)
+
+                def fail_after_src_open(self_path, *args, **kwargs):
+                    if opened_src_fds:
+                        raise OSError("boom")
+                    return real_mkdir(self_path, *args, **kwargs)
+
+                with (
+                    patch("managed_assets.os.open", side_effect=track_open),
+                    patch("managed_assets.os.close", side_effect=track_close),
+                    patch.object(Path, "mkdir", autospec=True, side_effect=fail_after_src_open),
+                    self.assertRaises(OSError),
+                ):
+                    store.ensure(
+                        shard2, lambda *_: None, lambda: None, import_only=True
+                    )
+                self.assertEqual(len(opened_src_fds), 1)
+                self.assertIn(opened_src_fds[0], closed_fds)
+                self.assertEqual(
+                    MODEL_MEMORY["qwen4-35b"].tiered_prefill_rows,
+                    int(QWEN4_35B_CUDA_STANDARD["DS4_PREFILL_CHUNK"]),
+                )
+                self.assertEqual(prefill_rows("unknown-model", "vram", 128), 128)
             finally:
                 core.close()
 

@@ -2,6 +2,7 @@
 
 import base64
 import concurrent.futures
+import hashlib
 import io
 import json
 import os
@@ -15,11 +16,6 @@ import numpy as np
 from jsonschema import Draft202012Validator
 from openai import APIStatusError, OpenAI
 from PIL import Image
-
-try:
-    import av
-except ImportError:
-    av = None
 
 URL = os.getenv("DS4_SUITE_HTTP_URL")
 IMAGE_MODEL = "Qwen/Qwen-Image-2.1-Turbo"
@@ -37,28 +33,13 @@ class SuiteHttpLive(unittest.TestCase):
             max_retries=0,
         )
         cls.root = Path(__file__).resolve().parents[1]
-        path = os.getenv("DS4_SUITE_HTTP_VIDEO")
-        if path:
-            cls.video = Path(path).read_bytes()
-        else:
-            if av is None:
-                raise RuntimeError(
-                    "install development PyAV or set DS4_SUITE_HTTP_VIDEO"
-                )
-            encoded = io.BytesIO()
-            with av.open(encoded, "w", format="mp4") as container:
-                stream = container.add_stream("libx264", rate=2)
-                stream.width, stream.height, stream.pix_fmt = 48, 48, "yuv420p"
-                for i in range(4):
-                    frame = av.VideoFrame.from_ndarray(
-                        np.full((48, 48, 3), i * 50, np.uint8), format="rgb24"
-                    )
-                    frame.pts = i
-                    for packet in stream.encode(frame):
-                        container.mux(packet)
-                for packet in stream.encode():
-                    container.mux(packet)
-            cls.video = encoded.getvalue()
+        source = os.getenv("DS4_SUITE_HTTP_VIDEO")
+        clip = Path(source) if source else cls.root / "tests/fixtures/native-suite-e2e/video-with-audio.mp4"
+        cls.video = clip.read_bytes()
+        if not source:
+            manifest = json.loads(clip.with_suffix(".json").read_text())
+            if hashlib.sha256(cls.video).hexdigest() != manifest["sha256"]:
+                raise ValueError("The pinned video fixture checksum does not match")
 
     @classmethod
     def tearDownClass(cls):
@@ -160,6 +141,7 @@ class SuiteHttpLive(unittest.TestCase):
         self.assertEqual(len(native), 2)
         for row in native:
             Draft202012Validator(schema).validate(row)
+            self.assertIs(row["ds4"]["accepting_requests"], True)
             self.assertEqual(row["ds4"]["limits"]["max_inflight_requests"], 8)
         response = self.client.embeddings.create(
             model=EMBED_MODEL, input=["ciao", "hello"], dimensions=128

@@ -1,17 +1,16 @@
-"""Check the Qwen4 Q6 CLI against frozen llama.cpp token IDs and storage modes."""
+"""Check Qwen4 Q8 against independently captured llama.cpp token IDs."""
 
 import argparse
-from array import array
 import json
 import math
 import os
-from pathlib import Path
 import subprocess
 import tempfile
-
+from array import array
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REFERENCE = ROOT / "docs/diagnostics/qwen4-35b-llamacpp-q6.json"
+REFERENCE = ROOT / "docs/diagnostics/qwen4-35b-llamacpp-q8.json"
 VOCAB_SIZE = 248_320
 
 
@@ -34,6 +33,23 @@ def check_tokenization(ds4, model, directory):
     assert dump_tokens(ds4, alternate, "--ple", str(shard), "--raw", "-p", text) == literal
 
 
+def check_loader_rejections(ds4, model, directory, retired_model):
+    shard = model.with_name(model.name.replace("-00001-of-00002.gguf", "-00002-of-00002.gguf"))
+    incomplete = directory / "incomplete-00001-of-00002.gguf"
+    incomplete.symlink_to(model)
+    cases = [
+        (shard, "open the first GGUF shard"),
+        (incomplete, "cannot read Qwen4 PLE shard"),
+    ]
+    if retired_model:
+        cases.append((retired_model, "requires the Unsloth Q8_0 GGUF"))
+    for path, error in cases:
+        result = subprocess.run(
+            [str(ds4), "-m", str(path), "--inspect"], capture_output=True, text=True, check=False
+        )
+        assert result.returncode and error in result.stderr, (path, result.stderr)
+
+
 def capture(ds4, model, prompt_path, context, chunk, runtime, *, options):
     env = {
         **os.environ,
@@ -48,7 +64,7 @@ def capture(ds4, model, prompt_path, context, chunk, runtime, *, options):
     command = [str(ds4), "--cuda", "--no-mtp", "-m", str(model), "--ctx", str(context),
                "--prefill-chunk", str(chunk), "--nothink", "--temp", "0",
                "--prompt-file", str(prompt_path), *options]
-    result = subprocess.run(command, env=env, text=True, encoding="utf-8", capture_output=True)
+    result = subprocess.run(command, env=env, text=True, encoding="utf-8", capture_output=True, check=False)
     if result.returncode:
         raise RuntimeError(f"ds4 exited with status {result.returncode}:\n{result.stderr}")
     return result
@@ -90,9 +106,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--ds4", type=Path, default=ROOT / "ds4")
+    parser.add_argument("--reference", type=Path, default=REFERENCE)
+    parser.add_argument("--retired-model", type=Path, help="check the Q8 loader rejects this Q6 backbone")
     parser.add_argument("--sparse", action="store_true", help="also run the 2856-token QSA case")
     args = parser.parse_args()
-    cases = {case["id"]: case for case in json.loads(REFERENCE.read_bytes())["cases"]}
+    reference = json.loads(args.reference.read_bytes())
+    quant = reference["expected_model"]["quant"]
+    cases = {case["id"]: case for case in reference["cases"]}
     short = cases["italian"]
 
     with tempfile.TemporaryDirectory(prefix="qwen4-35b-") as directory:
@@ -100,6 +120,8 @@ def main():
         ds4 = args.ds4.resolve()
         model = args.model.resolve()
         check_tokenization(ds4, model, folder)
+        if quant == "Q8_0":
+            check_loader_rejections(ds4, model, folder, args.retired_model)
         prompt = write_prompt(ds4, model, short, folder)
         compare_storage(ds4, model, prompt, short, folder, 32, all_modes=True)
 
@@ -111,13 +133,13 @@ def main():
         capture(ds4, model, prompt, 4096, 32, {}, options=["-n", "2", "--dump-logprobs", str(output)])
         steps = json.loads(output.read_bytes())["steps"]
         assert [step["selected"]["id"] for step in steps] == short["output_ids"]
-        print("Qwen4 Q6 CLI tokenization, greedy prefill/decode and storage parity passed.")
+        print(f"Qwen4 {quant} CLI tokenization, greedy prefill/decode and storage parity passed.")
 
         if args.sparse:
             case = cases["qsa-over-budget"]
             prompt = write_prompt(ds4, model, case, folder)
             compare_storage(ds4, model, prompt, case, folder, 256, all_modes=False)
-            print("Qwen4 Q6 sparse prefill matches the frozen greedy token.")
+            print(f"Qwen4 {quant} sparse prefill matches the frozen greedy token.")
 
 
 if __name__ == "__main__":

@@ -24980,6 +24980,8 @@ int main(int argc, char **argv) {
         /* Q4_K_M checkpoints must never enter this deliberately narrow cache. */
         cfg.kv_cache_reject_different_quant = true;
     }
+    if (loaded_model && loaded_model->kind == DS4_MODEL_QWEN4_35B_A3B)
+        cfg.kv_cache_reject_different_quant = true;
 
     if (cfg.engine.distributed.role == DS4_DISTRIBUTED_WORKER) {
         ds4_dist_generation_options gen = {

@@ -1,7 +1,11 @@
 # Qwen4-35B-A3B · preparazione e compatibilità
 
-L'integrazione testuale su CUDA e i risultati QSA, HyperConnections,
-MoE e storage del profilo UD-Q6_K_XL sono nel
+Il profilo Unsloth Q8_0 attivo usa una coppia di shard alla revisione fissata
+nel manifest di migrazione. [Manifest Q8](../diagnostics/qwen4-35b-q8-manifest.json) ·
+[Qualifica CUDA](../performance/qwen4-35b/q8-cuda-20261209.md)
+
+Le rilevazioni iniziali qui sotto documentano l'integrazione del profilo
+UD-Q6_K_XL. Le prove QSA, HyperConnections, MoE e storage sono nel
 [rapporto T08–T14](../diagnostics/qwen4-35b-text-runtime.md).
 
 ## T00 · Ambiente e revisioni
@@ -35,7 +39,7 @@ T02 controlla separatamente dimensione e hash dei file locali.
 | R04 | vLLM `2dab11399a5f302f93101fc696284640974564d0`, [ricetta di lancio](https://github.com/vllm-project/vllm/blob/2dab11399a5f302f93101fc696284640974564d0/recipes/models/Qwen/Qwen4-35B-A3B.yaml), [Qwen4 Exp NVIDIA](https://github.com/vllm-project/vllm/tree/2dab11399a5f302f93101fc696284640974564d0/vllm/models/qwen4_exp/nvidia), [Engram](https://github.com/vllm-project/vllm/blob/2dab11399a5f302f93101fc696284640974564d0/docs/features/engram.md). |
 | R05 | InferSSD `0123896e7871373323c1a541b2f34443c1dbb036`, [profili dei modelli e shard](https://github.com/wici-ai/inferssd/blob/0123896e7871373323c1a541b2f34443c1dbb036/README.md), [gather di righe QSA e test CPU](https://github.com/wici-ai/inferssd/commit/0123896e7871373323c1a541b2f34443c1dbb036). |
 | R06 | Strata `781d7d55abe30e99eb9394a8601f68536cf99f6c`, [geometria Flash](https://github.com/Niko1221/Strata/blob/781d7d55abe30e99eb9394a8601f68536cf99f6c/engine/include/strata/core/geometries/flash_next.hpp), [intake GGUF](https://github.com/Niko1221/Strata/blob/781d7d55abe30e99eb9394a8601f68536cf99f6c/terminal/tools/qwen4_intake.py), [documentazione di copertura](https://github.com/Niko1221/Strata/blob/781d7d55abe30e99eb9394a8601f68536cf99f6c/README.md). |
-| R07 | DS4 upstream `b3f50180ec2c7324892be1f50bc83555ccb8d5e7), [streaming SSD](https://github.com/antirez/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/docs/SSD_STREAMING.md), [allineamento righe Q2 su Metal](https://github.com/antirez/ds4/commit/b3f50180ec2c7324892be1f50bc83555ccb8d5e7). |
+| R07 | DS4 upstream `b3f50180ec2c7324892be1f50bc83555ccb8d5e7`, [streaming SSD](https://github.com/antirez/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/docs/SSD_STREAMING.md), [allineamento righe Q2 su Metal](https://github.com/antirez/ds4/commit/b3f50180ec2c7324892be1f50bc83555ccb8d5e7). |
 | NeMo | AutoModel `6797b5e9579a04218ed0cddbd425d9cad8a00e1c`, [copertura Qwen4-35B](https://github.com/NVIDIA-NeMo/Automodel/blob/6797b5e9579a04218ed0cddbd425d9cad8a00e1c/docs/model-coverage/vlm/qwen/qwen4-35b-a3b.mdx), [famiglia Flash Next](https://github.com/NVIDIA-NeMo/Automodel/tree/6797b5e9579a04218ed0cddbd425d9cad8a00e1c/nemo_automodel/components/models/qwen3_8_flash_next). |
 
 Il codice e i prompt aggiunti per T02 sono originali. Il codice di produzione

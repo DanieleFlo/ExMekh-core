@@ -6,7 +6,7 @@ GLM_ANTIREZ_REPO="antirez/GLM-5.2-GGUF"
 QWEN38_27B_REPO="unsloth/Qwen3.8-27B-GGUF"
 QWEN38_REVISION="4ca720788d1e01f1bff70c033e0d0028fd02e502"
 QWEN4_35B_REPO="unsloth/Qwen4-35B-A3B-GGUF"
-QWEN4_35B_REVISION="85a51187d937d87d799be9a10fa30732ee31432c"
+QWEN4_35B_REVISION="9bf175881f7277a5721b020e78d42b0983b07cb1"
 GLM53_REPO="antirez/glm-5.3-flash-gguf"
 GLM53_FULL_REPO="antirez/glm-5.3-gguf"
 QWEN38_REPO="antirez/qwen3.8-flash-next-gguf"
@@ -50,10 +50,11 @@ QWEN38_Q2_FILE="Qwen3.8-Flash-Next-Q2.gguf"
 QWEN38_VISION_FILE="mmproj-Qwen3.8-Flash-Next-Q8_0.gguf"
 QWEN38_27B_VISION_REMOTE="mmproj-F16.gguf"
 QWEN38_27B_VISION_FILE="mmproj-Qwen3.8-27B-F16.gguf"
-QWEN4_35B_SHARD1_REMOTE="UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
-QWEN4_35B_SHARD2_REMOTE="UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
-QWEN4_35B_SHARD1_FILE="Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
-QWEN4_35B_SHARD2_FILE="Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+QWEN4_35B_SHARD1_REMOTE="Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
+QWEN4_35B_SHARD2_REMOTE="Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
+QWEN4_35B_SHARD1_FILE="Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
+QWEN4_35B_SHARD2_FILE="Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
+QWEN4_35B_Q6_SHARD2_FILE="Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
 QWEN4_35B_VISION_REMOTE="mmproj-F16.gguf"
 QWEN4_35B_VISION_FILE="mmproj-Qwen4-35B-A3B-F16.gguf"
 
@@ -104,7 +105,7 @@ Usage:
   ./download_model.sh qwen38-q2 [--token TOKEN]
   ./download_model.sh qwen38-q4k [--token TOKEN]
   ./download_model.sh qwen38-vision [--token TOKEN]
-  ./download_model.sh qwen4-q6 [--token TOKEN]
+  ./download_model.sh qwen4-q8 [--token TOKEN]
   ./download_model.sh qwen4-vision [--token TOKEN]
 
 Targets:
@@ -253,12 +254,12 @@ Targets:
        Qwen3.8-Flash-Next vision encoder, about 0.6 GB on disk. Load it
        with --vision; this target does not update ./ds4flash.gguf.
 
-  qwen4-q6 (alias: qwen4-35b)
-       Qwen4-35B-A3B Unsloth UD-Q6_K_XL (only supported Qwen4-35B quant),
+  qwen4-q8 (alias: qwen4-35b)
+       Qwen4-35B-A3B Unsloth Q8_0 (only supported Qwen4-35B quant),
        pinned from unsloth/Qwen4-35B-A3B-GGUF. Downloads both shards
-       (28.36 GiB backbone + 20.27 GiB Engram Q8_0, 48.63 GiB total),
-       verifies free space and SHA-256 checksums, and links ./ds4flash.gguf
-       to shard 1.
+       (35.61 GiB backbone + 20.27 GiB Engram Q8_0, 55.87 GiB total),
+       reuses a verified local Q6 PLE shard when present, verifies free
+       space and SHA-256 checksums, and links ./ds4flash.gguf to shard 1.
 
   qwen4-vision (alias: qwen4-35b-vision)
        Pinned Qwen4-35B-A3B F16 vision projector, about 858 MiB, saved as
@@ -459,7 +460,7 @@ case "$MODEL" in
         FORCE_HF_DOWNLOAD=1
         LINK_MODEL=0
         ;;
-    qwen4-q6|qwen4-35b)
+    qwen4-q8|qwen4-35b)
         REPO=$QWEN4_35B_REPO
         HF_REVISION=$QWEN4_35B_REVISION
         MODEL_FILE=$QWEN4_35B_SHARD1_FILE
@@ -562,8 +563,8 @@ artifact_identity() {
             expected_sha=cbb841a9ee0636b2ec172f5bb8df2ea8dfeb01e90fe7c6126581d662a0b4e43e
             ;;
         "$QWEN4_35B_SHARD1_FILE")
-            expected_bytes=30450999392
-            expected_sha=078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d
+            expected_bytes=38232743776
+            expected_sha=6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04
             ;;
         "$QWEN4_35B_SHARD2_FILE")
             expected_bytes=21760487616
@@ -624,6 +625,47 @@ verify_download() {
     fi
 }
 
+qwen4_ple_store() {
+    [ "$2" = "$QWEN4_35B_SHARD2_REMOTE" ] || return 1
+    src="$OUT_DIR/$QWEN4_35B_Q6_SHARD2_FILE"
+    [ ! -L "$src" ] && [ -f "$src" ] || return 1
+    [ ! -e "$3.part" ] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    [ -f "$ROOT/tools/managed_assets.py" ] || return 1
+    artifact_identity "$2" || return 1
+    python3 - "$ROOT/tools" "$1" "$src" "$3" "$expected_bytes" "$expected_sha" <<'PY'
+from pathlib import Path
+import sys
+
+tools, action, source, destination, size, digest = sys.argv[1:]
+sys.path.insert(0, tools)
+from managed_assets import Artifact, PinnedStore, Problem
+
+source, destination = Path(source), Path(destination)
+artifact = Artifact(destination.name, "", int(size), digest, (source.name,))
+store = PinnedStore(destination.parent)
+try:
+    if action == "disk-bytes":
+        print(store.inspect(artifact).disk_bytes)
+    else:
+        store.ensure(artifact, lambda *_: None, lambda: None, import_only=True)
+except Problem as error:
+    if error.code == "ARTIFACT_MISSING" or (
+        error.code == "CHECKSUM_MISMATCH" and not destination.is_file()
+    ):
+        sys.exit(1)
+    if error.code == "DISK_SPACE_REQUIRED":
+        print(f"Not enough disk space in {destination.parent} to copy reusable PLE shard.",
+              file=sys.stderr)
+    else:
+        print(error, file=sys.stderr)
+    sys.exit(2)
+except OSError as error:
+    print(error, file=sys.stderr)
+    sys.exit(2)
+PY
+}
+
 download_one_hf() {
     file=$1
     local_file=$(local_download_name "$file")
@@ -644,6 +686,18 @@ download_one_hf() {
         echo "The Hugging Face downloader cannot resume curl .part files." >&2
         echo "Move or remove that partial download before retrying this target." >&2
         exit 1
+    fi
+
+    if [ "$local_file" = "$QWEN4_35B_SHARD2_FILE" ]; then
+        reuse_rc=0
+        qwen4_ple_store import "$file" "$out" || reuse_rc=$?
+        if [ "$reuse_rc" -eq 0 ]; then
+            echo "Verifying SHA-256: $out"
+            echo "Reused verified PLE shard: $out"
+            return
+        elif [ "$reuse_rc" -eq 2 ]; then
+            exit 1
+        fi
     fi
 
     HF_CMD=$(find_hf_command || true)
@@ -670,8 +724,10 @@ download_one_hf() {
     fi
 
     if [ "$hf_out" != "$out" ] && [ -s "$hf_out" ]; then
+        verify_download "$file" "$hf_out"
         mv "$hf_out" "$out"
         rmdir "$(dirname "$hf_out")" 2>/dev/null || true
+        return
     fi
 
     if [ ! -s "$out" ]; then
@@ -836,7 +892,10 @@ check_total_free_space() {
         item_out="$OUT_DIR/$item_local"
         [ -s "$item_out" ] && continue
         if artifact_identity "$item"; then
-            total_needed=$((total_needed + expected_bytes))
+            if ! item_needed=$(qwen4_ple_store disk-bytes "$item" "$item_out"); then
+                item_needed=$expected_bytes
+            fi
+            total_needed=$((total_needed + item_needed))
         fi
     done
     [ "$total_needed" -gt 0 ] || return 0
@@ -911,8 +970,8 @@ if [ "$MODEL" = qwen38-27b-vision ]; then
     echo "Qwen3.8-27B vision encoder downloaded; the language model selection is unchanged."
     printf '  ./ds4 -m gguf/Qwen3.8-27B-UD-Q4_K_S.gguf --vision "%s/%s"\n' "$OUT_DIR" "$QWEN38_27B_VISION_FILE"
 fi
-if [ "$MODEL" = qwen4-q6 ] || [ "$MODEL" = qwen4-35b ]; then
-    echo "Run Qwen4-35B-A3B UD-Q6_K_XL with:"
+if [ "$MODEL" = qwen4-q8 ] || [ "$MODEL" = qwen4-35b ]; then
+    echo "Run Qwen4-35B-A3B Q8_0 with:"
     printf '  DS4_MODEL_PROFILE=qwen4-35b ./start-ds4-server.sh --manual\n'
 fi
 if [ "$MODEL" = qwen4-vision ] || [ "$MODEL" = qwen4-35b-vision ]; then

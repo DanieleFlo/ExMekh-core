@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import stat
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -15,6 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CHUNK = 4 * 2**20
+_FICLONE = 0x40049409
 
 
 class Problem(Exception):
@@ -30,6 +32,7 @@ class Artifact:
     url: str
     size: int
     digest: str
+    reuse_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -37,6 +40,25 @@ class ArtifactState:
     present: bool
     installed: bool
     missing_bytes: int
+    reusable: bool = False
+    copy_bytes: int = 0
+
+    @property
+    def can_import(self):
+        return self.present or self.reusable
+
+    @property
+    def disk_bytes(self):
+        return self.missing_bytes + self.copy_bytes
+
+
+def _fsync_dir(directory):
+    if os.name == "posix":
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
 
 
 def atomic_json(path, value):
@@ -47,12 +69,7 @@ def atomic_json(path, value):
         stream.flush()
         os.fsync(stream.fileno())
     temporary.replace(path)
-    if os.name == "posix":
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+    _fsync_dir(path.parent)
 
 
 class PinnedStore:
@@ -63,17 +80,35 @@ class PinnedStore:
         self._receipt_root = local_receipts.resolve() if self._local_only else self.root
         self._receipt_root.mkdir(parents=True, exist_ok=True)
         self._token = token
+        self._reflink_supported = None
 
-    def _path(self, artifact, suffix=""):
-        root = (
-            self._receipt_root if suffix in {".lock", ".verified.json"} else self.root
-        )
-        path = root / (artifact.path + suffix)
+    def _resolve_member(self, relative_path, root):
+        path = root / relative_path
         if not path.resolve().is_relative_to(root):
             raise Problem(
                 "ARTIFACT_PATH", "The artifact path is outside the model directory."
             )
         return path
+
+    def _path(self, artifact, suffix=""):
+        root = (
+            self._receipt_root if suffix in {".lock", ".verified.json"} else self.root
+        )
+        return self._resolve_member(artifact.path + suffix, root)
+
+    def _reuse_candidates(self, artifact):
+        if self._local_only:
+            return
+        for candidate_name in artifact.reuse_paths:
+            if candidate_name == artifact.path:
+                continue
+            try:
+                candidate = self._resolve_member(candidate_name, self.root)
+            except Problem:
+                continue
+            metadata = self._regular_file(candidate, follow_symlinks=False)
+            if metadata is not None and metadata.st_size == artifact.size:
+                yield candidate
 
     def has_complete_file(self, artifact):
         try:
@@ -85,7 +120,8 @@ class PinnedStore:
     def discard_partial(self, artifact):
         self._require_writable()
         with self._claim(artifact):
-            self._path(artifact, ".part").unlink(missing_ok=True)
+            for suffix in (".part", ".reuse.tmp"):
+                self._path(artifact, suffix).unlink(missing_ok=True)
 
     @staticmethod
     def _fingerprint(metadata):
@@ -105,17 +141,45 @@ class PinnedStore:
             return False
 
     @staticmethod
-    def _regular_file(path):
+    def _regular_file(path, *, follow_symlinks=True):
         try:
-            metadata = path.stat()
+            metadata = path.stat() if follow_symlinks else path.lstat()
         except FileNotFoundError:
             return None
         return metadata if stat.S_ISREG(metadata.st_mode) else None
+
+    def _supports_reflink(self):
+        if self._reflink_supported is not None:
+            return self._reflink_supported
+        if self._local_only:
+            self._reflink_supported = False
+            return False
+        supported = False
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            with (
+                tempfile.NamedTemporaryFile(
+                    dir=self.root, prefix=".reflink-probe."
+                ) as src,
+                tempfile.NamedTemporaryFile(
+                    dir=self.root, prefix=".reflink-probe."
+                ) as dst,
+            ):
+                src.write(b"\0" * 4096)
+                src.flush()
+                supported = self._try_ficlone(src.fileno(), dst.fileno())
+        except OSError:
+            supported = False
+        self._reflink_supported = supported
+        return supported
 
     def inspect(self, artifact):
         metadata = self._regular_file(self._path(artifact))
         if metadata is not None and metadata.st_size == artifact.size:
             return ArtifactState(True, self._matches_receipt(artifact, metadata), 0)
+        if metadata is None and next(self._reuse_candidates(artifact), None) is not None:
+            copy_bytes = 0 if self._supports_reflink() else artifact.size
+            return ArtifactState(False, False, 0, reusable=True, copy_bytes=copy_bytes)
         partial = (
             None
             if self._local_only
@@ -178,43 +242,145 @@ class PinnedStore:
         if self.installed(artifact):
             return path
         receipt = self._path(artifact, ".verified.json")
-        if path.is_file():
+        if self._regular_file(path) is not None:
             fingerprint = self._verify(path, artifact, report, check)
             if fingerprint is None:
                 raise Problem(
                     "CHECKSUM_MISMATCH",
                     "The existing file failed verification. Remove it and download again.",
                 )
-        elif import_only:
-            raise Problem(
-                "ARTIFACT_MISSING",
-                "Place the expected file in the server model directory and retry.",
-            )
         else:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            partial = self._path(artifact, ".part")
-            offset = partial.stat().st_size if partial.is_file() else 0
-            if offset > artifact.size:
-                raise Problem(
-                    "CHECKSUM_MISMATCH", "The partial file exceeds the expected size."
-                )
-            if offset < artifact.size:
-                self._download(artifact, partial, offset, report, check)
-            fingerprint = self._verify(partial, artifact, report, check)
+            fingerprint, reuse_mismatch = self._try_reuse(artifact, path, report, check)
             if fingerprint is None:
-                partial.unlink(missing_ok=True)
-                raise Problem(
-                    "CHECKSUM_MISMATCH",
-                    "The downloaded file failed verification. Retry the download.",
-                )
-            check()
-            self._require_unchanged(partial, fingerprint)
-            partial.replace(path)
-            # Renaming can change ctime while leaving the verified bytes intact.
-            fingerprint = self._require_unchanged(path, fingerprint, renamed=True)
+                if import_only:
+                    if reuse_mismatch:
+                        raise Problem(
+                            "CHECKSUM_MISMATCH",
+                            "The existing reusable file failed verification. Remove it and download again.",
+                        )
+                    raise Problem(
+                        "ARTIFACT_MISSING",
+                        "Place the expected file in the server model directory and retry.",
+                    )
+                fingerprint = self._download_and_commit(artifact, path, report, check)
         self._require_unchanged(path, fingerprint)
         atomic_json(receipt, [artifact.digest, fingerprint])
         return path
+
+    def _commit_verified(self, staging, path, fingerprint, check):
+        check()
+        self._require_unchanged(staging, fingerprint)
+        staging.replace(path)
+        _fsync_dir(path.parent)
+        # Renaming can change ctime while leaving the verified bytes intact.
+        return self._require_unchanged(path, fingerprint, renamed=True)
+
+    def _download_and_commit(self, artifact, path, report, check):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = self._path(artifact, ".part")
+        partial_meta = self._regular_file(partial)
+        offset = partial_meta.st_size if partial_meta is not None else 0
+        if offset > artifact.size:
+            raise Problem(
+                "CHECKSUM_MISMATCH", "The partial file exceeds the expected size."
+            )
+        if offset < artifact.size:
+            self._download(artifact, partial, offset, report, check)
+        fingerprint = self._verify(partial, artifact, report, check)
+        if fingerprint is None:
+            partial.unlink(missing_ok=True)
+            raise Problem(
+                "CHECKSUM_MISMATCH",
+                "The downloaded file failed verification. Retry the download.",
+            )
+        return self._commit_verified(partial, path, fingerprint, check)
+
+    def _try_reuse(self, artifact, path, report, check):
+        """Materialize an independent regular copy from a verified byte-identical sibling."""
+        mismatch = False
+        for candidate in self._reuse_candidates(artifact):
+            fingerprint, failed_checksum = self._materialize_reuse(
+                candidate, artifact, path, report, check
+            )
+            if fingerprint is not None:
+                return fingerprint, False
+            mismatch = mismatch or failed_checksum
+        return None, mismatch
+
+    def _materialize_reuse(self, candidate, artifact, path, report, check):
+        try:
+            src_fd = os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            return None, False
+        staging = None
+        try:
+            src_meta = os.fstat(src_fd)
+            if not stat.S_ISREG(src_meta.st_mode) or src_meta.st_size != artifact.size:
+                return None, False
+            path.parent.mkdir(parents=True, exist_ok=True)
+            staging = self._path(artifact, ".reuse.tmp")
+            staging.unlink(missing_ok=True)
+            dst_fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            try:
+                if self._try_ficlone(src_fd, dst_fd):
+                    os.fsync(dst_fd)
+                    os.close(dst_fd)
+                    dst_fd = -1
+                    fingerprint = self._verify(staging, artifact, report, check)
+                else:
+                    if shutil.disk_usage(self.root).free < artifact.size:
+                        raise Problem(
+                            "DISK_SPACE_REQUIRED",
+                            "Free space on the model drive and retry.",
+                        )
+                    owned_dst, dst_fd = dst_fd, -1
+                    fingerprint = self._copy_and_verify(
+                        src_fd, owned_dst, artifact, report, check
+                    )
+            finally:
+                if dst_fd >= 0:
+                    os.close(dst_fd)
+            if fingerprint is None:
+                staging.unlink(missing_ok=True)
+                return None, True
+            committed = self._commit_verified(staging, path, fingerprint, check)
+            self._path(artifact, ".part").unlink(missing_ok=True)
+            return committed, False
+        except BaseException:
+            if staging is not None:
+                staging.unlink(missing_ok=True)
+            raise
+        finally:
+            os.close(src_fd)
+
+    @staticmethod
+    def _try_ficlone(src_fd, dst_fd):
+        try:
+            fcntl.ioctl(dst_fd, _FICLONE, src_fd)
+            return True
+        except OSError:
+            return False
+
+    def _copy_and_verify(self, src_fd, dst_fd, artifact, report, check):
+        digest = hashlib.sha256()
+        processed = 0
+        with os.fdopen(dst_fd, "wb") as writer, os.fdopen(os.dup(src_fd), "rb") as reader:
+            while data := reader.read(CHUNK):
+                check()
+                if processed + len(data) > artifact.size:
+                    return None
+                digest.update(data)
+                writer.write(data)
+                processed += len(data)
+                report("verifying", processed, artifact.size)
+            writer.flush()
+            os.fsync(writer.fileno())
+            fingerprint = self._fingerprint(os.fstat(writer.fileno()))
+        return (
+            fingerprint
+            if processed == artifact.size and digest.hexdigest() == artifact.digest
+            else None
+        )
 
     def _require_unchanged(self, path, fingerprint, *, renamed=False):
         try:
@@ -301,7 +467,7 @@ class PinnedStore:
             for artifact in artifacts:
                 locks.enter_context(self._claim(artifact))
             for artifact in artifacts:
-                for suffix in ("", ".part", ".verified.json"):
+                for suffix in ("", ".part", ".reuse.tmp", ".verified.json"):
                     self._path(artifact, suffix).unlink(missing_ok=True)
 
     def _require_writable(self):

@@ -416,7 +416,9 @@ class RequestTrace:
         return self.has_trackable_system_prefix(min_tokens) and (
             self.resident_system_captured
             or self.kv_store_last_reason == "agent-system"
-            or self.disk_cached_tokens >= self.system_prefix_tokens
+            # A conversation checkpoint may include the whole system prompt,
+            # but its recurrent state cannot restore the earlier boundary.
+            or self.disk_cached_tokens == self.system_prefix_tokens
             or self.resident_system_restored
         )
 
@@ -973,21 +975,25 @@ class TraceAuditor:
                     message=f"decode preceded prefill in states={list(req.states)}",
                 )
             )
-        if frontier_first is not None and frontier_last is not None:
-            if (prefill_idx is not None and frontier_first < prefill_idx) or (
-                decode_idx is not None and frontier_last > decode_idx
-            ):
-                findings.append(
-                    AuditFinding(
-                        severity="violation",
-                        code="STATE_ORDER_INVALID",
-                        req_seq=req.seq,
-                        message=(
-                            "response frontier capture must sit between prefill and decode: "
-                            f"{list(req.states)}"
-                        ),
-                    )
+        if (
+            frontier_first is not None
+            and frontier_last is not None
+            and (
+                (prefill_idx is not None and frontier_first < prefill_idx)
+                or (decode_idx is not None and frontier_last > decode_idx)
+            )
+        ):
+            findings.append(
+                AuditFinding(
+                    severity="violation",
+                    code="STATE_ORDER_INVALID",
+                    req_seq=req.seq,
+                    message=(
+                        "response frontier capture must sit between prefill and decode: "
+                        f"{list(req.states)}"
+                    ),
                 )
+            )
         if skill_ret_last is not None and decode_idx is not None and skill_ret_last > decode_idx:
             findings.append(
                 AuditFinding(
@@ -1061,26 +1067,25 @@ class TraceAuditor:
                 )
             )
 
-        if req.agentic_operation == "return":
-            if (
-                not req.skill_return_performed
-                or req.cache_source != "agentic-return"
-                or not req.skill_return_deleted
-                or req.skill_return_restored_tokens <= 0
-                or req.cached_tokens != req.skill_return_restored_tokens
-            ):
-                findings.append(
-                    AuditFinding(
-                        severity="violation",
-                        code="SKILL_RETURN_MISMATCH",
-                        req_seq=req.seq,
-                        message=(
-                            f"Skill return transition incomplete: performed={req.skill_return_performed} "
-                            f"cache_source={req.cache_source} deleted={req.skill_return_deleted} "
-                            f"cached={req.cached_tokens} restored={req.skill_return_restored_tokens}"
-                        ),
-                    )
+        if req.agentic_operation == "return" and (
+            not req.skill_return_performed
+            or req.cache_source != "agentic-return"
+            or not req.skill_return_deleted
+            or req.skill_return_restored_tokens <= 0
+            or req.cached_tokens != req.skill_return_restored_tokens
+        ):
+            findings.append(
+                AuditFinding(
+                    severity="violation",
+                    code="SKILL_RETURN_MISMATCH",
+                    req_seq=req.seq,
+                    message=(
+                        f"Skill return transition incomplete: performed={req.skill_return_performed} "
+                        f"cache_source={req.cache_source} deleted={req.skill_return_deleted} "
+                        f"cached={req.cached_tokens} restored={req.skill_return_restored_tokens}"
+                    ),
                 )
+            )
 
     def _check_post_canonicalize(
         self, req: RequestTrace, findings: list[AuditFinding]

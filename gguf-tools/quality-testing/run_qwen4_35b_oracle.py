@@ -16,14 +16,15 @@ import urllib.request
 import zlib
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[2]
 LOCK = ROOT / "docs/architecture/qwen4-35b-sources.json"
+Q8_MANIFEST = ROOT / "docs/diagnostics/qwen4-35b-q8-manifest.json"
 CORPUS = Path(__file__).with_name("qwen4_35b_cases.json")
 BF16 = "Qwen/Qwen4-35B-A3B"
 FP8 = f"{BF16}-FP8"
 GGUF = "unsloth/Qwen4-35B-A3B-GGUF"
-GGUF_QUANT = "UD-Q6_K_XL"
+GGUF_QUANT = "Q8_0"
+GGUF_QUANTS = (GGUF_QUANT, "UD-Q6_K_XL")
 GGUF_MEDIA_MARKER = re.compile(r"<__media_[A-Za-z0-9]+__>")
 ENGINES = {
     "tokenizer": ("huggingface/transformers", BF16),
@@ -34,9 +35,12 @@ ENGINES = {
 }
 
 
-def gguf_shards(model):
-    return [entry["path"] for entry in model["artifacts"]
-            if entry["path"].startswith(f"{GGUF_QUANT}/")]
+def gguf_shards(model, quant):
+    shards = [entry["path"] for entry in model["artifacts"]
+              if entry["path"].startswith(f"{quant}/") and entry["path"].endswith(".gguf")]
+    if len(shards) != 2:
+        raise ValueError(f"{quant}: expected two GGUF shards in the manifest")
+    return shards
 
 
 def verify_files(model, root, paths):
@@ -350,6 +354,7 @@ def main():
     verify.add_argument("repo", choices=lock["models"])
     verify.add_argument("model_dir", type=Path)
     verify.add_argument("paths", nargs="*")
+    verify.add_argument("--quant", choices=GGUF_QUANTS, default=GGUF_QUANT)
     compare_command = sub.add_parser("compare", help="compare captures on identical token IDs")
     compare_command.add_argument("reference", type=Path)
     compare_command.add_argument("candidate", type=Path)
@@ -368,22 +373,31 @@ def main():
             if engine == "vllm":
                 command.add_argument("--model", default=FP8)
             else:
+                command.add_argument("--quant", choices=GGUF_QUANTS, default=GGUF_QUANT)
                 command.add_argument(
-                    "--quant", choices=[GGUF_QUANT], default=GGUF_QUANT,
-                    help="record the expected quantization of the loaded GGUF",
+                    "--model-dir", type=Path, required=True,
+                    help="verify the selected GGUF shards in this directory before capturing",
                 )
+                command.add_argument("--source-revision", help="revision of the serving binary")
     args = parser.parse_args()
-    if args.engine == "verify":
-        model = lock["models"][args.repo]
-        paths = args.paths
-        if not paths:
-            paths = (gguf_shards(model) + ["mmproj-F16.gguf"] if args.repo == GGUF
-                     else [entry["path"] for entry in model["artifacts"]])
-        print(json.dumps(verify_files(model, args.model_dir, paths), indent=2))
-        return
     if args.engine == "compare":
         report = compare(json.loads(args.reference.read_bytes()), json.loads(args.candidate.read_bytes()))
         print(json.dumps(report, indent=2, allow_nan=False))
+        return
+
+    repo = args.repo if args.engine == "verify" else ENGINES[args.engine][1]
+    quant = getattr(args, "quant", None)
+    if repo == GGUF and quant == GGUF_QUANT:
+        model = json.loads(Q8_MANIFEST.read_bytes())
+    else:
+        model = lock["models"][repo]
+
+    if args.engine == "verify":
+        paths = args.paths
+        if not paths:
+            paths = (gguf_shards(model, quant) + ["mmproj-F16.gguf"] if repo == GGUF
+                     else [entry["path"] for entry in model["artifacts"]])
+        print(json.dumps(verify_files(model, args.model_dir, paths), indent=2))
         return
     if args.max_tokens < 1 or not 1 <= args.top_k <= 20:
         parser.error("--max-tokens must be positive and --top-k must be between 1 and 20")
@@ -398,8 +412,7 @@ def main():
             parser.error(f"unknown cases: {', '.join(sorted(unknown))}")
         cases = [case for case in cases if case["id"] in args.cases]
 
-    source, repo = ENGINES[args.engine]
-    model = lock["models"][repo]
+    source = ENGINES[args.engine][0]
     expected_model = {"repo": repo, "revision": model["revision"]}
     verified = []
     if args.engine in ("tokenizer", "transformers"):
@@ -410,17 +423,20 @@ def main():
         verified = verify_files(model, args.model_dir, paths)
         metadata, results = transformers_cases(args, cases)
     else:
-        metadata, results = http_cases(args, cases)
         if repo == GGUF:
-            expected_model["quant"] = args.quant
-            expected_model["shards"] = gguf_shards(model)
+            expected_model["quant"] = quant
+            expected_model["shards"] = gguf_shards(model, quant)
+            verified = verify_files(model, args.model_dir, expected_model["shards"])
+            if any(case.get("image") for case in cases):
+                verified += verify_files(model, args.model_dir, ["mmproj-F16.gguf"])
         else:
             expected_model["served_name"] = args.model
+        metadata, results = http_cases(args, cases)
 
     write_capture(args.out, {
         "schema_version": 1,
         "engine": args.engine,
-        "expected_source_revision": lock["sources"][source],
+        "expected_source_revision": getattr(args, "source_revision", None) or lock["sources"][source],
         "expected_model": expected_model,
         "verified_files": verified,
         "python": platform.python_version(),

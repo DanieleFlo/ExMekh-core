@@ -3244,7 +3244,7 @@ static void model_attach_qwen4_ple(ds4_model *m, const char *path, bool explicit
     if (side.n_tensors != 1 || !ds4_streq(side.tensors[0].name, "per_layer_token_embd.weight"))
         ds4_die("Qwen4 PLE shard must contain only per_layer_token_embd.weight");
     if (side.tensors[0].type != DS4_TENSOR_Q8_0)
-        ds4_die("Qwen4-35B-A3B UD-Q6_K_XL requires a Q8_0 PLE table");
+        ds4_die("Qwen4-35B-A3B requires a Q8_0 PLE table");
     model_validate_qwen4_storage(&side);
     model_validate_qwen4_ple_split(&side, explicit_path, total);
     /* Standalone PLE files can omit model metadata. Compare it when supplied. */
@@ -3289,7 +3289,7 @@ static void model_open_qwen4_35b_ple(ds4_model *m, const char *path, const char 
     const bool have_index = model_get_split_u16(m, "split.no", &index);
     if (index != 0) ds4_die("open the first Qwen4 GGUF shard, numbered 00001");
     if (!have_index || !model_get_split_u16(m, "split.count", &count) || count != 2)
-        ds4_die("Qwen4-35B-A3B UD-Q6_K_XL requires a backbone and one PLE shard");
+        ds4_die("Qwen4-35B-A3B requires a backbone and one PLE shard");
 
     int total = 0;
     if (!model_get_token_id(m, "split.tensors.count", &total) ||
@@ -3330,10 +3330,10 @@ static void model_open_with_ple(ds4_model *m, const char *path, const char *ple_
         if (ple_path && !qwen4_35b) ds4_die("--ple requires a Qwen4-35B-A3B GGUF backbone");
         if (qwen4_35b) {
             /* GGUF general.file_type uses llama_ftype, not the tensor type. */
-            enum { QWEN4_GGUF_MOSTLY_Q6_K = 18 };
+            enum { QWEN4_GGUF_MOSTLY_Q8_0 = 7 };
             uint32_t file_type = 0;
-            if (!model_get_u32(m, "general.file_type", &file_type) || file_type != QWEN4_GGUF_MOSTLY_Q6_K)
-                ds4_die("Qwen4-35B-A3B requires the Unsloth UD-Q6_K_XL GGUF");
+            if (!model_get_u32(m, "general.file_type", &file_type) || file_type != QWEN4_GGUF_MOSTLY_Q8_0)
+                ds4_die("Qwen4-35B-A3B requires the Unsloth Q8_0 GGUF");
             model_validate_qwen4_storage(m);
             model_open_qwen4_35b_ple(m, path, ple_path);
             prefetch_cpu = false;
@@ -6103,11 +6103,10 @@ static bool weights_qwen4_layer_has_required(const ds4_layer_weights *l, uint32_
     return true;
 }
 
-/* Dense Qwen projections: Q8_0, F16 or F32, plus BF16 and Q4_0 from the upstream GGUF. */
+/* Q4_0 dense projections are used by other Qwen4-family GGUFs. */
 static bool tensor_type_is_qwen4_dense(uint32_t type) {
     return type == DS4_TENSOR_Q8_0 || type == DS4_TENSOR_F16 || type == DS4_TENSOR_F32 ||
-           type == DS4_TENSOR_BF16 || type == DS4_TENSOR_Q4_0 ||
-           (ds4_model_is_qwen4_35b() && tensor_type_is_dense_quant(type));
+           type == DS4_TENSOR_BF16 || (type == DS4_TENSOR_Q4_0 && !ds4_model_is_qwen4_35b());
 }
 
 static void tensor_expect_qwen4_dense_layout(
@@ -6126,8 +6125,7 @@ static void tensor_expect_qwen4_expert_layout(
     if (!t) ds4_die("internal error: missing tensor while validating layout");
     if (!tensor_is_routed_expert_type(t->type) &&
         t->type != DS4_TENSOR_F16 && t->type != DS4_TENSOR_F32 &&
-        t->type != DS4_TENSOR_Q4_0 &&
-        !(ds4_model_is_qwen4_35b() && tensor_type_is_qwen4_dense(t->type))) {
+        t->type != DS4_TENSOR_Q4_0) {
         fprintf(stderr, "ds4: routed expert tensor %.*s has unsupported type %u\n",
                 (int)t->name.len, t->name.ptr, t->type);
         exit(1);
@@ -6248,9 +6246,8 @@ static void weights_validate_qwen4_layout(
             exit(1);
         }
         if (ds4_model_is_qwen4_35b()) {
-            const uint32_t type = ds4_qwen4_layer_is_nextn(il) ? DS4_TENSOR_Q8_0 : DS4_TENSOR_Q6_K;
-            if (l->ffn_gate_exps->type != type || l->ffn_down_exps->type != type) {
-                fprintf(stderr, "ds4: layer %u has incompatible UD-Q6_K_XL expert tensor types\n", il);
+            if (l->ffn_gate_exps->type != DS4_TENSOR_Q8_0 || l->ffn_down_exps->type != DS4_TENSOR_Q8_0) {
+                fprintf(stderr, "ds4: layer %u requires Q8_0 routed expert tensors\n", il);
                 exit(1);
             }
         }
@@ -60236,15 +60233,17 @@ static bool qwen4_prepare_cuda_weights(const ds4_model *model, const ds4_weights
             model->map, model->size, offsets, sizes, count, expert_min, expert_max);
     free(offsets); free(sizes);
     if (!ready) return false;
+    uint32_t active_layers = DS4_N_LAYER;
+    if (!mtp && ds4_model_is_qwen4_35b()) active_layers -= DS4_N_NEXTN_PREDICT;
     ds4_gpu_qwen4_expert_layout layouts[DS4_MAX_LAYER] = {{0}};
-    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+    for (uint32_t il = 0; il < active_layers; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         layouts[il] = (ds4_gpu_qwen4_expert_layout){l->ffn_gate_exps->abs_offset,
             l->ffn_up_exps->abs_offset, l->ffn_down_exps->abs_offset,
             l->ffn_gate_exps->type, l->ffn_down_exps->type,
             DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_FF_EXP};
     }
-    return ds4_gpu_qwen4_runtime_prepare(model->map, model->size, layouts, DS4_N_LAYER,
+    return ds4_gpu_qwen4_runtime_prepare(model->map, model->size, layouts, active_layers,
                                           cap_tokens, mtp ? DS4_N_NEXTN_PREDICT : 0u) != 0;
 }
 #endif
@@ -61545,12 +61544,13 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
          * Flush keeps the same ordered queue and retains pending buffers;
          * end_commands below waits for both batches before inputs are reused. */
         if (ok && il + 1u == flush_layer) ok = ds4_gpu_flush_commands() != 0;
-        if (!ok) fprintf(stderr, "ds4: Flash layer %u failed (pos=%u rows=%u)\n", il, pos0, T);
+        if (!ok) fprintf(stderr, "ds4: %s layer %u failed (pos=%u rows=%u)\n",
+                         DS4_MODEL_SHAPE_NAME, il, pos0, T);
     }
     if (prof_on) {
-        fprintf(stderr, "ds4: Qwen3.8 prefill stage ms/chunk (pos=%u T=%u ok=%d): "
+        fprintf(stderr, "ds4: %s prefill stage ms/chunk (pos=%u T=%u ok=%d): "
                 "ple %.1f hc_attn %.1f gdn %.1f attn %.1f hc_ffn %.1f moe %.1f\n",
-                pos0, T, ok ? 1 : 0, 1000.0 * prof[0], 1000.0 * prof[1],
+                DS4_MODEL_SHAPE_NAME, pos0, T, ok ? 1 : 0, 1000.0 * prof[0], 1000.0 * prof[1],
                 1000.0 * prof[2], 1000.0 * prof[3], 1000.0 * prof[4], 1000.0 * prof[5]);
     }
 #undef QWEN4_PROF
@@ -61585,7 +61585,8 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
         static int n_calls;
         acc[0] += t1 - t0; acc[1] += t2 - t1; acc[2] += t3 - t2; acc[3] += now_sec() - t3;
         if (++n_calls % 50 == 0) {
-            fprintf(stderr, "ds4: Qwen3.8 forward(T=%u) avg ms: stage %.3f encode %.3f gpu %.3f read %.3f\n", T,
+            fprintf(stderr, "ds4: %s forward(T=%u) avg ms: stage %.3f encode %.3f gpu %.3f read %.3f\n",
+                    DS4_MODEL_SHAPE_NAME, T,
                     1e3 * acc[0] / 50, 1e3 * acc[1] / 50, 1e3 * acc[2] / 50, 1e3 * acc[3] / 50);
             memset(acc, 0, sizeof(acc));
         }
@@ -66416,6 +66417,7 @@ int ds4_engine_routed_quant_bits(ds4_engine *e) {
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const ds4_tensor *gate = e->weights.layer[il].ffn_gate_exps;
         if (!gate) continue;
+        if (gate->type == DS4_TENSOR_Q8_0) return 8;
         return (gate->type == DS4_TENSOR_Q4_K ||
                 gate->type == DS4_TENSOR_MXFP4) ? 4 : 2;
     }

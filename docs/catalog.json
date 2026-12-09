@@ -1821,56 +1821,56 @@
               "title": "Servizio e client multimodale nativo",
               "level": 1,
               "start": 1,
-              "end": 221,
+              "end": 249,
               "summary": "Implementazione T17/T18 del 22 ottobre 2026."
             },
             {
               "title": "Avvio",
               "level": 2,
               "start": 8,
-              "end": 31,
-              "summary": "`ds4-server-suite` è un target esplicito, selezionato dal launcher Qwen27"
+              "end": 30,
+              "summary": "`ds4-server-suite` è un target esplicito."
             },
             {
               "title": "SDK standard",
               "level": 2,
-              "start": 32,
-              "end": 73,
+              "start": 31,
+              "end": 87,
               "summary": "Un solo client e una sola base URL servono chat, immagini ed embedding:"
             },
             {
               "title": "Client tipizzato ExMekh",
               "level": 2,
-              "start": 74,
-              "end": 106,
+              "start": 88,
+              "end": 120,
               "summary": "`Client.native_suite()` usa il medesimo oggetto OpenAI di `LocalProvider`."
             },
             {
               "title": "Tool e frontend",
               "level": 2,
-              "start": 107,
-              "end": 135,
+              "start": 121,
+              "end": 149,
               "summary": "`generate-image` è la capability registrata nel catalogo ExMekh."
             },
             {
               "title": "Accettazione live della libreria e del frontend",
               "level": 2,
-              "start": 136,
-              "end": 164,
+              "start": 150,
+              "end": 192,
               "summary": "La suite completa usa la wheel installata nell'agente e un solo server reale,"
             },
             {
               "title": "Lifetime e osservabilità",
               "level": 2,
-              "start": 165,
-              "end": 209,
+              "start": 193,
+              "end": 237,
               "summary": "Il contratto del progresso image definisce SSE,"
             },
             {
               "title": "Geometria delle immagini",
               "level": 2,
-              "start": 210,
-              "end": 221,
+              "start": 238,
+              "end": 249,
               "summary": "Il client e il tool `generate-image` espongono due `ImageDimension` Literal"
             }
           ]
@@ -1896,13 +1896,13 @@
               "title": "Preparazione offline e build",
               "level": 2,
               "start": 30,
-              "end": 87,
+              "end": 88,
               "summary": "Scaricare solo gli artefatti del manifest esplicito; il downloader verifica"
             },
             {
               "title": "Policy e misure",
               "level": 2,
-              "start": 88,
+              "start": 89,
               "end": 146,
               "summary": "Il planner valuta l'intera operazione, incluso il ritorno al LLM."
             },
@@ -2445,6 +2445,161 @@
               "start": 119,
               "end": 129,
               "summary": "The Qwen3.6 graph is reused, while Q3_K, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,"
+            }
+          ]
+        },
+        {
+          "path": "docs/architecture/qwen4-35b-compatibility.md",
+          "sections": [
+            {
+              "title": "Qwen4-35B-A3B · preparazione e compatibilità",
+              "level": 1,
+              "start": 1,
+              "end": 145,
+              "summary": "Il profilo Unsloth Q8_0 attivo usa una coppia di shard alla revisione fissata"
+            },
+            {
+              "title": "T00 · Ambiente e revisioni",
+              "level": 2,
+              "start": 11,
+              "end": 48,
+              "summary": "Rilevazione del 4 dicembre 2026 su `feature/qwen4-35b`, creato dal commit"
+            },
+            {
+              "title": "T01 · Audit del codice Flash Next",
+              "level": 2,
+              "start": 49,
+              "end": 141,
+              "summary": "Al commit iniziale, il punto di ingresso `config_validate_qwen4_model` in ds4.c selezionava"
+            },
+            {
+              "title": "Riscontro degli header IQ4_XS",
+              "level": 3,
+              "start": 101,
+              "end": 120,
+              "summary": "Il lettore ggml del commit R02 ha aperto gli header dei due shard Unsloth"
+            },
+            {
+              "title": "Percorsi sperimentali già esaminati",
+              "level": 3,
+              "start": 121,
+              "end": 141,
+              "summary": "La ricerca locale sui percorsi sperimentali è fissata in"
+            },
+            {
+              "title": "T02 · Oracle esterni",
+              "level": 2,
+              "start": 142,
+              "end": 145,
+              "summary": "Procedura, corpus, campi esportati e stato dei gate nel"
+            }
+          ]
+        },
+        {
+          "path": "docs/architecture/qwen4-memory-engine.md",
+          "sections": [
+            {
+              "title": "Qwen4-35B-A3B · Motore di memoria SSD/RAM/VRAM (M2: T15–T17)",
+              "level": 1,
+              "start": 1,
+              "end": 125,
+              "summary": "Questo documento registra il confronto con le sorgenti upstream, il profiling"
+            },
+            {
+              "title": "1. Confronto con sorgenti upstream e ricerca locale (pre-implementazione)",
+              "level": 2,
+              "start": 9,
+              "end": 19,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "2. Evidenze di profiling baseline (RTX 3090 `sm_86`, 22,4 GiB VRAM liberi, 42,5 GiB RAM disponibili, PCIe Gen4 ×2)",
+              "level": 2,
+              "start": 20,
+              "end": 76,
+              "summary": "Misure acquisite sul commit `323ef94` con `ds4-bench --cuda` su"
+            },
+            {
+              "title": "Località per dominio (512 prefill + 64 decode per dominio, 40 layer × 256 esperti)",
+              "level": 3,
+              "start": 25,
+              "end": 40,
+              "summary": "Sovrapposizione Jaccard media dei top-64 esperti tra domini (40 layer):"
+            },
+            {
+              "title": "Confronto trace multi-dominio (2048 prefill + 128 decode, 4 domini in sequenza)",
+              "level": 3,
+              "start": 41,
+              "end": 59,
+              "summary": "Simulazione su trace reale `multidomain.trace.csv` (esperti interi 3×860 KiB = 2,46 MiB):"
+            },
+            {
+              "title": "Misure live baseline sotto pressione (1024 ctx + 64 decode, 2 rep, 4 GiB VRAM esperti)",
+              "level": 3,
+              "start": 60,
+              "end": 76,
+              "summary": "Colli di bottiglia identificati direttamente dai numeri:"
+            },
+            {
+              "title": "3. Approccio scelto per T15–T17",
+              "level": 2,
+              "start": 77,
+              "end": 95,
+              "summary": "Nessuna modifica alla matematica del router, alla quantizzazione o ai kernel aritmetici: tutti i logit devono rimanere **bit-identici** tra policy e modalità di memoria."
+            },
+            {
+              "title": "4. Implementazione finale e raffinamento post-profiling",
+              "level": 2,
+              "start": 96,
+              "end": 107,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "Moduli aggiunti e aggiornati",
+              "level": 3,
+              "start": 98,
+              "end": 107,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "5. Verifica dei gate M2 (RTX 3090 `sm_86`, `UD-Q6_K_XL`)",
+              "level": 2,
+              "start": 108,
+              "end": 125,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            }
+          ]
+        },
+        {
+          "path": "docs/architecture/qwen4-upstream-provenance.md",
+          "sections": [
+            {
+              "title": "Provenienza Qwen4-35B-A3B",
+              "level": 1,
+              "start": 1,
+              "end": 38,
+              "summary": "Il driver degli oracle"
+            },
+            {
+              "title": "Codice originale della milestone M0",
+              "level": 2,
+              "start": 3,
+              "end": 9,
+              "summary": "Il driver degli oracle"
+            },
+            {
+              "title": "Codice di produzione e attribuzioni preesistenti",
+              "level": 2,
+              "start": 10,
+              "end": 24,
+              "summary": "Il porting parte da ExMekh-core"
+            },
+            {
+              "title": "Riferimenti tecnici",
+              "level": 2,
+              "start": 25,
+              "end": 38,
+              "summary": "Revisioni esatte, dimensioni e hash ·"
             }
           ]
         },
@@ -3544,49 +3699,49 @@
               "title": "ExMekh Agent",
               "level": 1,
               "start": 1,
-              "end": 182,
+              "end": 187,
               "summary": "L'agente del progetto e il frontend NiceGUI in `agent/`."
             },
             {
               "title": "Avvio in WSL / Linux",
               "level": 2,
               "start": 8,
-              "end": 37,
+              "end": 42,
               "summary": "Da root, avviare il server in un terminale:"
             },
             {
               "title": "Configurazione e stato",
               "level": 2,
-              "start": 38,
-              "end": 54,
+              "start": 43,
+              "end": 59,
               "summary": "Copiare `agent/.env.example` in `agent/.env` per personalizzare il provider."
             },
             {
               "title": "Modifica dei messaggi",
               "level": 2,
-              "start": 55,
-              "end": 82,
+              "start": 60,
+              "end": 87,
               "summary": "Il pulsante con la matita compare accanto a quello di copia quando si passa"
             },
             {
               "title": "Confini dell'integrazione",
               "level": 2,
-              "start": 83,
-              "end": 102,
+              "start": 88,
+              "end": 107,
               "summary": "ExMekh-Lib possiede i messaggi e il risultato dell'esecuzione dei tool."
             },
             {
               "title": "Dipendenza ExMekh-Lib",
               "level": 2,
-              "start": 103,
-              "end": 154,
+              "start": 108,
+              "end": 159,
               "summary": "`agent/pyproject.toml` installa ExMekh-Lib dalla wheel versionata in `agent/wheels/`."
             },
             {
               "title": "Verifica",
               "level": 2,
-              "start": 155,
-              "end": 182,
+              "start": 160,
+              "end": 187,
               "summary": "Da `agent/`:"
             }
           ]
@@ -3692,6 +3847,74 @@
           ]
         },
         {
+          "path": "docs/performance/history-compaction-decisions-20261202.md",
+          "sections": [
+            {
+              "title": "History compaction decisions · 2 December 2026",
+              "level": 1,
+              "start": 1,
+              "end": 256,
+              "summary": "The frozen baseline is DS4 `955008c0a37614dd1ddf10f1066a579fe771ac9c` with"
+            },
+            {
+              "title": "Investigation and design before implementation",
+              "level": 2,
+              "start": 10,
+              "end": 44,
+              "summary": "choices relative to the other outputs in the same request."
+            },
+            {
+              "title": "Benchmark protocol",
+              "level": 2,
+              "start": 45,
+              "end": 78,
+              "summary": "Run the same cases with the two SDK wheels, the same native server, model,"
+            },
+            {
+              "title": "Initial live discrepancy",
+              "level": 3,
+              "start": 64,
+              "end": 78,
+              "summary": "The first candidate run stopped at the Kubernetes readiness fixture."
+            },
+            {
+              "title": "Short-context diagnostics",
+              "level": 2,
+              "start": 79,
+              "end": 111,
+              "summary": "The first two cohorts characterized request overhead and the structured schema"
+            },
+            {
+              "title": "Long-context benchmark and model judge",
+              "level": 2,
+              "start": 112,
+              "end": 161,
+              "summary": "The primary cohort has 20 distinct conversations."
+            },
+            {
+              "title": "Long-context results",
+              "level": 2,
+              "start": 162,
+              "end": 217,
+              "summary": "Estimated histories ranged from 16,605 to 18,051"
+            },
+            {
+              "title": "Verification",
+              "level": 2,
+              "start": 218,
+              "end": 230,
+              "summary": "delivery, including both Responses and Chat Completions."
+            },
+            {
+              "title": "Review follow-up",
+              "level": 2,
+              "start": 231,
+              "end": 256,
+              "summary": "The benchmark above records the wheel and prompt timings from the measured"
+            }
+          ]
+        },
+        {
           "path": "docs/performance/interactive-edit-speed-20261012.md",
           "sections": [
             {
@@ -3782,6 +4005,161 @@
               "start": 123,
               "end": 137,
               "summary": "Il primo tentativo MTP usava `--batched-session 1`: il runtime disabilitava MTP."
+            }
+          ]
+        },
+        {
+          "path": "docs/performance/managed-context-capacity-20261112.md",
+          "sections": [
+            {
+              "title": "Stima del contesto in Core gestito · 12 novembre 2026",
+              "level": 1,
+              "start": 1,
+              "end": 47,
+              "summary": "Su RTX 3090, con 23.853.006.848 byte liberi, Core proponeva al massimo 22.593 token per Qwen27."
+            },
+            {
+              "title": "Origine e perimetro",
+              "level": 2,
+              "start": 3,
+              "end": 15,
+              "summary": "Su RTX 3090, con 23.853.006.848 byte liberi, Core proponeva al massimo 22.593 token per Qwen27."
+            },
+            {
+              "title": "Telemetria del worker su WSL",
+              "level": 2,
+              "start": 16,
+              "end": 21,
+              "summary": "Nella prima prova CUDA con Qwen27, la chat è arrivata a 37.252 token di input su un contesto di 37.828."
+            },
+            {
+              "title": "Verifica",
+              "level": 2,
+              "start": 22,
+              "end": 32,
+              "summary": "RTX 3090, WSL, Qwen3.8-27B in VRAM, binario CUDA `sm_86`, stato e cache temporanei, prefill nativo da 2.048 righe."
+            },
+            {
+              "title": "Adattamento all'hardware",
+              "level": 2,
+              "start": 33,
+              "end": 40,
+              "summary": "In `bb30e2a7f4c45398380aa0a2c396f89ef5d64c5f`, `ds4_cuda.cu:ds4_gpu_init` passa il dispositivo CUDA logico 0 a `ds4_gpu_init_multi`."
+            },
+            {
+              "title": "Flash Next con cache CUDA a più livelli",
+              "level": 2,
+              "start": 41,
+              "end": 47,
+              "summary": "Core e il launcher manuale usano lo stesso preset standard Flash CUDA, qualificato sulla RTX 3090 con chunk di prefill da 2.048, MTP integrato e cache KV paginata."
+            }
+          ]
+        },
+        {
+          "path": "docs/performance/managed-gemma-context-handoff-20261112.md",
+          "sections": [
+            {
+              "title": "EmbeddingGemma 2 con contesto Qwen27 residente · 12 novembre 2026",
+              "level": 1,
+              "start": 1,
+              "end": 80,
+              "summary": "Riferimento DS4 `f439aec65e0e6813dba0eb1ee2f02dae32309450`."
+            },
+            {
+              "title": "Diagnosi e scelta",
+              "level": 2,
+              "start": 3,
+              "end": 21,
+              "summary": "Riferimento DS4 `f439aec65e0e6813dba0eb1ee2f02dae32309450`."
+            },
+            {
+              "title": "Verifica isolata",
+              "level": 2,
+              "start": 22,
+              "end": 44,
+              "summary": "Qwen27 con contesto 22.593, visione e prefill nativo."
+            },
+            {
+              "title": "Revisione del ciclo di vita",
+              "level": 2,
+              "start": 45,
+              "end": 80,
+              "summary": "In `suite_run_embedding` il planner HTTP rifiutava un piano limitato valido"
+            }
+          ]
+        },
+        {
+          "path": "docs/performance/managed-qwen27-prefill-20261112.md",
+          "sections": [
+            {
+              "title": "Prefill di Qwen27 in Core gestito · 12 novembre 2026",
+              "level": 1,
+              "start": 1,
+              "end": 81,
+              "summary": "Il log dell'11 novembre mostra `RESPPROTO TOOLS`, un prompt da 4.456 token e incrementi da 64 token con media 29–30 token/s."
+            },
+            {
+              "title": "Diagnosi prima della correzione",
+              "level": 2,
+              "start": 3,
+              "end": 21,
+              "summary": "Il log dell'11 novembre mostra `RESPPROTO TOOLS`, un prompt da 4.456 token e incrementi da 64 token con media 29–30 token/s."
+            },
+            {
+              "title": "Prova e scelta",
+              "level": 3,
+              "start": 16,
+              "end": 21,
+              "summary": "Il controllo usa il vero supervisore e il binario `ds4-server-suite` SHA-256 `47638a71d15259f23a6b786504e661bd2d8f99a25967f7f4792e51fbba0e4a46`, una RTX 3090, il profilo salvato e uno stato KV temporaneo separato per avv…"
+            },
+            {
+              "title": "Misure HTTP",
+              "level": 2,
+              "start": 22,
+              "end": 36,
+              "summary": "Una richiesta fredda per braccio, stesso binario e SHA-256 della richiesta `ad0d7d3e8c9f12889f03f28f9b972f42a4420b51510402e7bbbfc95849beac94`."
+            },
+            {
+              "title": "Verifiche indipendenti",
+              "level": 2,
+              "start": 37,
+              "end": 42,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "Riesame dei 300 e 600 token/s",
+              "level": 2,
+              "start": 43,
+              "end": 81,
+              "summary": "Checkout nativo `bb30e2a7f4c45398380aa0a2c396f89ef5d64c5f`, binario CUDA `1b1c6f271d53253f096783a9aa3ee80a319601b5739c22b207651d7b99cf6fcd`, RTX 3090, contesto 22.593, Qwen27 residente, target-only, encoder vision config…"
+            },
+            {
+              "title": "Profilo e fonti",
+              "level": 3,
+              "start": 45,
+              "end": 54,
+              "summary": "Checkout nativo `bb30e2a7f4c45398380aa0a2c396f89ef5d64c5f`, binario CUDA `1b1c6f271d53253f096783a9aa3ee80a319601b5739c22b207651d7b99cf6fcd`, RTX 3090, contesto 22.593, Qwen27 residente, target-only, encoder vision config…"
+            },
+            {
+              "title": "Misure dirette e profilo",
+              "level": 3,
+              "start": 55,
+              "end": 65,
+              "summary": "I 246 token freddi hanno preso 7,353 s e il salvataggio su disco 123,8 ms."
+            },
+            {
+              "title": "Confronto con Core e controllo sul checkpoint",
+              "level": 3,
+              "start": 66,
+              "end": 76,
+              "summary": "Binario e richieste coincidono fra il controllo nativo, Core e il test con minimo 512."
+            },
+            {
+              "title": "Verifica Metal e protezione dei launcher",
+              "level": 3,
+              "start": 77,
+              "end": 81,
+              "summary": "Per Flash Next Q2 SSD e Qwen27 SSD, in quest'ordine, il confronto statico con `config/flash-metal-streamed.env.example`, `config/qwen27-metal-streamed.env.example` e i ledger M5 Pro conferma 64 righe e avvio SSD cold."
             }
           ]
         },
@@ -7074,6 +7452,116 @@
           ]
         },
         {
+          "path": "docs/roadmaps/core-setup-system-settings-20261111.md",
+          "sections": [
+            {
+              "title": "Avvio guidato e impostazioni di sistema di ExMekh",
+              "level": 1,
+              "start": 1,
+              "end": 135,
+              "summary": "**Proposta di prodotto e piano di implementazione · 11 novembre 2026**"
+            },
+            {
+              "title": "Esperienza prevista",
+              "level": 2,
+              "start": 5,
+              "end": 12,
+              "summary": "Al primo avvio `./start-ds4-server.sh` rende Core raggiungibile con zero modelli caricati."
+            },
+            {
+              "title": "Navigazione e contenuto delle pagine",
+              "level": 2,
+              "start": 13,
+              "end": 41,
+              "summary": "L'intestazione mostra il server connesso e il passaggio corrente."
+            },
+            {
+              "title": "Percorso guidato",
+              "level": 3,
+              "start": 15,
+              "end": 27,
+              "summary": "L'intestazione mostra il server connesso e il passaggio corrente."
+            },
+            {
+              "title": "Impostazioni dopo l'avvio",
+              "level": 3,
+              "start": 28,
+              "end": 41,
+              "summary": "Da desktop una navigazione laterale identifica la pagina attiva."
+            },
+            {
+              "title": "Stati che governano la navigazione",
+              "level": 2,
+              "start": 42,
+              "end": 62,
+              "summary": "Core applica il vincolo anche alle API di inferenza."
+            },
+            {
+              "title": "Download, verifica e caricamento",
+              "level": 3,
+              "start": 56,
+              "end": 62,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "Confine tra Core e Agent",
+              "level": 2,
+              "start": 63,
+              "end": 102,
+              "summary": "Il launcher documentato entra in **modalità gestita** per default e accetta una modalità manuale esplicita per chi usa già gli argomenti del server o gli script di qualifica."
+            },
+            {
+              "title": "Avvio del processo",
+              "level": 3,
+              "start": 70,
+              "end": 77,
+              "summary": "Il launcher documentato entra in **modalità gestita** per default e accetta una modalità manuale esplicita per chi usa già gli argomenti del server o gli script di qualifica."
+            },
+            {
+              "title": "Contratto HTTP proposto",
+              "level": 3,
+              "start": 78,
+              "end": 94,
+              "summary": "Un prefisso separato `/v1/manage` distingue il provisioning dal contratto di inferenza esistente."
+            },
+            {
+              "title": "Catalogo, stime e persistenza",
+              "level": 3,
+              "start": 95,
+              "end": 102,
+              "summary": "1."
+            },
+            {
+              "title": "Fasi di implementazione e accettazione",
+              "level": 2,
+              "start": 103,
+              "end": 114,
+              "summary": "Il primo rilascio utile comprende le fasi 1–4 per la chat."
+            },
+            {
+              "title": "Implementazione e verifiche",
+              "level": 2,
+              "start": 115,
+              "end": 129,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "Riesame delle responsabilità",
+              "level": 3,
+              "start": 122,
+              "end": 129,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "Riferimenti nel checkout",
+              "level": 2,
+              "start": 130,
+              "end": 135,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            }
+          ]
+        },
+        {
           "path": "docs/roadmaps/inference-idle-time-roadmap.md",
           "sections": [
             {
@@ -7571,7 +8059,7 @@
               "title": "Ottimizzazione dell'inferenza Metal, un modello alla volta",
               "level": 1,
               "start": 1,
-              "end": 569,
+              "end": 584,
               "summary": "Data: 2 novembre 2026."
             },
             {
@@ -7585,70 +8073,70 @@
               "title": "2. Ordine e avanzamento",
               "level": 2,
               "start": 106,
-              "end": 122,
-              "summary": "Si mantiene la priorità Flash → Qwen27 della roadmap."
+              "end": 130,
+              "summary": "Riesame del 12 novembre sul prefill di Core gestito."
             },
             {
               "title": "3. Ciclo da ripetere per ciascun intervento",
               "level": 2,
-              "start": 123,
-              "end": 157,
+              "start": 131,
+              "end": 165,
               "summary": "1."
             },
             {
               "title": "4. Scheda delle fonti obbligatoria, per esperimento",
               "level": 2,
-              "start": 158,
-              "end": 182,
+              "start": 166,
+              "end": 190,
               "summary": "La scheda precede il codice nel report dell'esperimento e contiene:"
             },
             {
               "title": "5. Baseline e strumenti della prima campagna Flash",
               "level": 2,
-              "start": 183,
-              "end": 241,
+              "start": 191,
+              "end": 249,
               "summary": "Profilo iniziale qualificato: Flash Metal streamed,"
             },
             {
               "title": "6. Piccoli incrementi, pacchetti e dispatch per caso",
               "level": 2,
-              "start": 242,
-              "end": 270,
+              "start": 250,
+              "end": 278,
               "summary": "Ogni incremento positivo credibile entra nel registro, anche sotto l'1–2%."
             },
             {
               "title": "7. Backlog Flash iniziale: ipotesi, non classifica misurata",
               "level": 2,
-              "start": 271,
-              "end": 286,
+              "start": 279,
+              "end": 294,
               "summary": "Prima attivare soltanto l'ID giustificato dalla baseline."
             },
             {
               "title": "8. Ricognizione del 2 novembre e fonti di ingresso",
               "level": 2,
-              "start": 287,
-              "end": 349,
+              "start": 295,
+              "end": 357,
               "summary": "Checkout iniziale pulito: `1544bb91eafaefefe32862ab408c412f0beed354`."
             },
             {
               "title": "9. Registro da aggiornare a ogni iterazione",
               "level": 2,
-              "start": 350,
-              "end": 569,
+              "start": 358,
+              "end": 584,
               "summary": "Artefatti per esperimento in"
             },
             {
               "title": "Continuazione Qwen27: cache adattiva e pack per layer",
               "level": 3,
-              "start": 422,
-              "end": 437,
+              "start": 430,
+              "end": 445,
               "summary": "Sezione strutturale; consultare il contenuto locale indicato."
             },
             {
               "title": "Qwen Image 2.1 Turbo",
               "level": 3,
-              "start": 438,
-              "end": 569,
+              "start": 446,
+              "end": 584,
               "summary": "Sezione strutturale; consultare il contenuto locale indicato."
             }
           ]
@@ -8127,6 +8615,1043 @@
               "start": 245,
               "end": 266,
               "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            }
+          ]
+        },
+        {
+          "path": "docs/roadmaps/qwen4-35b-cuda-strata-20261209.md",
+          "sections": [
+            {
+              "title": "Roadmap CUDA per Qwen4-35B-A3B da Strata 0.2.29",
+              "level": 1,
+              "start": 1,
+              "end": 413,
+              "summary": "La migrazione a Q8_0 applica parte di questi esperimenti alla versione Unsloth Q8."
+            },
+            {
+              "title": "1. Fonti e limiti del confronto",
+              "level": 2,
+              "start": 18,
+              "end": 25,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "2. Baseline e gate comuni",
+              "level": 2,
+              "start": 26,
+              "end": 109,
+              "summary": "<a id=\"t00\"></a>"
+            },
+            {
+              "title": "T00 · Congelare e riprodurre",
+              "level": 3,
+              "start": 36,
+              "end": 109,
+              "summary": "I comandi sono per Bash nella radice del checkout Linux."
+            },
+            {
+              "title": "T00.1 · Preparare un controllo riproducibile",
+              "level": 4,
+              "start": 43,
+              "end": 95,
+              "summary": "I comandi sono per Bash nella radice del checkout Linux."
+            },
+            {
+              "title": "T00.2 · Definire i casi e leggere le misure",
+              "level": 4,
+              "start": 96,
+              "end": 109,
+              "summary": "Il TTFT HTTP dell'harness scatta sul primo `delta.content` non vuoto."
+            },
+            {
+              "title": "3. Sequenza degli esperimenti Qwen4",
+              "level": 2,
+              "start": 110,
+              "end": 356,
+              "summary": "<a id=\"t01\"></a>"
+            },
+            {
+              "title": "T01 · Salvare il prefisso che il turno successivo potrà riusare",
+              "level": 3,
+              "start": 114,
+              "end": 141,
+              "summary": "Strata protegge la radice della conversazione, sceglie i checkpoint periodici su una griglia ancorata al prefisso ripristinato e può conservare una frontiera vicino alla coda a fine chunk."
+            },
+            {
+              "title": "T01.1 · Ricostruire una decisione della cache",
+              "level": 4,
+              "start": 122,
+              "end": 127,
+              "summary": "1."
+            },
+            {
+              "title": "T01.2 · Sperimentare una sola politica alla volta",
+              "level": 4,
+              "start": 128,
+              "end": 141,
+              "summary": "Costruire due rami `P+A` e `P+B`, con P identico, e una terza richiesta con una modifica *dentro* P."
+            },
+            {
+              "title": "T02 · Ridurre la pausa di capture, scrittura e restore",
+              "level": 3,
+              "start": 142,
+              "end": 179,
+              "summary": "In Strata `conversation_checkpoint_save` può mettere in staging lo stato GDN."
+            },
+            {
+              "title": "T02.1 · Trovare la copia ridondante prima di introdurre un worker",
+              "level": 4,
+              "start": 151,
+              "end": 160,
+              "summary": "Nel kvstore la pubblicazione visibile passa per `fflush`, chiusura e `rename`."
+            },
+            {
+              "title": "T02.2 · Proprietà dei buffer e comportamento al guasto",
+              "level": 4,
+              "start": 161,
+              "end": 179,
+              "summary": "1."
+            },
+            {
+              "title": "T03 · Scegliere chunk e trasferimenti per il prefill del Q6",
+              "level": 3,
+              "start": 180,
+              "end": 209,
+              "summary": "Il planner Strata stima insieme chunk, spazio preso in prestito dalla cache esperti, ring, velocità H2D/SSD e capacità della page cache."
+            },
+            {
+              "title": "T03.1 · Capire cosa attraversa davvero PCIe",
+              "level": 4,
+              "start": 189,
+              "end": 201,
+              "summary": "1."
+            },
+            {
+              "title": "T03.2 · Scegliere la variante di calcolo e il gate",
+              "level": 4,
+              "start": 202,
+              "end": 209,
+              "summary": "Per un collo di bottiglia MoE a pesi caldi congelare una singola chiamata con input FP32, `selected`, pesi routing, liste per esperto e blocchi GGUF originali."
+            },
+            {
+              "title": "T04 · Decode senza drafter e costo dei miss MoE",
+              "level": 3,
+              "start": 210,
+              "end": 230,
+              "summary": "Strata distingue l'ammissione in VRAM dal calcolo: nel percorso Blackwell per `.strata` deduplica gli ID routed sul device e pubblica una tabella di puntatori effettivi dopo il trasferimento."
+            },
+            {
+              "title": "T04.1 · Seguire un token attraverso il grafo",
+              "level": 4,
+              "start": 218,
+              "end": 230,
+              "summary": "Seguire `qwen4_graph_decode_island` → `ds4_gpu_qwen4_router_topk_tensor` → `stage_experts_tiered` per gate/up → calcolo → staging down."
+            },
+            {
+              "title": "T05 · QSA a contesto lungo e memoria KV",
+              "level": 3,
+              "start": 231,
+              "end": 264,
+              "summary": "DS4_TEST_QWEN4_IDX_PREFILTER_ONLY=1 ./tests/test_qwen4_cuda"
+            },
+            {
+              "title": "T05.1 · Trovare il primo indice che cambia",
+              "level": 4,
+              "start": 237,
+              "end": 249,
+              "summary": "DS4_TEST_QWEN4_IDX_PREFILTER_ONLY=1 ./tests/test_qwen4_cuda"
+            },
+            {
+              "title": "T05.2 · Valutare il KV elastico senza cambiare precisione",
+              "level": 4,
+              "start": 250,
+              "end": 264,
+              "summary": "`ds4_gpu_qwen4_kv_alloc` crea già due copie host logiche FP16 e un insieme limitato di slot device con mappe `page_slot`/`slot_page`."
+            },
+            {
+              "title": "T06 · Qualificare il verifier e misurare il nuovo MTP",
+              "level": 3,
+              "start": 265,
+              "end": 298,
+              "summary": "Nel pilot DS4 il NextN incorporato ha ridotto la latenza HTTP a caldo su due prompt, con vantaggi diversi per prosa e conteggio."
+            },
+            {
+              "title": "T06.1 · Verificare separatamente il forward a più righe e il rewind",
+              "level": 4,
+              "start": 273,
+              "end": 289,
+              "summary": "Il loader controlla `ds4_model_is_qwen4_35b()` all'apertura e rifiuta, fra l'altro, `mtp_path`, `mtp_auto` e `glm_mtp` su questo modello."
+            },
+            {
+              "title": "T06.2 · Cambiare il solo drafter e contare il costo reale",
+              "level": 4,
+              "start": 290,
+              "end": 298,
+              "summary": "1."
+            },
+            {
+              "title": "T07 · Lookup per edit e DFlash2 per codice e tool",
+              "level": 3,
+              "start": 299,
+              "end": 326,
+              "summary": "Per lookup costruire una fixture di edit con intervallo copiato e una singola sostituzione."
+            },
+            {
+              "title": "T07.1 · Integrare la sorgente di proposte nella frontiera qualificata",
+              "level": 4,
+              "start": 305,
+              "end": 310,
+              "summary": "Per lookup costruire una fixture di edit con intervallo copiato e una singola sostituzione."
+            },
+            {
+              "title": "T07.2 · Riprodurre il drafter DFlash2 prima di collegarlo al decode",
+              "level": 4,
+              "start": 311,
+              "end": 326,
+              "summary": "La configurazione pubblicata da RadixArk a `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7` dà cinque layer draft, GQA 16/2, head dim **128**, finestra 2.048, blocchi da 8, mask ID `248077` e tap target `[19,23,27,31,35]`."
+            },
+            {
+              "title": "T08 · Avvio, residenza vision e interattività del server",
+              "level": 3,
+              "start": 327,
+              "end": 356,
+              "summary": "Seguire `PinnedStore.inspect`, `_matches_receipt`, `ensure` e `_verify` in `tools/managed_assets.py`, poi gli eventi del worker e il caricamento reale nel server."
+            },
+            {
+              "title": "T08.1 · Separare cold start e riavvio con modello già predisposto",
+              "level": 4,
+              "start": 333,
+              "end": 338,
+              "summary": "Seguire `PinnedStore.inspect`, `_matches_receipt`, `ensure` e `_verify` in `tools/managed_assets.py`, poi gli eventi del worker e il caricamento reale nel server."
+            },
+            {
+              "title": "T08.2 · Verificare l'intero giro testo → vision → testo",
+              "level": 4,
+              "start": 339,
+              "end": 344,
+              "summary": "1."
+            },
+            {
+              "title": "T08.3 · Misurare la latenza del secondo client",
+              "level": 4,
+              "start": 345,
+              "end": 356,
+              "summary": "Il server ha già `server_prefill_enter`, `server_prefill_leave`, `server_prefill_quantum_for` e `server_session_sync`."
+            },
+            {
+              "title": "4. Modelli secondari e registro decisioni",
+              "level": 2,
+              "start": 357,
+              "end": 413,
+              "summary": "**Registro iniziale.** T00–T08 sono **DA ESEGUIRE**."
+            },
+            {
+              "title": "Primo ciclo di lavoro sulla 3090",
+              "level": 3,
+              "start": 366,
+              "end": 378,
+              "summary": "1."
+            },
+            {
+              "title": "Come prendere in carico il task successivo",
+              "level": 3,
+              "start": 379,
+              "end": 402,
+              "summary": "Per riprendere il lavoro usare il report della precedente prova sotto performance Qwen4 e aggiungere i dati al report pertinente."
+            },
+            {
+              "title": "Prove riprese nella migrazione Q8",
+              "level": 3,
+              "start": 403,
+              "end": 413,
+              "summary": "Registro Q8 · Misure CUDA e riferimenti DS4/Strata"
+            }
+          ]
+        },
+        {
+          "path": "docs/roadmaps/qwen4-35b-integration.md",
+          "sections": [
+            {
+              "title": "**ExMekh-core — Roadmap di integrazione Qwen4-35B-A3B**",
+              "level": 1,
+              "start": 1,
+              "end": 24,
+              "summary": "Questa roadmap conserva l'integrazione e la qualifica storica di `UD-Q6_K_XL`."
+            },
+            {
+              "title": "**Parte I — Analisi tecnica e implementazioni di riferimento**",
+              "level": 1,
+              "start": 25,
+              "end": 266,
+              "summary": "Qwen4-35B-A3B appartiene alla stessa famiglia architetturale introdotta con Qwen3.8-Flash-Next."
+            },
+            {
+              "title": "**1. Struttura ufficiale di Qwen4**",
+              "level": 2,
+              "start": 27,
+              "end": 81,
+              "summary": "Qwen4-35B-A3B appartiene alla stessa famiglia architetturale introdotta con Qwen3.8-Flash-Next."
+            },
+            {
+              "title": "**Specifiche del modello**",
+              "level": 3,
+              "start": 39,
+              "end": 73,
+              "summary": "Fonti primarie: model card ufficiale, config.json, documentazione NVIDIA.&#x20;"
+            },
+            {
+              "title": "**Implicazioni per ExMekh-core**",
+              "level": 3,
+              "start": 74,
+              "end": 81,
+              "summary": "Le componenti da gestire separatamente sono il backbone, gli esperti routed, l'Engram, lo stato ricorrente GDN, la cache QSA, il modulo MTP e il vision encoder."
+            },
+            {
+              "title": "**2. Parametri interni da utilizzare nel porting**",
+              "level": 2,
+              "start": 82,
+              "end": 120,
+              "summary": "Questi valori, estratti dal `config.json` ufficiale, sono particolarmente importanti per dimensionare correttamente i kernel CUDA, le allocazioni e gli stati persistenti."
+            },
+            {
+              "title": "**3. Repository esterni da utilizzare come riferimento**",
+              "level": 2,
+              "start": 121,
+              "end": 256,
+              "summary": "Ho individuato un ulteriore progetto particolarmente pertinente: **InferSSD**, che dichiara già il supporto per Qwen4-35B-A3B con streaming degli esperti da SSD."
+            },
+            {
+              "title": "**R01 — Qwen ufficiale**",
+              "level": 3,
+              "start": 137,
+              "end": 152,
+              "summary": "QwenLM/Qwen4"
+            },
+            {
+              "title": "**R02 — llama.cpp**",
+              "level": 3,
+              "start": 153,
+              "end": 174,
+              "summary": "ggml-org/llama.cpp"
+            },
+            {
+              "title": "**R03 — Unsloth**",
+              "level": 3,
+              "start": 175,
+              "end": 180,
+              "summary": "Repository Unsloth · Guida Qwen4 · GGUF · Engram intercambiabili"
+            },
+            {
+              "title": "**R04 — vLLM**",
+              "level": 3,
+              "start": 181,
+              "end": 202,
+              "summary": "vllm-project/vllm · Recipe Qwen4 · Implementazione Engram offloading"
+            },
+            {
+              "title": "**R05 — InferSSD**",
+              "level": 3,
+              "start": 203,
+              "end": 228,
+              "summary": "**wici-ai/inferssd**"
+            },
+            {
+              "title": "**R06 — Strata**",
+              "level": 3,
+              "start": 229,
+              "end": 244,
+              "summary": "Niko1221/Strata"
+            },
+            {
+              "title": "**R07 — DS4 upstream**",
+              "level": 3,
+              "start": 245,
+              "end": 256,
+              "summary": "antirez/ds4 · SSD Streaming"
+            },
+            {
+              "title": "**4. Unica quantizzazione supportata**",
+              "level": 2,
+              "start": 257,
+              "end": 266,
+              "summary": "**`UD-Q6_K_XL` di Unsloth è l’unica variante GGUF di Qwen4-35B-A3B prevista per ExMekh-core.** Il vincolo vale per loader, test, benchmark, downloader, catalogo, launcher e release."
+            },
+            {
+              "title": "**Parte II — TODO list implementativa**",
+              "level": 1,
+              "start": 267,
+              "end": 476,
+              "summary": "La seguente roadmap è organizzata per milestone."
+            },
+            {
+              "title": "**M0 — Preparazione, audit e baseline**",
+              "level": 2,
+              "start": 271,
+              "end": 330,
+              "summary": "Priorità P0 · Prerequisito per tutto lo sviluppo"
+            },
+            {
+              "title": "**T00 — Congelamento dell'ambiente e delle sorgenti**",
+              "level": 3,
+              "start": 275,
+              "end": 288,
+              "summary": "**Deliverable proposto:** `docs/architecture/qwen4-35b-compatibility.md`."
+            },
+            {
+              "title": "**T01 — Audit completo del codice Flash già implementato**",
+              "level": 3,
+              "start": 289,
+              "end": 302,
+              "summary": "Un punto di partenza fondamentale è la documentazione Flash Next interna."
+            },
+            {
+              "title": "**T02 — Costruzione degli oracle esterni**",
+              "level": 3,
+              "start": 303,
+              "end": 316,
+              "summary": "Per partire sulla RTX 3090, usare `UD-Q6_K_XL` con contesto ridotto, streaming dei pesi e MTP inizialmente disabilitato."
+            },
+            {
+              "title": "**T03 — Baseline dei modelli attuali**",
+              "level": 3,
+              "start": 317,
+              "end": 330,
+              "summary": "Prima di qualsiasi modifica, acquisire nuove misure omogenee per Qwen3.8-27B e Flash-Next."
+            },
+            {
+              "title": "**M1 — Loader GGUF e inferenza nativa**",
+              "level": 2,
+              "start": 331,
+              "end": 476,
+              "summary": "Priorità P0 · Obiettivo: prima generazione testuale accelerata"
+            },
+            {
+              "title": "**T04 — Generalizzazione della famiglia architetturale Qwen4**",
+              "level": 3,
+              "start": 335,
+              "end": 379,
+              "summary": "Non duplicare integralmente il motore Flash."
+            },
+            {
+              "title": "**T05 — Loader GGUF multishard Unsloth**",
+              "level": 3,
+              "start": 380,
+              "end": 395,
+              "summary": "**Fonte:** converter llama.cpp, GGUF Unsloth, gestione file di InferSSD."
+            },
+            {
+              "title": "**T06 — Tipi di tensore presenti in UD-Q6_K_XL**",
+              "level": 3,
+              "start": 396,
+              "end": 412,
+              "summary": "Non assumere che un GGUF Q6 contenga esclusivamente tensori Q6_K."
+            },
+            {
+              "title": "**T07 — Gated DeltaNet**",
+              "level": 3,
+              "start": 413,
+              "end": 424,
+              "summary": "**Gate:** confronto con oracle dello stato ricorrente dopo prefill, decode e continuazione."
+            },
+            {
+              "title": "**T08 — Qwen Sparse Attention**",
+              "level": 3,
+              "start": 425,
+              "end": 440,
+              "summary": "La cache NVFP4 nativa descritta da vLLM va studiata, ma sulla RTX 3090 non si può presupporre la disponibilità delle accelerazioni hardware Blackwell."
+            },
+            {
+              "title": "**T09 — HyperConnections**",
+              "level": 3,
+              "start": 441,
+              "end": 451,
+              "summary": "**Gate:** equivalenza delle attivazioni per layer con l'oracle."
+            },
+            {
+              "title": "**T10 — MoE router ed expert execution**",
+              "level": 3,
+              "start": 452,
+              "end": 464,
+              "summary": "**Gate:** cambiare la residenza fisica degli esperti non deve alterare il routing o perdere contributi."
+            },
+            {
+              "title": "**T11 — Prima inferenza completa**",
+              "level": 3,
+              "start": 465,
+              "end": 476,
+              "summary": "**Gate M1:** inferenza testuale nativa corretta, con percorso CUDA effettivo e senza dipendenze runtime da Python, llama.cpp o vLLM."
+            },
+            {
+              "title": "**M2 — Motore di memoria SSD/RAM/VRAM**",
+              "level": 1,
+              "start": 477,
+              "end": 623,
+              "summary": "Priorità P1 · Milestone strategica per la RTX 3090"
+            },
+            {
+              "title": "**Architettura target**",
+              "level": 2,
+              "start": 483,
+              "end": 623,
+              "summary": "Interfaccia concettuale proposta:"
+            },
+            {
+              "title": "**T12 — Inventario e classificazione delle risorse**",
+              "level": 3,
+              "start": 485,
+              "end": 518,
+              "summary": "Interfaccia concettuale proposta:"
+            },
+            {
+              "title": "**T13 — Engram storage engine**",
+              "level": 3,
+              "start": 519,
+              "end": 539,
+              "summary": "Riutilizzare il più possibile `ds4_engram.c` e `ds4_engram.h`."
+            },
+            {
+              "title": "**T14 — Expert storage engine**",
+              "level": 3,
+              "start": 540,
+              "end": 555,
+              "summary": "**Fonte prioritaria:** InferSSD, oltre al percorso SSD streaming Metal già presente in ExMekh."
+            },
+            {
+              "title": "**T15 — Cache GPU adattiva**",
+              "level": 3,
+              "start": 556,
+              "end": 570,
+              "summary": "Metriche obbligatorie: hit rate per layer, byte trasferiti, eviction, costo dei miss e tempo di decode."
+            },
+            {
+              "title": "**T16 — Pipeline asincrona SSD → RAM → GPU**",
+              "level": 3,
+              "start": 571,
+              "end": 586,
+              "summary": "Pipeline ideale con sovrapposizione delle operazioni."
+            },
+            {
+              "title": "**T17 — Placement planner e profili hardware**",
+              "level": 3,
+              "start": 587,
+              "end": 599,
+              "summary": "Valutare le modalità full-resident, hybrid e SSD-streamed con lo stesso `UD-Q6_K_XL`, nei limiti del budget hardware."
+            },
+            {
+              "title": "**Simulatore del budget VRAM**",
+              "level": 3,
+              "start": 600,
+              "end": 623,
+              "summary": "RAM installata"
+            },
+            {
+              "title": "**16.5 GB**",
+              "level": 1,
+              "start": 624,
+              "end": 629,
+              "summary": "62% degli esperti per byte"
+            },
+            {
+              "title": "**10.1 GB**",
+              "level": 1,
+              "start": 630,
+              "end": 635,
+              "summary": "Cache intermedia"
+            },
+            {
+              "title": "**0.0 GB**",
+              "level": 1,
+              "start": 636,
+              "end": 643,
+              "summary": "Cold experts"
+            },
+            {
+              "title": "**M3 — Ottimizzazione dell'inferenza CUDA**",
+              "level": 1,
+              "start": 644,
+              "end": 740,
+              "summary": "Priorità P1 · Massimizzare le prestazioni reali su sm_86"
+            },
+            {
+              "title": "**T18 — Ottimizzazione del decode**",
+              "level": 3,
+              "start": 648,
+              "end": 661,
+              "summary": "**Gate:** ogni ottimizzazione deve essere accompagnata da misure A/B e controlli numerici."
+            },
+            {
+              "title": "**T19 — Ottimizzazione del prefill**",
+              "level": 3,
+              "start": 662,
+              "end": 676,
+              "summary": "Il repository ExMekh ha già sperimentato strategie di prefetch ispirate a Strata, riscontrando anche regressioni sul primo prefill dovute ai trasferimenti inutilizzati."
+            },
+            {
+              "title": "**T20 — Multi-Token Prediction**",
+              "level": 3,
+              "start": 677,
+              "end": 695,
+              "summary": "Usare la testa MTP incorporata in `UD-Q6_K_XL`."
+            },
+            {
+              "title": "**T21 — Compressione e streaming della cache QSA**",
+              "level": 3,
+              "start": 696,
+              "end": 707,
+              "summary": "**Gate M3:** scegliere automaticamente il profilo di inferenza più efficiente tra quelli qualificati, senza deteriorare il comportamento numerico."
+            },
+            {
+              "title": "Progressi M3 · 4 dicembre 2026",
+              "level": 3,
+              "start": 708,
+              "end": 740,
+              "summary": "prefill routed Q6_K con operandi FP16."
+            },
+            {
+              "title": "**M4 — Integrazione delle funzionalità agentiche**",
+              "level": 1,
+              "start": 741,
+              "end": 855,
+              "summary": "Priorità P1 · Riutilizzare il contratto Qwen3.8-27B già verificato"
+            },
+            {
+              "title": "**T22 — Tokenizer e chat template**",
+              "level": 3,
+              "start": 755,
+              "end": 767,
+              "summary": "**Gate:** equivalenza dei token ID per tutti i template e i casi speciali previsti."
+            },
+            {
+              "title": "**T23 — Tool calling nativo Qwen4**",
+              "level": 3,
+              "start": 768,
+              "end": 783,
+              "summary": "La scelta fra protocollo nativo Qwen4 e adattamento DSML deve essere basata su equivalenza e successo agentico, non sulla sola comodità implementativa."
+            },
+            {
+              "title": "**T24 — Responses API e modalità streaming**",
+              "level": 3,
+              "start": 784,
+              "end": 796,
+              "summary": "**Gate:** l'agente esistente può utilizzare Qwen4 senza modificare la propria semantica operativa."
+            },
+            {
+              "title": "**T25 — Checkpoint completo dello stato Qwen4**",
+              "level": 3,
+              "start": 797,
+              "end": 825,
+              "summary": "Il checkpoint non deve contenere soltanto il KV."
+            },
+            {
+              "title": "**T26 — Skill gerarchiche e nested execution**",
+              "level": 3,
+              "start": 826,
+              "end": 838,
+              "summary": "**Gate M4:** superamento degli stessi workflow agentici già qualificati su Qwen3.8-27B."
+            },
+            {
+              "title": "Registro M4 · 2026-12-07",
+              "level": 3,
+              "start": 839,
+              "end": 855,
+              "summary": "Chat Completions e Responses."
+            },
+            {
+              "title": "**M5 — Visione nativa e comprensione multimodale**",
+              "level": 1,
+              "start": 856,
+              "end": 957,
+              "summary": "Priorità P2 · Qwen4 Vision-Language"
+            },
+            {
+              "title": "**5. Struttura del vision encoder**",
+              "level": 2,
+              "start": 860,
+              "end": 957,
+              "summary": "Fonte: config.json ufficiale.&#x20;"
+            },
+            {
+              "title": "**T27 — Loader del vision encoder**",
+              "level": 3,
+              "start": 883,
+              "end": 894,
+              "summary": "**Gate:** embeddings visivi confrontabili con quelli di llama.cpp e del processor ufficiale."
+            },
+            {
+              "title": "**T28 — Image preprocessing e integrazione nel grafo**",
+              "level": 3,
+              "start": 895,
+              "end": 907,
+              "summary": "**Gate:** confronto numerico e funzionale su immagini, screenshot, grafici e documenti."
+            },
+            {
+              "title": "**T29 — PDF, documenti e video**",
+              "level": 3,
+              "start": 908,
+              "end": 920,
+              "summary": "**Gate:** analisi affidabile degli input multimodali, con risorse limitate e senza perdita dello stato agentico."
+            },
+            {
+              "title": "**T30 — Parking e ripristino per la visione**",
+              "level": 3,
+              "start": 921,
+              "end": 933,
+              "summary": "**Gate M5:** lettura delle immagini nativa e operativa dall'agente, non soltanto dalla CLI."
+            },
+            {
+              "title": "Registro M5 · 2026-12-07",
+              "level": 3,
+              "start": 934,
+              "end": 957,
+              "summary": "SHA-256 e caricato su CUDA alla prima immagine."
+            },
+            {
+              "title": "**M6 — Generazione immagini e suite multimodale**",
+              "level": 1,
+              "start": 958,
+              "end": 1117,
+              "summary": "Priorità P2 · Gestione unificata di modelli specializzati"
+            },
+            {
+              "title": "**T31 — Integrazione Qwen4 con il memory planner della suite**",
+              "level": 3,
+              "start": 970,
+              "end": 980,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "**T32 — Generazione e editing tramite Qwen-Image-2.1-Turbo**",
+              "level": 3,
+              "start": 981,
+              "end": 995,
+              "summary": "**Gate:** workflow completo generazione → analisi → eventuale correzione → risposta finale."
+            },
+            {
+              "title": "**T33 — Streaming dei pesi Qwen-Image**",
+              "level": 3,
+              "start": 996,
+              "end": 1008,
+              "summary": "La priorità non è ottenere il massimo numero di iterazioni al secondo sacrificando qualità, ma ridurre il costo complessivo del workflow multimodale."
+            },
+            {
+              "title": "**T34 — EmbeddingGemma-2**",
+              "level": 3,
+              "start": 1009,
+              "end": 1020,
+              "summary": "**Gate:** ricerca multimodale funzionante senza necessità di riavviare il server LLM."
+            },
+            {
+              "title": "**T35 — Scheduler unificato multimodello**",
+              "level": 3,
+              "start": 1021,
+              "end": 1051,
+              "summary": "Introdurre un contratto comune di esecuzione per tutte le operazioni native."
+            },
+            {
+              "title": "**T36 — Ottimizzazione delle transizioni fra modelli**",
+              "level": 3,
+              "start": 1052,
+              "end": 1084,
+              "summary": "Esempio di workflow su una singola RTX 3090"
+            },
+            {
+              "title": "Registro M6 · 2026-12-07",
+              "level": 3,
+              "start": 1085,
+              "end": 1117,
+              "summary": "gruppi freddi di esperti (512 MiB / 1 GiB / 2 GiB / 4 GiB, entro metà"
+            },
+            {
+              "title": "**M7 — Integrazione nel prodotto ExMekh**",
+              "level": 1,
+              "start": 1118,
+              "end": 1215,
+              "summary": "Priorità P2 · Rendere utilizzabili le nuove capacità"
+            },
+            {
+              "title": "**T37 — Downloader e catalogo modelli**",
+              "level": 3,
+              "start": 1122,
+              "end": 1139,
+              "summary": "Profili CLI proposti, da implementare:"
+            },
+            {
+              "title": "**T38 — Configurazione e launcher**",
+              "level": 3,
+              "start": 1140,
+              "end": 1181,
+              "summary": "Esempio del contratto configurabile desiderato, non ancora implementato:"
+            },
+            {
+              "title": "**T39 — Frontend Agent**",
+              "level": 3,
+              "start": 1182,
+              "end": 1194,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "**T40 — Compatibilità ExMekh-Lib**",
+              "level": 3,
+              "start": 1195,
+              "end": 1206,
+              "summary": "**Nota:** il repository distribuisce ExMekh-Lib come wheel sotto `agent/wheels/`, ma non contiene il suo intero sorgente di sviluppo."
+            },
+            {
+              "title": "Registro M7 · 2026-12-07",
+              "level": 3,
+              "start": 1207,
+              "end": 1215,
+              "summary": "Integrazione di `Qwen4-35B-A3B` (`UD-Q6_K_XL` come unica variante GGUF) nel prodotto ExMekh completata (T37–T40):"
+            },
+            {
+              "title": "**M8 — Benchmark, qualificazione e release**",
+              "level": 1,
+              "start": 1216,
+              "end": 1313,
+              "summary": "Priorità P0 per i gate di correttezza · P3 per le ottimizzazioni avanzate"
+            },
+            {
+              "title": "**T41 — Benchmark della gerarchia di memoria**",
+              "level": 3,
+              "start": 1220,
+              "end": 1234,
+              "summary": "A parità di prompt e contesto, misurare `UD-Q6_K_XL` con Engram su SSD e RAM, cache degli esperti fredda e calda e streaming da RAM e SSD."
+            },
+            {
+              "title": "Registro M8 (T41) · 2026-12-07",
+              "level": 3,
+              "start": 1235,
+              "end": 1238,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "**T42 — Qualificazione delle prestazioni RTX 3090**",
+              "level": 3,
+              "start": 1239,
+              "end": 1262,
+              "summary": "Come obiettivi esplorativi iniziali, non come prestazioni già raggiunte:"
+            },
+            {
+              "title": "**T43 — Benchmark agentici**",
+              "level": 3,
+              "start": 1263,
+              "end": 1276,
+              "summary": "La metrica principale dovrebbe diventare il **tempo necessario per completare correttamente un task**, non soltanto i token al secondo."
+            },
+            {
+              "title": "**T44 — Benchmark multimodali**",
+              "level": 3,
+              "start": 1277,
+              "end": 1289,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "**T45 — Stress test e regressioni**",
+              "level": 3,
+              "start": 1290,
+              "end": 1302,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "**T46 — Release e documentazione**",
+              "level": 3,
+              "start": 1303,
+              "end": 1313,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "**Parte III — Ordine di esecuzione**",
+              "level": 1,
+              "start": 1314,
+              "end": 1399,
+              "summary": "I test numerici e di regressione accompagnano tutte le milestone; M8 raccoglie la qualificazione finale."
+            },
+            {
+              "title": "**6. Dipendenze fra milestone**",
+              "level": 2,
+              "start": 1316,
+              "end": 1319,
+              "summary": "I test numerici e di regressione accompagnano tutte le milestone; M8 raccoglie la qualificazione finale."
+            },
+            {
+              "title": "**7. Tracker operativo**",
+              "level": 2,
+              "start": 1320,
+              "end": 1353,
+              "summary": "Il gate T45 verifica l'uguaglianza bit per bit del fronte di inferenza e la"
+            },
+            {
+              "title": "Registro T42–T46 · 2026-12-07",
+              "level": 3,
+              "start": 1334,
+              "end": 1353,
+              "summary": "Il gate T45 verifica l'uguaglianza bit per bit del fronte di inferenza e la"
+            },
+            {
+              "title": "**8. Priorità delle fonti da analizzare durante lo sviluppo**",
+              "level": 2,
+              "start": 1354,
+              "end": 1373,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "**9. Documentazione interna da produrre**",
+              "level": 2,
+              "start": 1374,
+              "end": 1399,
+              "summary": "Suggerisco questa organizzazione dei nuovi documenti, mantenendo le convenzioni già presenti nel repository:"
+            },
+            {
+              "title": "**Considerazioni progettuali finali**",
+              "level": 1,
+              "start": 1400,
+              "end": 1410,
+              "summary": "Le tre innovazioni che prioritizzerei nello sviluppo di ExMekh sono:"
+            }
+          ]
+        },
+        {
+          "path": "docs/roadmaps/qwen4-35b-q8-integration-20261209.md",
+          "sections": [
+            {
+              "title": "Roadmap ExMekh per Qwen4-35B-A3B Unsloth Q8_0 su CUDA",
+              "level": 1,
+              "start": 1,
+              "end": 240,
+              "summary": "**9 dicembre 2026 · Piano di migrazione e qualificazione.** Portare il profilo di prodotto `qwen4-35b` sul GGUF Unsloth `Q8_0`, mantenendo l’inferenza nativa ExMekh su RTX 3090 da 24 GiB (`sm_86`)."
+            },
+            {
+              "title": "1. Artefatti e decisione sul profilo",
+              "level": 2,
+              "start": 7,
+              "end": 23,
+              "summary": "La scelta iniziale è **`Q8_0` standard**."
+            },
+            {
+              "title": "2. Cosa ereditiamo dal Q6",
+              "level": 2,
+              "start": 24,
+              "end": 45,
+              "summary": "La base dell’audit è `feature/qwen4-35b` a `3531f716216aeadbaeca0fcd26a7e66b25137354`, con i report M8, il harness HTTP e le modifiche locali visibili il 9 dicembre."
+            },
+            {
+              "title": "3. DS4 di antirez, Strata e riferimenti numerici",
+              "level": 2,
+              "start": 46,
+              "end": 75,
+              "summary": "Revisione letta `807d81acad0eef16bf07fd2b15bc2c502b68e5e3`."
+            },
+            {
+              "title": "DS4 di antirez",
+              "level": 3,
+              "start": 48,
+              "end": 60,
+              "summary": "Revisione letta `807d81acad0eef16bf07fd2b15bc2c502b68e5e3`."
+            },
+            {
+              "title": "Strata",
+              "level": 3,
+              "start": 61,
+              "end": 68,
+              "summary": "Base `v0.2.29` alla revisione `3f72fa282604d2405e00a73c928c5076bc0c0df0`."
+            },
+            {
+              "title": "Transformers e llama.cpp/ggml",
+              "level": 3,
+              "start": 69,
+              "end": 75,
+              "summary": "Per ogni intervento e per ogni nuova discrepanza si ripete l’audit sui simboli effettivi di Transformers, Strata, llama.cpp/ggml, DS4 upstream e sul codice e i report locali prima della modifica."
+            },
+            {
+              "title": "4. Fasi di implementazione",
+              "level": 2,
+              "start": 76,
+              "end": 201,
+              "summary": "<a id=\"q8-00\"></a>"
+            },
+            {
+              "title": "Q8-00 · Congelare tre controlli e i dati",
+              "level": 3,
+              "start": 93,
+              "end": 104,
+              "summary": "**Gate.** Riproduzione A/A documentata, manifest Q8 verificato a revisione fissata, comandi R8 e corpus congelati."
+            },
+            {
+              "title": "Q8-01 · Loader, tipi e diagnostica",
+              "level": 3,
+              "start": 105,
+              "end": 115,
+              "summary": "**Gate.** Modello Q8 riconosciuto da inspect e CLI, coppia di shard provata, contratti del Q6 conservati."
+            },
+            {
+              "title": "Q8-02 · Percorso corretto e oracle indipendente",
+              "level": 3,
+              "start": 116,
+              "end": 127,
+              "summary": "**Gate.** CUDA decode/prefill Q8 e restore passano riferimento indipendente, casi di storage e risposta testuale a CLI e HTTP."
+            },
+            {
+              "title": "Q8-03 · Planner, I/O e profilo della 3090",
+              "level": 3,
+              "start": 128,
+              "end": 139,
+              "summary": "**Gate.** Policy, chunk e contesto operativo dichiarati con memoria osservata e margine riproducibile, niente swap nel profilo target e fallback verificato a budget ridotto."
+            },
+            {
+              "title": "Q8-04 · Turni nuovi, restore, edit e traffico di checkpoint",
+              "level": 3,
+              "start": 140,
+              "end": 149,
+              "summary": "**Gate.** In un ripristino Q8 omogeneo la frontiera produce gli stessi logit e ID del replay."
+            },
+            {
+              "title": "Q8-05 · Prefill e decode CUDA guidati dal profilo",
+              "level": 3,
+              "start": 150,
+              "end": 161,
+              "summary": "**Gate.** I contatori provano che il dispatch candidato è entrato in funzione."
+            },
+            {
+              "title": "Q8-06 · QSA a contesto lungo",
+              "level": 3,
+              "start": 162,
+              "end": 171,
+              "summary": "**Gate.** Stessa frontiera replay/restore e nessun superamento del budget al contesto di prodotto."
+            },
+            {
+              "title": "Q8-07 · Verifier, nuovo MTP, lookup e DFlash2",
+              "level": 3,
+              "start": 172,
+              "end": 181,
+              "summary": "**Gate.** Qualifica indipendente del target dopo rifiuto e rewind."
+            },
+            {
+              "title": "Q8-08 · Prodotto, visione, agent e rollback",
+              "level": 3,
+              "start": 182,
+              "end": 193,
+              "summary": "**Gate.** Aggiornamento reale Q6 → Q8 con history, vision e strumenti disponibili, avvio CLI e servizi verificati, prova di rollback con continuazione ricostruita dalla conversazione e usabilità confermata sulla 3090."
+            },
+            {
+              "title": "Q8-09 · Pubblicare il bundle e spostare l’alias",
+              "level": 3,
+              "start": 194,
+              "end": 201,
+              "summary": "**Gate.** Esiste una configurazione QA riproducibile RTX 3090 con log e manifest, correttezza R8 verificata, qualità e prestazioni misurate contro A6, miglioramenti attribuiti contro A8, migrazione e rollback eseguiti."
+            },
+            {
+              "title": "5. Protocollo e registro",
+              "level": 2,
+              "start": 202,
+              "end": 225,
+              "summary": "Usare due bracci A/A prima di attribuire miglioramenti."
+            },
+            {
+              "title": "6. Registro di implementazione",
+              "level": 2,
+              "start": 226,
+              "end": 240,
+              "summary": "Audit e gate numerici Q8 · Misure CUDA e confronti A/B"
             }
           ]
         },

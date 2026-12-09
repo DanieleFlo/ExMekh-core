@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import importlib.util
 import array
 import copy
+import importlib.util
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -15,12 +16,44 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location(
-    "perf_harness", ROOT / "tools" / "perf_harness.py"
-)
-assert SPEC and SPEC.loader
-HARNESS = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(HARNESS)
+sys.path.insert(0, str(ROOT / "tools"))
+
+import bench_qwen4_http
+import perf_harness as HARNESS
+
+
+class Qwen4HttpBenchmarkTests(unittest.TestCase):
+    def test_incomplete_stream_is_rejected(self) -> None:
+        stream = io.BytesIO(
+            b'data: {"choices":[{"delta":{"content":"1"}}]}\n'
+            b'data: {"usage":{"prompt_tokens":12,"completion_tokens":1}}\n'
+        )
+        with (
+            patch.object(bench_qwen4_http.urllib.request, "urlopen", return_value=stream),
+            self.assertRaisesRegex(RuntimeError, "finish reason"),
+        ):
+            bench_qwen4_http.completion("http://localhost", "qwen4", "cold_process", "Count")
+
+    def test_single_token_response_has_no_decode_rate(self) -> None:
+        stream = io.BytesIO(
+            b'data: {"choices":[{"delta":{"content":"1"},"finish_reason":"stop"}]}\n'
+            b'data: {"usage":{"prompt_tokens":12,"completion_tokens":1}}\n'
+        )
+        with patch.object(bench_qwen4_http.urllib.request, "urlopen", return_value=stream):
+            request = bench_qwen4_http.completion("http://localhost", "qwen4", "cold_process", "Count")
+        self.assertIsNone(request["tokens_after_first_per_second"])
+
+    def test_pairs_with_different_output_lengths_are_marked(self) -> None:
+        phases = bench_qwen4_http.REQUEST_PHASES
+        left = {"requests": [
+            {"phase": phase, "finish_reason": "length",
+             "usage": {"prompt_tokens": 12, "completion_tokens": 64}}
+            for phase in phases
+        ]}
+        right = copy.deepcopy(left)
+        right["requests"][1]["usage"]["completion_tokens"] = 9
+        right["requests"][1]["finish_reason"] = "stop"
+        self.assertEqual(bench_qwen4_http.mismatched_phases(left, right), ["warm_weights"])
 
 
 class PerfHarnessTests(unittest.TestCase):

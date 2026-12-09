@@ -511,7 +511,7 @@ test-qwen4-cuda: tests/test_qwen4_cuda
 
 .PHONY: test-qwen4-35b
 test-qwen4-35b: ds4
-	@test -n "$(QWEN4_35B_MODEL)" || { echo "Set QWEN4_35B_MODEL to the first Unsloth UD-Q6_K_XL GGUF shard."; exit 2; }
+	@test -n "$(QWEN4_35B_MODEL)" || { echo "Set QWEN4_35B_MODEL to the first Unsloth Q8_0 GGUF shard."; exit 2; }
 	python3 tests/test_qwen4_35b_live.py --model "$(QWEN4_35B_MODEL)"
 endif
 

@@ -53,7 +53,7 @@ q6=UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL
 
 hf download "$quant" "${q6}-00001-of-00002.gguf" \
   "${q6}-00002-of-00002.gguf" mmproj-F16.gguf --revision "$rev" --local-dir "$artifacts"
-python3 "$oracle" verify "$quant" "$artifacts"
+python3 "$oracle" verify "$quant" "$artifacts" --quant UD-Q6_K_XL
 
 llama-server -m "$artifacts/${q6}-00001-of-00002.gguf" \
   --mmproj "$artifacts/mmproj-F16.gguf" -c 4096 -ngl 0 --no-mmproj-offload \
@@ -66,9 +66,9 @@ contesto 4096, projector F16 e speculative decoding disattivato.
 
 ```bash
 python3 "$oracle" llama.cpp --url http://127.0.0.1:8081 --out "$artifacts/llama-q6.json" \
-  --max-tokens 2 --timeout 360
+  --model-dir "$artifacts" --quant UD-Q6_K_XL --max-tokens 2 --timeout 360
 python3 "$oracle" inferssd --url http://127.0.0.1:8082 --out "$artifacts/inferssd-q6.json" \
-  --max-tokens 2 --timeout 360
+  --model-dir "$artifacts" --quant UD-Q6_K_XL --max-tokens 2 --timeout 360
 python3 "$oracle" compare "$artifacts/llama-q6.json" "$artifacts/inferssd-q6.json"
 ```
 
