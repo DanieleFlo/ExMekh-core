@@ -87,9 +87,8 @@ class ManagedMemoryTests(unittest.TestCase):
 
     def test_cuda_limit_is_maximal_and_vision_uses_the_same_budget(self):
         host = self.cuda_host()
-        model = MODELS["qwen27"]
-        weights = model["artifact"].size
-        vision = model["vision"].size
+        weights = ModelCatalog.model_size("qwen27")
+        vision = ModelCatalog.vision_file("qwen27").size
         mode = next(item for item in modes("qwen27", host) if item["mode_id"] == "vram")
         limit = mode["estimated_max_context_tokens"]
         self.assertEqual(mode["recommended_context_tokens"], limit)
@@ -154,9 +153,8 @@ class ManagedMemoryTests(unittest.TestCase):
 
     def test_flash_cuda_streaming_uses_available_vram_and_ram(self):
         host = {**self.cuda_host(), "ram_available_bytes": 24 * GIB}
-        flash = MODELS["flash"]
-        weights = flash["artifact"].size
-        vision = flash["vision"].size
+        weights = ModelCatalog.model_size("flash")
+        vision = ModelCatalog.vision_file("flash").size
         option = next(
             item for item in modes("flash", host) if item["mode_id"] == "tiered"
         )
@@ -464,10 +462,10 @@ class ManagedMemoryTests(unittest.TestCase):
             "metal": {"working_set_bytes": 18 * GIB, "max_buffer_bytes": 2 * GIB},
             "devices": [],
         }
-        weights = MODELS["qwen27"]["artifact"].size
+        weights = ModelCatalog.model_size("qwen27")
         resident = max_context("qwen27", "unified", host, weights)
         stream = max_context("qwen27", "ssd", host, weights)
-        flash_weights = MODELS["flash"]["artifact"].size
+        flash_weights = ModelCatalog.model_size("flash")
         self.assertGreater(resident, 4096)
         self.assertGreater(stream, resident)
         self.assertGreater(max_context("flash", "ssd", host, flash_weights), 8192)
@@ -507,7 +505,7 @@ class ManagedMemoryTests(unittest.TestCase):
         )
 
     def test_replacement_recovers_only_memory_of_the_worker_on_the_same_gpu(self):
-        weights = MODELS["qwen27"]["artifact"].size
+        weights = ModelCatalog.model_size("qwen27")
         profile = ModelCatalog.parse_profile(
             {"model_id": "qwen27", "mode_id": "vram", "context_tokens": 16384}
         )
@@ -545,7 +543,7 @@ class ManagedMemoryTests(unittest.TestCase):
             "ram_available_bytes": 6 * GIB,
         }
         replacement = ReplacementMemory.observed(
-            cold, active, profile, MODELS["flash"]["artifact"].size, 0
+            cold, active, profile, ModelCatalog.model_size("flash"), 0
         )
         with (
             patch.object(HardwareProbe, "worker_vram", return_value=18 * GIB),
@@ -575,7 +573,7 @@ class ManagedMemoryTests(unittest.TestCase):
             "ram_stream_available_bytes": 13 * GIB,
         }
         replacement = ReplacementMemory.observed(
-            cold, active, profile, MODELS["flash"]["artifact"].size, 0, device_bytes=GIB
+            cold, active, profile, ModelCatalog.model_size("flash"), 0, device_bytes=GIB
         )
         warm = {
             **active,
@@ -625,7 +623,7 @@ class ManagedMemoryTests(unittest.TestCase):
         self.assertEqual(len(host["devices"]), 2)
         device = cuda_device(host)
         self.assertEqual(device["uuid"], "GPU-second")
-        weights = MODELS["qwen27"]["artifact"].size
+        weights = ModelCatalog.model_size("qwen27")
         limit = max_context("qwen27", "vram", host, weights)
         self.assertEqual(
             limit, max_context("qwen27", "vram", self.cuda_host(), weights)
@@ -1021,18 +1019,18 @@ class ManagedCoreTests(unittest.TestCase):
         }
         entered = threading.Event()
         release = threading.Event()
-        remove_file = PinnedStore.remove
+        remove_files = PinnedStore.remove_all
 
-        def remove(store, item):
+        def remove(store, items):
             entered.set()
             release.wait(5)
-            remove_file(store, item)
+            remove_files(store, items)
 
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(Core, "host", return_value=host),
-            patch.object(PinnedStore, "remove", remove),
-            patch.dict(MODELS["qwen27"], artifact=artifact),
+            patch.object(PinnedStore, "remove_all", remove),
+            patch.dict(MODELS["qwen27"], artifacts=(artifact,)),
         ):
             root = Path(directory)
             core = Core(root / "state", root / "gguf", "cuda")
@@ -1096,7 +1094,7 @@ class ManagedCoreTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as directory,
             patch.dict(
                 MODELS,
-                {"qwen27": {**MODELS["qwen27"], "artifact": model, "vision": vision}},
+                {"qwen27": {**MODELS["qwen27"], "artifacts": (model,), "vision": vision}},
             ),
             patch.object(
                 Core, "host", side_effect=[enough, enough, reduced, reduced, reduced]
@@ -1154,7 +1152,7 @@ class ManagedCoreTests(unittest.TestCase):
 
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch.dict(MODELS["qwen27"], artifact=model, mtp=mtp),
+            patch.dict(MODELS["qwen27"], artifacts=(model,), mtp=mtp),
             patch.object(Core, "host", return_value=host),
             patch.dict(os.environ, {"DS4_MANAGED_SERVER_BIN": sys.executable}),
             patch.object(NativeWorker, "is_running", return_value=True),
@@ -1745,7 +1743,7 @@ with socket.socket(fileno=int(os.environ["DS4_MANAGED_LISTENER_FD"])) as listene
             tempfile.TemporaryDirectory() as directory,
             patch.object(Core, "host", return_value=host),
             patch.dict(
-                MODELS["qwen4-35b"], artifact=shard1, shards=(shard1, shard2)
+                MODELS["qwen4-35b"], artifacts=(shard1, shard2)
             ),
             patch.object(
                 PinnedStore, "_download", autospec=True, side_effect=fake_download
@@ -1868,7 +1866,7 @@ with socket.socket(fileno=int(os.environ["DS4_MANAGED_LISTENER_FD"])) as listene
             tempfile.TemporaryDirectory() as directory,
             patch.object(Core, "host", return_value=host),
             patch.dict(
-                MODELS["qwen4-35b"], artifact=shard1, shards=(shard1, shard2)
+                MODELS["qwen4-35b"], artifacts=(shard1, shard2)
             ),
             patch.object(
                 PinnedStore, "_download", autospec=True, side_effect=fake_download

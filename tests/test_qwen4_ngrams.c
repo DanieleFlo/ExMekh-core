@@ -82,6 +82,7 @@ static void expect_split_open_failure(const char *backbone, const char *ple) {
 }
 
 static void test_split_ple(void) {
+    enum { GGUF_MOSTLY_Q8_0 = 7, GGUF_MOSTLY_Q6_K = 18 };
     char dir[] = "/tmp/ds4-qwen-ple-XXXXXX";
     assert(mkdtemp(dir));
     char backbone[128], shard[128], override[128];
@@ -89,7 +90,7 @@ static void test_split_ple(void) {
     snprintf(shard, sizeof(shard), "%s/model-00002-of-00002.gguf", dir);
     snprintf(override, sizeof(override), "%s/replacement.gguf", dir);
     const uint32_t row = 32000000;
-    split_backbone_fixture(backbone, 18);
+    split_backbone_fixture(backbone, GGUF_MOSTLY_Q8_0);
     split_ple_fixture(shard, 1, 2, 2, row + 1, 0x3c00);
     split_ple_fixture(override, 0, 1, 882, row + 1, 0x4000);
     ds4_model m;
@@ -124,7 +125,7 @@ static void test_split_ple(void) {
     model_open_with_ple(&m, backbone, override, false, false);
     model_close(&m);
 
-    split_backbone_fixture(backbone, 15);
+    split_backbone_fixture(backbone, GGUF_MOSTLY_Q6_K);
     expect_split_open_failure(backbone, override);
     assert(!unlink(override) && !unlink(backbone) && !rmdir(dir));
 }

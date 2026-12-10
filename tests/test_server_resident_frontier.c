@@ -185,7 +185,7 @@ int main(int argc, char **argv) {
     REQUIRE(fputc(last_byte ^ 1, checkpoint) != EOF);
     REQUIRE(fclose(checkpoint) == 0);
     REQUIRE(ds4_session_sync(session, &prompt, err, sizeof(err)) == 0);
-    REQUIRE(!skill_frame_restore(&slot, slot.skills, NULL, err, sizeof(err)));
+    REQUIRE(!skill_frame_restore(&srv, &slot, slot.skills, NULL, err, sizeof(err)));
     REQUIRE(ds4_session_pos(session) == prompt.len);
     REQUIRE(ds4_session_copy_logits(session, actual, vocab) == vocab);
     REQUIRE(memcmp(expected, actual, (size_t)vocab * sizeof(float)) == 0);
@@ -196,7 +196,7 @@ int main(int argc, char **argv) {
     REQUIRE(fclose(checkpoint) == 0);
     err[0] = '\0';
     REQUIRE(ds4_session_sync(session, &unrelated, err, sizeof(err)) == 0);
-    REQUIRE(skill_frame_restore(&slot, slot.skills, NULL, err, sizeof(err)));
+    REQUIRE(skill_frame_restore(&srv, &slot, slot.skills, NULL, err, sizeof(err)));
     REQUIRE(ds4_session_sync(session, &prompt, err, sizeof(err)) == 0);
     REQUIRE(ds4_session_copy_logits(session, actual, vocab) == vocab);
     REQUIRE(memcmp(expected, actual, (size_t)vocab * sizeof(float)) == 0);
