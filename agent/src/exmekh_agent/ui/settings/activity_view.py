@@ -1,6 +1,5 @@
 """Follow Core startup and show the rest of the operation history."""
 
-import asyncio
 from datetime import UTC, tzinfo
 
 from nicegui import ui
@@ -27,6 +26,7 @@ from exmekh_agent.ui.settings.core_views import (
     action_link,
     block,
     browser_timezone,
+    fact,
     job_controls,
     notify_error,
     page,
@@ -44,6 +44,29 @@ OPERATION_LABELS = {
     "import": "verify_local_file",
     "remove": "operation_remove",
     "discard": "discard_partial_download",
+}
+ACTIVATION_PHASES = (
+    ("startup_check_profile", {"checking_profile"}),
+    ("startup_prepare_files", {"downloading", "verifying", "preparing_assets"}),
+    ("startup_prepare_server", {"building_worker"}),
+    ("startup_finish_requests", {"draining"}),
+    ("startup_load_weights", {"opening_model"}),
+    ("startup_initialize_chat", {"initializing_runtime", "ready"}),
+)
+CHECKLIST_ICONS = {
+    "done": "check_circle",
+    "current": "pending",
+    "pending": "radio_button_unchecked",
+    "stopping": "pending",
+    "stopped": "stop_circle",
+    "failed": "error_outline",
+}
+MEMORY_MODES = {
+    "vram": "memory_mode_vram",
+    "ram": "memory_mode_ram",
+    "unified": "memory_mode_unified",
+    "tiered": "memory_mode_tiered",
+    "ssd": "memory_mode_ssd",
 }
 
 
@@ -77,7 +100,7 @@ async def _activity_view(
     startup: tuple[CoreStatus, CoreJob | None] | None = None
     page = 0
     history_filter = "all"
-    file_details: dict[str, bool] = {}
+    expanded_details: dict[tuple[str, str], bool] = {}
     timezone: tzinfo = UTC
     startup_panel = ui.column().classes(STYLES["classes.w_full_gap_4"])
     startup_panel.set_visibility(False)
@@ -107,12 +130,22 @@ async def _activity_view(
                     timestamp = ui_text("system_settings.operation_date_unavailable")
                 ui.label(timestamp).classes(STYLES["classes.activity_date"])
             progress(job, details=True)
+            if job.is_activation:
+                with ui.expansion(
+                    ui_text("system_settings.startup_checklist"),
+                    value=expanded_details.get((job.id, "startup"), False),
+                    on_value_change=lambda event: expanded_details.update(
+                        {(job.id, "startup"): event.value}
+                    ),
+                ).classes(STYLES["classes.w_full"]):
+                    _startup_profile(job.profile or {})
+                    _startup_checklist(job)
             if job.files:
                 with ui.expansion(
                     ui_text("system_settings.model_files_activity"),
-                    value=file_details.get(job.id, False),
-                    on_value_change=lambda event: file_details.update(
-                        {job.id: event.value}
+                    value=expanded_details.get((job.id, "files"), False),
+                    on_value_change=lambda event: expanded_details.update(
+                        {(job.id, "files"): event.value}
                     ),
                 ).classes(STYLES["classes.w_full"]):
                     transfer_queue(job)
@@ -235,8 +268,10 @@ async def _activity_view(
             ),
             reverse=True,
         )
-        for job_id in file_details.keys() - {job.id for job in jobs}:
-            del file_details[job_id]
+        visible_job_ids = {job.id for job in jobs}
+        for key in list(expanded_details):
+            if key[0] not in visible_job_ids:
+                del expanded_details[key]
         had_active_jobs = bool(active_jobs)
         if active != active_jobs:
             active_jobs = active
@@ -270,22 +305,13 @@ async def _activity_view(
             if status is None:
                 raise CoreProblem(connection.detail)
             show_connection(badge, "connected")
-            selected = status.job_id or tracked_job
-            jobs, activation = await asyncio.gather(
-                client.jobs(), client.activation(status, selected)
-            )
-            if status.error and activation is None:
-                activation = next(
-                    (
-                        job
-                        for job in jobs
-                        if job.kind in {"apply", "restore"}
-                        and job.error == status.error
-                    ),
-                    None,
-                )
+            jobs = await client.jobs()
+            activation = await client.activation(status, tracked_job, jobs=jobs)
             if follow:
-                tracked_job = selected
+                if activation:
+                    tracked_job = activation.id
+                elif status.startup_job_id:
+                    tracked_job = status.startup_job_id
                 if (
                     status.ready_profile
                     and not status.error
@@ -359,6 +385,81 @@ async def _activity_view(
     await refresh()
 
 
+def _startup_profile(profile: dict) -> None:
+    if not profile:
+        return
+    with ui.column().classes(STYLES["classes.startup_profile"]):
+        subheading(ui_text("system_settings.selected_startup_profile"))
+        if mode := profile.get("mode_id"):
+            label = MEMORY_MODES.get(mode)
+            fact(
+                ui_text("system_settings.memory_mode"),
+                ui_text(f"system_settings.{label}") if label else mode,
+            )
+        if tokens := profile.get("context_tokens"):
+            fact(ui_text("system_settings.context"), f"{tokens:,} tokens")
+        if isinstance(profile.get("mtp"), bool):
+            fact(
+                ui_text("system_settings.mtp"),
+                ui_text(
+                    "system_settings.profile_feature_enabled"
+                    if profile["mtp"]
+                    else "system_settings.profile_feature_disabled"
+                ),
+            )
+        features = [FEATURES.get(key, key) for key in profile.get("features", [])]
+        fact(
+            ui_text("system_settings.optional_features"),
+            ", ".join(features) or ui_text("system_settings.chat_only"),
+        )
+
+
+def _startup_checklist(job: CoreJob | None) -> None:
+    phase = job.loading_phase if job else "checking_profile"
+    recovering = job is not None and job.phase == "rolling_back"
+    current = next(
+        (
+            index
+            for index, (_, phases) in enumerate(ACTIVATION_PHASES)
+            if phase in phases
+        ),
+        -1,
+    )
+    if job and (job.state == "completed" or phase == "completed"):
+        current = len(ACTIVATION_PHASES)
+    label = ui_text("system_settings.startup_checklist")
+    with (
+        ui.element("ol")
+        .classes(STYLES["classes.startup_checklist"])
+        .props(f'aria-label="{label}"')
+    ):
+        for index, (step, _) in enumerate(ACTIVATION_PHASES):
+            state = "pending"
+            if index < current:
+                state = "done"
+            elif index == current:
+                if recovering or (job and job.state in {"cancelled", "interrupted"}):
+                    state = "stopped"
+                elif job and job.state == "cancelling":
+                    state = "stopping"
+                elif job and job.failed:
+                    state = "failed"
+                else:
+                    state = "current"
+            with (
+                ui.element("li")
+                .classes(STYLES["classes.startup_step"])
+                .props(f'data-state="{state}"') as item
+            ):
+                if state == "current":
+                    item.props(STYLES["props.aria_current_step"])
+                ui.icon(CHECKLIST_ICONS[state]).props(STYLES["props.decorative_icon"])
+                ui.label(ui_text(f"system_settings.{step}"))
+                ui.label(ui_text(f"system_settings.startup_step_{state}")).classes(
+                    STYLES["classes.startup_step_state"]
+                )
+
+
 def _render_startup(
     client: CoreClient,
     destination: str,
@@ -371,10 +472,11 @@ def _render_startup(
         status.error if not job or not job.active else None
     )
     preparing = job and job.preparing_files
-    if failure or (job and job.state == "failed"):
-        title = "core_startup_failed"
-    elif job and job.state in {"cancelled", "interrupted"}:
+    profile = (job.profile if job else None) or status.profile_configuration()
+    if job and job.state in {"cancelled", "interrupted"}:
         title = f"core_startup_{job.state}"
+    elif failure or (job and job.failed):
+        title = "core_startup_failed"
     else:
         title = "model_files" if preparing else "core_startup"
     with ui.column().classes(STYLES["classes.surface"]):
@@ -386,13 +488,17 @@ def _render_startup(
                 ui.label(job.model_name or job.model_id).classes(
                     STYLES["classes.item_detail"]
                 )
+                job_controls(client, job)
+                if not (preparing and job.files) or job.state == "cancelling":
+                    progress(job, details=bool(preparing), show_error=False)
                 if preparing and job.files:
                     transfer_queue(job)
-                else:
-                    progress(job, details=bool(preparing), show_error=False)
-                job_controls(client, job)
             elif status.state == "starting":
                 ui.label(ui_text("system_settings.checking_saved_profile"))
+            if job or status.state == "starting":
+                subheading(ui_text("system_settings.startup_checklist"))
+                _startup_checklist(job)
+            _startup_profile(profile)
             if failure:
                 ui.label(failure["message"]).classes(STYLES["classes.text_negative"])
             for feature, error in status.feature_errors.items():
@@ -406,7 +512,11 @@ def _render_startup(
                         lambda: ui.navigate.to(destination),
                         tone="accent",
                     )
-                if status.saved_profile and not status.job_id and not status.chat_ready:
+                if (
+                    status.saved_profile
+                    and not status.startup_job_id
+                    and not status.chat_ready
+                ):
 
                     async def restore() -> None:
                         try:
@@ -425,8 +535,7 @@ def _render_startup(
                 action_link(
                     ui_text("system_settings.configure_startup"),
                     profile_link(
-                        (job.profile if job else None)
-                        or status.profile_configuration(),
+                        profile,
                         destination,
                         startup_job=job.id if job else "",
                     ),

@@ -462,7 +462,7 @@ async def system_settings(
         and not status.chat_ready
         and status.state in {"starting", "error"}
     ):
-        startup_job = status.job_id or ""
+        startup_job = status.startup_job_id or ""
     with page(
         SETTINGS[section],
         "",
@@ -582,14 +582,14 @@ async def _server_overview(
                     startup_job=startup_job,
                 ),
             )
-            if status.job_id or status.error:
+            if status.startup_job_id or status.error:
                 action_link(
                     ui_text(
                         "system_settings.view_startup"
-                        if status.job_id
+                        if status.startup_job_id
                         else "system_settings.review_startup_error"
                     ),
-                    activity_link(destination, status.job_id or ""),
+                    activity_link(destination, status.startup_job_id or ""),
                 )
         inference_activity(client, status)
 

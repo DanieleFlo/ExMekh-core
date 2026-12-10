@@ -58,18 +58,21 @@ def _checkpoint_storage() -> None:
         result = ui.column().classes(STYLES["classes.w_full_gap_1"])
 
     async def load() -> None:
+        view = ui.context.client
         with result:
             loading = ui.label(ui_text("system_settings.checking_checkpoints"))
         try:
             client = CoreClient()
             storage = await client.checkpoint_storage()
         except CoreProblem as error:
-            loading.set_text(
-                ui_text("system_settings.checkpoint_storage_unsupported")
-                if error.status == 404
-                else str(error)
-            )
-        else:
+            if not view.is_deleted:
+                loading.set_text(
+                    ui_text("system_settings.checkpoint_storage_unsupported")
+                    if error.status == 404
+                    else str(error)
+                )
+            return
+        if not view.is_deleted:
             result.clear()
             with result:
                 if storage.policy is not None:

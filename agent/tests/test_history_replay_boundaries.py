@@ -1,5 +1,4 @@
 from dataclasses import replace
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -36,7 +35,6 @@ from exmekh_agent.exmekh_bridge.history.image_input import (
     user_content,
 )
 from exmekh_agent.exmekh_bridge.history.recorded_history import RecordedHistory
-from exmekh_agent.exmekh_bridge.history.recorded_output import RecordedToolOutput
 from exmekh_agent.exmekh_bridge.models import (
     ChatMessage,
     QueuedMessage,
@@ -143,15 +141,6 @@ def test_skill_prompt_requires_a_matching_open_call_and_nonempty_result():
     ):
         recorded = RecordedHistory([], [{**skill, "history": history}])
         assert recorded.skill_prompt_for_call("skill-call") is None
-
-
-def test_malformed_argument_envelope_is_not_reported_as_rendering_arguments(
-    monkeypatch,
-):
-    envelope = SimpleNamespace(field=Mock(side_effect=ValueError("Invalid arguments")))
-    monkeypatch.setattr(XmlHeader, "parse_content", lambda _text: envelope)
-    assert not RecordedToolOutput.has_arguments("<header>invalid</header>output")
-    envelope.field.assert_called_once_with("args/*")
 
 
 def test_restore_node_history_surfaces_invalid_active_frames():

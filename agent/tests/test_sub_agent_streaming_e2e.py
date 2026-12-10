@@ -116,12 +116,11 @@ async def test_sub_agent_streaming_zero_flicker_skills_outputs_and_child_view(
                     body = card.locator(".sub-agent-activity")
                     await expect(body).to_be_visible(timeout=10000)
 
-                    # No duplicate opening file-processing or echoed root exit_agent tool cards.
-                    await expect(
-                        body.locator(".tool-event-card").filter(
-                            has_text="Tool: file-processing"
-                        )
-                    ).to_have_count(0)
+                    opening_tool = body.locator(".tool-event-card").filter(
+                        has_text="Tool: file-processing"
+                    )
+                    await expect(opening_tool).to_have_count(1)
+                    await expect(opening_tool).to_be_hidden()
                     await expect(
                         body.locator("> div > .tool-event-card").filter(
                             has_text="Tool: exit_agent"
@@ -150,6 +149,11 @@ async def test_sub_agent_streaming_zero_flicker_skills_outputs_and_child_view(
                     await skill_card.get_by_role(
                         "button", name="Show skill file-processing"
                     ).click()
+                    await expect(opening_tool).to_be_visible()
+                    await opening_tool.click()
+                    await expect(
+                        opening_tool.locator("+ div .tool-output-panel .output-text")
+                    ).to_be_visible()
                     new_file_card = skill_card.locator(".tool-event-card").filter(
                         has_text="Tool: new-file"
                     )
@@ -281,12 +285,15 @@ async def test_skill_exit_ui_stays_completed_when_return_request_fails(
                     )
                     await header.click()
 
-                    # Opening deep-thinking tool is not duplicated inside the skill body.
-                    await expect(
-                        skill_card.locator(".tool-event-card").filter(
-                            has_text="Tool: deep-thinking"
-                        )
-                    ).to_have_count(0)
+                    opening_tool = skill_card.locator(".tool-event-card").filter(
+                        has_text="Tool: deep-thinking"
+                    )
+                    await expect(opening_tool).to_have_count(1)
+                    await opening_tool.click()
+                    opening_output = opening_tool.locator("+ div .tool-output-panel")
+                    await expect(opening_output.locator(".output-text")).to_contain_text(
+                        "Check the next uncertain claim"
+                    )
                     exit_card = skill_card.locator(".tool-event-card").filter(
                         has_text="Tool: exit_agent"
                     )

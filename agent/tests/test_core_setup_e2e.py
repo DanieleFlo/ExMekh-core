@@ -152,6 +152,13 @@ def core_http():
             if self.path == "/v1/manage/checkpoints/settings":
                 cache_policy.update(payload)
                 self.reply(cache_policy)
+            elif self.path == "/v1/manage/jobs/load-1/actions" and payload == {
+                "action": "cancel"
+            }:
+                job = jobs["load-1"]
+                assert "cancel" in job["allowed_actions"]
+                job.update(state="cancelling", allowed_actions=[])
+                self.reply(job)
             elif self.path == "/v1/manage/plans":
                 assert payload == state.get("expected_profile", PROFILE)
                 missing = 0 if catalog["models"][0]["installed"] else 1000
@@ -806,6 +813,67 @@ async def test_cancelled_startup_shows_its_final_download_queue(tmp_path, core_h
                 await browser.close()
 
 
+@pytest.mark.parametrize("restore_failed", [False, True])
+async def test_activity_shows_selected_profile_and_stops_native_loading(
+    tmp_path, core_http, restore_failed
+):
+    base_url, state, jobs, _ = core_http
+    job = jobs["load-1"] = {
+        **ACTIVITY,
+        "model_name": "Qwen4 35B",
+        "profile": {**PROFILE, "mtp": True, "features": ["vision"]},
+        "allowed_actions": ["cancel"],
+    }
+    state.update(state="starting", job_id="load-1")
+    with BrowserTestServer(tmp_path, environment={"BASE_URL": base_url}) as agent_url:
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch()
+            try:
+                page = await browser.new_page(viewport={"width": 390, "height": 844})
+                await page.goto(f"{agent_url.rstrip('/')}/startup?job=load-1")
+                profile = page.locator(".core-startup-profile")
+                await expect(profile.get_by_text("Fully in VRAM")).to_be_visible()
+                await expect(profile.get_by_text("4,096 tokens")).to_be_visible()
+                await expect(profile.get_by_text("Enabled", exact=True)).to_be_visible()
+                await expect(
+                    profile.get_by_text("Analyze images in chat", exact=True)
+                ).to_be_visible()
+                steps = page.get_by_role("list", name="Startup checklist").get_by_role(
+                    "listitem"
+                )
+                await expect(steps.nth(1)).to_contain_text("Done")
+                await expect(steps.nth(4)).to_have_attribute("aria-current", "step")
+                await expect(steps.nth(5)).to_contain_text("Pending")
+                await page.get_by_role("button", name="Stop model loading").click()
+                await expect(page.get_by_text("Cancelling", exact=True)).to_be_visible()
+                assert job["state"] == "cancelling"
+                job["state"] = "cancelled"
+                if restore_failed:
+                    error = {
+                        "code": "WORKER_RESTORE_FAILED",
+                        "message": "Core could not restore the previous worker.",
+                    }
+                    job["error"] = error
+                    state.update(
+                        state="error", job_id=None, error=error, saved_profile=PROFILE
+                    )
+                    await expect(
+                        page.get_by_text(error["message"], exact=True)
+                    ).to_be_visible()
+                    await expect(
+                        page.get_by_role("button", name="Retry saved profile")
+                    ).to_be_visible()
+                else:
+                    state.update(state="empty", job_id=None)
+                await expect(page.get_by_text("Core startup cancelled")).to_be_visible()
+                await expect(steps.nth(4)).to_contain_text("Stopped")
+                assert await page.evaluate(
+                    "document.documentElement.scrollWidth <= innerWidth"
+                )
+            finally:
+                await browser.close()
+
+
 @pytest.mark.parametrize("installed", [False, True], ids=["empty", "downloaded"])
 async def test_startup_gate_remounts_and_settings_are_separate(
     tmp_path, core_http, installed
@@ -949,7 +1017,9 @@ async def test_startup_gate_remounts_and_settings_are_separate(
                     browser_page.get_by_text("7 s elapsed", exact=False)
                 ).to_be_visible()
                 await expect(
-                    browser_page.get_by_text("66.7% of milestones", exact=False)
+                    browser_page.get_by_text(
+                        "66.7% of native startup milestones", exact=False
+                    )
                 ).to_be_visible()
                 await expect(
                     browser_page.get_by_text(

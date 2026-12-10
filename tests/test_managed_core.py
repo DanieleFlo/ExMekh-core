@@ -45,9 +45,9 @@ from managed_memory import (
     max_context,
     prefill_rows,
 )
-from managed_server import Core
+from managed_server import Core, PreparedProfile
 from managed_startup import StartupEstimate
-from managed_worker import NativeLaunch, NativeModel, NativeWorker
+from managed_worker import NativeLaunch, NativeModel, NativeWorker, Stopped
 from qwen_flash_launcher import (
     FLASH_CUDA_STANDARD,
     QWEN4_35B_CUDA_STANDARD,
@@ -997,6 +997,121 @@ class ManagedCoreTests(unittest.TestCase):
             finally:
                 core.close()
 
+    def test_cancel_startup_keeps_or_restores_the_previous_worker(self):
+        profile = {
+            "model_id": "qwen27",
+            "mode_id": "vram",
+            "context_tokens": 512,
+            "features": [],
+            "mtp": False,
+        }
+        previous = NativeLaunch(("previous-worker",))
+        target = NativeLaunch(("new-worker",))
+
+        cases = (
+            ("draining", False),
+            ("initializing_runtime", False),
+            ("initializing_runtime", True),
+        )
+        for phase, restore_fails in cases:
+            with (
+                self.subTest(phase=phase, restore_fails=restore_fails),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                core = Core(root / "state", root / "models", "cuda")
+                previous_profile = {**profile, "context_tokens": 1024}
+                core._active = {**previous_profile, "api_model": "previous-model"}
+                core._previous_launch = (previous, previous_profile)
+                core._saved = profile
+                core._inflight = int(phase == "draining")
+                launched = []
+                recovery_snapshots = []
+
+                def start(launch, report, check):
+                    launched.append(launch)
+                    if launch == target:
+                        report("initializing_runtime", 0)
+                        deadline = time.monotonic() + 5
+                        while time.monotonic() < deadline:
+                            check()
+                            time.sleep(0.01)
+                        self.fail("Native startup did not receive cancellation")
+                    check()
+                    if restore_fails:
+                        recovery_snapshots.append(core.get_jobs(key))
+                        raise Problem("WORKER_START_FAILED", "Previous worker failed")
+                    return NativeModel("previous-model", "test", frozenset({"chat"}))
+
+                def apply(job, restore):
+                    prepared = PreparedProfile(profile, root / "model.gguf", {})
+                    core._activate_profile(job, profile, prepared, "cuda")
+
+                with (
+                    patch.object(core, "_apply", side_effect=apply),
+                    patch.object(
+                        core, "host", return_value={"backend": "cuda", "devices": []}
+                    ),
+                    patch.object(core, "_revalidate_prepared"),
+                    patch.object(core, "_prepared_launch", return_value=target),
+                    patch.object(core._worker, "start", side_effect=start),
+                    patch.object(core._worker, "is_running", return_value=True),
+                    patch("managed_server.build_native_server"),
+                ):
+                    try:
+                        key = core.submit({"kind": "restore"})["id"]
+                        deadline = time.monotonic() + 5
+                        while core.get_jobs(key)["phase"] != phase:
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(0.01)
+                        self.assertEqual(
+                            core.get_jobs(key)["allowed_actions"], ["cancel"]
+                        )
+                        with ServerFixture(
+                            ManagedHTTP(("127.0.0.1", 0), core, None)
+                        ) as base:
+                            request = urllib.request.Request(
+                                f"{base}/v1/manage/jobs/{key}/actions",
+                                data=b'{"action":"cancel"}',
+                                headers={"Content-Type": "application/json"},
+                            )
+                            with urllib.request.urlopen(request, timeout=2) as response:
+                                self.assertEqual(
+                                    json.load(response)["state"], "cancelling"
+                                )
+                        deadline = time.monotonic() + 5
+                        while core.get_jobs(key)["state"] != "cancelled":
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(0.01)
+                        cancelled = core.get_jobs(key)
+                        self.assertEqual(cancelled["phase"], phase)
+                        self.assertNotIn("activation_phase", cancelled)
+                        status = core.status()
+                        self.assertEqual(status["saved_profile"], profile)
+                        if restore_fails:
+                            (rollback,) = recovery_snapshots
+                            self.assertEqual(rollback["phase"], "rolling_back")
+                            self.assertEqual(rollback["activation_phase"], phase)
+                            self.assertEqual(rollback["allowed_actions"], [])
+                            self.assertEqual(status["state"], "error")
+                            self.assertEqual(status["error"], cancelled["error"])
+                            self.assertEqual(
+                                status["error"]["code"], "WORKER_RESTORE_FAILED"
+                            )
+                            status["error"]["code"] = "changed by caller"
+                            self.assertEqual(core.status()["error"], cancelled["error"])
+                        else:
+                            self.assertIsNone(cancelled["error"])
+                            self.assertTrue(status["chat_ready"])
+                            self.assertEqual(
+                                status["active_profile"]["context_tokens"], 1024
+                            )
+                        self.assertEqual(
+                            launched, [] if phase == "draining" else [target, previous]
+                        )
+                    finally:
+                        core.close()
+
     def test_activation_waits_for_a_conflicting_removal(self):
         profile = {"model_id": "qwen27", "mode_id": "vram", "context_tokens": 512}
         payload = b"model fixture"
@@ -1248,6 +1363,32 @@ with socket.socket(fileno=int(os.environ["DS4_MANAGED_LISTENER_FD"])) as listene
                 lambda: None,
             )
         self.assertEqual(error.exception.code, "WORKER_DISCOVERY_FAILED")
+        self.assertFalse(worker.is_running())
+        with self.assertRaises(OSError):
+            worker.connect()
+
+    def test_worker_releases_its_listener_when_loading_is_cancelled(self):
+        script = """
+import os
+import signal
+
+os.write(int(os.environ["DS4_MANAGED_CONTROL_FD"]), b"opening_model\\n")
+signal.pause()
+"""
+        worker = NativeWorker()
+        loading = threading.Event()
+
+        def report(phase, _):
+            if phase == "opening_model":
+                loading.set()
+
+        def check():
+            if loading.is_set():
+                raise Stopped
+
+        with self.assertRaises(Stopped):
+            worker.start(NativeLaunch((sys.executable, "-c", script)), report, check)
+        self.assertTrue(loading.is_set())
         self.assertFalse(worker.is_running())
         with self.assertRaises(OSError):
             worker.connect()

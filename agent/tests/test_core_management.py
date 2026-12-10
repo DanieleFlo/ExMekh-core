@@ -97,6 +97,21 @@ def test_job_identifies_file_preparation(phase, file_state, expected):
     )
 
 
+@pytest.mark.parametrize(
+    ("phase", "activation_phase", "expected"),
+    [
+        ("initializing_runtime", None, "initializing_runtime"),
+        ("rolling_back", "initializing_runtime", "initializing_runtime"),
+        ("rolling_back", None, "opening_model"),
+    ],
+)
+def test_job_reports_the_load_phase_during_rollback(phase, activation_phase, expected):
+    job = CoreJob.model_validate(
+        {**JOB, "phase": phase, "activation_phase": activation_phase}
+    )
+    assert job.loading_phase == expected
+
+
 @pytest.fixture
 def server(monkeypatch):
     client_type = httpx.AsyncClient
@@ -172,14 +187,17 @@ async def test_activation_prefers_the_status_snapshot_and_recovers_completed_job
 ):
     requests, responses = server
     client = CoreClient()
+    activation = {**JOB, "kind": "restore"}
     status = CoreStatus.model_validate(
-        {**STATUS, "job_id": JOB["id"], "activation_job": JOB}
+        {**STATUS, "job_id": JOB["id"], "activation_job": activation}
     )
+    assert status.startup_job_id == JOB["id"]
     assert (await client.activation(status, "older")).id == JOB["id"]
     assert requests == []
 
     status = status.model_copy(update={"activation_job": None})
-    responses.append(httpx.Response(200, json={**JOB, "state": "completed"}))
+    assert status.startup_job_id == JOB["id"]
+    responses.append(httpx.Response(200, json={**activation, "state": "completed"}))
     assert (await client.activation(status, "older")).state == "completed"
     assert requests[-1].url.path == f"/v1/manage/jobs/{JOB['id']}"
 
@@ -190,6 +208,16 @@ async def test_activation_prefers_the_status_snapshot_and_recovers_completed_job
     with pytest.raises(CoreProblem) as unavailable:
         await client.activation(status, JOB["id"])
     assert unavailable.value.status == 503
+
+    status = status.model_copy(update={"error": {"message": "Startup failed"}})
+    transfer = CoreJob.model_validate({**JOB, "error": status.error})
+    failed = CoreJob.model_validate(
+        {**activation, "id": "restore", "state": "failed", "error": status.error}
+    )
+    request_count = len(requests)
+    assert await client.activation(status, transfer.id, jobs=[transfer, failed]) == failed
+    assert await client.activation(status, transfer.id, jobs=[transfer]) is None
+    assert len(requests) == request_count
 
 
 async def test_management_error_exposes_the_server_code(server):

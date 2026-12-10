@@ -587,7 +587,12 @@ def job_controls(client: CoreClient, job: CoreJob) -> None:
     actions: dict[str, tuple[str, ActionTone]] = {
         "pause": ("system_settings.pause", "caution"),
         "resume": ("system_settings.resume", "positive"),
-        "cancel": ("system_settings.cancel_keep_partial_files", "danger"),
+        "cancel": (
+            "system_settings.stop_model_loading"
+            if job.is_activation
+            else "system_settings.cancel_keep_partial_files",
+            "danger",
+        ),
     }
     if not job.allowed_actions:
         return

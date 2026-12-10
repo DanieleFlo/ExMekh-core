@@ -188,6 +188,12 @@ class ToolEvent(BaseModel):
             elif not self.is_running:
                 self.duration_seconds = 0.0
 
+    @property
+    def has_timing(self) -> bool:
+        return (
+            self.is_running or self.duration_seconds is not None or self.end_time is not None
+        )
+
     def elapsed_seconds(self, now: float | None = None) -> float:
         """Return the tool execution duration or live elapsed time in seconds."""
         if self.duration_seconds is not None:
@@ -308,6 +314,19 @@ class SkillNode(BaseModel):
             excluded_opening_ids=(
                 {self.opening_tool_call_id} if self.opening_tool_call_id else None
             ),
+        )
+
+    def opening_invocation(self) -> ToolEvent | None:
+        """Describe the opening call independently of the skill's execution."""
+        if self.opening_tool_call_id is None:
+            return None
+        return ToolEvent(
+            id=f"skill-opening:{self.id}",
+            tool_call_id=self.opening_tool_call_id,
+            tool_name=self.name,
+            skill_path=self.path.rpartition("/")[0] or "/",
+            depth=max(0, self.depth - 1),
+            timestamp=self.start_time,
         )
 
     def export_data(self, *, include_history: bool) -> dict[str, Any]:

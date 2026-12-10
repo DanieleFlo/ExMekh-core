@@ -305,6 +305,14 @@ class ChatMessage(MessageAttachments):
             self.raw_history, self.skill_history_tree
         ).skill_prompt_for_call(call_id)
 
+    def skill_opening_output(self, skill: SkillNode) -> tuple[ToolEvent, str] | None:
+        """Return the opening call with its instructions when history retained them."""
+        invocation = skill.opening_invocation()
+        if invocation is None:
+            return None
+        instructions = self.skill_prompt_for_call(invocation.tool_call_id)
+        return (invocation, instructions) if instructions is not None else None
+
     def output_for_call(self, call_id: str | None) -> str | None:
         """Resolve one invocation without exposing how its transcripts are stored."""
         return RecordedHistory(

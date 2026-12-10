@@ -163,9 +163,13 @@ class NativeWorker:
         if self._process is not None:
             raise RuntimeError("native worker already started")
         try:
+            check()
             self._spawn(launch)
             self._wait_for_ready(progress, check)
-            return self._discover_model()
+            check()
+            model = self._discover_model()
+            check()
+            return model
         except BaseException:
             self.stop()
             raise
@@ -308,7 +312,7 @@ class NativeWorker:
             self._directory = None
 
 
-def build_native_server(backend, suite, closing):
+def build_native_server(backend, suite, check):
     configured = os.environ.get(
         "DS4_MANAGED_SUITE_BIN" if suite else "DS4_MANAGED_SERVER_BIN"
     )
@@ -321,29 +325,36 @@ def build_native_server(backend, suite, closing):
         return binary
     target = "ds4-server-suite" if suite else "ds4-server"
     if backend == "cpu":
-        run_command(["make", "-j2", "cpu"], closing)
+        run_command(["make", "-j2", "cpu"], check)
     else:
         args = ["make", "-j2", target]
         if backend == "cuda":
             args.append("CUDA_ARCH=" + os.environ.get("CUDA_ARCH", "native"))
-        run_command(args, closing)
+        run_command(args, check)
     return ROOT / target
 
 
-def run_command(argv, closing):
+def run_command(argv, check):
     """Run a native build or asset compiler, including its subprocesses."""
     try:
+        check()
         with subprocess.Popen(argv, cwd=ROOT, start_new_session=True) as process:
-            while process.poll() is None:
-                if closing.wait(0.25):
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGTERM)
+            try:
+                while process.poll() is None:
+                    check()
                     try:
-                        process.wait(timeout=5)
+                        process.wait(timeout=0.25)
                     except subprocess.TimeoutExpired:
-                        with contextlib.suppress(ProcessLookupError):
-                            os.killpg(process.pid, signal.SIGKILL)
-                    raise Stopped
+                        continue
+            except Stopped:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                raise
             if process.returncode:
                 raise Problem(
                     "WORKER_BUILD_FAILED",

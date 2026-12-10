@@ -50,9 +50,8 @@ def native_suite_sources(config_path):
 
 
 class SuiteAssets:
-    def __init__(self, directory, model_root, token, config_path, gemma_media, closing):
+    def __init__(self, directory, model_root, token, config_path, gemma_media):
         self._directory = directory
-        self._closing = closing
         self._sources = native_suite_sources(config_path) if config_path else {}
         embeddings = self._sources.get("embeddings")
         configured_media = embeddings.media_asset if embeddings else None
@@ -66,7 +65,7 @@ class SuiteAssets:
             if source.root and source.root != self.store.root and source.root.is_dir()
         }
 
-    def prepare(self, feature, root):
+    def prepare(self, feature, root, check):
         directory = self._directory / feature
         directory.mkdir(mode=0o700, exist_ok=True)
         index = directory / "bundle.ds4b"
@@ -83,9 +82,9 @@ class SuiteAssets:
                     "--output",
                     str(directory),
                 ],
-                self._closing,
+                check,
             )
-        asset = self._suite_text_asset(feature, root, directory)
+        asset = self._suite_text_asset(feature, root, directory, check)
         result = {
             "model": SUITE_IDS[feature],
             "index": str(index),
@@ -96,7 +95,7 @@ class SuiteAssets:
             result["media_asset"] = str(self.gemma_media)
         return result
 
-    def _suite_text_asset(self, feature, root, directory):
+    def _suite_text_asset(self, feature, root, directory, check):
         prepared = self._sources.get(feature)
         if prepared and prepared.text_asset and prepared.text_asset.is_file():
             return prepared.text_asset
@@ -111,15 +110,20 @@ class SuiteAssets:
             source = root / "google" / "embeddinggemma-2"
             compiler = "compile_embedding_gemma2.py"
         if not asset.is_file():
-            run_command(
-                [
-                    sys.executable,
-                    str(ROOT / "tools" / compiler),
-                    str(source),
-                    str(asset),
-                ],
-                self._closing,
-            )
+            temporary = asset.with_suffix(".tmp")
+            try:
+                run_command(
+                    [
+                        sys.executable,
+                        str(ROOT / "tools" / compiler),
+                        str(source),
+                        str(temporary),
+                    ],
+                    check,
+                )
+                temporary.replace(asset)
+            finally:
+                temporary.unlink(missing_ok=True)
         return asset
 
     def config(self, models):

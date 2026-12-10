@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import quote, urlsplit
@@ -65,6 +65,11 @@ class CoreStatus(BaseModel):
     def ready_profile(self) -> ActiveProfile | None:
         return self.active_profile if self.chat_ready else None
 
+    @property
+    def startup_job_id(self) -> str | None:
+        job = self.activation_job
+        return job.id if job is not None and job.is_activation else self.job_id
+
     def profile_configuration(self) -> dict:
         if self.saved_profile:
             return self.saved_profile
@@ -96,6 +101,7 @@ class CoreJob(BaseModel):
     model_id: str
     state: str
     phase: str
+    activation_phase: str | None = None
     created_at: AwareDatetime | None = None
     elapsed_seconds: float = 0
     file: str = ""
@@ -111,6 +117,16 @@ class CoreJob(BaseModel):
     @property
     def active(self) -> bool:
         return self.state in {"queued", "running", "paused", "pausing", "cancelling"}
+
+    @property
+    def is_activation(self) -> bool:
+        return self.kind in {"apply", "restore"}
+
+    @property
+    def loading_phase(self) -> str:
+        if self.phase == "rolling_back":
+            return self.activation_phase or "opening_model"
+        return self.phase
 
     @property
     def preparing_files(self) -> bool:
@@ -334,20 +350,28 @@ class CoreClient:
         return await self._read("GET", f"jobs/{quote(job_id, safe='')}", CoreJob)
 
     async def activation(
-        self, status: CoreStatus, previous_job: str = ""
+        self, status: CoreStatus, previous_job: str = "", *, jobs: Sequence[CoreJob] = ()
     ) -> CoreJob | None:
         """Use the current snapshot or look up the operation that just ended."""
-        if status.activation_job is not None:
+        if status.activation_job is not None and status.activation_job.is_activation:
             return status.activation_job
-        job_id = status.job_id or previous_job
-        if not job_id:
-            return None
-        try:
-            return await self.job(job_id)
-        except CoreProblem as error:
-            if error.status != 404:
-                raise
-            return None
+        job_id = status.startup_job_id or previous_job
+        if job_id:
+            job = next((item for item in jobs if item.id == job_id), None)
+            if job is None:
+                try:
+                    job = await self.job(job_id)
+                except CoreProblem as error:
+                    if error.status != 404:
+                        raise
+            if job is not None and job.is_activation:
+                return job
+        if status.error:
+            return next(
+                (job for job in jobs if job.is_activation and job.error == status.error),
+                None,
+            )
+        return None
 
     async def start_job(
         self, kind: str, *, idempotency_key: str | None = None, **options

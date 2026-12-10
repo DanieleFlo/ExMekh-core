@@ -891,6 +891,11 @@ l'interno. Ogni capitolo presuppone quelli precedenti.
   progetto: DeepSeek Flash 0731/DSpark, PRO 0813, GLM e gli artefatti Qwen3.8
   fissati con revisione e checksum.
 - `start-ds4-server.sh` avvia Core gestito dalla root. Con `--manual` e `DS4_MODEL_PROFILE` espone i profili nativi Qwen27 e Flash Next. `DS4_SUITE_CONFIG` seleziona il binario con immagini ed embedding. `agent/run.sh` avvia il frontend separatamente.
+- `tools/managed_server.py` gestisce la preparazione, il cambio worker e il
+  ripristino del profilo precedente quando si interrompe un avvio. Il servizio
+  pubblica la fase e i comandi applicabili a ogni operazione. `tools/managed_worker.py`
+  possiede i processi nativi e la loro terminazione. `tools/managed_suite.py`
+  pubblica gli asset compilati solo dopo la preparazione riuscita.
 - `ds4_cli.c` — eseguibile `ds4`: parsing opzioni, modalità one-shot e REPL,
   prompt, generazione, sampling, perplexity e dump diagnostici. `--mtp` senza
   argomento seleziona il sidecar Qwen auditato; `--mtp FILE` e l'alias
@@ -1177,6 +1182,10 @@ l'interno. Ogni capitolo presuppone quelli precedenti.
   `agent/src/exmekh_agent/ui/chat/chat_view.py` — confronto pubblico dei dettagli
   di esecuzione, controlli stabili durante il reasoning e stato di apertura
   condiviso per tool, skill e pannelli reasoning.
+- `agent/src/exmekh_agent/ui/settings/activity_view.py` presenta profilo e fasi
+  dell'avvio dai dati del client Core, che distingue le attivazioni dai
+  trasferimenti. `agent/src/exmekh_agent/ui/resources/templates/shared/tool_parameters.html`
+  visualizza gli argomenti annidati delle invocazioni come campi ed elenchi.
 - `agent/src/exmekh_agent/exmekh_bridge/history/steering_history.py` — seleziona gli ID di steering
   del livello corrente, escludendo quelli delle skill discendenti.
 - `agent/src/exmekh_agent/exmekh_bridge/history/message_edit.py` — prepara il testo modificato,

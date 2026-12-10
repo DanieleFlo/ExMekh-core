@@ -24,7 +24,6 @@ from exmekh_agent.exmekh_bridge.history.message_attachments import (
     attached_files,
     saved_images,
 )
-from exmekh_agent.exmekh_bridge.history.recorded_output import RecordedToolOutput
 from exmekh_agent.exmekh_bridge.models import (
     ChatMessage,
     ChatSession,
@@ -1365,7 +1364,15 @@ class ChatViewComponent:
                 )
 
     def _render_skill_activity(self, node: SkillNode) -> None:
-        self._render_skill_prompt(node)
+        message = self._rendering_message
+        if message and (opening := message.skill_opening_output(node)):
+            invocation, instructions = opening
+            self._render_tool_card(
+                invocation,
+                message.arguments_for_tool(invocation),
+                instructions,
+                verbatim=True,
+            )
         activities = (
             self._rendering_timeline.skill_activity(node)
             if self._rendering_timeline is not None
@@ -1514,9 +1521,7 @@ class ChatViewComponent:
                     parent.arguments_for_tool(event) if parent else event.arguments
                 )
                 if arguments:
-                    self._render_tool_parameters(
-                        event, json.dumps(arguments, ensure_ascii=False, indent=2)
-                    )
+                    self._render_tool_parameters(event, arguments)
                 if live:
                     activity_col = ui.column().classes(
                         UI_PRESENTATION["render_message_body.classes.w_full_gap_2"]
@@ -1585,53 +1590,36 @@ class ChatViewComponent:
         message = self._rendering_message
         return message.output_for_call(call_id) if message else None
 
-    def _render_skill_prompt(self, node: SkillNode) -> None:
-        message = self._rendering_message
-        if message is None:
-            return
-        prompt = message.skill_prompt_for_call(node.opening_tool_call_id)
-        if prompt is None:
-            return
-        with ui.column().classes(UI_PRESENTATION["render_skill_node.classes.prompt"]):
-            self._render_scoped_text(
-                ui_text("chat.chat_view.skill_prompt"),
-                f"skill-prompt:{node.id}",
-                prompt,
-                kind="prompt",
-            )
-
     def _render_scoped_text(
         self,
         title: str,
         key: str,
         text: str | None,
-        *,
-        kind: Literal["output", "prompt"] = "output",
     ) -> None:
         with (
             ui.expansion(
                 title,
-                icon=UI_PRESENTATION[f"render_skill_node.icon.{kind}"],
+                icon=UI_PRESENTATION["render_skill_node.icon.output"],
                 value=self._disclosures.is_expanded(key),
                 on_value_change=lambda event: self._disclosures.set_expanded(
                     key, event.value
                 ),
             )
             .props(UI_PRESENTATION["render_skill_node.props.dense"])
-            .classes(UI_PRESENTATION[f"render_skill_node.classes.{kind}_expansion"])
+            .classes(UI_PRESENTATION["render_skill_node.classes.output_expansion"])
         ):
-            self._render_invocation_panel(text, f"skill-{kind}-panel", kind=kind)
+            self._render_invocation_panel(text, "skill-output-panel")
 
     @staticmethod
     def _render_invocation_panel(
         text: str | None,
         panel_class: str,
         *,
-        kind: Literal["output", "prompt"] = "output",
+        verbatim: bool = False,
     ) -> ui.column:
         body = (
             render_html("shared/raw_output.html", body=text)
-            if kind == "prompt" and text is not None
+            if verbatim and text is not None
             else format_output_html(text, show_response=True)
         )
         with ui.column().classes(f"invocation-output-panel {panel_class}") as panel:
@@ -1642,14 +1630,16 @@ class ChatViewComponent:
                     on_click=lambda: ui.clipboard.write(text),
                 ).props(
                     UI_PRESENTATION["render_output_panel.props.copy"].format(
-                        label=ui_text(f"chat.chat_view.copy_{kind}")
+                        label=ui_text("chat.chat_view.copy_output")
                     )
                 ).classes(
                     UI_PRESENTATION["render_output_panel.classes.output_copy_button"]
                 )
         return panel
 
-    def _render_tool_parameters(self, event: ToolEvent, arguments_json: str) -> None:
+    def _render_tool_parameters(
+        self, event: ToolEvent, arguments: dict[str, Any]
+    ) -> None:
         expansion_key = f"tool-parameters:{event.id}"
         with (
             ui.expansion(
@@ -1663,22 +1653,30 @@ class ChatViewComponent:
             .props(UI_PRESENTATION["tool_parameters.props"])
             .classes(UI_PRESENTATION["tool_parameters.classes"])
         ):
-            ui.html(format_output_html(arguments_json)).classes(
-                UI_PRESENTATION["tool_parameters.body_classes"]
-            )
+            ui.html(
+                render_html("shared/tool_parameters.html", arguments=arguments)
+            ).classes(UI_PRESENTATION["tool_parameters.body_classes"])
 
-    def _render_tool_event(self, ev: ToolEvent) -> None:
-        if self._rendering_message is not None:
-            ev = self._rendering_message.display_tool(ev)
+    def _render_tool_event(self, event: ToolEvent) -> None:
+        message = self._rendering_message
+        if message is not None:
+            event = message.display_tool(event)
+        arguments = message.arguments_for_tool(event) if message else event.arguments
+        output = (
+            self._output_for_call(event.tool_call_id) if not event.is_running else None
+        )
+        self._render_tool_card(event, arguments, output)
+        self._render_tool_images(event)
+
+    def _render_tool_card(
+        self,
+        ev: ToolEvent,
+        arguments: dict[str, Any],
+        output: str | None,
+        *,
+        verbatim: bool = False,
+    ) -> None:
         is_running = ev.is_running
-        arguments = (
-            self._rendering_message.arguments_for_tool(ev)
-            if self._rendering_message is not None
-            else ev.arguments
-        )
-        arguments_json = (
-            json.dumps(arguments, ensure_ascii=False, indent=2) if arguments else ""
-        )
         with ui.row().classes(
             UI_PRESENTATION[
                 "render_tool_event.classes.tool_event_card_w_full_items_center_justify_b"
@@ -1702,11 +1700,14 @@ class ChatViewComponent:
                 if arguments:
                     argument_preview = []
                     for name, value in arguments.items():
-                        text = (
-                            value
-                            if isinstance(value, str)
-                            else json.dumps(value, ensure_ascii=False)
-                        )
+                        if isinstance(value, dict):
+                            text = ui_text("chat.chat_view.tool_argument_object")
+                        elif isinstance(value, (list, tuple)):
+                            text = ui_text("chat.chat_view.tool_argument_list")
+                        elif isinstance(value, str):
+                            text = value
+                        else:
+                            text = json.dumps(value, ensure_ascii=False)
                         argument_preview.append((name, " ".join(text.split())))
                     ui.html(
                         render_html(
@@ -1716,7 +1717,7 @@ class ChatViewComponent:
                         UI_PRESENTATION[
                             "render_tool_event.classes.tool_arguments_preview_font_mono_text_xs"
                         ]
-                    ).tooltip(arguments_json)
+                    )
             with ui.row().classes(UI_PRESENTATION["execution_row.meta"]):
                 if ev.approval_state:
                     ui.icon(UI_PRESENTATION["approval.icon"], size="xs").classes(
@@ -1739,17 +1740,19 @@ class ChatViewComponent:
                     )
                 ui.label(ui_text("chat.chat_view.depth", depth=ev.depth))
                 ui.label(ui_text("chat.chat_view.path", ev_skill_path=ev.skill_path))
-                tool_timer_lbl = ui.label(
-                    format_duration(ev.elapsed_seconds())
-                ).classes(UI_PRESENTATION["execution_row.duration"])
-                if is_running:
-                    self._register_activity_timer(ev, tool_timer_lbl)
+                if ev.has_timing:
+                    tool_timer_lbl = ui.label(
+                        format_duration(ev.elapsed_seconds())
+                    ).classes(UI_PRESENTATION["execution_row.duration"])
+                    if is_running:
+                        self._register_activity_timer(ev, tool_timer_lbl)
         if not is_running:
-            output = self._output_for_call(ev.tool_call_id)
             with ui.column().classes(UI_PRESENTATION["tool_details.classes"]) as panel:
-                if arguments_json and not RecordedToolOutput.has_arguments(output):
-                    self._render_tool_parameters(ev, arguments_json)
-                self._render_invocation_panel(output, "tool-output-panel")
+                if arguments:
+                    self._render_tool_parameters(ev, arguments)
+                self._render_invocation_panel(
+                    output, "tool-output-panel", verbatim=verbatim
+                )
             tool_row.classes(
                 UI_PRESENTATION["render_tool_event.classes.tool_output_toggle"]
             )
@@ -1764,8 +1767,6 @@ class ChatViewComponent:
                 expanded=self._disclosures.is_expanded(expansion_key),
                 on_change=partial(self._disclosures.set_expanded, expansion_key),
             )
-
-        self._render_tool_images(ev)
 
     def _render_tool_images(self, event: ToolEvent) -> None:
         message = self._rendering_message

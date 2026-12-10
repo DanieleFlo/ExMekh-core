@@ -204,6 +204,36 @@ async def _open_checkpoints(settings, core, storage):
     await settings.invoke(settings.timers.pop())
 
 
+@pytest.mark.parametrize("status", [404, 503])
+async def test_checkpoint_loading_reports_core_errors(settings, checkpoint_core, status):
+    checkpoint_core.checkpoint_storage.side_effect = CoreProblem(
+        "Core unavailable", status
+    )
+    await _open_checkpoints(settings, checkpoint_core, None)
+    expected = (
+        ui_text("system_settings.checkpoint_storage_unsupported")
+        if status == 404
+        else "Core unavailable"
+    )
+    assert settings.shows(expected)
+    assert not settings.shows(ui_text("system_settings.checking_checkpoints"))
+
+
+@pytest.mark.parametrize("status", [None, 503])
+async def test_checkpoint_loading_tolerates_client_disconnect(
+    settings, checkpoint_core, status
+):
+    async def disconnect():
+        settings.client.delete()
+        if status is not None:
+            raise CoreProblem("Core unavailable", status)
+        return _checkpoint_storage()
+
+    checkpoint_core.checkpoint_storage.side_effect = disconnect
+    await _open_checkpoints(settings, checkpoint_core, None)
+    assert settings.client.is_deleted
+
+
 @pytest.mark.parametrize("directory", [None, "/checkpoints"])
 async def test_checkpoint_inventory_handles_missing_and_empty_storage(
     settings, checkpoint_core, directory
