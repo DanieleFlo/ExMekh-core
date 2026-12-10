@@ -16,12 +16,17 @@ from exmekh_lib.core.models.assistant_message import (
 from exmekh_lib.core.models.provider_request import ProviderRequest
 from exmekh_lib.core.models.provider_response import ProviderResponse
 from exmekh_lib.core.models.tool_message import ToolMessage
+from exmekh_lib.core.models.user_message import UserMessage
 
 from exmekh_agent.config import config
 from exmekh_agent.exmekh_bridge.agents import agent_runner
 from exmekh_agent.exmekh_bridge.agents.collector import TurnStreamCollector
+from exmekh_agent.exmekh_bridge.agents.steering import TurnSteering
+from exmekh_agent.exmekh_bridge.agents.turn_request import AgentTurnRequest
+from exmekh_agent.exmekh_bridge.history import steering_rewind
 from exmekh_agent.exmekh_bridge.history.compaction import ModelContextCheckpoint
 from exmekh_agent.exmekh_bridge.history.converter import exmekh_message_to_raw_dict
+from exmekh_agent.exmekh_bridge.history.image_input import user_content
 from exmekh_agent.exmekh_bridge.history.steering_rewind import (
     build_steering_turn_rewind,
 )
@@ -68,6 +73,13 @@ class _ScriptedProvider(MockProvider):
         super().__init__()
         self._replies = list(replies)
         self.requests: list[ProviderRequest] = []
+        self.replayed_frames: tuple[str, ...] = ()
+
+    def retain_output_ids(self, output_ids):
+        self.retained_output_ids = set(output_ids)
+
+    def replay_skill_frames(self, opening_call_ids):
+        self.replayed_frames = tuple(opening_call_ids)
 
     def call(self, request: ProviderRequest) -> ProviderResponse:
         self.requests.append(request)
@@ -356,6 +368,7 @@ def test_rewind_inside_completed_skill_preserves_prior_tools_and_resumes_in_skil
             AssistantMessage("Final resumed reply"),
         ]
     )
+    monkeypatch.setattr(agent_runner, "AgentTurnProvider", _ScriptedProvider)
     monkeypatch.setattr(agent_runner, "LocalProvider", lambda *a, **k: provider)
     monkeypatch.setattr(agent_runner, "Client", MockClient)
 
@@ -388,6 +401,8 @@ def test_rewind_inside_completed_skill_preserves_prior_tools_and_resumes_in_skil
     )
 
     assert reply == "Final resumed reply"
+    assert provider.replayed_frames == ("c-open",)
+    assert "out-root-1" in provider.retained_output_ids
     first_req = provider.requests[0]
     assert first_req.get_tool_choice() == "required"
     assert "mock-sub-tool" in first_req.get_extra()["agentic"]["allowed_tools"]
@@ -1389,3 +1404,391 @@ def test_restored_skill_closes_with_live_qwen4(tmp_path) -> None:
     assert [(item.id, item.text) for item in final.steering_messages] == [
         (steering_id, guidance)
     ]
+
+
+def _raw(role, content, **fields):
+    return {"role": role, "content": content, **fields}
+
+
+def _opening(name, call_id):
+    return _raw("assistant", None, tool_calls=_tc_json(call_id, name))
+
+
+def _output(name, output_id):
+    return f"<header><name>{name}</name><id>{output_id}</id></header>\nresult"
+
+
+def test_seeded_guidance_can_keep_the_previously_bound_history_boundary():
+    steering = TurnSteering()
+    steering.bind(lambda _: None, history_start=4)
+    steering.seed([], [])
+    assert steering.history_start == 4
+    assert steering.available
+
+
+def test_turn_request_retains_outputs_across_mixed_and_rewound_histories():
+    session, steering_id, _ = _build_completed_skill_session()
+    resume = build_steering_turn_rewind(
+        session, steering_id, ChatMessage(role="user", content="New guidance")
+    )
+    assert resume is not None
+    typed = ChatMessage(
+        role="assistant", raw_history=[_raw("tool", _output("sdk", "typed-id"))]
+    )
+    child = SubAgentConversation(
+        path="worker", raw_history=[_raw("tool", _output("inspect", "worker-id"))]
+    )
+    request = AgentTurnRequest(
+        "New guidance",
+        "test",
+        "http://local.test/v1",
+        "local",
+        "responses",
+        "none",
+        "deep_agent",
+        "",
+        "main",
+        lambda *_: None,
+        lambda *_: None,
+        lambda *_: None,
+        history=[
+            typed,
+            _raw("tool", _output("raw", "raw-id")),
+            ToolMessage(_output("sdk", "sdk-id"), "previous", "sdk"),
+            UserMessage("Prior question"),
+        ],
+        sub_agent_history=[child],
+        resume=resume,
+    )
+    ids = set(request.retained_output_ids())
+    assert {
+        "typed-id",
+        "raw-id",
+        "sdk-id",
+        "worker-id",
+        "out-root-1",
+        "out-sub-1",
+    } <= ids
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "wrong_replacement",
+        "wrong_predecessor",
+        "orphan_scope",
+        "unidentified_skill",
+        "corrupt_initiating_context",
+        "missing_opening",
+        "missing_tree",
+        "empty_scope",
+        "wrong_scope",
+        "missing_cut",
+        "dangling_call",
+    ],
+)
+def test_rewind_rejects_incomplete_legacy_boundaries(problem):
+    session, steering_id, _ = _build_completed_skill_session(
+        second_steering_text="Later guidance"
+    )
+    user, owning = session.message_history()
+    replacement = ChatMessage(role="user", content="Edited guidance")
+    skill = owning.skill_history_tree[0]
+    if problem == "wrong_replacement":
+        replacement.role = "assistant"
+    elif problem == "wrong_predecessor":
+        user.role = "assistant"
+    elif problem == "orphan_scope":
+        owning.steering_insertions[0].skill_path = "/missing"
+    elif problem == "unidentified_skill":
+        owning.skills[0].opening_tool_call_id = None
+    elif problem == "corrupt_initiating_context":
+        user.model_context = ModelContextCheckpoint()
+    elif problem == "missing_opening":
+        owning.raw_history = owning.raw_history[:4]
+    elif problem == "missing_tree":
+        owning.skill_history_tree.clear()
+    elif problem == "empty_scope":
+        skill["history"] = []
+    elif problem == "wrong_scope":
+        skill["history"][0] = _opening("different-skill", "c-open")
+    elif problem == "missing_cut":
+        skill["history"] = [
+            entry for entry in skill["history"] if entry["role"] != "user"
+        ]
+    elif problem == "dangling_call":
+        index = next(
+            i for i, entry in enumerate(skill["history"]) if entry["role"] == "user"
+        )
+        skill["history"].insert(index, _opening("unresolved", "left-pending"))
+
+    assert build_steering_turn_rewind(session, steering_id, replacement) is None
+
+
+@pytest.mark.parametrize("missing", ["opening", "entry", "history"])
+def test_nested_rewind_requires_the_opening_and_history_at_each_level(missing):
+    session, steering_id, _ = _build_completed_skill_session()
+    owning = session.message_history()[-1]
+    outer = owning.skill_history_tree[0]
+    inner = SkillNode(
+        name="inner", path="/mock-skill/inner", depth=2, opening_tool_call_id="child"
+    )
+    owning.skills[0].sub_skills.append(inner)
+    owning.steering_insertions[0].skill_path = inner.path
+    inner_open = _opening("inner", "child")
+    inner_history = [
+        inner_open,
+        _raw("tool", "Read-only instructions", tool_call_id="child"),
+        _raw("user", "Old guidance"),
+    ]
+    if missing != "opening":
+        outer["history"].append(inner_open)
+    outer["children"] = (
+        []
+        if missing == "entry"
+        else [
+            {
+                "skill": "inner",
+                "opening_tool_call_id": "child",
+                "history": [] if missing == "history" else inner_history,
+            }
+        ]
+    )
+    assert (
+        build_steering_turn_rewind(
+            session, steering_id, ChatMessage(role="user", content="Edit")
+        )
+        is None
+    )
+
+
+def test_rewind_falls_back_to_recorded_scope_for_checkpoint_without_current_user():
+    session, steering_id, _ = _build_completed_skill_session()
+    _, owning = session.message_history()
+    owning.model_context = ModelContextCheckpoint(
+        history=[_raw("system", "Incomplete checkpoint")]
+    )
+    resume = build_steering_turn_rewind(
+        session, steering_id, ChatMessage(role="user", content="Edit")
+    )
+    assert resume is not None
+    assert resume.active_skills[0].opening_tool_call_id == "c-open"
+
+
+def test_rewind_uses_working_checkpoint_suffix_when_current_user_is_present():
+    session, steering_id, _ = _build_completed_skill_session()
+    _, owning = session.message_history()
+    owning.model_context = ModelContextCheckpoint(history=owning.raw_history)
+    owning.raw_history = [_raw("assistant", "Only a visible history excerpt")]
+    resume = build_steering_turn_rewind(
+        session, steering_id, ChatMessage(role="user", content="Edit")
+    )
+    assert resume is not None
+    assert resume.active_skills[0].opening_tool_call_id == "c-open"
+
+
+def test_root_rewind_does_not_invent_a_missing_tool_boundary():
+    session, steering_id, _ = _build_completed_skill_session()
+    owning = session.message_history()[-1]
+    insertion = owning.steering_insertions[0]
+    insertion.skill_path = "/"
+    insertion.after_tool_call_id = "not-saved"
+    assert (
+        build_steering_turn_rewind(
+            session, steering_id, ChatMessage(role="user", content="Edit")
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "history,min_idx,after,earlier,expected",
+    [
+        ([], 0, None, False, 0),
+        ([_raw("user", "Previously confirmed")], 0, None, False, 1),
+        ([_raw("assistant", "Thought finished")], 0, None, False, 1),
+        ([_opening("read", "read-call")], 0, None, False, None),
+        (
+            [_opening("read", "read-call"), _raw("assistant", "Already continued")],
+            0,
+            "read-call",
+            False,
+            None,
+        ),
+        ([_raw("assistant", "Different turn")], 0, "read-call", False, None),
+        (
+            [
+                _raw("user", "Unexpected input"),
+                _raw("user", "Previously confirmed"),
+                _raw("user", "New steer"),
+            ],
+            0,
+            None,
+            True,
+            2,
+        ),
+        ([_raw("user", "New steer")], 0, None, True, None),
+    ],
+)
+def test_snapshot_cut_fallback_respects_confirmed_execution_order(
+    history, min_idx, after, earlier, expected
+):
+    guidance = QueuedMessage(text="New steer")
+    prior = [QueuedMessage(text="Previously confirmed")] if earlier else []
+    insertion = SteeringInsertion(
+        message_id=guidance.id, skill_path="/", tool_name=None, after_tool_call_id=after
+    )
+    assert (
+        steering_rewind._find_steering_cut_index(
+            history,
+            min_idx=min_idx,
+            earlier_in_scope=prior,
+            original_guidance=guidance,
+            target_insertion=insertion,
+        )
+        == expected
+    )
+
+
+def test_legacy_multimodal_guidance_uses_signature_and_rejects_bad_source_data():
+    guidance = QueuedMessage(text="Compare the sample", image_urls=[_png_data_url()])
+    message = UserMessage(user_content(guidance.text, guidance.image_urls))
+    legacy = message.message_dump()["content"]
+    assert steering_rewind._raw_user_matches_guidance(_raw("user", legacy), guidance)
+    assert not steering_rewind._raw_user_matches_guidance(
+        _raw("assistant", legacy), guidance
+    )
+    assert not steering_rewind._raw_user_matches_guidance(
+        _raw("user", {"text": guidance.text}), guidance
+    )
+    assert not steering_rewind._raw_user_matches_guidance(
+        _raw("user", "Other input"), QueuedMessage(text=guidance.text)
+    )
+    corrupt = guidance.model_copy(update={"image_urls": ["not-an-image"]})
+    assert not steering_rewind._raw_user_matches_guidance(_raw("user", legacy), corrupt)
+    assert set(
+        steering_rewind._collect_steering_image_content([corrupt, guidance])
+    ) == {legacy}
+
+
+def test_completed_legacy_skill_matches_by_name_and_excludes_reopened_call():
+    history = [_opening("diagnostic", "legacy"), _opening("diagnostic", "current")]
+    legacy = {"skill": "diagnostic", "output": _output("diagnostic", "legacy-output")}
+    executions, entries = steering_rewind._collect_completed_skills(
+        history, [legacy], exclude_call_id="current"
+    )
+    assert [execution.name for execution in executions] == ["diagnostic"]
+    assert executions[0].output == legacy["output"]
+    assert entries == [legacy]
+    assert steering_rewind._collect_kept_call_ids(history[:1], entries, []) == {
+        "legacy"
+    }
+
+
+def test_legacy_skill_name_fallback_ignores_entries_with_another_call_id():
+    other_call = {"skill": "diagnostic", "opening_tool_call_id": "different"}
+    other_name = {"skill": "other"}
+    legacy = {"skill": "diagnostic"}
+    assert (
+        steering_rewind._find_skill_dict(
+            [other_call, other_name, legacy], "current", "diagnostic"
+        )
+        is legacy
+    )
+    assert (
+        steering_rewind._find_skill_dict(
+            [other_call, other_name], "current", "diagnostic"
+        )
+        is None
+    )
+
+
+def test_active_frame_replays_legacy_tool_names_and_completed_child_references():
+    skill = SkillNode(
+        name="parent", path="/parent", depth=1, opening_tool_call_id="parent"
+    )
+    child = {
+        "skill": "child",
+        "opening_tool_call_id": "completed-child",
+        "output": "<header><name>child</name><id>child-out</id><used-tools><item><name>read</name><id>old</id></item></used-tools></header>\nChild result",
+    }
+    opening = [
+        _opening("parent", "parent"),
+        _raw("tool", "Instructions", tool_call_id="parent"),
+    ]
+    kept = [
+        *opening,
+        _opening("child", "completed-child"),
+        _raw("tool", "Completed child", tool_call_id="completed-child"),
+        _opening("read", "legacy-read"),
+        _raw("function", "<header><id>old</id></header>\nresult"),
+        _raw("tool", "A plain legacy receipt"),
+        _raw("tool", "<header><id>untitled</id></header>\nresult"),
+        _raw("tool", "<header><id>named</id></header>\nresult", name="named-tool"),
+        _raw("system", "Recorded legacy metadata"),
+        _raw("user", "Earlier guidance"),
+    ]
+    level = steering_rewind._ActiveLevelSlice(
+        skill, {"children": [child]}, 1, [], [child], kept, kept
+    )
+    frames, steering = steering_rewind._build_active_frames([level])
+    assert [(ref.name, ref.id) for ref in frames[0].used_tools[:2]] == [
+        ("read", "old"),
+        ("named-tool", "named"),
+    ]
+    assert steering["parent"][0] == frames[0].used_tools[-1].id
+    assert steering["parent"][0].startswith("restored-steering-")
+    child["output"] = _output("child", "child-out")
+    frames, _ = steering_rewind._build_active_frames([level])
+    assert [ref.id for ref in frames[0].used_tools[:2]] == ["old", "named"]
+
+
+def test_legacy_rewind_derives_cutoff_from_retained_invocations():
+    session, steering_id, _ = _build_completed_skill_session()
+    owning = session.message_history()[-1]
+    owning.steering_insertions[0].timestamp = None
+    resume = build_steering_turn_rewind(
+        session, steering_id, ChatMessage(role="user", content="Edit guidance")
+    )
+    assert resume is not None
+    assert resume.cutoff_timestamp == 13.5
+    assert resume.preserved_turn.steering_insertions[0].timestamp == 13.5
+    owning.tool_events.clear()
+    owning.skills[0].tool_events.clear()
+    resume = build_steering_turn_rewind(
+        session, steering_id, ChatMessage(role="user", content="Edit again")
+    )
+    assert resume is not None
+    assert resume.cutoff_timestamp == owning.steering_messages[0].created_at
+
+
+def test_retrim_omits_later_skills_and_finalizes_only_retained_calls():
+    early = SkillNode(
+        path="/parent/early",
+        opening_tool_call_id="early",
+        status="active",
+        start_time=2,
+    )
+    later = SkillNode(path="/parent/later", opening_tool_call_id="later", start_time=6)
+    parent = SkillNode(
+        path="/parent",
+        opening_tool_call_id="parent",
+        sub_skills=[early, later],
+        tool_events=[
+            ToolEvent(tool_name="legacy", timestamp=3, event_type="tool_start"),
+            ToolEvent(tool_name="late", timestamp=6),
+        ],
+    )
+    trees, chain = steering_rewind._trim_skills(
+        [parent, later],
+        skill_chain=[parent],
+        kept_call_ids={"parent", "early"},
+        completed_call_ids={"early"},
+        cutoff_time=5,
+    )
+    assert trees == chain
+    assert [child.status for child in trees[0].sub_skills] == ["completed"]
+    assert [(ev.tool_name, ev.status, ev.end_time) for ev in trees[0].tool_events] == [
+        ("legacy", "completed", 5)
+    ]
+    assert parent.tool_events[0].end_time is None

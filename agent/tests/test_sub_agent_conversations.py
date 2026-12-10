@@ -431,7 +431,9 @@ class OneCallProvider(TwoCallProvider):
     [(True, [1, 2]), (False, [1, 1])],
 )
 def test_live_child_calls_follow_history_policy(
-    persistent: bool, expected_counts: list[int]
+    persistent: bool,
+    expected_counts: list[int],
+    tmp_path: Path,
 ) -> None:
     """Exercise the real ExMekh-Lib node tree and call_sub_agent with a scripted provider."""
     provider = TwoCallProvider()
@@ -461,6 +463,8 @@ def test_live_child_calls_follow_history_policy(
             on_reasoning=lambda _: None,
             on_tool_event=tools.append,
             on_sub_agent_event=events.append,
+            output_archive_scope="test-delegation-history-policy",
+            work_root=str(tmp_path),
         )
 
     assert answer == "Main answer"

@@ -205,26 +205,24 @@ class ObservedNode(Node):
         return RecordedHistory(expanded_history, expanded_tree).restored_snapshot({})
 
     def _create_tracker(self) -> ExecutionScopeTracker:
+        shared = self._shared_event_fields()
+
         def publish_tool(tool_event: ToolEvent) -> None:
-            if self._active_conversation_id is None:
-                return
             self._event_router.publish(
                 SubAgentEvent(
                     action="tool",
                     tool_event=tool_event.model_copy(deep=True),
-                    **self._shared_event_fields(),
+                    **shared,
                 )
             )
 
         def publish_skill(node: SkillNode, action: str) -> None:
-            if self._active_conversation_id is None:
-                return
             self._event_router.publish(
                 SubAgentEvent(
                     action="skill",
                     skill_node=node.model_copy(deep=True),
                     skill_action=action,
-                    **self._shared_event_fields(),
+                    **shared,
                 )
             )
 
@@ -322,7 +320,8 @@ class ObservedNode(Node):
             self._conversation_id if self.persistent_history else str(uuid4())
         )
         self._active_conversation_id = conversation_id
-        self._tracker = self._create_tracker()
+        tracker = self._create_tracker()
+        self._tracker = tracker
         delegation_id = self._event_router.enter(self)
         try:
             self._event_router.publish(
@@ -336,7 +335,7 @@ class ObservedNode(Node):
                 )
             )
             response = super().run(user_message)
-            self._tracker.finish("completed")
+            tracker.finish("completed")
             raw_executions = getattr(response, "skill_executions", None)
             serialized_tree = (
                 [serialize_skill_execution(s) for s in raw_executions]
@@ -361,8 +360,7 @@ class ObservedNode(Node):
             )
             return response
         except BaseException:
-            if self._tracker is not None:
-                self._tracker.finish("error")
+            tracker.finish("error")
             self._event_router.publish(
                 SubAgentEvent(
                     action="error",

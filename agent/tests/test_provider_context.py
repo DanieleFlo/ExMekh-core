@@ -58,6 +58,7 @@ from exmekh_agent.config.execution import (
 from exmekh_agent.exmekh_bridge.agents.agent_runner import execute_agent_turn_sync
 from exmekh_agent.exmekh_bridge.agents.cancellation import CancellableProvider
 from exmekh_agent.exmekh_bridge.agents.collector import TurnStreamCollector
+from exmekh_agent.exmekh_bridge.history.compaction import ModelContextCheckpoint
 from exmekh_agent.exmekh_bridge.models import (
     ChatMessage,
     ChatSession,
@@ -629,6 +630,48 @@ def test_context_breakdown_prefers_server_details_and_tracks_model_changes():
     assert partial is not None
     assert partial.output_tokens(count_text_tokens) == 10
     assert partial.is_estimated and partial.authoritative_total is None
+
+
+def test_saved_context_without_system_message_keeps_unknown_system_tokens():
+    model = "test-model"
+    assistant = ChatMessage(
+        role="assistant",
+        context_usage=ProviderContextUsage(
+            prompt_tokens=30, completion_tokens=5, model_name=model
+        ),
+        model_context=ModelContextCheckpoint(
+            history=[{"role": "user", "content": "Prompt"}]
+        ),
+    )
+    session = ChatSession(model=model, messages=[assistant])
+    result = compute_session_context_usage(session, model_override=model)
+    assert result.used_tokens == 35
+    assert result.system_prompt_tokens is None
+    assert not result.system_prompt_tokens_estimated
+
+
+def test_context_restore_requires_the_same_history_prefix():
+    provider = StubProvider()
+    observed = []
+    tracker = ContextTrackingProvider(
+        provider,
+        on_context=observed.append,
+        context_id="chat",
+        ds4_qwen=False,
+        thinking=False,
+        usage_origin="same-provider",
+    )
+    provider.usage = ModelUsage(prompt_tokens=7, completion_tokens=3)
+    saved = [UserMessage("Original prompt")]
+    request = ProviderRequest(saved, extra={"agentic": {"agent_context_id": "chat"}})
+    response = tracker.call(request)
+    usage = observed[-1]
+    completed_history = [*saved, *response.history_messages()]
+    tracker.invalidate_context("chat")
+    tracker.restore_context_usage("chat", usage, history=[UserMessage("Edited prompt")])
+    assert tracker.last_context_total(request) == 0
+    tracker.restore_context_usage("chat", usage, history=completed_history)
+    assert tracker.last_context_total(request) == 10
 
 
 def test_openai_usage_mappers_preserve_optional_prompt_details():

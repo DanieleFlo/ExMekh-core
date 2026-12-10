@@ -56,11 +56,8 @@ class RecordedInvocation:
         payload = self.result.get("attachments") if self.result else None
         if isinstance(payload, dict):
             return payload
-        if payload:
-            attachment = deserialize_tool_attachments(payload)
-            if attachment is not None:
-                return serialize_user_message(attachment)
-        return None
+        attachment = deserialize_tool_attachments(payload)
+        return serialize_user_message(attachment) if attachment is not None else None
 
     @property
     def output(self) -> RecordedToolOutput | None:

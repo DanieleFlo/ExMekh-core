@@ -615,6 +615,66 @@ def test_default_board_uses_current_harness_selection(tmp_path: Path):
     assert design.capability("tool", "bash") is None
 
 
+def test_programmer_design_skips_tools_removed_from_harness(tmp_path):
+    repository = CapabilityRepository(tmp_path)
+    selected = DefaultCapabilities().selected_names - {"inspect-file", "read-file"}
+    with patch.object(
+        DefaultCapabilities,
+        "selected_names",
+        new_callable=PropertyMock,
+        return_value=selected,
+    ):
+        design = repository.default_design("programmer")
+    child = design.capability("hds", "coding-agent")
+    assert child is not None
+    assert {node.name for node in design.children(child.id, kind="tool")} == {"bash"}
+
+
+def test_copy_reports_io_failure_when_no_competing_capability_exists(tmp_path):
+    repository = CapabilityRepository(tmp_path)
+    skill = DesignNode(kind="skill", name="diagnose", content="Inspect the failure.")
+    with (
+        patch(
+            "exmekh_agent.exmekh_bridge.capabilities.capability_repository.os.link",
+            side_effect=PermissionError("read-only storage"),
+        ),
+        pytest.raises(PermissionError, match="read-only storage"),
+    ):
+        repository.copy_capability(skill, "diagnose-copy", skill.content)
+    assert list(repository.reusable_directory.rglob("*.md")) == []
+
+
+def test_compile_propagates_rename_error_when_no_published_design_exists(tmp_path):
+    repository = CapabilityRepository(tmp_path)
+    root = DesignNode(kind="hds", name="root", content="Answer clearly.")
+    design = AgentDesign(nodes=[root], root_id=root.id)
+    with (
+        patch.object(Path, "rename", side_effect=PermissionError("read-only cache")),
+        pytest.raises(PermissionError, match="read-only cache"),
+    ):
+        repository.compile(design)
+    assert not list(repository.generated_directory.iterdir())
+
+
+def test_dependency_check_treats_invalid_tool_inheritance_as_disabled(tmp_path):
+    repo = CapabilityRepository(tmp_path)
+    root = DesignNode(kind="hds", name="root")
+    skill = DesignNode(
+        kind="skill",
+        name="invalid-inheritance",
+        content="---\ninherits-parent-tools: 42\n---\nRead a file.",
+    )
+    read = DesignNode(kind="tool", name="read-file")
+    inspect = DesignNode(kind="tool", name="inspect-file")
+    design = AgentDesign(nodes=[root], root_id=root.id)
+    design.add_node(skill, root.id)
+    design.add_node(inspect, root.id)
+    design.add_node(read, skill.id)
+    warnings = repo.dependency_warnings(design)
+    assert len(warnings) == 1
+    assert "read-file requires inspect-file" in warnings[0]
+
+
 def test_refresh_source_dependencies_preserves_manual_connections(tmp_path: Path):
     repository = CapabilityRepository(tmp_path)
     root = DesignNode(kind="hds", name="root", source="root.md", content="Old root")

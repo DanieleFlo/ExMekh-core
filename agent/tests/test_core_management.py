@@ -406,6 +406,16 @@ async def test_checkpoint_storage_totals_and_batch_deletion(server):
     assert removed == 1
     assert error is not None and error.code == "IO_ERROR"
 
+    responses.extend(
+        [
+            httpx.Response(200, json={}),
+            httpx.Response(
+                404, json={"error": {"code": "CHECKPOINT_NOT_FOUND", "message": "gone"}}
+            ),
+        ]
+    )
+    assert await client.delete_checkpoints([first, second]) == (1, None)
+
     responses.append(httpx.Response(200, json={}))
     assert await client.delete_checkpoint(first, ignore_missing=True) is True
     responses.append(

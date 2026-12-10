@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from uuid import UUID
 
 import pytest
 from exmekh_lib.core.models.client import Client
@@ -20,11 +21,23 @@ def test_output_ids_resume_after_process_restart_and_reserve_legacy_ids(tmp_path
     database = tmp_path / "ids.sqlite3"
     legacy = [
         "a_b_a",
+        "not_a_token",
         "9e1a23b4d5764d6986c800b4140fbcdf",
         "call_3d05f7eb399bda214fc4cc496b9a3cf5",
     ]
     assert OutputIdSequence(database, vocabulary, legacy).next_id() == "a_b_b"
     assert OutputIdSequence(database, vocabulary, ()).next_id() == "a_b_c"
+
+
+def test_non_qwen_provider_generates_independent_uuid_output_ids(monkeypatch):
+    monkeypatch.setattr(AgentTurnProvider, "_check_provider", lambda _: None)
+    with AgentTurnProvider(
+        "test-model", api_key="local", base_url="http://provider.test/v1"
+    ) as provider:
+        monkeypatch.setattr(provider, "get_tokenizer", lambda: None)
+        first, second = provider.generate_id(), provider.generate_id()
+    assert first != second
+    assert UUID(first).version == UUID(second).version == 4
 
 
 def test_failed_reservation_leaves_the_last_available_id_for_another_turn(tmp_path):

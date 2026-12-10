@@ -97,10 +97,7 @@ class ExecutionTimeline:
         chain: list[SkillNode] = []
         current = scope_key
         while current:
-            skill = self._skills.get(current)
-            if skill is None:
-                break
-            chain.append(skill)
+            chain.append(self._skills[current])
             current = parent_by_skill.get(current, "")
         chain.reverse()
         return chain

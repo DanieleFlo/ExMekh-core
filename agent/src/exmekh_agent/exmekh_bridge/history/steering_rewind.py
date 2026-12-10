@@ -11,7 +11,7 @@ from typing import Any
 from exmekh_lib.config.runtime import RUNTIME
 from exmekh_lib.core.agents.node import RestoredSkillExecution, RestoredSkillFrame
 from exmekh_lib.core.cache.node_cache import NodeCache
-from exmekh_lib.core.models.assistant_message import AssistantMessage, ToolCall
+from exmekh_lib.core.models.assistant_message import ToolCall
 from exmekh_lib.core.models.tool_output_reference import ToolOutputReference
 from exmekh_lib.core.models.user_message import UserMessage
 from exmekh_lib.core.tool_calls.execution_history import ExecutionHistory
@@ -23,10 +23,7 @@ from exmekh_agent.exmekh_bridge.history.converter import (
     exmekh_message_to_raw_dict,
     raw_dict_to_exmekh_message,
 )
-from exmekh_agent.exmekh_bridge.history.image_input import (
-    serialize_user_content,
-    user_content,
-)
+from exmekh_agent.exmekh_bridge.history.image_input import user_content
 from exmekh_agent.exmekh_bridge.history.recorded_output import RecordedToolOutput
 from exmekh_agent.exmekh_bridge.history.skill_history import (
     skill_opening_call_id,
@@ -150,8 +147,6 @@ def build_steering_turn_rewind(
     turn_root = _extract_working_turn_root(
         messages[:turn_index], owning_msg, prior_user_count
     )
-    if turn_root is None:
-        return None
 
     guidance_by_id = {item.id: item for item in owning_msg.steering_messages}
     target_scope_ids = tuple(skill.id for skill in skill_chain)
@@ -195,11 +190,6 @@ def build_steering_turn_rewind(
 
     prior_messages = tuple([*base_prior_exmekh, *spliced_exmekh])
     active_frames, open_skill_steering_ids = _build_active_frames(active_levels)
-    for frame in active_frames:
-        if not (0 <= frame.start_index < len(prior_messages)) or not isinstance(
-            prior_messages[frame.start_index], AssistantMessage
-        ):
-            return None
 
     kept_call_ids = _collect_kept_call_ids(
         spliced_raw, completed_root_dicts, active_levels
@@ -270,8 +260,6 @@ def build_steering_turn_rewind(
         completed_call_ids=completed_call_ids,
         cutoff_time=cutoff_time,
     )
-    if len(reopened_chain) != len(skill_chain):
-        return None
 
     preserved_tools = _trim_tool_events(
         owning_msg.tool_events, kept_call_ids=kept_call_ids, cutoff_time=cutoff_time
@@ -360,7 +348,7 @@ def _extract_working_turn_root(
     prior_messages: Sequence[ChatMessage],
     owning_msg: ChatMessage,
     prior_user_count: int,
-) -> list[dict[str, Any]] | None:
+) -> list[dict[str, Any]]:
     if owning_msg.model_context is not None and owning_msg.model_context.history:
         user_indices = [
             idx
@@ -1005,9 +993,7 @@ def _trim_skills(
         if kept_root is not None:
             preserved.append(kept_root)
 
-    reopened_chain = [
-        reopened_by_id[skill.id] for skill in skill_chain if skill.id in reopened_by_id
-    ]
+    reopened_chain = [reopened_by_id[skill.id] for skill in skill_chain]
     return preserved, reopened_chain
 
 
@@ -1046,8 +1032,7 @@ def _collect_steering_image_content(
             msg = UserMessage(user_content(item.text, item.image_urls))
         except (OSError, TypeError, ValueError):
             continue
-        if not isinstance(msg.get_message(), str):
-            serialized = serialize_user_content(msg)
-            if isinstance(serialized, list):
-                image_content[msg.message_dump()["content"]] = serialized
+        image_content[msg.message_dump()["content"]] = exmekh_message_to_raw_dict(msg)[
+            "content"
+        ]
     return image_content
