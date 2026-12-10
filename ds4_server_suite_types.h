@@ -55,7 +55,6 @@ typedef struct {
     ds4_qwen_image_pipeline *image;
     ds4_gemma_multimodal *embed;
     ds4_gemma_processor *processor;
-    char *asset;
 } suite_model;
 typedef struct suite_operation suite_operation;
 typedef struct {

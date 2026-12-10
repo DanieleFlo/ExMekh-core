@@ -26,7 +26,6 @@ from managed_memory import ReplacementMemory
 from managed_startup import StartupEstimate
 from managed_suite import SuiteAssets
 from managed_worker import (
-    STARTUP_PHASES,
     NativeLaunch,
     NativeWorker,
     Stopped,
@@ -850,7 +849,7 @@ class Core:
                     self._check_job(job)
                     self._progress(job, "preparing_assets")
                     model_config = self._suite.prepare(
-                        feature, store.root, lambda: self._check_job(job)
+                        feature, store, artifacts, lambda: self._check_job(job)
                     )
                     prepared.add_suite_feature(feature, model_config)
             except (Problem, OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -1003,30 +1002,36 @@ class Core:
         )
 
     def _start_worker(self, launch, job, profile, *, recovering=False):
-        milestone_count = len(STARTUP_PHASES)
-        self._progress(
-            job,
-            "rolling_back" if recovering else "opening_model",
-            0,
-            milestone_count,
-            unit="milestones",
-        )
+        steps = {phase: number for number, phase in enumerate(launch.startup_phases, 1)}
         with self._lock:
-            estimate = StartupEstimate(self._jobs.values(), profile)
+            if not recovering:
+                job["startup_phases"] = launch.startup_phases
+            self._progress(
+                job,
+                "rolling_back" if recovering else "opening_model",
+                0,
+                len(steps),
+                unit="milestones",
+            )
+            estimate = StartupEstimate(
+                self._jobs.values(), profile, required_phases=launch.suite_startup_phases
+            )
 
         def report(phase, elapsed):
             with self._lock:
-                if phase is not None:
-                    step = STARTUP_PHASES.index(phase) + 1
+                if phase in steps:
                     self._progress(
                         job,
                         "rolling_back" if recovering else phase,
-                        step,
-                        milestone_count,
+                        steps[phase],
+                        len(steps),
                         unit="milestones",
                     )
-                estimate.record(phase, elapsed)
-                eta, overdue = estimate.remaining(elapsed)
+                if phase == "ready":
+                    eta, overdue = None, False
+                else:
+                    estimate.record(phase, elapsed)
+                    eta, overdue = estimate.remaining(elapsed)
                 job["progress"].update(
                     elapsed_seconds=int(elapsed), eta_seconds=eta, overdue=overdue
                 )

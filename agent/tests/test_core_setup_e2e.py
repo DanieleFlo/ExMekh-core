@@ -1000,7 +1000,16 @@ async def test_startup_gate_remounts_and_settings_are_separate(
                         **ACTIVITY,
                         "id": "restore-2",
                         "kind": "restore",
-                        "phase": "initializing_runtime",
+                        "phase": "registering_image",
+                        "model_name": "Qwen4-35B-A3B",
+                        "profile": {**PROFILE, "mode_id": "tiered"},
+                        "startup_phases": [
+                            "opening_model",
+                            "registering_embeddings",
+                            "registering_image",
+                            "initializing_runtime",
+                            "ready",
+                        ],
                         "elapsed_seconds": 87,
                         "progress": {
                             "percent": 66.7,
@@ -1010,6 +1019,24 @@ async def test_startup_gate_remounts_and_settings_are_separate(
                         },
                     },
                 )
+                checklist = browser_page.get_by_role("list", name="Startup checklist")
+                await expect(
+                    checklist.locator('[aria-current="step"]')
+                ).to_contain_text("Register Qwen Image for on-demand loading")
+                await expect(
+                    checklist.locator('[data-state="done"]').get_by_text(
+                        "Register EmbeddingGemma for on-demand loading"
+                    )
+                ).to_be_visible()
+                await expect(
+                    checklist.get_by_text("Open Qwen4-35B-A3B chat weights")
+                ).to_be_visible()
+                await expect(
+                    checklist.locator('[data-state="pending"]').get_by_text(
+                        "Allocate chat memory and prepare the expert cache"
+                    )
+                ).to_be_visible()
+                state["activation_job"]["phase"] = "initializing_runtime"
                 await expect(
                     browser_page.get_by_text("Initializing the inference session")
                 ).to_be_visible()

@@ -45,6 +45,8 @@ PHASES = {
     "building_worker": ui_text("system_settings.building_the_native_server"),
     "draining": ui_text("system_settings.waiting_for_active_requests"),
     "opening_model": ui_text("system_settings.opening_model_weights"),
+    "registering_image": ui_text("system_settings.startup_register_image"),
+    "registering_embeddings": ui_text("system_settings.startup_register_embeddings"),
     "initializing_runtime": ui_text(
         "system_settings.initializing_the_inference_session"
     ),

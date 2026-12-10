@@ -22,7 +22,7 @@ class _StartupSample:
 
 
 class StartupEstimate:
-    def __init__(self, jobs, profile):
+    def __init__(self, jobs, profile, *, required_phases=()):
         candidates = []
         features = set(profile.get("features", ()))
         for job in reversed(tuple(jobs)):
@@ -42,6 +42,9 @@ class StartupEstimate:
             if previous & SUITE_FEATURES != features & SUITE_FEATURES:
                 continue
             offsets = job.get("native_phase_offsets")
+            offsets = offsets if isinstance(offsets, dict) else {}
+            if not all(phase in offsets for phase in required_phases):
+                continue
             candidates.append(
                 _StartupSample(
                     differences=(
@@ -52,7 +55,7 @@ class StartupEstimate:
                         ),
                     ),
                     duration=duration,
-                    phase_offsets=offsets if isinstance(offsets, dict) else {},
+                    phase_offsets=offsets,
                 )
             )
         candidates.sort(key=lambda item: item.differences)

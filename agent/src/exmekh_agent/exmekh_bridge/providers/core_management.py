@@ -108,6 +108,7 @@ class CoreJob(BaseModel):
     model_name: str = ""
     files: list[JobFile] = Field(default_factory=list)
     profile: dict | None = None
+    startup_phases: list[str] = Field(default_factory=list)
     progress: JobProgress | None = None
     error: dict[str, str] | None = None
     allowed_actions: list[Literal["pause", "resume", "cancel"]] = Field(

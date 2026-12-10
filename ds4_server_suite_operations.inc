@@ -1,4 +1,4 @@
-static ds4_status suite_prepare_embedding(suite_operation *o, sj *root, uint64_t *usage) {
+static ds4_status suite_prepare_embedding(suite_operation *o, sj *root) {
     if (!SUITE_FIELDS(root, "model", "input", "dimensions", "encoding_format", "user", "ds4")) return DS4_STATUS_UNSUPPORTED;
     sj *extension = suite_get(root, "ds4");
     uint64_t version = 0, dimensions = 768;
@@ -115,17 +115,7 @@ static ds4_status suite_prepare_embedding(suite_operation *o, sj *root, uint64_t
         free(parts);
         if (status) return status;
     }
-    for (size_t i = 0;; i++) {
-        const uint32_t *ids; uint32_t count;
-        if (ds4_gemma_multimodal_input_tokens(o->input, i, &ids, &count)) break;
-        *usage += count;
-        for (uint32_t j = 0; j < count; j++) {
-            o->media_tokens[0] += ids[j] == 258880;
-            o->media_tokens[1] += ids[j] == 258884;
-            o->media_tokens[2] += ids[j] == 258881;
-        }
-    }
-    return DS4_STATUS_OK;
+    return ds4_gemma_multimodal_input_usage(o->input, &o->usage);
 }
 static ds4_status suite_plan_embedding(suite_operation *o) {
     ds4_status status = ds4_numeric_refresh_memory(o->state->numeric);
@@ -159,7 +149,7 @@ static void suite_record_reclaim(suite_operation *o, const ds4_execution_plan *p
 }
 
 static ds4_status suite_run_embedding(suite_operation *o, buf *body, sj *root,
-                                       uint64_t usage, ds4_execution_plan *plan) {
+                                       ds4_execution_plan *plan) {
     o->group = (ds4_execution_group){.context = o->model, .load = suite_noop, .release = suite_drop_model_weights};
     o->step = (ds4_execution_step){.groups = 1, .retain = 1};
     /* Reuse the weights after a direct fit. The executor releases them before
@@ -180,7 +170,7 @@ static ds4_status suite_run_embedding(suite_operation *o, buf *body, sj *root,
     const char *encoding = suite_str(root, "encoding_format");
     buf_puts(body, "{\"object\":\"list\",\"model\":"); json_escape(body, ds4_bundle_model(o->model->bundle));
     buf_printf(body, ",\"usage\":{\"prompt_tokens\":%llu,\"total_tokens\":%llu},\"data\":[",
-        (unsigned long long)usage, (unsigned long long)usage);
+        (unsigned long long)o->usage.tokens, (unsigned long long)o->usage.tokens);
     for (uint32_t i = 0; i < view.count; i++) {
         if (i) buf_putc(body, ',');
         buf_printf(body, "{\"object\":\"embedding\",\"index\":%u,\"embedding\":", i);
@@ -322,12 +312,6 @@ static ds4_status suite_run_image_batch(suite_operation *o,
 }
 static ds4_status suite_run_images(suite_operation *o, const suite_image_request *r, buf *body,
                                    ds4_execution_plan *plan, suite_file **pending_images) {
-    suite_state *q = o->state;
-    if (!o->model->image) {
-        ds4_status s = ds4_qwen_image_pipeline_open(&o->model->image, o->model->bundle,
-            q->numeric, q->runtime, o->model->asset);
-        if (s) return s;
-    }
     buf_printf(body, "{\"created\":%lld,\"data\":[", (long long)time(NULL));
     for (uint32_t i = 0; i < r->count;) {
         uint32_t active = r->count - i;
@@ -476,10 +460,9 @@ static void suite_worker(server *s, job *j) {
     o = calloc(1, sizeof(*o));
     if (!o) { suite_status_error(s, j, DS4_STATUS_NOMEM); goto cleanup; }
     o->model = m; o->model_slot = model_slot; o->state = q; o->client = j; o->server = s;
-    uint64_t usage = 0;
     double start = now_sec();
     ds4_gemma_cache_stats cache_before = m->processor ? ds4_gemma_processor_cache(m->processor) : (ds4_gemma_cache_stats){0};
-    ds4_status status = embed ? suite_prepare_embedding(o, root, &usage) : suite_prepare_image(o, root, edit, &image);
+    ds4_status status = embed ? suite_prepare_embedding(o, root) : suite_prepare_image(o, root, edit, &image);
     if (status) {
         if (status == DS4_STATUS_NOT_READY) suite_error(s, j, 404, "media_not_found", DS4_SUITE_MEDIA, "file_id");
         else if (o->media_decode_error) suite_error(s, j, 400, "unsupported_media_format", DS4_SUITE_MEDIA, "file_id");
@@ -503,6 +486,11 @@ static void suite_worker(server *s, job *j) {
     if (q->quota - q->stored < output_reserve || (!embed && free_files < image.count)) {
         suite_status_error(s, j, DS4_STATUS_NOMEM); goto cleanup;
     }
+    status = suite_operation_map_weights(o);
+    if (status) {
+        suite_status_error(s, j, status == DS4_STATUS_INVALID ? DS4_STATUS_NOT_READY : status);
+        goto cleanup;
+    }
     /* A complete, validated API operation is a structured hint. Partial LLM
      * output never reaches this path. Advisory CPU I/O is cancellable and
      * bounded to 16 MiB of the configured bundle, with no GPU allocation. */
@@ -512,7 +500,7 @@ static void suite_worker(server *s, job *j) {
     ds4_numeric_transfers(q->numeric, &h2d_before, &d2h_before);
     ds4_execution_plan plan = {0};
     if (!status)
-        status = embed ? suite_run_embedding(o, &body, root, usage, &plan) :
+        status = embed ? suite_run_embedding(o, &body, root, &plan) :
             suite_run_images(o, &image, &body, &plan, pending_images);
     if (status) {
         ds4_qwen_image_admission admission = o->image_admission;
@@ -534,8 +522,9 @@ static void suite_worker(server *s, job *j) {
         plan.variant, plan.victims, (unsigned long long)o->reclaimed_device_bytes,
         (unsigned long long)o->reclaimed_expert_bytes,
         (unsigned long long)(cache.hits - cache_before.hits),
-        now_sec() - start, (unsigned long long)usage,
-        (unsigned long long)o->media_tokens[0], (unsigned long long)o->media_tokens[1], (unsigned long long)o->media_tokens[2],
+        now_sec() - start, (unsigned long long)o->usage.tokens,
+        (unsigned long long)o->usage.image_tokens, (unsigned long long)o->usage.video_tokens,
+        (unsigned long long)o->usage.audio_tokens,
         (unsigned long long)(h2d_after - h2d_before), (unsigned long long)(d2h_after - d2h_before));
     if (embed) buf_puts(&body, ",\"load_seconds\":null,\"phase_seconds\":null");
     else buf_printf(&body, ",\"load_seconds\":[%.9f,%.9f,%.9f],\"phase_seconds\":[%.9f,%.9f,%.9f,%.9f]",

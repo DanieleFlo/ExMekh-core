@@ -65,7 +65,8 @@ class SuiteAssets:
             if source.root and source.root != self.store.root and source.root.is_dir()
         }
 
-    def prepare(self, feature, root, check):
+    def prepare(self, feature, store, artifacts, check):
+        root = store.root
         directory = self._directory / feature
         directory.mkdir(mode=0o700, exist_ok=True)
         index = directory / "bundle.ds4b"
@@ -90,6 +91,7 @@ class SuiteAssets:
             "index": str(index),
             "root": str(root),
             "text_asset": str(asset),
+            "verified_artifacts": store.verification_receipts(artifacts),
         }
         if feature == "embeddings":
             result["media_asset"] = str(self.gemma_media)

@@ -164,6 +164,15 @@ class SuiteBundleTests(unittest.TestCase):
         self.native(self.root / "native/bundle.ds4b", "mutate")
         self.assertTrue((self.root / "config.json").read_bytes().endswith(b"changed"))
 
+    def test_deferred_weights_are_verified_before_mapping(self):
+        compile_bundle(self.spec, self.root, self.root / "native")
+        index = self.root / "native/bundle.ds4b"
+        self.native(index, "deferred")
+        weights = self.root / "weights.safetensors"
+        data = weights.read_bytes()
+        weights.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        self.native(index, "deferred-reject")
+
     def test_discovery_verifies_shared_artifacts_once(self):
         spec = copy.deepcopy(self.spec)
         spec["components"][0]["selectors"][0]["prefix"] = "layer."
@@ -303,16 +312,16 @@ class SuiteBundleTests(unittest.TestCase):
                 compile_bundle(invalid, self.root, self.root / "invalid")
 
     def test_explicit_download_checksum_and_resume_without_selection(self):
-        class Handler(http.server.BaseHTTPRequestHandler):
-            offsets = []
+        offsets = []
 
+        class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(handler):
                 file = self.root / handler.path.removeprefix("/")
                 data = file.read_bytes()
                 offset = int(
                     handler.headers.get("Range", "bytes=0-").split("=")[1].split("-")[0]
                 )
-                Handler.offsets.append(offset)
+                offsets.append(offset)
                 handler.send_response(206 if offset else 200)
                 if offset:
                     handler.send_header(
@@ -340,7 +349,7 @@ class SuiteBundleTests(unittest.TestCase):
         selected = self.root / "ds4flash.gguf"
         selected.write_bytes(b"selected conversational model")
         download_bundle(spec, target, ["encoder"])
-        self.assertIn(13, Handler.offsets)
+        self.assertIn(13, offsets)
         self.assertEqual(selected.read_bytes(), b"selected conversational model")
         self.assertTrue(discover(spec, target)["components"][0]["artifacts_verified"])
         self.assertFalse(discover(spec, target)["ready"])

@@ -51,8 +51,11 @@ ACTIVATION_PHASES = (
     ("startup_prepare_server", {"building_worker"}),
     ("startup_finish_requests", {"draining"}),
     ("startup_load_weights", {"opening_model"}),
-    ("startup_initialize_chat", {"initializing_runtime", "ready"}),
 )
+SUITE_STARTUP_STEPS = {
+    "registering_image": "startup_register_image",
+    "registering_embeddings": "startup_register_embeddings",
+}
 CHECKLIST_ICONS = {
     "done": "check_circle",
     "current": "pending",
@@ -417,23 +420,38 @@ def _startup_profile(profile: dict) -> None:
 def _startup_checklist(job: CoreJob | None) -> None:
     phase = job.loading_phase if job else "checking_profile"
     recovering = job is not None and job.phase == "rolling_back"
+    profile = (job.profile if job else None) or {}
+    steps = [
+        *ACTIVATION_PHASES,
+        *(
+            (SUITE_STARTUP_STEPS[item], {item})
+            for item in (job.startup_phases if job else ())
+            if item in SUITE_STARTUP_STEPS
+        ),
+        (
+            "startup_initialize_chat_tiered"
+            if profile.get("mode_id") == "tiered"
+            else "startup_initialize_chat",
+            {"initializing_runtime", "ready"},
+        ),
+    ]
     current = next(
         (
             index
-            for index, (_, phases) in enumerate(ACTIVATION_PHASES)
+            for index, (_, phases) in enumerate(steps)
             if phase in phases
         ),
         -1,
     )
     if job and (job.state == "completed" or phase == "completed"):
-        current = len(ACTIVATION_PHASES)
+        current = len(steps)
     label = ui_text("system_settings.startup_checklist")
     with (
         ui.element("ol")
         .classes(STYLES["classes.startup_checklist"])
         .props(f'aria-label="{label}"')
     ):
-        for index, (step, _) in enumerate(ACTIVATION_PHASES):
+        for index, (step, _) in enumerate(steps):
             state = "pending"
             if index < current:
                 state = "done"
@@ -454,7 +472,15 @@ def _startup_checklist(job: CoreJob | None) -> None:
                 if state == "current":
                     item.props(STYLES["props.aria_current_step"])
                 ui.icon(CHECKLIST_ICONS[state]).props(STYLES["props.decorative_icon"])
-                ui.label(ui_text(f"system_settings.{step}"))
+                if step == "startup_load_weights" and job and job.model_name:
+                    ui.label(
+                        ui_text(
+                            "system_settings.startup_load_named_weights",
+                            model=job.model_name,
+                        )
+                    )
+                else:
+                    ui.label(ui_text(f"system_settings.{step}"))
                 ui.label(ui_text(f"system_settings.startup_step_{state}")).classes(
                     STYLES["classes.startup_step_state"]
                 )

@@ -133,12 +133,27 @@ class PinnedStore:
             metadata.st_ctime_ns,
         ]
 
-    def _matches_receipt(self, artifact, metadata):
+    def _verified_receipt(self, artifact, metadata):
+        if metadata is None or metadata.st_size != artifact.size:
+            return None
         try:
             receipt = json.loads(self._path(artifact, ".verified.json").read_text())
-            return receipt == [artifact.digest, self._fingerprint(metadata)]
         except (OSError, ValueError, Problem):
-            return False
+            return None
+        expected = [artifact.digest, self._fingerprint(metadata)]
+        return receipt if receipt == expected else None
+
+    def verification_receipts(self, artifacts):
+        """Return verification records for the current files, keyed by bundle path."""
+        receipts = {}
+        for artifact in artifacts:
+            try:
+                metadata = self._regular_file(self._path(artifact))
+            except (OSError, Problem):
+                continue
+            if receipt := self._verified_receipt(artifact, metadata):
+                receipts[artifact.path] = receipt
+        return receipts
 
     @staticmethod
     def _regular_file(path, *, follow_symlinks=True):
@@ -176,7 +191,7 @@ class PinnedStore:
     def inspect(self, artifact):
         metadata = self._regular_file(self._path(artifact))
         if metadata is not None and metadata.st_size == artifact.size:
-            return ArtifactState(True, self._matches_receipt(artifact, metadata), 0)
+            return ArtifactState(True, self._verified_receipt(artifact, metadata) is not None, 0)
         if metadata is None and next(self._reuse_candidates(artifact), None) is not None:
             copy_bytes = 0 if self._supports_reflink() else artifact.size
             return ArtifactState(False, False, 0, reusable=True, copy_bytes=copy_bytes)

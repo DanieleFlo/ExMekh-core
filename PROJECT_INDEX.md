@@ -894,8 +894,14 @@ l'interno. Ogni capitolo presuppone quelli precedenti.
 - `tools/managed_server.py` gestisce la preparazione, il cambio worker e il
   ripristino del profilo precedente quando si interrompe un avvio. Il servizio
   pubblica la fase e i comandi applicabili a ogni operazione. `tools/managed_worker.py`
-  possiede i processi nativi e la loro terminazione. `tools/managed_suite.py`
-  pubblica gli asset compilati solo dopo la preparazione riuscita.
+  possiede i processi nativi, il protocollo di avvio e la conferma di
+  disponibilità via catalogo. `tools/managed_suite.py` prepara gli indici e
+  passa al worker le ricevute prodotte da `tools/managed_assets.py`.
+- [Avvio gestito Qwen4 con la suite](docs/diagnostics/managed-suite-startup-20261210.md)
+  — misure prima/dopo, mappatura dei file a richiesta, fasi Activity e gate
+  numerici. Il loader `ds4_bundle.c` possiede l'identità dei file aperti e la
+  verifica. L'adapter Gemma possiede la selezione delle sue modalità e i
+  conteggi dei token multimediali.
 - `ds4_cli.c` — eseguibile `ds4`: parsing opzioni, modalità one-shot e REPL,
   prompt, generazione, sampling, perplexity e dump diagnostici. `--mtp` senza
   argomento seleziona il sidecar Qwen auditato; `--mtp FILE` e l'alias

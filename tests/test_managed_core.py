@@ -589,11 +589,11 @@ class ManagedMemoryTests(unittest.TestCase):
 
     def test_worker_memory_probe_accepts_only_positive_device_bytes(self):
         worker = NativeWorker()
-        with patch.object(worker, "_get_json", return_value={"device_bytes": GIB}):
+        with patch.object(worker, "_request_json", return_value={"device_bytes": GIB}):
             self.assertEqual(worker.device_memory(), GIB)
-        with patch.object(worker, "_get_json", return_value={"device_bytes": True}):
+        with patch.object(worker, "_request_json", return_value={"device_bytes": True}):
             self.assertIsNone(worker.device_memory())
-        with patch.object(worker, "_get_json", side_effect=ValueError("older worker")):
+        with patch.object(worker, "_request_json", side_effect=ValueError("older worker")):
             self.assertIsNone(worker.device_memory())
 
     @patch(
@@ -1013,7 +1013,8 @@ class ManagedCoreTests(unittest.TestCase):
             ("initializing_runtime", False),
             ("initializing_runtime", True),
         )
-        for phase, restore_fails in cases:
+
+        def exercise(phase, restore_fails):
             with (
                 self.subTest(phase=phase, restore_fails=restore_fails),
                 tempfile.TemporaryDirectory() as directory,
@@ -1111,6 +1112,9 @@ class ManagedCoreTests(unittest.TestCase):
                         )
                     finally:
                         core.close()
+
+        for phase, restore_fails in cases:
+            exercise(phase, restore_fails)
 
     def test_activation_waits_for_a_conflicting_removal(self):
         profile = {"model_id": "qwen27", "mode_id": "vram", "context_tokens": 512}
@@ -1356,16 +1360,48 @@ with socket.socket(fileno=int(os.environ["DS4_MANAGED_LISTENER_FD"])) as listene
     listener.accept()
 """
         worker = NativeWorker()
+        phases = []
         with self.assertRaises(Problem) as error:
             worker.start(
                 NativeLaunch((sys.executable, "-c", script)),
-                lambda *_: None,
+                lambda phase, _: phases.append(phase) if phase else None,
                 lambda: None,
             )
         self.assertEqual(error.exception.code, "WORKER_DISCOVERY_FAILED")
+        self.assertEqual(phases, ["opening_model"])
         self.assertFalse(worker.is_running())
         with self.assertRaises(OSError):
             worker.connect()
+
+    def test_worker_reports_ordered_milestones_through_catalog_discovery(self):
+        script = r"""
+import os
+import socket
+
+with socket.socket(fileno=int(os.environ["DS4_MANAGED_LISTENER_FD"])) as listener:
+    os.write(int(os.environ["DS4_MANAGED_CONTROL_FD"]),
+             b"opening_model\ninitializing_runtime\nopening_model\nready\n")
+    connection, _ = listener.accept()
+    with connection:
+        connection.recv(1024)
+        body = b'{"data":[{"id":"test-model"}]}'
+        connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: " +
+                           str(len(body)).encode() + b"\r\n\r\n" + body)
+    listener.accept()
+"""
+        worker = NativeWorker()
+        self.addCleanup(worker.stop)
+        phases = []
+
+        def report(phase, _):
+            if phase:
+                phases.append(phase)
+
+        model = worker.start(
+            NativeLaunch((sys.executable, "-c", script)), report, lambda: None
+        )
+        self.assertEqual(model.name, "test-model")
+        self.assertEqual(phases, ["opening_model", "initializing_runtime", "ready"])
 
     def test_worker_releases_its_listener_when_loading_is_cancelled(self):
         script = """
@@ -1393,8 +1429,7 @@ signal.pause()
         with self.assertRaises(OSError):
             worker.connect()
 
-    def test_worker_discovers_configured_operations_with_request_admission(self):
-        worker = NativeWorker()
+    def test_native_model_exposes_configured_operations_with_request_admission(self):
         models = [
             {"id": "flash"},
             {
@@ -1417,8 +1452,7 @@ signal.pause()
                 },
             },
         ]
-        with patch.object(worker, "_get_json", return_value={"data": models}):
-            native = worker._discover_model()
+        native = NativeModel.from_catalog(models)
         self.assertEqual(native.name, "flash")
         self.assertEqual(
             native.available_features(["vision", "images", "embeddings"]),
@@ -1695,6 +1729,16 @@ signal.pause()
         self.assertEqual(estimate.remaining(15), (87, False))
         self.assertEqual(estimate.remaining(120), (None, True))
         self.assertEqual(StartupEstimate([], profile).remaining(0), (None, False))
+        after_deferred_loading = {
+            **job(4, 12000),
+            "native_phase_offsets": {"registering_image": 2},
+        }
+        estimate = StartupEstimate(
+            [job(90, 12000), after_deferred_loading],
+            profile,
+            required_phases=("registering_image",),
+        )
+        self.assertEqual(estimate.remaining(0), (4, False))
 
     def test_resume_download_and_require_verified_receipt(self):
         payload = b"fixture GGUF bytes"
@@ -1730,9 +1774,15 @@ signal.pause()
                 self.assertIn("downloading", states)
                 self.assertIn("verifying", states)
                 self.assertTrue(store.installed(artifact))
+                receipt_path = final.with_suffix(".gguf.verified.json")
+                self.assertEqual(
+                    store.verification_receipts([artifact]),
+                    {artifact.path: json.loads(receipt_path.read_text())},
+                )
                 self.assertFalse(partial.exists())
                 final.write_bytes(b"!" * len(payload))
                 self.assertFalse(store.installed(artifact))
+                self.assertEqual(store.verification_receipts([artifact]), {})
                 with self.assertRaises(Problem) as mismatch:
                     store.ensure(
                         artifact, lambda *_: None, lambda: None, import_only=True

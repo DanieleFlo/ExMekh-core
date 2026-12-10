@@ -23737,6 +23737,16 @@ static job *dequeue(server *s) {
     return j;
 }
 
+#if defined(DS4_NATIVE_SUITE) || !defined(DS4_SERVER_TEST)
+static bool managed_phase(int fd, const char *phase) {
+    if (fd < 0) return true;
+    size_t length = strlen(phase);
+    ssize_t result;
+    do { result = write(fd, phase, length); } while (result < 0 && errno == EINTR);
+    return result >= 0 && (size_t)result == length;
+}
+#endif
+
 #ifdef DS4_NATIVE_SUITE
 #include "ds4_server_suite.inc"
 #endif
@@ -24921,13 +24931,6 @@ static int managed_descriptor(const char *name) {
     return (int)fd;
 }
 
-static bool managed_phase(int fd, const char *phase) {
-    if (fd < 0) return true;
-    size_t length = strlen(phase);
-    ssize_t result;
-    do { result = write(fd, phase, length); } while (result < 0 && errno == EINTR);
-    return result >= 0 && (size_t)result == length;
-}
 static void server_request_worker_stop(server *s) {
     pthread_mutex_lock(&s->mu);
     s->stopping = true;
@@ -25016,11 +25019,6 @@ int main(int argc, char **argv) {
     }
     server_log(DS4_LOG_DEFAULT, DS4_SERVER_TEXT_LOADED_MODEL_S,
                ds4_engine_model_name(engine));
-    if (!managed_phase(managed_control, "initializing_runtime\n")) {
-        ds4_engine_close(engine);
-        return 1;
-    }
-
     char *automatic_kv_dir = NULL;
     const ds4_model_descriptor *loaded_model =
         ds4_engine_model_descriptor(engine);
@@ -25158,13 +25156,17 @@ int main(int argc, char **argv) {
         server_close_resources(&s);
         return 2;
     }
-    if (suite_open(&s, cfg.suite_config)) {
+    if (suite_open(&s, cfg.suite_config, managed_control)) {
         fprintf(stderr, "%s\n", DS4_SUITE_CONFIG);
         server_close_resources(&s);
         return 2;
     }
 #endif
 
+    if (!managed_phase(managed_control, "initializing_runtime\n")) {
+        server_close_resources(&s);
+        return 1;
+    }
     for (int i = 0; i < slot_count; i++) {
         server_slot *slot = &s.slots[i];
         slot->srv = &s;

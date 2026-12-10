@@ -50,6 +50,10 @@ static ds4_status release(void *opaque, void *memory) {
 static ds4_status fence(void *opaque) {
     return ((backend *)opaque)->fail_fence ? DS4_STATUS_INFERENCE : DS4_STATUS_OK;
 }
+static bool cancelled(void *opaque) {
+    (void)opaque;
+    return true;
+}
 int main(int argc,char **argv) {
     assert(argc==4);
     ds4_resources *r=NULL; assert(!ds4_resources_create(&r));
@@ -59,6 +63,38 @@ int main(int argc,char **argv) {
         assert(!ds4_resources_set_budget(r, DS4_MEMORY_HOST, &budget));
     }
     ds4_bundle *b=NULL;
+    if (!strncmp(argv[3], "deferred", 8)) {
+        assert(!ds4_bundle_open_deferred(&b, argv[1], argv[2], r, 19, NULL, NULL));
+        size_t component = ds4_bundle_tensor(b, 0)->component;
+        const char *selection[] = {ds4_bundle_component_at(b, component)->id};
+        const char *unknown[] = {"unknown"};
+        assert(!ds4_bundle_tensor_data(b, 0) && !ds4_bundle_component_mapped(b, component));
+        assert(ds4_bundle_map_weights(b, unknown, 1, NULL, NULL) == DS4_STATUS_INVALID);
+        assert(ds4_bundle_map_weights(b, selection, 1, cancelled, NULL) == DS4_STATUS_CANCELLED);
+        assert(!ds4_bundle_tensor_data(b, 0));
+        ds4_status status = ds4_bundle_map_weights(b, selection, 1, NULL, NULL);
+        if (!strcmp(argv[3], "deferred-reject")) {
+            assert(status == DS4_STATUS_INVALID && !ds4_bundle_tensor_data(b, 0));
+        } else {
+            assert(!status && ds4_bundle_component_mapped(b, component));
+            const ds4_weight_tensor *t = ds4_bundle_tensor(b, 0);
+            assert(ds4_bundle_tensor_data(b, 0) && ds4_bundle_file_data(b, t->file));
+            const void *mapped = ds4_bundle_tensor_data(b, 0);
+            assert(ds4_bundle_map_weights(b, selection, 1, cancelled, NULL) == DS4_STATUS_BUSY);
+            assert(ds4_bundle_tensor_data(b, 0) == mapped);
+            for (size_t i = 0; i < ds4_bundle_file_count(b); i++)
+                if (!strcmp(ds4_bundle_file_at(b, i)->format, "asset"))
+                    assert(!ds4_bundle_file_data(b, i));
+            ds4_bundle_unmap_weights(b);
+            ds4_resource_totals accounted;
+            ds4_resources_totals(r, 19, &accounted);
+            assert(!accounted.allocated[DS4_MEMORY_MMAP] && !ds4_bundle_tensor_data(b, 0));
+            assert(!ds4_bundle_map_weights(b, selection, 1, NULL, NULL));
+            assert(ds4_bundle_tensor_data(b, 0));
+        }
+        assert(!ds4_bundle_close(b));
+        goto end;
+    }
     ds4_status status=ds4_bundle_open(&b,argv[1],argv[2],r,19);
     if (host_deny) { assert(status == DS4_STATUS_NOMEM && !b); goto end; }
     if (!strcmp(argv[3],"reject")) { assert(status && !b); goto end; }
