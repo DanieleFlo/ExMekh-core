@@ -126,6 +126,12 @@ def test_wire_context_depends_on_tools_and_instructions_not_history():
     structured = StructuredProviderRequest(
         [UserMessage("plain")], response_model=StructuredAnswer
     )
+    restored_return = first.with_extra(
+        {"agentic": {**scope, "operation": "return", "skill_call_id": "restored"}}
+    )
+    live_return = first.with_extra(
+        {"agentic": {**scope, "operation": "return", "skill_call_id": "live"}}
+    )
     with (
         httpx.Client(transport=httpx.MockTransport(handle)) as client,
         AgentTurnProvider(
@@ -143,12 +149,24 @@ def test_wire_context_depends_on_tools_and_instructions_not_history():
             first.with_system_message("new instructions"),
         ):
             provider.call(request)
+        provider.replay_skill_frames(["restored"])
+        provider.call(restored_return)
+        provider.call(live_return)
         provider.call_structured(structured)
     ids = [payload["agentic"]["agent_context_id"] for payload in payloads[:4]]
     assert ids[0] == ids[1]
     assert len(set(ids)) == 3
     assert all(identifier.startswith("chat:") for identifier in ids)
     assert first.get_extra() == {"agentic": scope}
+    assert payloads[4]["agentic"] == {**scope, "agent_context_id": ids[0]}
+    assert payloads[4]["messages"] == payloads[0]["messages"]
+    assert restored_return.get_extra()["agentic"]["skill_call_id"] == "restored"
+    assert payloads[5]["agentic"] == {
+        **scope,
+        "agent_context_id": ids[0],
+        "operation": "return",
+        "skill_call_id": "live",
+    }
     assert "agentic" not in payloads[-1]
 
 

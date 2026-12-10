@@ -28,10 +28,15 @@ class AgentTurnProvider(LocalProvider):
 
     _output_ids: OutputIdSequence | None = None
     _retained_output_ids: frozenset[str] = frozenset()
+    _replayed_skill_frames: frozenset[str] = frozenset()
 
     def retain_output_ids(self, output_ids: Iterable[str]) -> None:
         self._retained_output_ids = frozenset(output_ids)
         self._output_ids = None
+
+    def replay_skill_frames(self, opening_call_ids: Iterable[str]) -> None:
+        """Close restored skill frames using the supplied caller transcript."""
+        self._replayed_skill_frames = frozenset(opening_call_ids)
 
     def generate_id(self) -> str:
         if self._output_ids is None:
@@ -63,6 +68,17 @@ class AgentTurnProvider(LocalProvider):
         agentic = extra.get("agentic")
         if not isinstance(agentic, dict) or not agentic.get("agent_context_id"):
             return request
+        if (
+            agentic.get("operation") == "return"
+            and agentic.get("skill_call_id") in self._replayed_skill_frames
+        ):
+            # A restored client frame has no server checkpoint for this branch.
+            # The request carries the original caller and the compacted skill output.
+            agentic = {
+                key: value
+                for key, value in agentic.items()
+                if key not in {"operation", "skill_call_id"}
+            }
         first = request.get_messages()[0]
         system = first.message_dump() if first.get_role_name() == "system" else None
         schemas = self.get_tools_text(request.get_tools())

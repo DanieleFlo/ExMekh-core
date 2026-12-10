@@ -63,6 +63,7 @@ from exmekh_agent.exmekh_bridge.history.image_input import (
     serialize_user_content,
     user_content,
 )
+from exmekh_agent.exmekh_bridge.history.steering_rewind import SteeringTurnResume
 from exmekh_agent.exmekh_bridge.models import (
     ChatSettings,
     ChatTitle,
@@ -152,6 +153,8 @@ def execute_agent_turn_sync(
     on_compaction_progress: Callable[[DeepAgentCompactionProgressEvent], None]
     | None = None,
     output_archive_scope: str | None = None,
+    history_excludes_current: bool = False,
+    resume: SteeringTurnResume | None = None,
 ) -> str:
     """Run one complete provider request without overlapping another request."""
     with _provider_request_lock:
@@ -199,6 +202,8 @@ def execute_agent_turn_sync(
                 on_model_context=on_model_context,
                 on_compaction_progress=on_compaction_progress,
                 output_archive_scope=output_archive_scope,
+                history_excludes_current=history_excludes_current,
+                resume=resume,
             )
         )
 
@@ -231,11 +236,21 @@ def _execute_agent_turn_sync_unlocked(request: AgentTurnRequest) -> str:
 
 def _run_agent_with_provider(request: AgentTurnRequest, provider: LocalProvider) -> str:
     content = user_content(request.user_prompt, request.image_urls or [])
-    prior_exmekh = convert_to_exmekh_messages(
-        request.history, current_user_prompt=request.user_prompt
-    )
+    if request.resume is not None:
+        prior_exmekh = list(request.resume.prior_messages)
+    else:
+        prior_exmekh = convert_to_exmekh_messages(
+            request.history,
+            current_user_prompt=(
+                "" if request.history_excludes_current else request.user_prompt
+            ),
+        )
     if isinstance(provider, AgentTurnProvider):
         provider.retain_output_ids(request.retained_output_ids())
+        if request.resume is not None:
+            provider.replay_skill_frames(
+                frame.opening_tool_call_id for frame in request.resume.active_skills
+            )
     context_provider = None
     if (
         config.get_server_context_length(request.model, request.base_url) is not None
@@ -349,7 +364,12 @@ def _run_agent_with_provider(request: AgentTurnRequest, provider: LocalProvider)
 
     archive = HistoryArchive(latest_model_context(request.history))
     prior_raw = [exmekh_message_to_raw_dict(message) for message in prior_exmekh]
-    archive.begin_turn(prior_raw)
+    archive.begin_turn(
+        prior_raw,
+        prior_user_count=(
+            request.resume.prior_user_count if request.resume is not None else None
+        ),
+    )
 
     def publish_multimodal_history(raw_history, skill_tree):
         restored_history, restored_tree = restore_image_history(
@@ -451,7 +471,21 @@ def _run_agent_with_provider(request: AgentTurnRequest, provider: LocalProvider)
                 prior_exmekh=convert_to_exmekh_messages(previous.replay_history()),
             )
 
-    if request.history:
+    if request.resume is not None:
+        restore_node_history(
+            root_node,
+            request.history,
+            prior_exmekh=prior_exmekh,
+            active_skills=request.resume.active_skills,
+            completed_skills=request.resume.completed_skills,
+            restore_extra_execution=partial(
+                request.resume.restore_turn_execution_state,
+                restore_files=root_node.restore_output_files,
+            ),
+        )
+        if request.resume.active_skill_nodes:
+            event_handler.restore_active_skills(request.resume.active_skill_nodes)
+    elif request.history:
         restore_node_history(root_node, request.history, prior_exmekh=prior_exmekh)
         if context_provider is not None:
             for message in reversed(request.history):
@@ -468,7 +502,12 @@ def _run_agent_with_provider(request: AgentTurnRequest, provider: LocalProvider)
         if request.steering is not None and request.agent_mode == "deep_agent":
             # Restored messages follow one system message and precede the
             # initial user message. Skill compaction preserves that prefix.
-            archived_prefix = archive.expand(prior_raw)
+            prefix_slice = (
+                prior_raw[: request.resume.base_prefix_count]
+                if request.resume is not None
+                else prior_raw
+            )
+            archived_prefix = archive.expand(prefix_slice)
             request.steering.bind(agent.steer, history_start=len(archived_prefix) + 2)
         response = agent.run(user_message=content)
         feedback.wait_for_images(request.cancellation_event, agent.capabilities_by_node)
@@ -518,6 +557,8 @@ async def run_agent_turn(
     on_compaction_progress: Callable[[DeepAgentCompactionProgressEvent], None]
     | None = None,
     output_archive_scope: str | None = None,
+    history_excludes_current: bool = False,
+    resume: SteeringTurnResume | None = None,
 ) -> str:
     """Asynchronously runs the agent turn in a background worker thread."""
     loop = asyncio.get_running_loop()
@@ -587,6 +628,8 @@ async def run_agent_turn(
             on_steering_added=on_steering_added,
             image_urls=image_urls,
             image_routes=image_routes,
+            history_excludes_current=history_excludes_current,
+            resume=resume,
         )
 
     try:

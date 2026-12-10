@@ -12,6 +12,7 @@
   "render_reasoning_block.classes.expansion": "w-full reasoning-master-expansion reasoning-expansion text-xs",
   "render_reasoning_block.props": "dense hide-expand-icon",
   "render_compaction.classes.container": "w-full gap-0 min-w-0",
+  "render_sub_agent.classes.wrapper": "w-full",
   "render_sub_agent.classes.container": "skill-container sub-agent-container gap-0",
   "render_sub_agent.classes.header": "sub-agent-header",
   "render_sub_agent.classes.body": "sub-agent-activity",

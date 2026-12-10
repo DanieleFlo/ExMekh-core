@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -109,6 +109,7 @@ class ExecutionHistoryRestorer:
         self._restore_files = restore_files
         self._entries_by_output_id: dict[str, list[ExecutionHistoryEntry]] = {}
         self._reference_owners: dict[tuple[str, str], set[str]] = {}
+        self._open_skill_steering_ids: dict[str, list[str]] = {}
 
     def restore(self, messages: Sequence[ChatMessage]) -> None:
         previous_raw: list[dict[str, Any]] = []
@@ -122,12 +123,31 @@ class ExecutionHistoryRestorer:
             else:
                 self._restore_legacy_events(message)
 
+    def restore_turn_prefix(
+        self,
+        turn_history: list[dict[str, Any]],
+        skill_tree: list[dict[str, Any]],
+        *,
+        open_skill_steering_ids: Mapping[str, Sequence[str]] | None = None,
+    ) -> None:
+        """Restore execution history and cache entries for an in-progress rewound turn."""
+        self._open_skill_steering_ids = {
+            call_id: list(ids)
+            for call_id, ids in (open_skill_steering_ids or {}).items()
+        }
+        try:
+            self._restore_scope(turn_history, skill_tree, "/")
+        finally:
+            self._open_skill_steering_ids = {}
+
     def _restore_scope(
         self,
         history: list[dict[str, Any]],
         children: list[dict[str, Any]],
         path: str,
         output: RecordedToolOutput | None = None,
+        *,
+        opening_call_id: str | None = None,
     ) -> None:
         events = list(scope_events(history, children))
         child_outputs = [
@@ -135,7 +155,10 @@ class ExecutionHistoryRestorer:
             for event in events
             if isinstance(event, RecordedInvocation) and event.skill is not None
         ]
-        steering_ids = iter(direct_steering_output_ids(output, child_outputs))
+        direct_ids = direct_steering_output_ids(output, child_outputs)
+        if not direct_ids and opening_call_id is not None:
+            direct_ids = list(self._open_skill_steering_ids.get(opening_call_id, ()))
+        steering_ids = iter(direct_ids)
         for event in events:
             if isinstance(event, RecordedInvocation):
                 self._restore_invocation(event, path)
@@ -157,6 +180,7 @@ class ExecutionHistoryRestorer:
                 invocation.skill.get("children") or [],
                 child_path,
                 output,
+                opening_call_id=call.get_id(),
             )
         if output is not None:
             self._restore_output(invocation, output, entry, path)

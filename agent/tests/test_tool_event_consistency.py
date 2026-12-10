@@ -194,7 +194,39 @@ def test_handler_preserves_first_start_and_tracks_scoped_call_ids_independently(
         for tool in collector.tools
     ] == [("read", 10, 5), ("write", 13, 4)]
     assert all(not tool.is_running for tool in collector.tools)
-    assert not handler.active_tools
+    handler.finish("error")
+    assert len(collector.tools) == 2
+
+
+def test_nested_skill_opening_result_stays_in_its_parent_scope():
+    collector = TurnStreamCollector()
+    handler = DeepAgentTurnEventHandler(
+        SubAgentEventRouter(None),
+        collector.append_token,
+        collector.append_reasoning,
+        collector.append_tool,
+        collector.append_skill,
+        None,
+    )
+
+    def emit(kind, path, depth, name, call_id):
+        handler.handle(
+            DeepAgentExecutionEvent(kind, depth, path, [], [], name, call_id)
+        )
+
+    start = DeepAgentExecutionEventType.TOOL_START
+    end = DeepAgentExecutionEventType.TOOL_END
+    emit(start, "/", 0, "outer", "outer-call")
+    emit(end, "/outer", 1, "outer", "outer-call")
+    emit(start, "/outer", 1, "inner", "inner-call")
+    emit(end, "/outer/inner", 2, "inner", "inner-call")
+
+    parent = collector.skill_snapshot("/outer", "outer-call")
+    assert parent is not None
+    assert parent.tool_events[0].tool_call_id == "inner-call"
+    assert parent.tool_events[0].status == "completed"
+    assert parent.sub_skills[0].opening_tool_call_id == "inner-call"
+    assert not parent.sub_skills[0].tool_events
 
 
 def test_reconstruction_keeps_completed_invocation_ids_without_duplicate_records() -> (

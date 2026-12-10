@@ -34,12 +34,14 @@ from exmekh_agent.exmekh_bridge.models.execution import (
     TerminalStatus,
     ToolEvent,
     ordered_execution_activity,
+    record_skill_snapshot,
     record_tool_event,
 )
 from exmekh_agent.exmekh_bridge.models.timeline import (
     ExecutionTimeline,
     SteeringInsertion,
 )
+from exmekh_agent.utils.execution_clock import execution_timestamp
 
 MessageRole = Literal["user", "assistant", "system"]
 ImageDestination = Literal["llm", "image", "both"]
@@ -500,18 +502,35 @@ class ChatMessage(MessageAttachments):
             previous_history=previous_history,
         )
 
-    def append_token(self, token: str, *, timestamp: float | None = None) -> None:
+    def append_token(
+        self,
+        token: str,
+        skill_path: str = "/",
+        depth: int = 0,
+        *,
+        timestamp: float | None = None,
+    ) -> None:
         """End the active reasoning phase before adding visible answer content."""
         if not token:
             return
         self.close_reasoning()
-        if not self._receiving_content:
+        if (
+            not self._receiving_content
+            or not self.content_blocks
+            or self.content_blocks[-1].skill_path != skill_path
+            or self.content_blocks[-1].depth != depth
+        ):
             self.content_blocks.append(
-                ContentBlock(timestamp=time.time() if timestamp is None else timestamp)
+                ContentBlock(
+                    skill_path=skill_path,
+                    depth=depth,
+                    timestamp=time.time() if timestamp is None else timestamp,
+                )
             )
             self._receiving_content = True
         self.content_blocks[-1].content += token
-        self.content += token
+        if depth == 0:
+            self.content += token
 
     def complete_content(
         self, response: str, *, continues_stream: bool = False
@@ -568,6 +587,23 @@ class ChatMessage(MessageAttachments):
             self.close_reasoning()
             self._receiving_content = False
 
+    def add_skill_event(self, node: SkillNode, action: str = "opened") -> None:
+        """Record or update a skill invocation through the shared snapshot API."""
+        if action != "updated":
+            self.close_reasoning()
+            self._receiving_content = False
+        record_skill_snapshot(self.skills, node.receive_snapshot(action))
+
+    def set_recorded_history(
+        self,
+        raw_history: list[dict[str, Any]],
+        skill_history_tree: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Attach recorded transcripts so tool and skill outputs stay inspectable live."""
+        self.raw_history = deepcopy(raw_history)
+        if skill_history_tree is not None:
+            self.skill_history_tree = deepcopy(skill_history_tree)
+
     def set_compaction_progress(
         self, event: DeepAgentCompactionProgressEvent, *, timestamp: float
     ) -> None:
@@ -610,12 +646,18 @@ class SubAgentConversation(BaseModel):
     status: Literal["active", "completed", "error"] = "active"
     messages: list[ChatMessage] = Field(default_factory=list)
     raw_history: list[dict[str, Any]] = Field(default_factory=list)
+    skill_history_tree: list[dict[str, Any]] = Field(default_factory=list)
 
     def message_history(self) -> list[ChatMessage]:
         return list(self.messages)
 
+    def latest_message(self) -> ChatMessage | None:
+        return self.messages[-1] if self.messages else None
+
     def retained_output_ids(self) -> Iterator[str]:
-        yield from RecordedHistory(self.raw_history).output_ids()
+        yield from RecordedHistory(
+            self.raw_history, self.skill_history_tree
+        ).output_ids()
         for message in self.messages:
             yield from message.retained_output_ids()
 
@@ -651,20 +693,32 @@ class SubAgentConversation(BaseModel):
             deepcopy(self.raw_history) if self.raw_history else deepcopy(self.messages)
         )
 
-    def discard_calls_from(self, timestamp: float) -> bool:
+    def discard_calls_from(
+        self, timestamp: float, *, delegation_retention: dict[str, bool] | None = None
+    ) -> bool:
         """Retain only the completed prefix before a revised parent turn."""
         retained_count = 0
         for index, message in enumerate(self.messages):
-            if message.timestamp >= timestamp or message.is_streaming:
+            if message.is_streaming:
                 break
-            if message.role == "assistant":
-                retained_count = index + 1
+            if message.role != "assistant":
+                continue
+            keep = (delegation_retention or {}).get(message.delegation_id or "")
+            if keep is None:
+                # Legacy records lack delegation IDs. Compare the entire call interval.
+                request = self.messages[index - 1] if index else message
+                keep = max(request.timestamp, message.timestamp) < timestamp
+            if not keep:
+                break
+            retained_count = index + 1
         self.messages = self.messages[:retained_count]
         if not self.messages:
             self.raw_history = []
+            self.skill_history_tree = []
             return False
         last = self.messages[-1]
         self.raw_history = deepcopy(last.raw_history)
+        self.skill_history_tree = deepcopy(last.skill_history_tree)
         self.status = "error" if last.error else "completed"
         return True
 
@@ -677,15 +731,30 @@ class SubAgentConversation(BaseModel):
                 )
             )
         self.status = "active"
-        self.messages.append(ChatMessage(role="user", content=user_message))
+        now = execution_timestamp()
+        self.messages.append(
+            ChatMessage(role="user", content=user_message, timestamp=now)
+        )
         self.messages.append(
             ChatMessage(
-                role="assistant", is_streaming=True, delegation_id=delegation_id
+                role="assistant",
+                is_streaming=True,
+                delegation_id=delegation_id,
+                timestamp=now,
             )
         )
 
-    def append_token(self, token: str, *, timestamp: float | None = None) -> None:
-        self._active_assistant().append_token(token, timestamp=timestamp)
+    def append_token(
+        self,
+        token: str,
+        skill_path: str = "/",
+        depth: int = 0,
+        *,
+        timestamp: float | None = None,
+    ) -> None:
+        self._active_assistant().append_token(
+            token, skill_path, depth, timestamp=timestamp
+        )
 
     def append_reasoning(
         self,
@@ -702,27 +771,53 @@ class SubAgentConversation(BaseModel):
     def add_tool_event(self, event: ToolEvent) -> None:
         self._active_assistant().add_tool_event(event)
 
+    def add_skill_event(self, node: SkillNode, action: str = "opened") -> None:
+        self._active_assistant().add_skill_event(node, action)
+
+    def set_raw_history(
+        self,
+        raw_history: list[dict[str, Any]],
+        skill_history_tree: list[dict[str, Any]] | None = None,
+    ) -> None:
+        message = self._active_assistant()
+        message.set_recorded_history(raw_history, skill_history_tree)
+        self.raw_history = deepcopy(raw_history)
+        if skill_history_tree is not None:
+            self.skill_history_tree = deepcopy(skill_history_tree)
+
     def set_compaction_progress(
         self, event: DeepAgentCompactionProgressEvent, *, timestamp: float
     ) -> None:
         self._active_assistant().set_compaction_progress(event, timestamp=timestamp)
 
-    def complete_call(self, response: str, raw_history: list[dict[str, Any]]) -> None:
+    def complete_call(
+        self,
+        response: str,
+        raw_history: list[dict[str, Any]],
+        skill_history_tree: list[dict[str, Any]] | None = None,
+    ) -> None:
         message = self._active_assistant()
         message.complete_content(response)
         message.finish("completed")
+        message.set_recorded_history(raw_history, skill_history_tree)
         self.raw_history = deepcopy(raw_history)
-        message.raw_history = deepcopy(raw_history)
+        if skill_history_tree is not None:
+            self.skill_history_tree = deepcopy(skill_history_tree)
         self.status = "completed"
 
     def set_model_context(
-        self, context: ModelContextCheckpoint, raw_history: list[dict[str, Any]]
+        self,
+        context: ModelContextCheckpoint,
+        raw_history: list[dict[str, Any]],
+        skill_history_tree: list[dict[str, Any]] | None = None,
     ) -> None:
         message = self.messages[-1]
         message.model_context = context.model_copy(deep=True)
-        message.raw_history = deepcopy(raw_history)
         message.raw_history_start = context.turn_start
+        message.set_recorded_history(raw_history, skill_history_tree)
         self.raw_history = deepcopy(raw_history)
+        if skill_history_tree is not None:
+            self.skill_history_tree = deepcopy(skill_history_tree)
 
     def fail_call(self) -> None:
         message = self._active_assistant()

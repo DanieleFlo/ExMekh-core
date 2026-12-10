@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from exmekh_lib.core.models.user_message import UserMessage
 from nicegui import ui
 
 import exmekh_agent.exmekh_bridge.providers.context_usage as context_usage
@@ -12,6 +13,8 @@ from exmekh_agent.config import config
 from exmekh_agent.config.catalogs import message as app_text
 from exmekh_agent.config.execution import DEFAULTS as EXECUTION_DEFAULTS
 from exmekh_agent.exmekh_bridge.agents.system_prompt import load_real_hds_system_prompt
+from exmekh_agent.exmekh_bridge.history.converter import exmekh_message_to_raw_dict
+from exmekh_agent.exmekh_bridge.history.image_input import user_content
 from exmekh_agent.exmekh_bridge.history.recorded_history import RecordedHistory
 from exmekh_agent.exmekh_bridge.history.skill_history import (
     skill_opening_call_id,
@@ -71,15 +74,16 @@ def build_raw_history_from_session(
 
     for i, msg in enumerate(session.messages):
         if msg.role == "user":
-            # Check if the subsequent assistant message already recorded raw_history that includes this user message
+            # Check if the next assistant turn already recorded raw_history
+            # covering this user message (including consecutive user turns).
             has_subsequent_recorded_user = False
-            if i + 1 < len(session.messages):
-                next_msg = session.messages[i + 1]
-                if next_msg.role == "assistant" and next_msg.raw_history:
-                    for rm in next_msg.raw_history:
-                        if rm.get("role") == "user":
-                            has_subsequent_recorded_user = True
-                            break
+            for later in session.messages[i + 1 :]:
+                if later.role == "assistant":
+                    if later.raw_history and any(
+                        rm.get("role") == "user" for rm in later.raw_history
+                    ):
+                        has_subsequent_recorded_user = True
+                    break
 
             if not has_subsequent_recorded_user:
                 # If no system message has been emitted yet, emit system prompt first
@@ -88,7 +92,15 @@ def build_raw_history_from_session(
                         {"role": "system", "content": default_sys_prompt}
                     )
                     has_system_message = True
-                raw_messages.append({"role": "user", "content": msg.content})
+                raw_user: dict[str, Any] = {"role": "user", "content": msg.content}
+                if msg.image_urls:
+                    try:
+                        raw_user = exmekh_message_to_raw_dict(
+                            UserMessage(user_content(msg.content, msg.image_urls))
+                        )
+                    except (OSError, TypeError, ValueError):
+                        raw_user = {"role": "user", "content": msg.content}
+                raw_messages.append(raw_user)
 
         elif msg.role == "assistant":
             if msg.skill_history_tree:

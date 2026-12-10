@@ -33,6 +33,7 @@ from exmekh_agent.exmekh_bridge.history.pasted_input import (
     StagedAttachment,
     prepare_user_input,
 )
+from exmekh_agent.exmekh_bridge.history.steering_rewind import SteeringTurnResume
 from exmekh_agent.exmekh_bridge.models import (
     ChatMessage,
     ChatSession,
@@ -797,7 +798,8 @@ class ChatPageController:
         with self._client:
             if not self._retry_response_save(session):
                 return False
-            if not self.sessions.edit_message(session, message_id, replacement):
+            revision = self.sessions.revise_message(session, message_id, replacement)
+            if revision is None:
                 ui.notify(
                     ui_text("chat.page_controller.unable_to_save_edited_message"),
                     type="negative",
@@ -808,10 +810,11 @@ class ChatPageController:
             self._render_queue_ui(session)
             self._start_turn(
                 session,
-                replacement,
+                revision.message,
                 title_text=prepared.title_text,
                 prior_history=session.message_history()[:-1],
                 generate_title=False,
+                resume=revision.resume,
             )
         return True
 
@@ -1010,6 +1013,7 @@ class ChatPageController:
         title_text: str,
         prior_history: list[ChatMessage],
         generate_title: bool,
+        resume: SteeringTurnResume | None = None,
     ) -> None:
         with self._client:
             visible = self._is_session_visible(session)
@@ -1030,18 +1034,38 @@ class ChatPageController:
                 )
 
             collector = TurnStreamCollector()
+            if resume is not None:
+                collector.seed_from_message(
+                    resume.preserved_turn,
+                    history_start=resume.raw_history_start,
+                    image_content=resume.steering_image_content,
+                )
+                if self.chat_view and visible:
+                    self.chat_view.restore_stream_snapshot(collector.snapshot_message())
             self.update_context_usage(session=session, collector=collector)
 
+            image_routes = (
+                {
+                    **resume.initiating_user.image_tool_routes(),
+                    **message.image_tool_routes(),
+                }
+                if resume is not None
+                else message.image_tool_routes()
+            )
+            turn_user_message_id = (
+                resume.initiating_user.id if resume is not None else message.id
+            )
             task = asyncio.create_task(
                 self._run_turn(
                     session=session,
                     user_text=message.content,
                     image_urls=message.image_urls,
-                    image_routes=message.image_tool_routes(),
+                    image_routes=image_routes,
                     prior_history=prior_history,
                     collector=collector,
                     generate_title=generate_title,
                     title_text=title_text,
+                    resume=resume,
                 )
             )
             self._active_tasks[session.id] = task
@@ -1051,7 +1075,7 @@ class ChatPageController:
                 task,
                 collector,
                 started_at=started_at,
-                user_message_id=message.id,
+                user_message_id=turn_user_message_id,
             )
 
     def _release_active_task(self, session_id: str, task: asyncio.Task[None]) -> None:
@@ -1110,6 +1134,7 @@ class ChatPageController:
         title_text: str | None = None,
         image_urls: list[str] | None = None,
         image_routes: dict[str, bool] | None = None,
+        resume: SteeringTurnResume | None = None,
     ) -> None:
         with self._client:
             loop = asyncio.get_running_loop()
@@ -1349,6 +1374,8 @@ class ChatPageController:
                     on_command_approved=on_command_approved,
                     steering=collector.steering,
                     on_steering_added=on_steering_added,
+                    history_excludes_current=True,
+                    resume=resume,
                 )
             except asyncio.CancelledError:
                 logger.info(
@@ -1446,7 +1473,16 @@ class ChatPageController:
             if self.chat_view:
                 self.chat_view.update_sub_agent(session, event)
             if self._is_session_visible(session):
-                self.update_context_usage(session=session)
+                force = event.changes_status or event.action in {
+                    "tool",
+                    "skill",
+                    "history",
+                }
+                self._context_updates.schedule(
+                    asyncio.get_running_loop(),
+                    lambda: self.update_context_usage(session=session),
+                    force=force,
+                )
 
     def _update_stream_view(
         self, session_id: str, action: Callable[[ChatViewComponent], None]

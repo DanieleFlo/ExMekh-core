@@ -91,12 +91,16 @@ class ChatSession(BaseModel):
         branch._discard_branch_state_from(cutoff)
         return branch
 
-    def _discard_branch_state_from(self, timestamp: float) -> None:
+    def _discard_branch_state_from(
+        self, timestamp: float, *, delegation_retention: dict[str, bool] | None = None
+    ) -> None:
         """Reset child calls, pending input and approvals after changing a prefix."""
         self.sub_agent_conversations = [
             child
             for child in self.sub_agent_conversations
-            if child.discard_calls_from(timestamp)
+            if child.discard_calls_from(
+                timestamp, delegation_retention=delegation_retention
+            )
         ]
         self.queued_messages = []
         self.steered_turn_checkpoint = None
@@ -121,6 +125,9 @@ class ChatSession(BaseModel):
 
     def _recorded_messages(self) -> Iterator[ChatMessage]:
         yield from self.messages
+        checkpoint = self.steered_turn_checkpoint
+        if checkpoint is not None and self._input_for_checkpoint(checkpoint) is not None:
+            yield checkpoint.response
         for child in self.sub_agent_conversations:
             yield from child.message_history()
 
@@ -241,6 +248,49 @@ class ChatSession(BaseModel):
             )
         ]
         revised._discard_branch_state_from(cutoff)
+        return revised
+
+    def with_rewound_turn(
+        self,
+        *,
+        turn_index: int,
+        preserved_response: ChatMessage,
+        cutoff_timestamp: float,
+    ) -> ChatSession | None:
+        """Build an independent branch rewound inside an existing assistant turn."""
+        if (
+            turn_index <= 0
+            or turn_index >= len(self.messages)
+            or self.messages[turn_index - 1].role != "user"
+            or self.messages[turn_index].role != "assistant"
+            or preserved_response.role != "assistant"
+        ):
+            return None
+        revised = self.model_copy(deep=True)
+        revised.messages = revised.messages[:turn_index]
+        delegation_retention = {
+            tool.delegation_id: False
+            for message in self.messages[turn_index:]
+            for tool in message.iter_tool_events()
+            if tool.delegation_id
+        }
+        delegation_retention.update(
+            (tool.delegation_id, True)
+            for message in [*revised.messages, preserved_response]
+            for tool in message.iter_tool_events()
+            if tool.delegation_id
+        )
+        revised._discard_branch_state_from(
+            cutoff_timestamp, delegation_retention=delegation_retention
+        )
+        initiating = revised.messages[-1]
+        checkpoint = SteeredTurnCheckpoint(
+            user_message_id=initiating.id,
+            revision=0,
+            response=preserved_response.model_copy(deep=True),
+        )
+        if revised._input_for_checkpoint(checkpoint) is not None:
+            revised.steered_turn_checkpoint = checkpoint
         return revised
 
     def _revision_boundary(

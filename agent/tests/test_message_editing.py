@@ -310,7 +310,7 @@ async def test_controller_rejects_missing_empty_or_unsavable_edits():
                 side_effect=ValueError("Invalid file"),
             ):
                 assert not await controller.edit_message(session.id, user.id, "Changed")
-            with patch.object(session_manager, "edit_message", return_value=False):
+            with patch.object(controller.sessions, "save_session", return_value=False):
                 assert not await controller.edit_message(session.id, user.id, "Changed")
             assert session.messages == [user]
             with patch.object(

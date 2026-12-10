@@ -47,6 +47,10 @@ class ToolEvent(BaseModel):
         return self.execution_status == "running"
 
     @property
+    def is_running_sub_agent(self) -> bool:
+        return self.is_running and self.tool_name == RUNTIME.sub_agent_tool_name
+
+    @property
     def is_generating_image(self) -> bool:
         return (
             self.is_running
@@ -298,7 +302,13 @@ class SkillNode(BaseModel):
 
     def ordered_activity(self) -> list[SkillNode | ToolEvent]:
         """Expose child invocations and tools once, in their opening order."""
-        return ordered_execution_activity(self.sub_skills, self.tool_events)
+        return ordered_execution_activity(
+            self.sub_skills,
+            self.tool_events,
+            excluded_opening_ids=(
+                {self.opening_tool_call_id} if self.opening_tool_call_id else None
+            ),
+        )
 
     def export_data(self, *, include_history: bool) -> dict[str, Any]:
         """Retain invocation metadata when nested execution details are omitted."""
@@ -481,9 +491,12 @@ def ordered_execution_activity(
     tools: list[ToolEvent],
     *,
     scope_path: str | None = None,
+    excluded_opening_ids: set[str] | None = None,
 ) -> list[SkillNode | ToolEvent]:
     """Expose tools, skill openings and nested returns once per invocation."""
     opening_ids = {skill.opening_tool_call_id for skill in skills}
+    if excluded_opening_ids:
+        opening_ids.update(excluded_opening_ids)
     nested_exit_ids = {
         call_id for skill in skills for call_id in skill.completed_exit_call_ids()
     }

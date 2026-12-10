@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from exmekh_lib.core.agents.deep_agent import (
@@ -22,9 +22,14 @@ from exmekh_lib.interfaces.event_handler import (
 )
 
 from exmekh_agent.config.catalogs import message as app_text
+from exmekh_agent.exmekh_bridge.agents.skill_tracker import ExecutionScopeTracker
 from exmekh_agent.exmekh_bridge.agents.steering import TurnSteering
 from exmekh_agent.exmekh_bridge.agents.sub_agents import SubAgentEventRouter
-from exmekh_agent.exmekh_bridge.models import SkillNode, TerminalStatus, ToolEvent
+from exmekh_agent.exmekh_bridge.models import (
+    SkillNode,
+    TerminalStatus,
+    ToolEvent,
+)
 from exmekh_agent.utils.execution_clock import execution_timestamp
 
 logger = logging.getLogger(__name__)
@@ -90,65 +95,26 @@ class DeepAgentTurnEventHandler(DeepAgentEventHandler):
         self.event_router = event_router
         self.on_token = scoped_stream_callback(on_token)
         self.on_reasoning = scoped_stream_callback(on_reasoning)
-        self.on_tool_event = on_tool_event
-        self.on_skill_event = on_skill_event
         self.on_raw_history = on_raw_history
         self.steering = steering
         self.on_steering_added = on_steering_added
         self.on_compaction = on_compaction
         self.on_compaction_progress = on_compaction_progress
         self._preceding_tool: tuple[str, str] | None = None
-        self.skill_stack: list[SkillNode] = []
-        self.active_tools: dict[tuple[str | None, str, str, int], ToolEvent] = {}
-        self.pending_skill_open_times: dict[str, float] = {}
-        self.pending_skill_call_ids: dict[str, str] = {}
-
-    def _finalize_skill(
-        self, node: SkillNode, status: TerminalStatus = "completed"
-    ) -> None:
-        node.finalize_timing(status)
-        node.is_collapsed = True
-        if self.on_skill_event:
-            self.on_skill_event(node, node.status)
-            self._notify_skill_updated()
-
-    def _current_skill_for(self, skill_path: str, depth: int) -> SkillNode | None:
-        while self.skill_stack and not (
-            skill_path == self.skill_stack[-1].path
-            or skill_path.startswith(f"{self.skill_stack[-1].path}/")
-        ):
-            self._finalize_skill(self.skill_stack.pop())
-
-        if not skill_path or skill_path == "/" or depth <= 0:
-            return None
-        if self.skill_stack and self.skill_stack[-1].path == skill_path:
-            return self.skill_stack[-1]
-
-        skill_name = skill_path.rstrip("/").split("/")[-1]
-        opened_at = self.pending_skill_open_times.pop(skill_name, execution_timestamp())
-        node = SkillNode(
-            name=skill_name,
-            path=skill_path,
-            depth=depth,
-            status="active",
-            start_time=opened_at,
-            is_collapsed=False,
-            opening_tool_call_id=self.pending_skill_call_ids.pop(skill_name, None),
+        self._tracker = ExecutionScopeTracker(
+            on_tool_event=on_tool_event,
+            on_skill_event=on_skill_event,
+            clock=lambda: execution_timestamp(),
         )
-        if self.skill_stack and depth > self.skill_stack[-1].depth:
-            self.skill_stack[-1].attach_descendant(node)
-        self.skill_stack.append(node)
 
-        if self.on_skill_event:
-            self.on_skill_event(node, "opened")
-            if len(self.skill_stack) > 1:
-                self.on_skill_event(self.skill_stack[0], "updated")
-        return node
+    def restore_active_skills(self, active_chain: Sequence[SkillNode]) -> None:
+        """Seed active skill scopes when resuming inside an already opened skill."""
+        self._tracker.restore_active_skills(active_chain)
 
     def handle(self, event: DeepAgentEvent) -> None:
         if isinstance(event, DeepAgentCompactionProgressEvent):
             if not self.event_router.route(event) and self.on_compaction_progress:
-                self._current_skill_for(event.skill_path, event.depth)
+                self._tracker.sync_scope(event.skill_path, event.depth)
                 self.on_compaction_progress(event)
             return
         if isinstance(event, DeepAgentHistoryCompactionEvent):
@@ -158,14 +124,11 @@ class DeepAgentTurnEventHandler(DeepAgentEventHandler):
             return
         if self.event_router.route(event):
             return
-        if not isinstance(event, (DeepAgentStreamEvent, DeepAgentExecutionEvent)):
-            return
-        current_skill = self._current_skill_for(event.skill_path, event.depth)
-
         if isinstance(event, DeepAgentStreamEvent):
+            self._tracker.sync_scope(event.skill_path, event.depth)
             self._handle_stream_event(event)
-        else:
-            self._handle_execution_event(event, current_skill)
+        elif isinstance(event, DeepAgentExecutionEvent):
+            self._handle_execution_event(event)
 
     def _handle_stream_event(self, event: DeepAgentStreamEvent) -> None:
         provider_event = event.provider_event
@@ -203,60 +166,16 @@ class DeepAgentTurnEventHandler(DeepAgentEventHandler):
         """Clear the tool boundary even when the provider emits no stream tokens."""
         self._preceding_tool = None
 
-    def _handle_execution_event(
-        self, event: DeepAgentExecutionEvent, current_skill: SkillNode | None
-    ) -> None:
+    def _handle_execution_event(self, event: DeepAgentExecutionEvent) -> None:
         if self.on_raw_history and event.history:
             publish_raw_history(
                 self.on_raw_history, list(event.history), list(event.history_tree)
             )
 
-        event_type = str(event.type)
-        call_id = event.tool_call_id
-        now = execution_timestamp()
-        tool_event = self.event_router.observe_tool(event, now=now)
-        if event_type == "tool_start":
-            self.pending_skill_open_times[event.tool_name] = now
-            self.pending_skill_call_ids[event.tool_name] = call_id
-            if call_id:
-                recorded = self.active_tools.get(tool_event.invocation_key)
-                if recorded is None:
-                    self.active_tools[tool_event.invocation_key] = tool_event
-                else:
-                    recorded.merge_update(tool_event)
-                    tool_event = recorded
-            self._publish_tool_event(tool_event, current_skill)
-        elif event_type == "tool_end":
-            self._preceding_tool = (call_id, event.tool_name)
-            started = (
-                self.active_tools.pop(tool_event.invocation_key, None)
-                if call_id
-                else None
-            )
-            if started is not None:
-                started.merge_update(tool_event)
-                self._publish_tool_event(started, current_skill)
-            else:
-                self._publish_tool_event(tool_event, current_skill)
-        else:
-            self._publish_tool_event(tool_event, current_skill)
-
-    def _publish_tool_event(
-        self, event: ToolEvent, current_skill: SkillNode | None
-    ) -> None:
-        self.on_tool_event(event)
-        if current_skill:
-            current_skill.add_tool_event(event)
-            self._notify_skill_updated()
-
-    def _notify_skill_updated(self) -> None:
-        if self.on_skill_event and self.skill_stack:
-            self.on_skill_event(self.skill_stack[0], "updated")
+        tool_event = self.event_router.observe_tool(event, now=execution_timestamp())
+        if tool_event.event_type == "tool_end":
+            self._preceding_tool = (event.tool_call_id, tool_event.tool_name)
+        self._tracker.record_execution(tool_event)
 
     def finish(self, status: TerminalStatus = "completed") -> None:
-        while self.skill_stack:
-            self._finalize_skill(self.skill_stack.pop(), status)
-        for event in self.active_tools.values():
-            event.finalize_timing(status)
-            self.on_tool_event(event)
-        self.active_tools.clear()
+        self._tracker.finish(status)

@@ -9,7 +9,11 @@ from typing import Any
 
 from exmekh_lib.config.model_text import MODEL_TEXT
 from exmekh_lib.core.agents.deep_skill.execution import DeepSkillExecution
-from exmekh_lib.core.agents.node import Node
+from exmekh_lib.core.agents.node import (
+    Node,
+    RestoredSkillExecution,
+    RestoredSkillFrame,
+)
 from exmekh_lib.core.cache.node_cache import NodeCache
 from exmekh_lib.core.cache.user_message_codec import serialize_user_message
 from exmekh_lib.core.models.assistant_message import (
@@ -758,21 +762,29 @@ def restore_node_history(
     node: Node,
     history: Sequence[ChatMessage] | None,
     prior_exmekh: list[Message[Any]],
+    *,
+    active_skills: Sequence[RestoredSkillFrame] = (),
+    completed_skills: Sequence[RestoredSkillExecution] = (),
+    restore_extra_execution: Callable[[ExecutionHistory, NodeCache], None]
+    | None = None,
 ) -> None:
     """Convert saved ExMekh Agent state into the public ExMekh-Lib node restoration API."""
-    if not history:
+    if not history and not prior_exmekh:
         return
 
     def restore_execution_state(
         execution_history: ExecutionHistory, node_cache: NodeCache
     ) -> None:
         try:
-            reconstruct_execution_history_and_cache(
-                history,
-                execution_history,
-                node_cache,
-                restore_files=node.restore_output_files,
-            )
+            if history:
+                reconstruct_execution_history_and_cache(
+                    history,
+                    execution_history,
+                    node_cache,
+                    restore_files=node.restore_output_files,
+                )
+            if restore_extra_execution is not None:
+                restore_extra_execution(execution_history, node_cache)
         except Exception as error:  # noqa: BLE001 - legacy history is best-effort
             logger.warning(
                 app_text(
@@ -782,8 +794,15 @@ def restore_node_history(
             )
 
     try:
-        node.restore_history(prior_exmekh, restore_execution_state)
+        node.restore_history(
+            prior_exmekh,
+            restore_execution_state,
+            active_skills=active_skills,
+            completed_skills=completed_skills,
+        )
     except Exception as error:  # noqa: BLE001 - legacy history is best-effort
+        if active_skills:
+            raise
         logger.warning(
             app_text(
                 "errors_history.converter.failed_to_restore_node_message_history_s"

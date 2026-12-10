@@ -816,7 +816,6 @@ def test_compaction_event_is_optional_for_event_observers():
         )
     )
     on_tool.assert_not_called()
-    assert handler.skill_stack == []
 
 
 @pytest.mark.parametrize("context_id", ["root", "child"])

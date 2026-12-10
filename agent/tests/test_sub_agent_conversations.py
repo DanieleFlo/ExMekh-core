@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -20,6 +21,7 @@ from exmekh_lib.core.models.provider_stream_event import (
 )
 
 from exmekh_agent.exmekh_bridge.agents.agent_runner import execute_agent_turn_sync
+from exmekh_agent.exmekh_bridge.agents.collector import TurnStreamCollector
 from exmekh_agent.exmekh_bridge.agents.sub_agents import (
     ObservedNode,
     SubAgentEvent,
@@ -29,10 +31,13 @@ from exmekh_agent.exmekh_bridge.models import (
     ChatMessage,
     ChatSession,
     ContentBlock,
+    SkillNode,
     SubAgentConversation,
     ToolEvent,
 )
+from exmekh_agent.exmekh_bridge.models.inference_timing import InferenceTiming
 from exmekh_agent.state.sub_agent_conversations import apply_sub_agent_event
+from exmekh_agent.ui.chat.chat_view import ChatViewComponent
 from tests.mock_client import MockProvider
 
 
@@ -534,3 +539,476 @@ def test_live_persistent_child_reuses_block_and_history_across_root_turns(
         "Continue work",
         "Child answer",
     ]
+
+
+class SubAgentSkillProvider(MockProvider):
+    """Scripted provider where coding-agent enters file-processing, runs tools, and exits."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.root_step = 0
+        self.child_step = 0
+
+    def call(self, request):
+        messages = request.get_messages()
+        system = str(messages[0].get_message() or "")
+        if "You are a coding agent" in system:
+            self.child_step += 1
+            if self.child_step == 1:
+                request.execute_on_stream_event(
+                    ProviderStreamEvent(
+                        ProviderStreamEventType.REASONING, "Opening file skill"
+                    )
+                )
+                return ProviderResponse(
+                    AssistantMessage(
+                        None,
+                        tool_calls=[
+                            ToolCall(
+                                id="call_open_fp",
+                                function=FunctionCall("file-processing", {}),
+                            )
+                        ],
+                    )
+                )
+            if self.child_step == 2:
+                request.execute_on_stream_event(
+                    ProviderStreamEvent(
+                        ProviderStreamEventType.REASONING, "Creating greeting file"
+                    )
+                )
+                return ProviderResponse(
+                    AssistantMessage(
+                        None,
+                        tool_calls=[
+                            ToolCall(
+                                id="call_new_file",
+                                function=FunctionCall(
+                                    "new-file",
+                                    {
+                                        "document": (
+                                            '<new-exmekh-file path="greeting.txt"/>'
+                                            "Ciao mondo\n"
+                                        )
+                                    },
+                                ),
+                            )
+                        ],
+                    )
+                )
+            if self.child_step == 3:
+                request.execute_on_stream_event(
+                    ProviderStreamEvent(
+                        ProviderStreamEventType.REASONING, "Closing file skill"
+                    )
+                )
+                return ProviderResponse(
+                    AssistantMessage(
+                        None,
+                        tool_calls=[
+                            ToolCall(
+                                id="call_exit_fp",
+                                function=FunctionCall(
+                                    "exit_agent",
+                                    {"text": "Created greeting.txt", "items": []},
+                                ),
+                            )
+                        ],
+                    )
+                )
+            if self.child_step == 4:
+                request.execute_on_stream_event(
+                    ProviderStreamEvent(
+                        ProviderStreamEventType.REASONING, "Inspecting created file"
+                    )
+                )
+                return ProviderResponse(
+                    AssistantMessage(
+                        None,
+                        tool_calls=[
+                            ToolCall(
+                                id="call_inspect_root",
+                                function=FunctionCall(
+                                    "inspect-file", {"path": "greeting.txt"}
+                                ),
+                            )
+                        ],
+                    )
+                )
+            request.execute_on_stream_event(
+                ProviderStreamEvent(
+                    ProviderStreamEventType.RESPONSE, "Created and verified greeting."
+                )
+            )
+            return ProviderResponse(AssistantMessage("Created and verified greeting."))
+
+        self.root_step += 1
+        if self.root_step == 1:
+            return ProviderResponse(
+                AssistantMessage(
+                    None,
+                    tool_calls=[
+                        ToolCall(
+                            id="call_sub_coding",
+                            function=FunctionCall(
+                                "call_sub_agent",
+                                {
+                                    "sub_agent": "coding-agent",
+                                    "text": "Create greeting.txt",
+                                },
+                            ),
+                        )
+                    ],
+                )
+            )
+        return ProviderResponse(AssistantMessage("Main finished."))
+
+
+def test_sub_agent_skill_recognition_and_live_tool_outputs(tmp_path: Path) -> None:
+    session = ChatSession()
+    live_outputs_seen: dict[str, str | None] = {}
+    live_skill_statuses: list[tuple[str, str]] = []
+
+    def observe_sub_agent(event: SubAgentEvent) -> None:
+        child = apply_sub_agent_event(session, event)
+        if event.action == "tool" and event.tool_event is not None:
+            if (
+                event.tool_event.tool_call_id == "call_new_file"
+                and not event.tool_event.is_running
+            ):
+                active_msg = child.messages[-1]
+                live_outputs_seen["new-file"] = active_msg.output_for_call(
+                    "call_new_file"
+                )
+                live_skill_statuses.extend(
+                    (skill.name, skill.status) for skill in active_msg.skills
+                )
+            if (
+                event.tool_event.tool_call_id == "call_inspect_root"
+                and not event.tool_event.is_running
+            ):
+                active_msg = child.messages[-1]
+                live_outputs_seen["inspect-file"] = active_msg.output_for_call(
+                    "call_inspect_root"
+                )
+
+    provider = SubAgentSkillProvider()
+    with (
+        patch(
+            "exmekh_agent.exmekh_bridge.agents.agent_runner.LocalProvider",
+            return_value=provider,
+        ),
+        patch(
+            "exmekh_agent.exmekh_bridge.agents.agent_runner.config.work_root",
+            str(tmp_path),
+        ),
+    ):
+        answer = execute_agent_turn_sync(
+            user_prompt="Create greeting.txt via coding-agent",
+            model="scripted",
+            base_url="http://localhost:8080/v1",
+            api_key="",
+            api_type="responses",
+            reasoning_effort_str="none",
+            agent_mode="deep_agent",
+            capabilities_path_str="",
+            name_hds="main",
+            on_token=lambda _: None,
+            on_reasoning=lambda _: None,
+            on_tool_event=lambda _: None,
+            on_sub_agent_event=observe_sub_agent,
+        )
+
+    assert answer == "Main finished."
+    # Tool outputs must be inspectable LIVE while the sub-agent is still running.
+    assert live_outputs_seen["new-file"] is not None
+    assert "greeting.txt" in live_outputs_seen["new-file"]
+    assert live_outputs_seen["inspect-file"] is not None
+    assert "greeting.txt" in live_outputs_seen["inspect-file"]
+    assert live_skill_statuses == [("file-processing", "active")]
+
+    restored = ChatSession.model_validate_json(session.model_dump_json())
+    child = restored.sub_agent_conversations[0]
+    finished = child.messages[-1]
+    assert len(finished.skills) == 1
+    skill = finished.skills[0]
+    assert skill.name == "file-processing"
+    assert skill.path == "/file-processing"
+    assert skill.status == "completed"
+    assert skill.opening_tool_call_id == "call_open_fp"
+
+    # Root sub-agent activity contains the skill and inspect-file, with no duplicate
+    # opening file-processing or echoed exit_agent tool cards.
+    root_activity = finished.ordered_activity()
+    assert [
+        item.name if isinstance(item, SkillNode) else item.tool_name
+        for item in root_activity
+    ] == ["file-processing", "inspect-file"]
+    assert [
+        item.tool_name if isinstance(item, ToolEvent) else item.name
+        for item in skill.ordered_activity()
+    ] == ["new-file", "exit_agent"]
+    assert all(
+        event.status == "completed"
+        for event in skill.ordered_activity()
+        if isinstance(event, ToolEvent)
+    )
+
+    # Recorded outputs survive skill closure and JSON persistence.
+    assert finished.skill_history_tree
+    assert child.skill_history_tree
+    new_file_output = finished.output_for_call("call_new_file")
+    skill_output = finished.output_for_call("call_open_fp")
+    inspect_output = finished.output_for_call("call_inspect_root")
+    assert new_file_output is not None and "greeting.txt" in new_file_output
+    assert skill_output is not None and "Created greeting.txt" in skill_output
+    assert inspect_output is not None and "greeting.txt" in inspect_output
+    assert finished.skill_prompt_for_call("call_open_fp") is not None
+
+    view = ChatViewComponent(lambda _: None)
+    view.selected_sub_agent_id = child.id
+    with patch.object(view.sessions, "get_current_session", return_value=restored):
+        raw_session = view._raw_display_session()
+    assert raw_session.messages[0].skill_history_tree == child.skill_history_tree
+
+
+class FailAfterSkillExitProvider(MockProvider):
+    """Open deep-thinking, exit cleanly via exit_agent, then fail on the return call."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.step = 0
+
+    def call(self, request):
+        self.step += 1
+        if self.step == 1:
+            return ProviderResponse(
+                AssistantMessage(
+                    None,
+                    tool_calls=[
+                        ToolCall(
+                            id="call_open_dt",
+                            function=FunctionCall("deep-thinking", {}),
+                        )
+                    ],
+                )
+            )
+        if self.step == 2:
+            request.execute_on_stream_event(
+                ProviderStreamEvent(
+                    ProviderStreamEventType.REASONING, "Reasoning inside deep-thinking"
+                )
+            )
+            return ProviderResponse(
+                AssistantMessage(
+                    None,
+                    tool_calls=[
+                        ToolCall(
+                            id="call_exit_dt",
+                            function=FunctionCall(
+                                "exit_agent",
+                                {"text": "Finished reasoning", "items": []},
+                            ),
+                        )
+                    ],
+                )
+            )
+        raise RuntimeError("Local provider request failed")
+
+
+def test_skill_exit_preserves_completed_status_when_return_request_fails() -> None:
+    collector = TurnStreamCollector()
+    provider = FailAfterSkillExitProvider()
+    with (
+        patch(
+            "exmekh_agent.exmekh_bridge.agents.agent_runner.LocalProvider",
+            return_value=provider,
+        ),
+        pytest.raises(RuntimeError, match="Local provider request failed"),
+    ):
+        execute_agent_turn_sync(
+            user_prompt="Think then answer",
+            model="scripted",
+            base_url="http://localhost:8080/v1",
+            api_key="",
+            api_type="responses",
+            reasoning_effort_str="none",
+            agent_mode="deep_agent",
+            capabilities_path_str="",
+            name_hds="main",
+            on_token=collector.append_token,
+            on_reasoning=collector.append_reasoning,
+            on_tool_event=collector.append_tool,
+            on_skill_event=collector.append_skill,
+            on_raw_history=collector.set_raw_history,
+        )
+
+    assert len(collector.skills) == 1
+    skill = collector.skills[0]
+    assert skill.name == "deep-thinking"
+    assert skill.status == "completed"
+    # Opening deep-thinking tool must not be duplicated inside itself or marked error.
+    assert [tool.tool_name for tool in skill.tool_events] == ["exit_agent"]
+    assert skill.tool_events[0].status == "completed"
+    # Root opening tool and exit_agent must both stay completed (not flipped to error).
+    by_call_id = {
+        (tool.tool_call_id, tool.skill_path): tool for tool in collector.tools
+    }
+    assert by_call_id[("call_open_dt", "/")].status == "completed"
+    assert by_call_id[("call_exit_dt", "/deep-thinking")].status == "completed"
+
+
+def test_sub_agent_inference_timing_does_not_rebuild_root_activity() -> None:
+    running_sub_agent = ToolEvent(
+        tool_name="call_sub_agent",
+        tool_call_id="call_sub_1",
+        event_type="tool_start",
+        status="running",
+    )
+    collector = TurnStreamCollector()
+    collector.append_tool(running_sub_agent)
+    preparing = InferenceTiming(phase="tool", tokens_per_second=42.0)
+    assert collector.observe_inference_timing(preparing) is False
+
+    view = ChatViewComponent(lambda _: None)
+    view.current_activity_container = MagicMock()
+    view.streaming_tools = [running_sub_agent]
+    with patch.object(view, "_refresh_streaming_activity") as refresh:
+        view.update_inference_timing(preparing)
+        view.update_inference_timing(
+            InferenceTiming(phase="decode", tokens_per_second=42.0)
+        )
+    refresh.assert_not_called()
+
+
+class FailInsideSubAgentAfterClosedSkillProvider(MockProvider):
+    """Child closes file-processing cleanly, then fails on a later root inference."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.root_step = 0
+        self.child_step = 0
+
+    def call(self, request):
+        messages = request.get_messages()
+        system = str(messages[0].get_message() or "")
+        if "You are a coding agent" in system:
+            self.child_step += 1
+            if self.child_step == 1:
+                return ProviderResponse(
+                    AssistantMessage(
+                        None,
+                        tool_calls=[
+                            ToolCall(
+                                id="call_fp_open",
+                                function=FunctionCall("file-processing", {}),
+                            )
+                        ],
+                    )
+                )
+            if self.child_step == 2:
+                return ProviderResponse(
+                    AssistantMessage(
+                        None,
+                        tool_calls=[
+                            ToolCall(
+                                id="call_fp_file",
+                                function=FunctionCall(
+                                    "new-file",
+                                    {
+                                        "document": (
+                                            '<new-exmekh-file path="kept.txt"/>'
+                                            "saved\n"
+                                        )
+                                    },
+                                ),
+                            )
+                        ],
+                    )
+                )
+            if self.child_step == 3:
+                return ProviderResponse(
+                    AssistantMessage(
+                        None,
+                        tool_calls=[
+                            ToolCall(
+                                id="call_fp_exit",
+                                function=FunctionCall(
+                                    "exit_agent",
+                                    {"text": "Saved kept.txt", "items": []},
+                                ),
+                            )
+                        ],
+                    )
+                )
+            raise RuntimeError("Sub-agent provider failed after skill exit")
+
+        self.root_step += 1
+        if self.root_step == 1:
+            return ProviderResponse(
+                AssistantMessage(
+                    None,
+                    tool_calls=[
+                        ToolCall(
+                            id="call_sub_fail",
+                            function=FunctionCall(
+                                "call_sub_agent",
+                                {
+                                    "sub_agent": "coding-agent",
+                                    "text": "Create kept.txt",
+                                },
+                            ),
+                        )
+                    ],
+                )
+            )
+        return ProviderResponse(AssistantMessage("Recovered after child error."))
+
+
+def test_sub_agent_failure_after_skill_exit_preserves_completed_skill_and_outputs(
+    tmp_path: Path,
+) -> None:
+    session = ChatSession()
+    provider = FailInsideSubAgentAfterClosedSkillProvider()
+    with (
+        patch(
+            "exmekh_agent.exmekh_bridge.agents.agent_runner.LocalProvider",
+            return_value=provider,
+        ),
+        patch(
+            "exmekh_agent.exmekh_bridge.agents.agent_runner.config.work_root",
+            str(tmp_path),
+        ),
+    ):
+        answer = execute_agent_turn_sync(
+            user_prompt="Run failing child",
+            model="scripted",
+            base_url="http://localhost:8080/v1",
+            api_key="",
+            api_type="responses",
+            reasoning_effort_str="none",
+            agent_mode="deep_agent",
+            capabilities_path_str="",
+            name_hds="main",
+            on_token=lambda _: None,
+            on_reasoning=lambda _: None,
+            on_tool_event=lambda _: None,
+            on_sub_agent_event=lambda event: apply_sub_agent_event(session, event),
+        )
+
+    assert answer == "Recovered after child error."
+    child = session.sub_agent_conversations[0]
+    assert child.status == "error"
+    msg = child.messages[-1]
+    assert len(msg.skills) == 1
+    assert msg.skills[0].name == "file-processing"
+    assert msg.skills[0].status == "completed"
+    assert [tool.tool_name for tool in msg.skills[0].ordered_activity()] == [
+        "new-file",
+        "exit_agent",
+    ]
+    assert all(
+        tool.status == "completed" for tool in msg.skills[0].ordered_activity()
+    )
+    saved_output = msg.output_for_call("call_fp_file")
+    assert saved_output is not None and "kept.txt" in saved_output

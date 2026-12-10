@@ -75,6 +75,36 @@ class ExecutionTimeline:
     def skill_activity(self, skill: SkillNode) -> list[Activity]:
         return list(self._scopes[skill.id])
 
+    def skill_chain_for_insertion(self, message_id: str) -> list[SkillNode]:
+        """Return ancestor skills from outermost to innermost enclosing this insertion."""
+        parent_by_skill: dict[str, str] = {}
+        for key, activities in self._scopes.items():
+            for activity in activities:
+                if isinstance(activity, SkillNode):
+                    parent_by_skill[activity.id] = key
+        scope_key = next(
+            (
+                key
+                for key, activities in self._scopes.items()
+                for activity in activities
+                if isinstance(activity, SteeringInsertion)
+                and activity.message_id == message_id
+            ),
+            None,
+        )
+        if not scope_key:
+            return []
+        chain: list[SkillNode] = []
+        current = scope_key
+        while current:
+            skill = self._skills.get(current)
+            if skill is None:
+                break
+            chain.append(skill)
+            current = parent_by_skill.get(current, "")
+        chain.reverse()
+        return chain
+
     def _collect_scope(self, key: str, activities: list[Invocation]) -> None:
         self._scopes[key] = list(activities)
         for activity in activities:

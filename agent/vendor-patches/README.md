@@ -1,6 +1,26 @@
 # ExMekh Lib patches in the bundled wheel
 
 The current wheel is built from ExMekh Lib revision
+`36f462d4b954e3f376549a50f8f5c80f150e74f0` plus
+[`exmekh-lib-agent-overlay-36f462d.patch`](exmekh-lib-agent-overlay-36f462d.patch).
+The SDK revision provides deep-skill restoration. The overlay records the
+Agent's replay, compaction, tool-result and usage behavior. The wheel contains
+the 296 verified SDK source and data files.
+
+The wheel SHA-256 recorded in `agent/uv.lock` is
+`b5304c37a1e6114e259ff58f34b45d72207667bca8db59001f18b3d7e984b10d`.
+From the repository root, prepare a clean `exmekh_lib/` checkout at the pinned
+revision, apply the overlay, and build with the pinned backend.
+
+~~~sh
+git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-agent-overlay-36f462d.patch"
+uv build exmekh_lib --force-pep517 --wheel \
+  --build-constraint <(printf '%s\n' 'uv-build==0.11.33')
+~~~
+
+## Earlier wheels
+
+The previous wheel was built from ExMekh Lib revision
 `a7c17a2cb82db10f74db9912f542f6cade0d25ff` plus
 [`exmekh-lib-agent-overlay-a7c17a2.patch`](exmekh-lib-agent-overlay-a7c17a2.patch),
 [`exmekh-lib-immediate-output-args.patch`](exmekh-lib-immediate-output-args.patch),
@@ -34,9 +54,7 @@ uv build exmekh_lib --force-pep517 --wheel \
   --build-constraint <(printf '%s\n' 'uv-build==0.11.33')
 ~~~
 
-## Earlier wheels
-
-The previous wheel was built from ExMekh Lib revision
+The earlier wheel was built from ExMekh Lib revision
 `55522672272e6296f830acc67355ff34ed764dd9` plus the patches
 [`exmekh-lib-history-compaction-audit.patch`](exmekh-lib-history-compaction-audit.patch),
 [`exmekh-lib-compaction-decisions.patch`](exmekh-lib-compaction-decisions.patch),

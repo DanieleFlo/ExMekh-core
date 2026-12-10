@@ -20,6 +20,7 @@ from exmekh_lib.core.models.provider_stream_event import ProviderStreamEventType
 from exmekh_lib.interfaces.message import Message
 
 from exmekh_agent.config.catalogs import message as app_text
+from exmekh_agent.exmekh_bridge.agents.skill_tracker import ExecutionScopeTracker
 from exmekh_agent.exmekh_bridge.history.compaction import (
     HistoryArchive,
     ModelContextCheckpoint,
@@ -28,8 +29,14 @@ from exmekh_agent.exmekh_bridge.history.compaction import (
 from exmekh_agent.exmekh_bridge.history.converter import (
     exmekh_message_to_raw_dict,
     restore_node_history,
+    serialize_skill_execution,
 )
-from exmekh_agent.exmekh_bridge.models import SubAgentConversation, ToolEvent
+from exmekh_agent.exmekh_bridge.history.recorded_history import RecordedHistory
+from exmekh_agent.exmekh_bridge.models import (
+    SkillNode,
+    SubAgentConversation,
+    ToolEvent,
+)
 from exmekh_agent.exmekh_bridge.tools.tool_events import tool_event_from_execution
 from exmekh_agent.exmekh_bridge.tools.tool_feedback import ToolFeedback
 from exmekh_agent.utils.execution_clock import execution_timestamp
@@ -42,6 +49,7 @@ class SubAgentEvent:
         "token",
         "reasoning",
         "tool",
+        "skill",
         "compaction",
         "completed",
         "error",
@@ -53,10 +61,13 @@ class SubAgentEvent:
     user_message: str = ""
     response: str = ""
     raw_history: list[dict[str, Any]] = field(default_factory=list)
+    skill_history_tree: list[dict[str, Any]] = field(default_factory=list)
     token: str = ""
     skill_path: str = "/"
     depth: int = 0
     tool_event: ToolEvent | None = None
+    skill_node: SkillNode | None = None
+    skill_action: str = "opened"
     model_context: ModelContextCheckpoint | None = None
     compaction_progress: DeepAgentCompactionProgressEvent | None = None
     delegation_id: str | None = None
@@ -160,6 +171,7 @@ class ObservedNode(Node):
         self._conversation_id = str(uuid4())
         self._active_conversation_id: str | None = None
         self._archive = HistoryArchive()
+        self._tracker: ExecutionScopeTracker | None = None
 
     def restore_conversation(
         self,
@@ -176,57 +188,131 @@ class ObservedNode(Node):
                 self, previous.message_history(), prior_exmekh=prior_exmekh
             )
 
-    def forward_stream_event(self, event: DeepAgentEvent) -> None:
-        if self._active_conversation_id is None:
-            return
-        shared = {
+    def _shared_event_fields(self) -> dict[str, Any]:
+        return {
             "id": self._active_conversation_id,
             "path": self.path,
             "persistent_history": self.persistent_history,
         }
+
+    def _snapshot_history(
+        self,
+        raw_history: list[dict[str, Any]],
+        skill_tree: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        expanded_history = self._archive.update(raw_history)
+        expanded_tree = self._archive.expand_tree(skill_tree)
+        return RecordedHistory(expanded_history, expanded_tree).restored_snapshot({})
+
+    def _create_tracker(self) -> ExecutionScopeTracker:
+        def publish_tool(tool_event: ToolEvent) -> None:
+            if self._active_conversation_id is None:
+                return
+            self._event_router.publish(
+                SubAgentEvent(
+                    action="tool",
+                    tool_event=tool_event.model_copy(deep=True),
+                    **self._shared_event_fields(),
+                )
+            )
+
+        def publish_skill(node: SkillNode, action: str) -> None:
+            if self._active_conversation_id is None:
+                return
+            self._event_router.publish(
+                SubAgentEvent(
+                    action="skill",
+                    skill_node=node.model_copy(deep=True),
+                    skill_action=action,
+                    **self._shared_event_fields(),
+                )
+            )
+
+        return ExecutionScopeTracker(
+            on_tool_event=publish_tool,
+            on_skill_event=publish_skill,
+            clock=execution_timestamp,
+        )
+
+    def forward_stream_event(self, event: DeepAgentEvent) -> None:
+        tracker = self._tracker
+        if self._active_conversation_id is None or tracker is None:
+            return
+        shared = self._shared_event_fields()
         if isinstance(event, DeepAgentHistoryCompactionEvent):
             self._archive.record_applied(event)
+            raw_history, skill_tree = self._snapshot_history(
+                list(event.history), list(event.history_tree)
+            )
             self._event_router.publish(
                 SubAgentEvent(
                     action="history",
-                    raw_history=self._archive.update(event.history),
+                    raw_history=raw_history,
+                    skill_history_tree=skill_tree,
                     model_context=self._archive.checkpoint(),
                     **shared,
                 )
             )
             return
+
         if isinstance(event, DeepAgentCompactionProgressEvent):
+            tracker.sync_scope(event.skill_path, event.depth)
             self._archive.observe_compaction_progress(event)
-            child_event = SubAgentEvent(
-                action="compaction",
-                compaction_progress=event,
-                **shared,
-            )
-        elif isinstance(event, DeepAgentStreamEvent):
-            provider_event = event.provider_event
-            if provider_event.type == ProviderStreamEventType.RESPONSE:
-                child_event = SubAgentEvent(
-                    action="token", token=provider_event.content or "", **shared
-                )
-            elif provider_event.type == ProviderStreamEventType.REASONING:
-                child_event = SubAgentEvent(
-                    action="reasoning",
-                    token=provider_event.content or "",
-                    skill_path=event.skill_path,
-                    depth=event.depth,
+            self._event_router.publish(
+                SubAgentEvent(
+                    action="compaction",
+                    compaction_progress=event,
                     **shared,
                 )
-            else:
-                return
-        elif isinstance(event, DeepAgentExecutionEvent):
-            child_event = SubAgentEvent(
-                action="tool",
-                tool_event=self._event_router.observe_tool(event),
-                **shared,
             )
-        else:
             return
-        self._event_router.publish(child_event)
+
+        if isinstance(event, DeepAgentStreamEvent):
+            tracker.sync_scope(event.skill_path, event.depth)
+            provider_event = event.provider_event
+            if (
+                provider_event.type == ProviderStreamEventType.RESPONSE
+                and provider_event.content
+            ):
+                self._event_router.publish(
+                    SubAgentEvent(
+                        action="token",
+                        token=provider_event.content,
+                        skill_path=event.skill_path,
+                        depth=event.depth,
+                        **shared,
+                    )
+                )
+            elif (
+                provider_event.type == ProviderStreamEventType.REASONING
+                and provider_event.content
+            ):
+                self._event_router.publish(
+                    SubAgentEvent(
+                        action="reasoning",
+                        token=provider_event.content,
+                        skill_path=event.skill_path,
+                        depth=event.depth,
+                        **shared,
+                    )
+                )
+            return
+
+        if isinstance(event, DeepAgentExecutionEvent):
+            if event.history or event.history_tree:
+                raw_history, skill_tree = self._snapshot_history(
+                    list(event.history), list(event.history_tree)
+                )
+                self._event_router.publish(
+                    SubAgentEvent(
+                        action="history",
+                        raw_history=raw_history,
+                        skill_history_tree=skill_tree,
+                        model_context=self._archive.checkpoint(),
+                        **shared,
+                    )
+                )
+            tracker.record_execution(self._event_router.observe_tool(event))
 
     def run(self, user_message: str) -> Any:
         if not self.persistent_history:
@@ -236,6 +322,7 @@ class ObservedNode(Node):
             self._conversation_id if self.persistent_history else str(uuid4())
         )
         self._active_conversation_id = conversation_id
+        self._tracker = self._create_tracker()
         delegation_id = self._event_router.enter(self)
         try:
             self._event_router.publish(
@@ -249,6 +336,16 @@ class ObservedNode(Node):
                 )
             )
             response = super().run(user_message)
+            self._tracker.finish("completed")
+            raw_executions = getattr(response, "skill_executions", None)
+            serialized_tree = (
+                [serialize_skill_execution(s) for s in raw_executions]
+                if isinstance(raw_executions, (list, tuple))
+                else []
+            )
+            raw_history, skill_tree = self._snapshot_history(
+                list(response.history), serialized_tree
+            )
             self._event_router.publish(
                 SubAgentEvent(
                     action="completed",
@@ -256,21 +353,27 @@ class ObservedNode(Node):
                     path=self.path,
                     persistent_history=self.persistent_history,
                     response=str(response.get_message() or ""),
-                    raw_history=self._archive.update(list(response.history)),
+                    raw_history=raw_history,
+                    skill_history_tree=skill_tree,
                     model_context=self._archive.checkpoint(),
+                    delegation_id=delegation_id,
                 )
             )
             return response
         except BaseException:
+            if self._tracker is not None:
+                self._tracker.finish("error")
             self._event_router.publish(
                 SubAgentEvent(
                     action="error",
                     id=conversation_id,
                     path=self.path,
                     persistent_history=self.persistent_history,
+                    delegation_id=delegation_id,
                 )
             )
             raise
         finally:
+            self._tracker = None
             self._event_router.leave(self)
             self._active_conversation_id = None
