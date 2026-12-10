@@ -2,6 +2,7 @@
 #include "ds4_kvstore.h"
 #include "qwen_test_profile.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -31,6 +32,34 @@ typedef struct {
 static bool cancel_now(void *ud) {
     cancel_state *state = ud;
     return state && state->cancelled;
+}
+
+typedef struct {
+    const char *directory;
+    const char *filename;
+    int checks_remaining;
+    bool saw_temporary;
+} cancel_payload_state;
+
+static int count_temporary_payloads(const char *directory, const char *filename) {
+    DIR *dir = opendir(directory);
+    if (!dir) return -1;
+    const size_t len = strlen(filename);
+    int count = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (!strncmp(entry->d_name, filename, len) &&
+            !strncmp(entry->d_name + len, ".tmp.", 5)) count++;
+    }
+    closedir(dir);
+    return count;
+}
+
+static bool cancel_during_payload(void *ud) {
+    cancel_payload_state *state = ud;
+    if (--state->checks_remaining > 0) return false;
+    state->saw_temporary = count_temporary_payloads(state->directory, state->filename) > 0;
+    return true;
 }
 
 static double monotonic_ms(void) {
@@ -233,13 +262,57 @@ static int test_qwen4_exact_disk_prefix(ds4_engine *engine, ds4_session *source,
     ds4_kvstore_load_result entry = {0};
     float *other_logits = malloc((size_t)vocab * sizeof(float));
     char *text = ds4_kvstore_render_tokens_text(engine, parent, NULL);
+    char *path = NULL;
+    char *prior_path = NULL;
+    bool blocked_path = false;
     cancel_state cancel = {.cancelled = true};
     int rc = 1;
     CHECK(other_logits && text && text[0], "Qwen4 disk prefix fixture is empty");
-    CHECK(ds4_kvstore_open(&cache, directory, 1024, true, options,
+    const uint64_t payload_bytes = ds4_session_payload_bytes(source);
+    uint64_t file_bytes = 0;
+    CHECK(payload_bytes &&
+          ds4_kvstore_file_size_fits(NULL, strlen(text), payload_bytes, 0, &file_bytes, NULL),
+          "Qwen4 checkpoint size unavailable");
+    const uint64_t budget_mb = (file_bytes + file_bytes / 50) / (1024u * 1024u) + 1;
+    CHECK(ds4_kvstore_open(&cache, directory, budget_mb, true, options,
                           "Qwen4 exact cache test", NULL, NULL), "Qwen4 disk cache open failed");
+    char sha[41];
+    ds4_kvstore_sha1_bytes_hex(text, strlen(text), sha);
+    path = ds4_kvstore_path_for_sha(&cache, sha);
+    const char *filename = strrchr(path, '/') + 1;
+    const char prior_text[] = "prior Qwen4 checkpoint";
+    ds4_kvstore_sha1_bytes_hex(prior_text, sizeof(prior_text) - 1, sha);
+    prior_path = ds4_kvstore_path_for_sha(&cache, sha);
+    CHECK(ds4_kvstore_store_live_prefix_text(&cache, engine, source, parent, parent->len,
+                                            "agent-session", prior_text, 0, NULL,
+                                            NULL, NULL, 0),
+          "Qwen4 prior checkpoint store failed");
+    cancel_payload_state save_cancel = {
+        .directory = directory, .filename = filename, .checks_remaining = 3,
+    };
+    ds4_session_set_cancel(source, cancel_during_payload, &save_cancel);
+    CHECK(!ds4_kvstore_store_live_prefix(&cache, engine, source, parent, parent->len,
+                                         "agent-session", NULL, NULL, 0),
+          "Qwen4 disk writer accepted a cancelled payload");
+    ds4_session_set_cancel(source, NULL, NULL);
+    CHECK(save_cancel.saw_temporary, "Qwen4 disk writer did not serialize to the final temporary file");
+    CHECK(access(path, F_OK) == -1 && errno == ENOENT &&
+          count_temporary_payloads(directory, filename) == 0 &&
+          access(prior_path, F_OK) == 0,
+          "Qwen4 cancelled write left a published or partial cache file");
+    CHECK(mkdir(path, 0700) == 0, "Qwen4 could not block the rename target");
+    blocked_path = true;
+    CHECK(!ds4_kvstore_store_live_prefix(&cache, engine, source, parent, parent->len,
+                                        "agent-session", NULL, NULL, 0) &&
+          count_temporary_payloads(directory, filename) == 0 &&
+          access(prior_path, F_OK) == 0,
+          "Qwen4 rename failure evicted the prior checkpoint or left a partial file");
+    CHECK(rmdir(path) == 0, "Qwen4 could not unblock the rename target");
+    blocked_path = false;
     CHECK(ds4_kvstore_store_live_prefix(&cache, engine, source, parent, parent->len,
                                         "agent-session", NULL, NULL, 0), "Qwen4 disk cache store failed");
+    CHECK(access(prior_path, F_OK) == -1 && errno == ENOENT,
+          "Qwen4 cache budget did not evict the previous checkpoint after publication");
     CHECK(sync_session(destination, other, "Qwen4 different live prefix") == 0 &&
           ds4_session_copy_logits(destination, other_logits, vocab) == vocab,
           "Qwen4 destination fixture failed");
@@ -267,8 +340,13 @@ static int test_qwen4_exact_disk_prefix(ds4_engine *engine, ds4_session *source,
           "Qwen4 exact disk restore changed the tokens or logits");
     rc = 0;
 fail:
+    ds4_session_set_cancel(source, NULL, NULL);
     ds4_session_set_cancel(destination, NULL, NULL);
-    if (entry.path) unlink(entry.path);
+    if (blocked_path) rmdir(path);
+    else if (path) unlink(path);
+    if (prior_path) unlink(prior_path);
+    free(prior_path);
+    free(path);
     ds4_kvstore_load_result_free(&entry);
     ds4_kvstore_close(&cache);
     ds4_tokens_free(&expected);

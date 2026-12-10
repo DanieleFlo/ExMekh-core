@@ -61744,7 +61744,6 @@ static bool qwen4_graph_ensure_snapshot(ds4_qwen4_gpu_graph *g,
                                         ds4_gpu_tensor **state, ds4_gpu_tensor **hist,
                                         ds4_gpu_tensor **ple) {
     if (*ple) return true;
-    if (!g->snap_ple_hist) return false;
     const uint64_t conv_dim = DS4_N_LIN_CONV_DIM;
     const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
     const uint64_t state_n = v_dim * DS4_N_LIN_HEAD_DIM;
@@ -61753,7 +61752,7 @@ static bool qwen4_graph_ensure_snapshot(ds4_qwen4_gpu_graph *g,
                                               (uint64_t)DS4_N_EMBD * DS4_N_HC);
     if (!*ple) return false;
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        if (!g->snap_lin_state[il]) continue;
+        if (!g->layer_lin_state[il]) continue;
         state[il] = qwen4_graph_alloc_f32(state_n);
         hist[il] = qwen4_graph_alloc_f32(hist_n);
         if (!state[il] || !hist[il]) {
@@ -61772,7 +61771,8 @@ static bool qwen4_graph_ensure_snapshot(ds4_qwen4_gpu_graph *g,
 
 /* Depth-2 sessions never pay for the second verifier snapshot. */
 static bool qwen4_graph_ensure_snap2(ds4_qwen4_gpu_graph *g) {
-    return qwen4_graph_ensure_snapshot(g, g->snap2_lin_state, g->snap2_lin_hist, &g->snap2_ple_hist);
+    return g->snap_ple_hist &&
+           qwen4_graph_ensure_snapshot(g, g->snap2_lin_state, g->snap2_lin_hist, &g->snap2_ple_hist);
 }
 
 /* Allocate the pre-verify snapshot set on the first exact-sampling cycle.
@@ -61780,7 +61780,8 @@ static bool qwen4_graph_ensure_snap2(ds4_qwen4_gpu_graph *g) {
  * failed allocation only means boundary resamples fall back to the old
  * reset-and-replay rewind. */
 static bool qwen4_graph_ensure_snap0(ds4_qwen4_gpu_graph *g) {
-    return qwen4_graph_ensure_snapshot(g, g->snap0_lin_state, g->snap0_lin_hist, &g->snap0_ple_hist);
+    return g->snap_ple_hist &&
+           qwen4_graph_ensure_snapshot(g, g->snap0_lin_state, g->snap0_lin_hist, &g->snap0_ple_hist);
 }
 
 /* Same swap-restore against the second snapshot (state after row 1) for a
@@ -68560,6 +68561,11 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
         bytes += 32u + (uint64_t)s->checkpoint_image_count * 40u +
                  (uint64_t)session_vision_position_rows(s) * 12u;
     return bytes;
+}
+
+bool ds4_session_supports_direct_payload(ds4_session *s) {
+    DS4_ENGINE_SCOPE((s ? s->engine : NULL), false);
+    return s && (ds4_model_is_qwen4_35b() || ds4_engine_is_qwen_q4_k_s(s->engine));
 }
 
 int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
@@ -79737,6 +79743,63 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     if (!rc && out && *out) { (*out)->engine_next = e->sessions; e->sessions = *out; }
     return rc;
 }
+
+#if defined(DS4_TEST_HOOKS) && defined(DS4_HAS_QWEN4_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+uint64_t ds4_test_qwen4_authoritative_payload_bytes(ds4_session *s) {
+    DS4_ENGINE_SCOPE((s ? s->engine : NULL), 0);
+    if (!s || !ds4_model_is_qwen4_35b() || s->checkpoint_image_count != 0) return 0;
+    const uint64_t bytes = ds4_session_payload_bytes(s);
+    const uint64_t cache = ds4_gpu_qwen4_expert_state_bytes();
+    if (!cache) return bytes;
+    return cache + sizeof(uint32_t) < bytes ? bytes - cache - sizeof(uint32_t) : 0;
+}
+
+/* Exercise target verify and rollback with teacher-forced IDs. No drafter
+ * is needed, and the normal 35B loader still requires MTP to be off. */
+int ds4_test_qwen4_verify_block(ds4_session *s, const int *tokens,
+                               uint32_t count, uint32_t keep, float *rows) {
+    DS4_ENGINE_SCOPE((s ? s->engine : NULL), 1);
+    if (!s || !tokens || !rows || !ds4_model_is_qwen4_35b() ||
+        s->engine->backend != DS4_BACKEND_CUDA || s->engine->glm_mtp ||
+        !s->checkpoint_valid || !s->qwen4_graph_ready || s->qwen4_rewound ||
+        s->checkpoint_image_count != 0 || count < 2 || count > 3 || !keep || keep > count)
+        return 1;
+
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    if (g->pos != (uint32_t)s->checkpoint.len || count > g->cap_tokens || g->pos + count > g->ctx_cap)
+        return 1;
+    if (g->n_logit_rows < count) {
+        ds4_gpu_tensor *logits = qwen4_graph_alloc_f32(3u * (uint64_t)DS4_N_VOCAB);
+        if (!logits) return 1;
+        ds4_gpu_tensor_free(g->logits);
+        g->logits = logits;
+        g->n_logit_rows = 3u;
+    }
+    const bool deep = count == 3;
+    if (!qwen4_graph_ensure_snapshot(g, g->snap_lin_state, g->snap_lin_hist, &g->snap_ple_hist) ||
+        (deep && !qwen4_graph_ensure_snap2(g))) return 1;
+
+    g->snap_after_first = true;
+    g->snap_after_second = deep;
+    g->snap_valid = g->snap2_valid = false;
+    g->verify_rows_exact = deep;
+    ds4_gpu_qwen4_set_verify_rows_exact(deep);
+    const bool verified = qwen4_graph_verify_tokens(g, &s->engine->model, &s->engine->weights, tokens, count, rows);
+    ds4_gpu_qwen4_set_verify_rows_exact(false);
+    g->verify_rows_exact = g->snap_after_first = g->snap_after_second = false;
+    bool ok = verified;
+    if (ok && keep == 1) ok = g->snap_valid && qwen4_graph_state_swap(g);
+    if (ok && keep == 2 && deep) ok = g->snap2_valid && qwen4_graph_state_swap2(g);
+    g->snap_valid = g->snap2_valid = false;
+    if (!ok) {
+        s->checkpoint_valid = false;
+        return 1;
+    }
+    for (uint32_t i = 0; i < keep; i++) token_vec_push(&s->checkpoint, tokens[i]);
+    memcpy(s->logits, rows + (size_t)(keep - 1) * DS4_N_VOCAB, (size_t)DS4_N_VOCAB * sizeof(float));
+    return 0;
+}
+#endif
 
 void ds4_session_free(ds4_session *s) {
     DS4_ENGINE_SCOPE((s ? s->engine : NULL), );

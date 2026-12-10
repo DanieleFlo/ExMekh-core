@@ -114,6 +114,7 @@ __pycache__/
 /tests/test_qwen4_ranks
 /tests/test_qwen4_tuning
 /tests/test_qwen4_prefill
+/tests/test_qwen4_verify_replay
 /tests/test_read_queue
 /tests/test_file_reader
 /tests/test_ssd_cache

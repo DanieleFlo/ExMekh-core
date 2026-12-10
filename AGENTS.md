@@ -22,6 +22,19 @@ before changing the kernel or its dispatch. This is a standing user instruction.
 Apply this investigation again when a subsequent difference is found; an
 earlier source audit does not explain a new discrepancy automatically.
 
+# Periodic upstream research
+
+- Review Strata, antirez/ds4, llama.cpp/ggml and Transformers weekly for
+  changes that can improve the Qwen4-35B Q8_0 CUDA path. Check merged changes,
+  release notes and open experiments for model, quantization and hardware
+  coverage. Record relevant revisions, paths and local verification criteria
+  in the Qwen4 roadmap or its performance report.
+- Check MTP first at every review. Track Qwen's official drafter revisions,
+  sidecar loading, verifier correctness, accepted-token throughput, sampling,
+  rollback and checkpoint/resume. Compare the updated drafter with target-only
+  and the embedded draft on the local Q8_0 baseline using the performance
+  harness and frozen numerical gates.
+
 # Metal inference optimization
 
 Follow `docs/roadmaps/metal-inference-performance-20261102.md` and update its
@@ -70,3 +83,18 @@ video) and accelerator backends.
   or suite memory change. Keep CPU-only contract tests and hardware-verified
   gates explicitly separated (`NOT_VERIFIED_ON_HARDWARE` for untested backends
   or models).
+
+# Temporary artifacts and closeout
+
+- Use a dedicated scratch directory for each experiment. Reuse one verified
+  input when possible and remove per-run caches as soon as the evidence needed
+  for comparison has been collected. On WSL, check free space on the Windows
+  volume that holds the virtual disk as well as inside Linux before large
+  writes or downloads.
+- At the end of the work, record revisions, commands, hashes, raw metrics and
+  the decision in the task report. Then remove the run's disposable checkpoint
+  copies, failed downloads, intermediate builds and duplicate tensor dumps from
+  `.test-tmp` and `performance-results`. Keep fixtures, frozen baselines and
+  evidence referenced by tests or reports, including artifacts needed to
+  reproduce a discrepancy. Verify the cleanup and report any large artifact
+  kept for a pending experiment.

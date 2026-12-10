@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,8 +44,68 @@ class Qwen4HttpBenchmarkTests(unittest.TestCase):
             request = bench_qwen4_http.completion("http://localhost", "qwen4", "cold_process", "Count")
         self.assertIsNone(request["tokens_after_first_per_second"])
 
+    def test_role_delta_is_distinct_from_first_content(self) -> None:
+        stream = io.BytesIO(
+            b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n'
+            b'data: {"choices":[{"delta":{"content":"1"},"finish_reason":"stop"}]}\n'
+            b'data: {"usage":{"prompt_tokens":12,"completion_tokens":1}}\n'
+        )
+        with (
+            patch.object(bench_qwen4_http.urllib.request, "urlopen", return_value=stream),
+            patch.object(bench_qwen4_http.time, "monotonic", side_effect=[100, 101, 103, 105]),
+        ):
+            request = bench_qwen4_http.completion("http://localhost", "qwen4", "restore", "Count")
+        self.assertEqual(request["first_delta_seconds"], 1)
+        self.assertEqual(request["ttft_seconds"], 3)
+
+    def test_fragmented_tool_arguments_are_useful_output(self) -> None:
+        stream = io.BytesIO(
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a",'
+            b'"function":{"name":"lookup","arguments":""}}]}}]}\n'
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{"}}]}}]}\n'
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},'
+            b'"finish_reason":"tool_calls"}]}\n'
+            b'data: {"usage":{"prompt_tokens":12,"completion_tokens":3}}\n'
+        )
+        with (
+            patch.object(bench_qwen4_http.urllib.request, "urlopen", return_value=stream),
+            patch.object(bench_qwen4_http.time, "monotonic", side_effect=[100, 101, 103, 104, 105]),
+        ):
+            request = bench_qwen4_http.completion("http://localhost", "qwen4", "tool", "Lookup")
+        self.assertIsNone(request["ttft_seconds"])
+        self.assertEqual(request["first_arguments_seconds"], 3)
+        self.assertEqual(request["first_output_seconds"], 3)
+        self.assertEqual(request["tool_calls"], [{"name": "lookup", "arguments": "{}"}])
+
+    def test_stream_error_invalidates_partial_output(self) -> None:
+        stream = io.BytesIO(
+            b'data: {"choices":[{"delta":{"content":"1"},"finish_reason":"stop"}]}\n'
+            b'data: {"usage":{"prompt_tokens":12,"completion_tokens":1}}\n'
+            b'data: {"error":{"message":"server failed while closing stream"}}\n'
+        )
+        with (
+            patch.object(bench_qwen4_http.urllib.request, "urlopen", return_value=stream),
+            self.assertRaisesRegex(RuntimeError, "stream error"),
+        ):
+            bench_qwen4_http.completion("http://localhost", "qwen4", "restore", "Count")
+
+    def test_content_intervals_use_visible_sse_chunks(self) -> None:
+        stream = io.BytesIO(
+            b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n'
+            b'data: {"choices":[{"delta":{"content":"ab"}}]}\n'
+            b': timing\n'
+            b'data: {"choices":[{"delta":{"content":"c"},"finish_reason":"stop"}]}\n'
+            b'data: {"usage":{"prompt_tokens":12,"completion_tokens":3}}\n'
+        )
+        with (
+            patch.object(bench_qwen4_http.urllib.request, "urlopen", return_value=stream),
+            patch.object(bench_qwen4_http.time, "monotonic", side_effect=[100, 101, 103, 103.5, 105]),
+        ):
+            request = bench_qwen4_http.completion("http://localhost", "qwen4", "restore", "Count")
+        self.assertEqual(request["content_intervals_ms"], [500])
+
     def test_pairs_with_different_output_lengths_are_marked(self) -> None:
-        phases = bench_qwen4_http.REQUEST_PHASES
+        phases = ("capture", "restore")
         left = {"requests": [
             {"phase": phase, "finish_reason": "length",
              "usage": {"prompt_tokens": 12, "completion_tokens": 64}}
@@ -53,7 +114,62 @@ class Qwen4HttpBenchmarkTests(unittest.TestCase):
         right = copy.deepcopy(left)
         right["requests"][1]["usage"]["completion_tokens"] = 9
         right["requests"][1]["finish_reason"] = "stop"
-        self.assertEqual(bench_qwen4_http.mismatched_phases(left, right), ["warm_weights"])
+        right["requests"][0]["usage"]["prompt_tokens_details"] = {"cached_tokens": 8}
+        self.assertEqual(bench_qwen4_http.mismatched_phases(left, right), ["capture", "restore"])
+        self.assertEqual(
+            bench_qwen4_http.mismatched_phases(left, right, compare_cache=False),
+            ["restore"],
+        )
+
+    def test_private_kv_survives_restart_and_is_removed_on_failure(self) -> None:
+        engine = {"command": ["server", "--kv-disk-dir", "{kv_dir}"],
+                  "env": {"CACHE": "{kv_dir}", "TRACE": "{run_dir}/trace"}}
+        workload = [{"phase": "capture", "payload": {}},
+                    {"phase": "restore", "payload": {}, "restart": True}]
+        request = {"usage": {"prompt_tokens": 12, "completion_tokens": 1},
+                   "finish_reason": "stop", "ttft_seconds": 1}
+        cache_paths = []
+
+        def start(command, **kwargs):
+            if command[0] == "server":
+                cache = Path(command[2])
+                self.assertEqual(kwargs["env"]["CACHE"], str(cache))
+                self.assertEqual(kwargs["env"]["TRACE"], str(cache.parent / "trace"))
+                if cache_paths:
+                    self.assertEqual((cache / "checkpoint.kv").read_bytes(), b"snapshot")
+                else:
+                    (cache / "checkpoint.kv").write_bytes(b"snapshot")
+                cache_paths.append(cache)
+            return SimpleNamespace(pid=-1)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(bench_qwen4_http.subprocess, "Popen", side_effect=start),
+            patch.object(bench_qwen4_http, "wait_ready", return_value="qwen4"),
+            patch.object(bench_qwen4_http, "stop"),
+            patch.object(bench_qwen4_http, "completion", side_effect=[request, RuntimeError("restore")]),
+        ):
+            output = Path(directory) / "run"
+            with self.assertRaisesRegex(RuntimeError, "restore"):
+                bench_qwen4_http.measure(engine, workload, output)
+            self.assertEqual(len(cache_paths), 2)
+            self.assertFalse(cache_paths[0].exists())
+            self.assertTrue((output / "server.log").exists())
+
+    def test_replay_and_engine_definitions_are_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            replay = Path(directory) / "replay.json"
+            step = {"phase": "capture", "payload": {"messages": [{"role": "user", "content": "x"}]}}
+            replay.write_text(json.dumps([step, step]))
+            with self.assertRaisesRegex(ValueError, "unique name"):
+                bench_qwen4_http.load_replay_workload(replay)
+            replay.write_text(json.dumps([{**step, "min_cached_tokens": -1}]))
+            with self.assertRaisesRegex(ValueError, "named phases"):
+                bench_qwen4_http.load_replay_workload(replay)
+        with self.assertRaisesRegex(ValueError, "two engines"):
+            bench_qwen4_http.resolve_engines({"only": {"command": ["true"]}})
+        with self.assertRaisesRegex(ValueError, "Invalid engine name"):
+            bench_qwen4_http.resolve_engines({"../a": {"command": ["true"]}, "b": {"command": ["true"]}})
 
 
 class PerfHarnessTests(unittest.TestCase):
