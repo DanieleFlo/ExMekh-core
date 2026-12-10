@@ -501,41 +501,185 @@ cleanup: {
   return status ? status : s;
 }
 }
-ds4_status ds4_qwen_image_vae_encode(ds4_qwen_image_vae *e,
-                                     const ds4_qwen_image_reference *r,
-                                     const ds4_qwen_image_observer *o,
-                                     ds4_num_buffer **out) {
-  if (!out)
+enum { VA_HALO = 14, VA_DECODE_OVERLAP = 1, VA_ENCODE_OVERLAP = 0 };
+static uint32_t va_tile_max_span(uint32_t dim, uint32_t core, uint32_t halo,
+                                 uint32_t overlap) {
+  if (!core || core >= dim)
+    return dim;
+  uint32_t step = core > overlap ? core - overlap : core;
+  uint32_t best = 0;
+  for (uint32_t top = 0; top < dim; top += step) {
+    uint32_t bottom = top + core < dim ? top + core : dim;
+    uint32_t a = top > halo ? top - halo : 0;
+    uint32_t z = bottom + halo < dim ? bottom + halo : dim;
+    if (z - a > best)
+      best = z - a;
+  }
+  return best;
+}
+static uint64_t va_tile_extra_latents(uint32_t h, uint32_t w, uint32_t core,
+                                      uint32_t halo, uint32_t overlap) {
+  if (!core || (core >= h && core >= w))
+    return 0;
+  uint32_t step = core > overlap ? core - overlap : core;
+  uint64_t total = 0;
+  for (uint32_t top = 0; top < h; top += step) {
+    uint32_t bottom = top + core < h ? top + core : h;
+    uint32_t a = top > halo ? top - halo : 0;
+    uint32_t z = bottom + halo < h ? bottom + halo : h;
+    for (uint32_t left = 0; left < w; left += step) {
+      uint32_t right = left + core < w ? left + core : w;
+      uint32_t b = left > halo ? left - halo : 0;
+      uint32_t t = right + halo < w ? right + halo : w;
+      total += (uint64_t)(z - a) * (t - b);
+    }
+  }
+  uint64_t base = (uint64_t)h * w;
+  return total > base ? total - base : 0;
+}
+uint64_t qi_vae_decode_extra_latents(const ds4_qwen_image_vae_plan *p) {
+  if (!p || !p->core)
+    return 0;
+  return va_tile_extra_latents(p->latent_height, p->latent_width, p->core,
+                               p->halo, p->overlap);
+}
+uint64_t qi_vae_encode_extra_latents(uint32_t image_h, uint32_t image_w,
+                                     uint32_t core) {
+  if (!core || !image_h || !image_w)
+    return 0;
+  return va_tile_extra_latents(image_h / 16, image_w / 16, core, VA_HALO,
+                               VA_ENCODE_OVERLAP);
+}
+ds4_status qi_vae_encode_plan_estimate(uint32_t image_h, uint32_t image_w,
+                                       uint32_t core, uint64_t weights,
+                                       ds4_qwen_image_vae_encode_plan *p) {
+  if (!p)
     return DS4_STATUS_INVALID;
-  *out = NULL;
-  if (!e || !r || !r->pixels || !r->width || !r->height || r->width % 16 ||
-      r->height % 16 || r->width > 16384 || r->height > 16384 ||
-      (uint64_t)r->width * r->height > 64 * 1024 * 1024 ||
-      (r->channels != 3 && r->channels != 4))
+  *p = (ds4_qwen_image_vae_encode_plan){0};
+  if (!image_h || !image_w || image_h % 16 || image_w % 16 ||
+      image_h > 16384 || image_w > 16384 ||
+      (uint64_t)image_h * image_w > 64 * 1024 * 1024)
     return DS4_STATUS_INVALID;
-  qi_graph *g = &e->g;
-  ds4_runtime_scope scope = {0};
-  ds4_status status = ds4_runtime_model_enter(g->model, &scope);
+  uint32_t lh = image_h / 16, lw = image_w / 16;
+  if (core && (core < 2 || core > (lh > lw ? lh : lw)))
+    return DS4_STATUS_INVALID;
+  uint64_t th = va_tile_max_span(lh, core, VA_HALO, VA_ENCODE_OVERLAP);
+  uint64_t tw = va_tile_max_span(lw, core, VA_HALO, VA_ENCODE_OVERLAP);
+  uint64_t tile_pixels = th * 16 * tw * 16;
+  uint64_t latent_feat = (uint64_t)lh * lw * 768 * 2;
+  uint64_t mid_device = core ? latent_feat + (uint64_t)lh * lw * 768 * 64 : 0;
+  *p = (ds4_qwen_image_vae_encode_plan){
+      .image_height = image_h,
+      .image_width = image_w,
+      .core = core,
+      .halo = core ? VA_HALO : 0,
+      .weights = weights,
+      .device = tile_pixels * 96 * 32 + mid_device + 128 * 1024 * 1024,
+      .host = tile_pixels * 16 + (core ? latent_feat + th * tw * 768 * 2 : 0) +
+              65536};
+  return DS4_STATUS_OK;
+}
+static ds4_status va_encode_plan(ds4_qwen_image_vae *e, uint32_t h, uint32_t w,
+                                 uint32_t core,
+                                 ds4_qwen_image_vae_encode_plan *p) {
+  if (!p)
+    return DS4_STATUS_INVALID;
+  *p = (ds4_qwen_image_vae_encode_plan){0};
+  if (!e)
+    return DS4_STATUS_INVALID;
+  return qi_vae_encode_plan_estimate(h, w, core, qi_weight_bytes(&e->g), p);
+}
+ds4_status ds4_qwen_image_vae_plan_encode_tiled(
+    ds4_qwen_image_vae *e, uint32_t image_h, uint32_t image_w, uint32_t core,
+    ds4_qwen_image_vae_encode_plan *p) {
+  if (!core) {
+    if (p)
+      *p = (ds4_qwen_image_vae_encode_plan){0};
+    return DS4_STATUS_INVALID;
+  }
+  return va_encode_plan(e, image_h, image_w, core, p);
+}
+ds4_status ds4_qwen_image_vae_plan_encode(ds4_qwen_image_vae *e,
+                                          uint32_t image_h, uint32_t image_w,
+                                          uint64_t budget,
+                                          ds4_qwen_image_vae_encode_plan *p) {
+  ds4_status status = va_encode_plan(e, image_h, image_w, 0, p);
   if (status)
     return status;
+  if (budget >= p->weights && p->device <= budget - p->weights)
+    return DS4_STATUS_OK;
+  uint32_t lh = image_h / 16, lw = image_w / 16;
+  uint32_t core = lh > lw ? lh : lw;
+  while (core > 2) {
+    core = (core + 1) / 2;
+    if (!va_encode_plan(e, image_h, image_w, core, p) &&
+        budget >= p->weights && p->device <= budget - p->weights)
+      return DS4_STATUS_OK;
+  }
+  *p = (ds4_qwen_image_vae_encode_plan){0};
+  return DS4_STATUS_NOMEM;
+}
+uint32_t qi_vae_select_encode_core(uint32_t ref_h, uint32_t ref_w,
+                                   uint64_t weights, uint64_t min_weights,
+                                   uint64_t target_cap, uint64_t *device_out,
+                                   uint64_t *host_out) {
+  ds4_qwen_image_vae_encode_plan best = {0};
+  if (!ref_h || !ref_w ||
+      qi_vae_encode_plan_estimate(ref_h, ref_w, 0, weights, &best))
+    return 0;
+  if (best.device + min_weights <= target_cap) {
+    *device_out = best.device;
+    *host_out = best.host;
+    return 0;
+  }
+  uint32_t lh = ref_h / 16, lw = ref_w / 16;
+  uint32_t max_dim = lh > lw ? lh : lw;
+  static const uint32_t cores[] = {64, 32, 16, 8};
+  for (size_t i = 0; i < sizeof(cores) / sizeof(cores[0]); i++) {
+    uint32_t c = cores[i];
+    if (c < 2 || c >= max_dim)
+      continue;
+    ds4_qwen_image_vae_encode_plan cand;
+    if (qi_vae_encode_plan_estimate(ref_h, ref_w, c, weights, &cand))
+      continue;
+    if (cand.device < best.device)
+      best = cand;
+    if (cand.device + min_weights <= target_cap)
+      break;
+  }
+  *device_out = best.device;
+  *host_out = best.host;
+  return best.core;
+}
+static ds4_status va_encode_conv_region(qi_graph *g,
+                                        const ds4_qwen_image_reference *r,
+                                        uint32_t py0, uint32_t px0, uint32_t ph,
+                                        uint32_t pw,
+                                        const ds4_qwen_image_observer *o,
+                                        va_tensor *out) {
+  *out = (va_tensor){0};
   va_tensor x = {0}, y = {0};
-  ds4_num_buffer *result = NULL;
   uint16_t *host = NULL;
   ds4_resource *account = NULL;
-  uint64_t s = (uint64_t)r->width * r->height;
-  QI_TRY(ds4_qwen_image_observe(g->num, o, "begin", 0, QI_NONE));
-  QI_TRY(qi_host(g->num, s * 8, (void **)&host, &account));
+  ds4_status status = DS4_STATUS_OK;
+  uint64_t ps = (uint64_t)ph * pw;
+  QI_TRY(qi_host(g->num, ps * 8, (void **)&host, &account));
   /* Eager scalar division multiplies by its FP32 reciprocal. Using a C
    * division instead moves byte 127 across a BF16 tie before the first conv. */
   for (uint32_t c = 0; c < 4; c++)
-    for (uint64_t i = 0; i < s; i++)
-      host[c * s + i] = qi_bf16(c == 3 && r->channels == 3
-                                    ? 1.f
-                                    : (float)r->pixels[i * r->channels + c] *
-                                              (1.f / 255.f) * 2.f -
-                                          1.f);
-  QI_TRY(va_new(g, &x, 4, r->height, r->width));
-  QI_TRY(ds4_num_write(g->num, va_view(x), host, s * 8));
+    for (uint32_t py = 0; py < ph; py++) {
+      uint64_t src_row = (uint64_t)(py0 + py) * r->width + px0;
+      uint64_t dst_row = (uint64_t)c * ps + (uint64_t)py * pw;
+      for (uint32_t px = 0; px < pw; px++)
+        host[dst_row + px] = qi_bf16(
+            c == 3 && r->channels == 3
+                ? 1.f
+                : (float)r->pixels[(src_row + px) * r->channels + c] *
+                          (1.f / 255.f) * 2.f -
+                      1.f);
+    }
+  QI_TRY(va_new(g, &x, 4, ph, pw));
+  QI_TRY(ds4_num_write(g->num, va_view(x), host, ps * 8));
   qi_host_free(host, account);
   host = NULL;
   account = NULL;
@@ -545,6 +689,86 @@ ds4_status ds4_qwen_image_vae_encode(ds4_qwen_image_vae *e,
   y = (va_tensor){0};
   for (uint32_t i = 0; i < 5; i++)
     QI_TRY(va_stage(g, &x, i, false, o));
+  *out = x;
+  x = (va_tensor){0};
+cleanup: {
+  ds4_status s = va_drop(&x), t = va_drop(&y);
+  if (!s)
+    s = t;
+  qi_host_free(host, account);
+  return status ? status : s;
+}
+}
+ds4_status ds4_qwen_image_vae_encode_planned(
+    ds4_qwen_image_vae *e, const ds4_qwen_image_reference *r,
+    const ds4_qwen_image_vae_encode_plan *plan,
+    const ds4_qwen_image_observer *o, ds4_num_buffer **out) {
+  if (!out)
+    return DS4_STATUS_INVALID;
+  *out = NULL;
+  ds4_qwen_image_vae_encode_plan expected;
+  if (!e || !r || !r->pixels || !plan ||
+      r->height != plan->image_height || r->width != plan->image_width ||
+      (r->channels != 3 && r->channels != 4) ||
+      va_encode_plan(e, plan->image_height, plan->image_width, plan->core,
+                     &expected) ||
+      plan->halo != expected.halo || plan->weights != expected.weights ||
+      plan->device != expected.device || plan->host != expected.host)
+    return DS4_STATUS_INVALID;
+  qi_graph *g = &e->g;
+  ds4_runtime_scope scope = {0};
+  ds4_status status = ds4_runtime_model_enter(g->model, &scope);
+  if (status)
+    return status;
+  va_tensor x = {0}, y = {0}, tile = {0};
+  ds4_num_buffer *result = NULL;
+  uint16_t *full_host = NULL, *tile_host = NULL;
+  ds4_resource *full_account = NULL, *tile_account = NULL;
+  uint32_t lh = r->height / 16, lw = r->width / 16;
+  QI_TRY(ds4_qwen_image_observe(g->num, o, "begin", 0, QI_NONE));
+  if (!plan->core) {
+    QI_TRY(va_encode_conv_region(g, r, 0, 0, r->height, r->width, o, &x));
+  } else {
+    /* Tile conv_in + down_blocks[0..4] with a 14-latent halo (>8.75 exact
+     * receptive field), then run global attention va_mid on the full [768,lh,lw]
+     * latent feature map so no global-attention approximation occurs. */
+    uint64_t full_elems = (uint64_t)768 * lh * lw;
+    QI_TRY(qi_host(g->num, full_elems * 2, (void **)&full_host, &full_account));
+    for (uint32_t top = 0; top < lh; top += plan->core)
+      for (uint32_t left = 0; left < lw; left += plan->core) {
+        uint32_t bottom = top + plan->core < lh ? top + plan->core : lh;
+        uint32_t right = left + plan->core < lw ? left + plan->core : lw;
+        uint32_t a = top > plan->halo ? top - plan->halo : 0;
+        uint32_t b = left > plan->halo ? left - plan->halo : 0;
+        uint32_t z = bottom + plan->halo < lh ? bottom + plan->halo : lh;
+        uint32_t t = right + plan->halo < lw ? right + plan->halo : lw;
+        uint32_t th = z - a, tw = t - b;
+        QI_TRY(va_encode_conv_region(g, r, a * 16, b * 16, th * 16, tw * 16,
+                                     NULL, &tile));
+        uint64_t tile_elems = (uint64_t)768 * th * tw;
+        QI_TRY(qi_host(g->num, tile_elems * 2, (void **)&tile_host,
+                       &tile_account));
+        QI_TRY(ds4_num_read(g->num, va_view(tile), tile_host, tile_elems * 2));
+        uint32_t ch_h = bottom - top, ch_w = right - left;
+        for (uint32_t c = 0; c < 768; c++) {
+          const uint16_t *src_c = tile_host + (uint64_t)c * th * tw;
+          uint16_t *dst_c = full_host + (uint64_t)c * lh * lw;
+          for (uint32_t dy = 0; dy < ch_h; dy++)
+            memcpy(dst_c + (uint64_t)(top + dy) * lw + left,
+                   src_c + (uint64_t)(top - a + dy) * tw + (left - b),
+                   (size_t)ch_w * sizeof(uint16_t));
+        }
+        qi_host_free(tile_host, tile_account);
+        tile_host = NULL;
+        tile_account = NULL;
+        QI_TRY(va_drop(&tile));
+      }
+    QI_TRY(va_new(g, &x, 768, lh, lw));
+    QI_TRY(ds4_num_write(g->num, va_view(x), full_host, full_elems * 2));
+    qi_host_free(full_host, full_account);
+    full_host = NULL;
+    full_account = NULL;
+  }
   QI_TRY(va_mid(g, "encoder", &x, o));
   QI_TRY(va_head(g, "encoder", &x, 128));
   QI_TRY(va_conv(g, "quant_conv", x, 128, 1, 1, 0, 0, &y));
@@ -561,6 +785,9 @@ cleanup: {
   ds4_status s = va_drop(&x), t = va_drop(&y);
   if (!s)
     s = t;
+  t = va_drop(&tile);
+  if (!s)
+    s = t;
   if (!status)
     status = s;
   if (!status)
@@ -571,20 +798,50 @@ cleanup: {
     ds4_num_dispose(result);
   else
     *out = result;
-  qi_host_free(host, account);
+  qi_host_free(tile_host, tile_account);
+  qi_host_free(full_host, full_account);
   ds4_runtime_scope_leave(&scope);
   return status;
 }
 }
+ds4_status qi_vae_encode_with_core(ds4_qwen_image_vae *e,
+                                   const ds4_qwen_image_reference *r,
+                                   uint32_t core,
+                                   const ds4_qwen_image_observer *o,
+                                   ds4_num_buffer **out) {
+  if (!out)
+    return DS4_STATUS_INVALID;
+  *out = NULL;
+  if (!e || !r)
+    return DS4_STATUS_INVALID;
+  uint32_t lh = r->height / 16, lw = r->width / 16;
+  ds4_qwen_image_vae_encode_plan plan;
+  ds4_status status =
+      (core && (lh > core || lw > core))
+          ? ds4_qwen_image_vae_plan_encode_tiled(e, r->height, r->width, core,
+                                                 &plan)
+          : ds4_qwen_image_vae_plan_encode(e, r->height, r->width, UINT64_MAX,
+                                           &plan);
+  if (status)
+    return status;
+  return ds4_qwen_image_vae_encode_planned(e, r, &plan, o, out);
+}
+ds4_status ds4_qwen_image_vae_encode(ds4_qwen_image_vae *e,
+                                     const ds4_qwen_image_reference *r,
+                                     const ds4_qwen_image_observer *o,
+                                     ds4_num_buffer **out) {
+  return qi_vae_encode_with_core(e, r, 0, o, out);
+}
 void qi_vae_encode_memory(const ds4_qwen_image_reference *r,
                           ds4_runtime_estimate *out) {
-  uint64_t pixels = (uint64_t)r->width * r->height;
-  /* Live encoder activations and explicit convolution workspace, plus host
-   * pixels, readback and attention bounds. Weights are planned separately. */
-  *out = (ds4_runtime_estimate){
-      .device_bytes = pixels * 96 * 32 + 128 * 1024 * 1024,
-      .host_bytes = pixels * 16 + 65536,
-      .known = true};
+  ds4_qwen_image_vae_encode_plan plan = {0};
+  if (r && !qi_vae_encode_plan_estimate(r->height, r->width, 0, 0, &plan)) {
+    *out = (ds4_runtime_estimate){.device_bytes = plan.device,
+                                  .host_bytes = plan.host,
+                                  .known = true};
+  } else {
+    *out = (ds4_runtime_estimate){0};
+  }
 }
 void qi_vae_memory(ds4_qwen_image_vae *e, uint64_t *weights,
                    uint64_t *resident) {
@@ -603,8 +860,8 @@ ds4_status qi_vae_load(ds4_qwen_image_vae *e) {
   return s;
 }
 static uint64_t va_decode_bytes(uint32_t h, uint32_t w, uint32_t core) {
-  uint64_t th = core && h > core + 28 ? core + 28 : h,
-           tw = core && w > core + 28 ? core + 28 : w;
+  uint64_t th = va_tile_max_span(h, core, VA_HALO, VA_DECODE_OVERLAP),
+           tw = va_tile_max_span(w, core, VA_HALO, VA_DECODE_OVERLAP);
   /* Includes low-res attention and overlapping norm/residual views. The
    * high-res factor covers explicit padding and activation-sized cuDNN
    * workspace; the constant margin includes its additional 64 MiB. */
@@ -612,30 +869,83 @@ static uint64_t va_decode_bytes(uint32_t h, uint32_t w, uint32_t core) {
          128 * 1024 * 1024;
 }
 static uint64_t va_decode_host(uint32_t h, uint32_t w, uint32_t core) {
-  uint64_t th = core && core + 28 < h ? core + 28 : h;
-  uint64_t tw = core && core + 28 < w ? core + 28 : w;
+  uint64_t th = va_tile_max_span(h, core, VA_HALO, VA_DECODE_OVERLAP),
+           tw = va_tile_max_span(w, core, VA_HALO, VA_DECODE_OVERLAP);
   /* RGBA result, blend weights, BF16 tile readback (including its halo),
    * attention bounds and the separate full-query range table. Both tables
    * stay live during attention; larger scores still use bounded query tiles. */
   return (uint64_t)h * w * 256 * 4 + th * tw * 256 * 8 + (uint64_t)h * w * 16 +
          65536 + ds4_qwen_image_rgba_bytes(w * 16, h * 16);
 }
-static ds4_status va_plan(ds4_qwen_image_vae *e, uint32_t h, uint32_t w,
-                          uint32_t core, ds4_qwen_image_vae_plan *p) {
+ds4_status qi_vae_decode_plan_estimate(uint32_t h, uint32_t w, uint32_t core,
+                                       uint64_t weights,
+                                       ds4_qwen_image_vae_plan *p) {
   if (!p)
     return DS4_STATUS_INVALID;
   *p = (ds4_qwen_image_vae_plan){0};
-  if (!e || !h || !w || h > 1024 || w > 1024 || (uint64_t)h * w > 262144 ||
+  if (!h || !w || h > 1024 || w > 1024 || (uint64_t)h * w > 262144 ||
       (core && (core < 2 || core > (h > w ? h : w))))
     return DS4_STATUS_INVALID;
   *p = (ds4_qwen_image_vae_plan){.latent_height = h,
                                  .latent_width = w,
                                  .core = core,
-                                 .halo = core ? 14 : 0,
-                                 .overlap = core ? 1 : 0,
-                                 .weights = qi_weight_bytes(&e->g),
+                                 .halo = core ? VA_HALO : 0,
+                                 .overlap = core ? VA_DECODE_OVERLAP : 0,
+                                 .weights = weights,
                                  .device = va_decode_bytes(h, w, core),
                                  .host = va_decode_host(h, w, core)};
+  return DS4_STATUS_OK;
+}
+static ds4_status va_plan(ds4_qwen_image_vae *e, uint32_t h, uint32_t w,
+                          uint32_t core, ds4_qwen_image_vae_plan *p) {
+  if (!p)
+    return DS4_STATUS_INVALID;
+  *p = (ds4_qwen_image_vae_plan){0};
+  if (!e)
+    return DS4_STATUS_INVALID;
+  return qi_vae_decode_plan_estimate(h, w, core, qi_weight_bytes(&e->g), p);
+}
+ds4_status qi_vae_decode_tiers(ds4_qwen_image_vae *vae, uint32_t image_w,
+                               uint32_t image_h, uint32_t explicit_core,
+                               uint64_t weights_override,
+                               ds4_qwen_image_vae_plan *plans, uint32_t cap,
+                               uint32_t *count_out) {
+  if (!plans || !cap || !count_out)
+    return DS4_STATUS_INVALID;
+  *count_out = 0;
+  uint32_t h = image_h / 16, w = image_w / 16;
+  if (explicit_core) {
+    ds4_status s = vae ? ds4_qwen_image_vae_plan_tiled(vae, h, w, explicit_core,
+                                                       &plans[0])
+                       : qi_vae_decode_plan_estimate(h, w, explicit_core,
+                                                     weights_override, &plans[0]);
+    if (!s)
+      *count_out = 1;
+    return s;
+  }
+  ds4_status s = vae ? ds4_qwen_image_vae_plan_decode(vae, h, w, UINT64_MAX,
+                                                      &plans[0])
+                     : qi_vae_decode_plan_estimate(h, w, 0, weights_override,
+                                                   &plans[0]);
+  if (s)
+    return s;
+  uint32_t count = 1;
+  /* Core steps (core - VA_DECODE_OVERLAP) align to powers of two
+   * (64, 32, 16, 8, 4, 2) so 32-aligned sizes avoid 1-latent sliver tiles. */
+  static const uint32_t cores[] = {65, 33, 17, 9, 5, 3};
+  uint32_t max_dim = h > w ? h : w;
+  for (size_t i = 0; i < sizeof(cores) / sizeof(cores[0]) && count < cap; i++) {
+    uint32_t c = cores[i];
+    if (c < 2 || c > max_dim)
+      continue;
+    ds4_qwen_image_vae_plan candidate;
+    ds4_status cs =
+        vae ? ds4_qwen_image_vae_plan_tiled(vae, h, w, c, &candidate)
+            : qi_vae_decode_plan_estimate(h, w, c, weights_override, &candidate);
+    if (!cs && candidate.device < plans[count - 1].device)
+      plans[count++] = candidate;
+  }
+  *count_out = count;
   return DS4_STATUS_OK;
 }
 ds4_status ds4_qwen_image_vae_plan_tiled(ds4_qwen_image_vae *e, uint32_t h,

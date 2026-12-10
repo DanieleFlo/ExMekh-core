@@ -2,6 +2,20 @@
 
 Indice generato; non modificare a mano.
 
+## [Orchestrazione adattiva della memoria e caricamento on-demand dei pesi](adaptive-memory-orchestration.md)
+
+Ogni modello LLM, encoder vision, generatore/editor immagini, modello di
+
+- righe 9–48: **1. Principi vincolanti** — Ogni modello LLM, encoder vision, generatore/editor immagini, modello di
+- righe 49–72: **2. Contratto lifecycle esaustivo per famiglie LLM (`ds4_lifecycle_caps.h`)** — Le capability di lifecycle del motore (`can_trim_cache`, `can_park_session`,
+- righe 73–98: **3. Ciclo di vita vision on-demand (tutti i modelli e backend)** — Il percorso vision in ds4.c, ds4_image.c,
+- righe 99–126: **4. Reclaim esperti MoE e demotion `VRAM → RAM`** — Per tutti i modelli MoE tierizzati (`Qwen4-35B-A3B`, `Flash Next`,
+- righe 127–173: **5. Pianificazione adattiva, tiling VAE e handoff simmetrico della suite** — In ds4_qwen_image_vae.c e
+  - righe 129–153: **Pipeline Qwen-Image e futuri adapter ad alta risoluzione** — In ds4_qwen_image_vae.c e
+  - righe 154–173: **Handoff simmetrico della suite (`ds4_server_suite.inc`)** — In ds4_server_suite.inc:
+- righe 174–203: **6. Checklist per futuri modelli, adapter e backend** — Prima di integrare un nuovo modello LLM, un nuovo encoder vision, un nuovo
+- righe 204–216: **7. Stato di verifica hardware** — `Qwen4-35B-A3B-Q8_0` (`EXPERT_POLICY=stable`, `--ctx 65536`),
+
 ## [Revisione del client e dell'agente — 15 ottobre 2026](clean-code-client-review-20261015.md)
 
 `ProviderResponse.history_messages()` possiede la costruzione della history
@@ -364,12 +378,12 @@ l'engine conosce shape e modello; il backend possiede stream e allocazioni;
 `ds4-server-suite` è un target esplicito.
 
 - righe 8–30: **Avvio** — `ds4-server-suite` è un target esplicito.
-- righe 31–87: **SDK standard** — Un solo client e una sola base URL servono chat, immagini ed embedding:
-- righe 88–120: **Client tipizzato ExMekh** — `Client.native_suite()` usa il medesimo oggetto OpenAI di `LocalProvider`.
-- righe 121–149: **Tool e frontend** — `generate-image` è la capability registrata nel catalogo ExMekh.
-- righe 150–192: **Accettazione live della libreria e del frontend** — La suite completa usa la wheel installata nell'agente e un solo server reale,
-- righe 193–237: **Lifetime e osservabilità** — Il contratto del progresso image definisce SSE,
-- righe 238–249: **Geometria delle immagini** — Il client e il tool `generate-image` espongono due `ImageDimension` Literal
+- righe 31–93: **SDK standard** — Un solo client e una sola base URL servono chat, immagini ed embedding:
+- righe 94–126: **Client tipizzato ExMekh** — `Client.native_suite()` usa il medesimo oggetto OpenAI di `LocalProvider`.
+- righe 127–155: **Tool e frontend** — `generate-image` è la capability registrata nel catalogo ExMekh.
+- righe 156–198: **Accettazione live della libreria e del frontend** — La suite completa usa la wheel installata nell'agente e un solo server reale,
+- righe 199–243: **Lifetime e osservabilità** — Il contratto del progresso image definisce SSE,
+- righe 244–255: **Geometria delle immagini** — Il client e il tool `generate-image` espongono due `ImageDimension` Literal
 
 ## [Suite nativa: build, streaming e accettazione](native-suite-release.md)
 
@@ -377,9 +391,9 @@ Revisioni, dimensioni e SHA-256 sono nei manifest
 
 - righe 13–29: **Modelli e profili** — Revisioni, dimensioni e SHA-256 sono nei manifest
 - righe 30–88: **Preparazione offline e build** — Scaricare solo gli artefatti del manifest esplicito; il downloader verifica
-- righe 89–146: **Policy e misure** — Il planner valuta l'intera operazione, incluso il ritorno al LLM.
-- righe 147–190: **Ricette e accettazione** — La guida client contiene generazione, editing,
-- righe 191–236: **Pacchetto e recupero** — `tools/package_native_suite.py` copia eseguibile, codec nativi, indici,
+- righe 89–157: **Policy e misure** — Il planner valuta l'intera operazione, incluso il ritorno al LLM, seguendo la
+- righe 158–203: **Ricette e accettazione** — La guida client contiene generazione, editing,
+- righe 204–249: **Pacchetto e recupero** — `tools/package_native_suite.py` copia eseguibile, codec nativi, indici,
 
 ## [Runtime e contesti della suite nativa](native-suite-runtime-lifecycle.md)
 
@@ -387,7 +401,8 @@ Il runtime possiede mutex ricorsivo, fence e teardown condiviso.
 
 - righe 8–48: **Proprietari e alternanza** — Il runtime possiede mutex ricorsivo, fence e teardown condiviso.
 - righe 49–78: **Inventario dello stato globale** — La classificazione si applica anche alle cache statiche interne alle funzioni:
-- righe 79–110: **Compatibilità e verifiche** — Per Metal e ROCm il riferimento runtime resta interno all'engine e non si
+- righe 79–111: **Compatibilità e verifiche** — Per Metal e ROCm il riferimento runtime resta interno all'engine e non si
+- righe 112–137: **Orchestrazione adattiva e contratti di memoria (aggiornamento 10 dicembre 2026)** — Le policy di residenza e handoff sono state unificate nella specifica
 
 ## [Revisione clean code di T11/T12](native-suite-t11-t12-clean-code-review-20261021.md)
 
@@ -511,7 +526,8 @@ Misure acquisite sul commit `323ef94` con `ds4-bench --cuda` su
 - righe 77–95: **3. Approccio scelto per T15–T17** — Nessuna modifica alla matematica del router, alla quantizzazione o ai kernel aritmetici: tutti i logit devono rimanere **bit-identici** tra policy e modalità di memoria.
 - righe 96–107: **4. Implementazione finale e raffinamento post-profiling** — Sezione strutturale; consultare il contenuto locale indicato.
   - righe 98–107: **Moduli aggiunti e aggiornati** — Sezione strutturale; consultare il contenuto locale indicato.
-- righe 108–125: **5. Verifica dei gate M2 (RTX 3090 `sm_86`, `UD-Q6_K_XL`)** — Sezione strutturale; consultare il contenuto locale indicato.
+- righe 108–126: **5. Verifica dei gate M2 (RTX 3090 `sm_86`, `UD-Q6_K_XL`)** — Sezione strutturale; consultare il contenuto locale indicato.
+- righe 127–144: **6. Estensione 2026-12-10: reclaim cooperativo sotto `EXPERT_POLICY=stable` e demotion `VRAM → RAM`** — L'evoluzione del reclaim multi-modello (suite nativa e vision) è specificata in
 
 ## [Provenienza Qwen4-35B-A3B](qwen4-upstream-provenance.md)
 

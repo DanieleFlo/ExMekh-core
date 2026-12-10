@@ -1,5 +1,6 @@
 /* Family internals stay inside ds4.c. The generic resource/checkpoint modules
  * have no knowledge of tensor layouts, sessions, model names or HTTP. */
+#include "ds4_lifecycle_caps.h"
 #include <sys/statvfs.h>
 
 struct ds4_session_checkpoint {
@@ -8,36 +9,50 @@ struct ds4_session_checkpoint {
     ds4_resource *account;
 };
 
-static bool lifecycle_weight_reclaim_supported(const ds4_engine *e) {
-#if defined(DS4_NO_GPU) || defined(DS4_ROCM_BUILD)
-    (void)e;
-    return false;
-#elif defined(__APPLE__)
-    return e && e->backend == DS4_BACKEND_METAL &&
-           ((e->shape.family == DS4_MODEL_FAMILY_QWEN35 &&
-             g_qwen_file_type == DS4_QWEN_FTYPE_Q4_K_S) ||
-            (e->shape.family == DS4_MODEL_FAMILY_QWEN4_EXP && e->ssd_streaming)) &&
-           !e->multi_tier && !e->tp.active && e->distributed.role == DS4_DISTRIBUTED_NONE;
-#else
-    return e && e->backend == DS4_BACKEND_CUDA && e->shape.family == DS4_MODEL_FAMILY_QWEN35 &&
-           g_qwen_file_type == DS4_QWEN_FTYPE_Q4_K_S && !e->ssd_streaming && g_n_gpus == 1 &&
-           !e->multi_tier && !e->cuda_tensor_parallel && !e->tp.active &&
-           e->distributed.role == DS4_DISTRIBUTED_NONE;
+static ds4_lifecycle_caps engine_lifecycle_caps(const ds4_engine *e) {
+    if (!e) return (ds4_lifecycle_caps){.lazy_vision = true};
+    ds4_lifecycle_caps_input in = {
+        .backend = e->backend,
+        .family = e->shape.family,
+#ifdef DS4_ROCM_BUILD
+        .rocm_build = true,
 #endif
+#ifdef DS4_NO_GPU
+        .no_gpu_build = true,
+#endif
+#if !defined(DS4_NO_GPU) && !defined(DS4_ROCM_BUILD)
+        .qwen_q4_k_s = g_qwen_file_type == DS4_QWEN_FTYPE_Q4_K_S,
+#endif
+        .ssd_streaming = e->ssd_streaming,
+#if !defined(DS4_NO_GPU) && !defined(DS4_ROCM_BUILD) && !defined(__APPLE__)
+        .tiered_cuda = ds4_env_flag_enabled("DS4_CUDA_QWEN4_TIERED_CACHE",
+                                            e->shape.variant == DS4_VARIANT_QWEN4_35B_A3B),
+        .single_device_local = g_n_gpus == 1 && !e->multi_tier && !e->cuda_tensor_parallel &&
+                               !e->tp.active && e->distributed.role == DS4_DISTRIBUTED_NONE,
+#else
+        .single_device_local = !e->multi_tier && !e->tp.active &&
+                               e->distributed.role == DS4_DISTRIBUTED_NONE,
+#endif
+    };
+    return ds4_lifecycle_caps_compute(&in);
+}
+
+static bool lifecycle_weight_reclaim_supported(const ds4_engine *e) {
+    return engine_lifecycle_caps(e).can_release_weights;
 }
 
 static bool lifecycle_session_supported(const ds4_engine *e) {
-#if !defined(DS4_NO_GPU) && !defined(DS4_ROCM_BUILD) && !defined(__APPLE__)
-    /* Flash can park its private session graph independently of the tiered
-     * weight bindings. The latter remain installed for graph recreation. */
-    if (e && e->backend == DS4_BACKEND_CUDA && (e->shape.variant == DS4_VARIANT_QWEN4_EXP || e->shape.variant == DS4_VARIANT_QWEN4_35B_A3B) &&
-        !e->ssd_streaming && g_n_gpus == 1 && !e->multi_tier && !e->cuda_tensor_parallel &&
-        !e->tp.active && e->distributed.role == DS4_DISTRIBUTED_NONE &&
-        ds4_env_flag_enabled("DS4_CUDA_QWEN4_TIERED_CACHE",
-                             e->shape.variant == DS4_VARIANT_QWEN4_35B_A3B))
-        return true;
+    return engine_lifecycle_caps(e).can_park_session;
+}
+
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+static bool lifecycle_can_trim_cache(const ds4_engine *e) {
+    return engine_lifecycle_caps(e).can_trim_cache;
+}
 #endif
-    return lifecycle_weight_reclaim_supported(e);
+
+bool ds4_engine_uses_elastic_cache(const ds4_engine *e) {
+    return engine_lifecycle_caps(e).uses_elastic_cache;
 }
 
 ds4_resources *ds4_engine_resources(const ds4_engine *e) {
@@ -502,7 +517,7 @@ ds4_status ds4_engine_trim_cache(ds4_engine *e) {
     if (!e) return DS4_STATUS_INVALID;
     DS4_ENGINE_MAINTENANCE_SCOPE(e, DS4_STATUS_BUSY);
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    if (!lifecycle_weight_reclaim_supported(e) || !e->ssd_streaming)
+    if (!lifecycle_can_trim_cache(e))
         return DS4_STATUS_UNSUPPORTED;
     if (e->weights_evicted) return DS4_STATUS_OK;
     if (!ds4_gpu_qwen4_stream_trim(e->model.map, e->model.size))

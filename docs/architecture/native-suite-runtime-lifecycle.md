@@ -108,3 +108,30 @@ La [revisione clean code](native-suite-clean-code-review-20261020.md) documenta
 il confine pubblico dell'engine e la gestione del diagnostic vision con lo
 stesso runtime esclusivo. `ds4_runtime_scope_leave()` chiude sia scope modello
 sia scope update; non viene esposto il model handle interno dell'engine.
+
+## Orchestrazione adattiva e contratti di memoria (aggiornamento 10 dicembre 2026)
+
+Le policy di residenza e handoff sono state unificate nella specifica
+[Orchestrazione adattiva della memoria](adaptive-memory-orchestration.md)
+(evidenze e gate live in [adaptive-memory-orchestration-20261210.md](../diagnostics/adaptive-memory-orchestration-20261210.md)):
+
+- **Capability esaustive (`ds4_lifecycle_caps.h`)**: `ds4_lifecycle.inc`
+  deriva `can_trim_cache`, `can_park_session`, `can_release_weights`,
+  `uses_elastic_cache` e `lazy_vision` da uno `switch (in->family)`
+  senza `default:` verificato con `-Werror=switch`, esponendo
+  `ds4_engine_uses_elastic_cache()` al server.
+- **Handoff simmetrico della suite (`ds4_server_suite.inc`)**:
+  `suite_prepare_chat_locked` (invocata sia dal worker chat sia prima
+  dell'encode vision su turni multimodali) e `suite_collect_victims` iterano
+  uniformemente su tutti gli adapter in `SUITE_MODELS` (incluso `Qwen-Image`
+  e futuri adapter), rilasciando pesi inattivi secondo l'headroom hardware
+  (`ds4_suite_chat_should_release_adapter`) e aggiornando subito lo snapshot
+  del catalogo.
+- **Vision on-demand e batch scope**: nessun modello mappa il projector
+  all'avvio; `ds4_engine_vision_batch_begin`/`end` mantengono il projector
+  mappato una sola volta per turni multi-immagine e lo rilasciano al termine
+  su CUDA, Metal (`madvise(MADV_DONTNEED)`) e ROCm.
+- **Reclaim MoE con `EXPERT_POLICY=stable` e demotion `VRAM → RAM`**:
+  `ds4_qwen4_reclaim_plan.h` offre fino all'85% delle arene non permanenti
+  in ≤6 bucket geometrici con demotion asincrona `VRAM → RAM` prima del
+  `cudaFree`.

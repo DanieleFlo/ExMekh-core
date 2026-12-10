@@ -379,6 +379,25 @@ static void ds4_resize_rgb_bicubic(
     }
 }
 
+int ds4_image_glm53_plan(
+        uint32_t width,
+        uint32_t height,
+        uint32_t min_tokens,
+        uint32_t max_tokens,
+        uint32_t *grid_width,
+        uint32_t *grid_height) {
+    if (!width || !height || !min_tokens || max_tokens < min_tokens ||
+        max_tokens > 8000u || !grid_width || !grid_height)
+        return 0;
+    uint32_t target_height = 0, target_width = 0;
+    if (!ds4_glm53_smart_resize(height, width, min_tokens, max_tokens,
+                                &target_height, &target_width))
+        return 0;
+    *grid_height = target_height / 14u;
+    *grid_width = target_width / 14u;
+    return 1;
+}
+
 int ds4_image_preprocess_glm53(
         ds4_image_patches *out,
         const ds4_image *image,
@@ -720,22 +739,25 @@ static int ds4_deepseek4_safe_resize(
     return 1;
 }
 
-static int ds4_image_preprocess_deepseek(
-        ds4_deepseek4_image_patches *out,
-        const ds4_image *image,
+static int ds4_deepseek4_plan_geometry(
+        uint32_t width,
+        uint32_t height,
+        bool v41,
+        uint32_t *best_width_out,
+        uint32_t *best_height_out,
+        uint32_t *llm_width_out,
+        uint32_t *llm_height_out,
         char *error,
-        size_t error_cap,
-        bool v41) {
-    if (!out) return 0;
-    memset(out, 0, sizeof(*out));
-    if (!image || !image->rgb || image->width == 0 || image->height == 0) {
+        size_t error_cap) {
+    if (!width || !height || !best_width_out || !best_height_out ||
+        !llm_width_out || !llm_height_out) {
         ds4_image_error(error, error_cap,
                         "invalid DeepSeek V4 image preprocessing input");
         return 0;
     }
 
-    uint32_t planned_width = image->width;
-    uint32_t planned_height = image->height;
+    uint32_t planned_width = width;
+    uint32_t planned_height = height;
     if (!v41 && (uint64_t)planned_width > (uint64_t)planned_height * 8u) {
         planned_width = planned_height * 8u;
     }
@@ -765,6 +787,34 @@ static int ds4_image_preprocess_deepseek(
         (uint64_t)best_width * best_height > DS4_IMAGE_MAX_PIXELS) {
         ds4_image_error(error, error_cap,
                         "resized image exceeds the decoded image limits");
+        return 0;
+    }
+    *best_width_out = best_width;
+    *best_height_out = best_height;
+    *llm_width_out = llm_width;
+    *llm_height_out = llm_height;
+    return 1;
+}
+
+static int ds4_image_preprocess_deepseek(
+        ds4_deepseek4_image_patches *out,
+        const ds4_image *image,
+        char *error,
+        size_t error_cap,
+        bool v41) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!image || !image->rgb || image->width == 0 || image->height == 0) {
+        ds4_image_error(error, error_cap,
+                        "invalid DeepSeek V4 image preprocessing input");
+        return 0;
+    }
+
+    uint32_t best_width = 0, best_height = 0, llm_width = 0, llm_height = 0;
+    if (!ds4_deepseek4_plan_geometry(image->width, image->height, v41,
+                                     &best_width, &best_height,
+                                     &llm_width, &llm_height,
+                                     error, error_cap)) {
         return 0;
     }
 
@@ -844,6 +894,26 @@ static int ds4_image_preprocess_deepseek(
     out->llm_grid_height = llm_height;
     out->patch_count = patch_count;
     out->patches = patches;
+    return 1;
+}
+
+int ds4_image_deepseek4_plan(
+        uint32_t width,
+        uint32_t height,
+        int v41,
+        uint32_t *grid_width,
+        uint32_t *grid_height,
+        uint32_t *llm_width,
+        uint32_t *llm_height) {
+    if (!grid_width || !grid_height || !llm_width || !llm_height)
+        return 0;
+    uint32_t best_width = 0, best_height = 0;
+    if (!ds4_deepseek4_plan_geometry(width, height, v41 != 0,
+                                     &best_width, &best_height,
+                                     llm_width, llm_height, NULL, 0))
+        return 0;
+    *grid_width = best_width / 14u;
+    *grid_height = best_height / 14u;
     return 1;
 }
 

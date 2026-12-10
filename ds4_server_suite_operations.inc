@@ -160,7 +160,7 @@ static void suite_record_reclaim(suite_operation *o, const ds4_execution_plan *p
 
 static ds4_status suite_run_embedding(suite_operation *o, buf *body, sj *root,
                                        uint64_t usage, ds4_execution_plan *plan) {
-    o->group = (ds4_execution_group){.context = o->model, .load = suite_noop, .release = suite_drop_gemma};
+    o->group = (ds4_execution_group){.context = o->model, .load = suite_noop, .release = suite_drop_model_weights};
     o->step = (ds4_execution_step){.groups = 1, .retain = 1};
     /* Reuse the weights after a direct fit. The executor releases them before
      * restoring any parked session, and the next chat releases a warm cache. */

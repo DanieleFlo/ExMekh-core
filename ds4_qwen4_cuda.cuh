@@ -2083,13 +2083,31 @@ static bool expert_ram_is_pageable(void) {
     return ram_pageable;
 }
 
+static uint64_t expert_ram_slot_capacity(uint64_t bytes) {
+    const uint64_t align = std::max<uint64_t>(g_model_direct_align, 1);
+    return bytes + 3 * align;
+}
+
+static bool expert_ram_can_admit(uint64_t bytes, uint64_t frequency) {
+    const uint64_t align = std::max<uint64_t>(g_model_direct_align, 1);
+    const uint64_t capacity = expert_ram_slot_capacity(bytes);
+    const uint64_t allocation = (capacity + align - 1u) / align * align;
+    if (allocation <= ram_slab_capacity - ram_slab_used) return true;
+    if (ram_allocated <= ram_budget && allocation <= ram_budget - ram_allocated) return true;
+    for (const auto &s : ram_slots) {
+        if (s.capacity < capacity || s.pinned_epoch == expert_epoch) continue;
+        if (expert_slot_by_offset.count(s.offset) || s.frequency < frequency) return true;
+    }
+    return false;
+}
+
 /* RAM contains unchanged quantized bytes. GPU copies are cheap RAM victims:
  * prefer retaining the middle tier for experts currently absent from VRAM. */
 static size_t expert_ram_slot(uint64_t off, uint64_t bytes) {
     auto hit = ram_slot_by_offset.find(off);
     if (hit != ram_slot_by_offset.end()) return hit->second;
     const uint64_t align = std::max<uint64_t>(g_model_direct_align, 1);
-    const uint64_t capacity = bytes + 3 * align;
+    const uint64_t capacity = expert_ram_slot_capacity(bytes);
     expert_ram_ensure_configured();
     void *raw = NULL;
     size_t index = SIZE_MAX;
@@ -2311,6 +2329,20 @@ static int expert_demote(const void *map, const ds4_qwen4_expert_slot &slot,
     if (!cuda_ok(cudaMemcpyAsync(ram_slots[index].device_ptr, slot.device_ptr, bytes,
                                  cudaMemcpyDeviceToHost, stream), "Qwen expert demotion")) return 0;
     return ram_fences.record_demote(index, stream);
+}
+
+/* Demote a VRAM expert to RAM only when RAM has room or holds a strictly colder
+ * (or already GPU-resident) victim, so bulk reclaim never displaces hotter RAM. */
+static int expert_demote_if_valuable(const void *map, const ds4_qwen4_expert_slot &slot,
+                                     uint64_t bytes, cudaStream_t stream, bool *demoted_out) {
+    if (demoted_out) *demoted_out = false;
+    if (!tiered_cache(map) || ram_slot_by_offset.find(slot.offset) != ram_slot_by_offset.end())
+        return 1;
+    if (!expert_ram_can_admit(bytes, slot.frequency)) return 1;
+    if (!expert_demote(map, slot, bytes, stream)) return 0;
+    if (demoted_out && ram_slot_by_offset.find(slot.offset) != ram_slot_by_offset.end())
+        *demoted_out = true;
+    return 1;
 }
 
 static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,

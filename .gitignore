@@ -211,6 +211,8 @@ tests/test_qwen_image_input
 /build/suite-media
 /build/qwen27-vision-server/
 /tests/test_qwen_image_cache_budget
+/tests/test_qwen4_reclaim_plan
+/tests/test_memory_policy_contracts
 /tests/test_bundle_group_hint
 /tests/probe_qwen_skill_return
 /build/metal-t08-20261106/

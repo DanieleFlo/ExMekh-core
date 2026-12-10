@@ -332,6 +332,7 @@ ExMekh does not claim to eliminate the need for long context, guarantee perfect 
 | [Qwen3.8-27B](docs/architecture/qwen38-compatibility.md) | Model artifact hashes, MTP, tool protocol and CUDA verification |
 | [Qwen Flash investigations](docs/performance/qwen-flash-prefill-strata-20261008.md) | Expert residency, prefill, streaming, correctness and experimental limits |
 | [Native suite](docs/architecture/native-suite-release.md) | Image/embedding preparation, resource ownership and release requirements |
+| [Adaptive memory orchestration](docs/architecture/adaptive-memory-orchestration.md) | Memory hierarchy (`VRAM/Unified → RAM → SSD`), demand-driven vision/suite residency, tiled VAE and contract tests |
 | [Upstream merge audit](docs/architecture/ds4-upstream-merge-20261001.md) | Integrated DS4 changes and locally tested versus untested paths |
 | [Original DS4 guides](docs/upstream/_INDEX.md) | Preserved upstream serving, backend and model documentation |
 | [Research references](performance/references.md) | External implementations, papers and their relevance to this hardware |

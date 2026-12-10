@@ -114,3 +114,13 @@ quantizzazioni e le soglie di ammissione esistenti restano quelli dei gate.
   la regola del catalogo e la nuova prova del menu. La seconda suite completa
   dà 1.308 pass, 50 skip e un timeout del pannello di output di `date-time`.
   Lo stesso test passa in 7,06 s quando eseguito da solo.
+
+> **Aggiornamento 2026-12-10**: `config/flash-cuda-standard.env` abilita ora
+> `DS4_CUDA_QWEN4_SUITE_EXPERT_RECLAIM=1`, il reclaim cooperativo con demotion
+> `VRAM → RAM` è attivo anche sotto `EXPERT_POLICY=stable` per tutti i modelli
+> MoE tierizzati (non più limitato a `qwen4_35b`) e il projector vision è
+> caricato on-demand su tutte le famiglie
+> ([Orchestrazione adattiva della memoria](../architecture/adaptive-memory-orchestration.md),
+> [report 2026-12-10](adaptive-memory-orchestration-20261210.md)). Flash Next
+> su hardware reale resta da riqualificare (`NOT_VERIFIED_ON_HARDWARE` su
+> questo host).

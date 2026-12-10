@@ -11703,6 +11703,16 @@ void ds4_gpu_legacy_model_release(void) {
     (void)ds4_gpu_metal_resources_reconcile();
 }
 
+int ds4_gpu_release_aux_model_map(const void *model_map) {
+    if (!model_map || !g_initialized) return 1;
+    if (!ds4_gpu_synchronize()) return 0;
+    ds4_gpu_model_residency_clear();
+    ds4_gpu_model_views_remove_map(model_map);
+    if (!ds4_gpu_model_residency_request_views()) return 0;
+    (void)ds4_gpu_metal_resources_reconcile();
+    return 1;
+}
+
 static void qwen4_nax_release_scratch(void);
 static void qwen4_batch_release_scratch(void);
 

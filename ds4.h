@@ -350,6 +350,9 @@ ds4_status ds4_session_trim(ds4_session *);
 /* Release optional SSD weight cache, retaining sessions and the open model.
  * The next forward admits its cache from current capacity. Metal Qwen only. */
 ds4_status ds4_engine_trim_cache(ds4_engine *);
+/* True when the loaded engine uses an elastic weight/expert cache (tiered CUDA
+ * or SSD streaming) that grows into freed device headroom. */
+bool ds4_engine_uses_elastic_cache(const ds4_engine *);
 ds4_status ds4_engine_weights_release(ds4_engine *);
 ds4_status ds4_engine_weights_load(ds4_engine *);
 /* Metadata is caller-owned sampler/RNG/request state, copied into the file.
@@ -388,6 +391,11 @@ int ds4_engine_vision_encode_memory(ds4_engine *e,
                                     ds4_vision_embedding *out,
                                     char *error,
                                     size_t error_cap);
+/* Optional batch scope around multiple vision encodes in one request: keeps
+ * the vision projector mapped across images in the turn and releases it once
+ * when the outermost scope exits. Safe to nest. */
+void ds4_engine_vision_batch_begin(ds4_engine *e);
+void ds4_engine_vision_batch_end(ds4_engine *e);
 void ds4_vision_embedding_free(ds4_vision_embedding *embedding);
 /* Standalone vision diagnostic. Owns and closes a private runtime; refuses a
  * live suite. Output is four u32 dimensions followed by float embeddings.

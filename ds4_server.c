@@ -2097,6 +2097,9 @@ static bool server_encode_image(server *s, const server_image_input *input,
                                 ds4_vision_embedding *out,
                                 bool *cache_hit_out,
                                 char *err, size_t errlen);
+#ifdef DS4_NATIVE_SUITE
+static ds4_status suite_prepare_chat_locked(server *s);
+#endif
 
 typedef struct {
     char *id;
@@ -5936,17 +5939,29 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
     uint64_t img_hash = 0;
     const double vision_t0 = now_sec();
     server_inference_lock(s);
-    for (size_t i = 0; i < count; i++) {
-        const server_image_input *input = inputs[matches[i].index];
-        img_hash = server_fnv1a_update(img_hash, input->encoded, input->encoded_len);
-        img_hash = server_fnv1a_update(img_hash, &input->encoded_len, sizeof(input->encoded_len));
-        bool hit = false;
-        if (!server_encode_image(s, input, &embeddings[i], &hit, err, errlen)) {
-            ok = false;
-            break;
+#ifdef DS4_NATIVE_SUITE
+    /* Reclaim idle suite adapter weights (e.g. Gemma/Qwen-Image) and verify
+     * suite recovery before mapping the vision projector on the GPU. */
+    if (suite_prepare_chat_locked(s) != DS4_STATUS_OK) {
+        snprintf(err, errlen, DS4_SUITE_RESTORE);
+        ok = false;
+    }
+#endif
+    if (ok) {
+        ds4_engine_vision_batch_begin(e);
+        for (size_t i = 0; i < count; i++) {
+            const server_image_input *input = inputs[matches[i].index];
+            img_hash = server_fnv1a_update(img_hash, input->encoded, input->encoded_len);
+            img_hash = server_fnv1a_update(img_hash, &input->encoded_len, sizeof(input->encoded_len));
+            bool hit = false;
+            if (!server_encode_image(s, input, &embeddings[i], &hit, err, errlen)) {
+                ok = false;
+                break;
+            }
+            if (hit) r->vision_cache_hits++;
+            else r->vision_cache_misses++;
         }
-        if (hit) r->vision_cache_hits++;
-        else r->vision_cache_misses++;
+        ds4_engine_vision_batch_end(e);
     }
     server_inference_unlock(s);
     r->vision_encode_ms = (now_sec() - vision_t0) * 1000.0;
@@ -24961,10 +24976,13 @@ int main(int argc, char **argv) {
     cfg.engine.placement_session_count_hint =
         cfg.batched_sessions > 0 ? cfg.batched_sessions : 1;
     cfg.engine.share_session_prefill_workspace = cfg.batched_sessions > 0;
+    cfg.engine.qwen4_reclaimable_experts =
+        (
 #ifdef DS4_NATIVE_SUITE
-    cfg.engine.qwen4_reclaimable_experts = cfg.suite_config != NULL &&
-        ds4_env_flag_enabled("DS4_CUDA_QWEN4_SUITE_EXPERT_RECLAIM", 1);
+            cfg.suite_config != NULL ||
 #endif
+            (cfg.engine.vision_path && cfg.engine.vision_path[0])) &&
+        ds4_env_flag_enabled("DS4_CUDA_QWEN4_SUITE_EXPERT_RECLAIM", 1);
     ds4_engine *engine = NULL;
     if (!managed_phase(managed_control, "opening_model\n")) return 1;
     if (cfg.gpu_vram_arg || cfg.gpu_devices_arg) {

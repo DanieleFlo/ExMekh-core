@@ -143,8 +143,10 @@ File introdotti durante il porting:
   esperimento di copia parallela esatto ma ritirato dopo il confronto sul
   modello; conserva il rifiuto e l'ablation seriale, senza flag di prodotto.
 - `tests/test_qwen_image_cache_budget.c`: unità del planner Image, senza
-  pesi/GPU: limite in byte, cap esplicito, margine unificato, vittime e retry
-  dopo un campione non disponibile.
+  pesi/GPU: limite in byte, cap esplicito, margine unificato, vittime, retry
+  dopo un campione non disponibile e matrice hardware (discrete `12/16/24/48 GiB`,
+  unificate `24/36/64 GiB`) per risoluzioni `1024×1024`–`2048×2048` ed edit 2K
+  con VAE decode/encode tiled adattivo.
   `make test-qwen-image-cache-budget`; callback Numeric opzionale per aggiornare
   capacità correnti senza riscrivere i limiti espliciti.
 - `tools/diagnose_metal_image_convolution.py`: replay I-P02 delle forme Conv2d
@@ -310,7 +312,7 @@ Le [guide upstream](docs/upstream/_INDEX.md) sono incluse nella wiki indicizzata
 
 | Componente importato | Responsabilità |
 | --- | --- |
-| `ds4_qwen4_cuda.cuh`, `ds4_qwen4_vision.h`, `ds4_qwen4_unicode.inc` | Kernel, vision e tokenizer Flash Next/Mini, distinti da Qwen27; cache CUDA VRAM/RAM/SSD opt-in, routing condiviso mid/down, copie a gruppi con eventi e doppio staging, slab RAM bounded e ranking esatto; budget dal contesto/GGUF e metadata dei checkpoint |
+| `ds4_qwen4_cuda.cuh`, `ds4_qwen4_reclaim.cuh`, `ds4_qwen4_reclaim_plan.h`, `ds4_qwen4_vision.h`, `ds4_qwen4_unicode.inc` | Kernel, reclaim cooperativo, vision e tokenizer Qwen4-35B/Flash Next/Mini, distinti da Qwen27; cache CUDA VRAM/RAM/SSD, routing condiviso mid/down, copie a gruppi con eventi e doppio staging, slab RAM bounded, bucket geometrici adattivi fino all'85% compatibili con `EXPERT_POLICY=stable` e demotion asincrona `VRAM → RAM` prima del `cudaFree` |
 | `ds4_read_queue.h`, `tests/test_read_queue.c` | Coda host bounded con worker persistenti e drain; Flash CUDA anticipa solo miss selezionati dal router in slot RAM riservati, con descriptor separati e gestione errori |
 | `ds4_qwen4_expert_cache.h`, `tests/test_qwen4_expert_cache.c` | Policy C di sostituzione e storia esatta degli ultimi 32/64/128 token; test di pinning e cambi di distribuzione |
 | `tests/qwen4_expert_policy_replay.py` | Confronto diagnostico delle policy su selezioni reali del router, senza cambiare l’inferenza |
@@ -463,13 +465,21 @@ l'interno. Ogni capitolo presuppone quelli precedenti.
   distingue accounting host sincrono da eventi GPU e conserva i close falliti.
 - `docs/architecture/native-suite-runtime-lifecycle.md` — inventario dello stato
   globale, confini del bridge legacy, teardown selettivo e matrice di qualifica.
+- `docs/architecture/adaptive-memory-orchestration.md`,
+  `docs/diagnostics/adaptive-memory-orchestration-20261210.md` — specifica
+  canonica e report verificato dell'orchestrazione adattiva della memoria
+  (`VRAM/Unified → RAM → SSD`), caricamento strettamente on-demand di vision
+  e adapter suite, VAE decode/encode tiled, reclaim MoE sotto `stable` con
+  demotion in RAM e checklist per futuri modelli/backend.
 - `docs/architecture/native-suite-v1-contract.md`, `schemas/ds4-suite-*.schema.json`
   — contratti C/HTTP e catalogo congelati; implementazione nel target CUDA
   esplicito `ds4-server-suite`, con limiti dichiarati nella discovery.
 - `ds4_server_suite_types.h`, `ds4_server_suite.inc`, `ds4_server_suite_http.inc`,
   `ds4_server_suite_operations.inc`, `ds4_suite_text.h` — registro dei due bundle,
   HTTP Images/Embeddings/Files, multipart spooled, media/receipt su disco,
-  validazione, cancellazione, osservabilità e transazioni sul worker LLM esistente.
+  validazione, cancellazione, osservabilità, handoff simmetrico su tutti i
+  `SUITE_MODELS` (`suite_prepare_chat` / `suite_collect_victims` guidati
+  dall'headroom) e transazioni sul worker LLM esistente.
   Pubblicazione dopo restore; recovery conserva handle e checkpoint fino al recupero.
   I ledger estesi sono opt-in (`DS4_SUITE_RESOURCE_METRICS=1`) per conservare
   risposte tool compatte nei contesti LLM brevi.
@@ -576,8 +586,9 @@ l'interno. Ogni capitolo presuppone quelli precedenti.
   La prefix cache BF16 può risiedere su device o host con trasferimenti per
   layer, secondo il piano di memoria, senza cambiare il grafo numerico.
 - `ds4_qwen_image_vae.c/.h`, `ds4_qwen_image_vae_stats.h` — VAE Qwen 2.1 a
-  64 canali, encode RGB/RGBA e decode completo/tiled con attention globale a
-  bassa risoluzione, piano di memoria e risultato host con salvataggio PNG.
+  64 canali, encode RGB/RGBA completo e tiled (`halo = 14`, `va_mid` globale
+  esatto sul latente completo), decode completo/tiled con `va_tile_max_span`
+  esatto, piano di memoria e risultato host con salvataggio PNG.
   Encoder e decoder sono gruppi ricaricabili separati.
 - `ds4_qwen_image_rgba.c/.h`, `ds4_qwen_image_rgba_internal.h` — proprietario
   opaco del risultato host, factory privata, stima dello storage, view e PNG;
@@ -627,7 +638,9 @@ l'interno. Ogni capitolo presuppone quelli precedenti.
   inventario dei confini completo e riesame successivo al port.
 - `ds4_qwen_image_pipeline.c/.h`, `ds4_qwen_image_components.h` — pipeline
   seriale text-to-image/edit con input copiati, piano completo prima della GPU,
-  residency dei componenti e prefix cache host/device, observer e report;
+  residency dei componenti, tier adattivi VAE decode (`core = {0, 65, 33, 17, 9, 5, 3}`)
+  e VAE encode tiled abbinati all'espansione cache DiT (`expand_stream_cache`),
+  prefix cache host/device, observer e report;
   pubblicazione RGBA subordinata al ripristino dell'executor comune.
   Copia degli input, pianificazione e metadati sono responsabilità separate;
   le stime VAE e resize sono interrogate nei rispettivi moduli. Dopo il run,
@@ -712,11 +725,19 @@ l'interno. Ogni capitolo presuppone quelli precedenti.
 - `ds4_checkpoint.c/.h`, `ds4_sha256.h` — envelope lifecycle versionato con
   identità/configurazione e checksum SHA-256; riuso dello SHA delle immagini,
   validazione completa prima del restore e payload legacy invariato.
-- `ds4_lifecycle.inc`, `ds4_lifecycle_text.h` — adapter interno all'engine per
-  checkpoint, parcheggio/ripresa, query memoria, trimming e rilascio dei soli
-  pesi Qwen27 CUDA; mantiene identità e callback e valida un grafo candidato.
-  Espone anche le vittime all'executor tramite un adapter opaco, mantenendo
-  stime e snapshot nella responsabilità dell'engine.
+- `ds4_lifecycle.inc`, `ds4_lifecycle_caps.h`, `ds4_lifecycle_text.h` — adapter
+  interno all'engine per checkpoint, parcheggio/ripresa, query memoria, trimming
+  e rilascio dei pesi; le capability per ogni `ds4_model_family` e backend sono
+  centralizzate in `ds4_lifecycle_caps.h` (`switch` esaustivo senza `default:`,
+  verificato con `-Werror=switch`) insieme alla soglia headroom
+  `ds4_suite_chat_should_release_adapter`. Mantiene identità e callback, valida
+  un grafo candidato ed espone le vittime all'executor tramite un adapter opaco.
+- `tests/test_memory_policy_contracts.c`, `tests/test_memory_policy_matrix.py`,
+  `tests/test_qwen4_reclaim_plan.cpp` — gate contrattuali CPU-only (`make
+  test-memory-policy-contracts test-memory-policy-matrix
+  test-qwen4-reclaim-plan`): compilazione `-Werror=switch` sulle capability di
+  tutte le famiglie, matrice cross-repo di profili `.env`/reclaim/VAE/vision
+  lazy/handoff simmetrico e simulazione del planner geometrico 12–80 GiB.
 - `tests/test_resources.c`, `tests/test_lifecycle_cuda.c` — gate host di lifetime,
   alias, overflow, concorrenza e file corrotti; gate reale di continuazione,
   OOM/SSD, MTP e stato multimodale. Qualifica nel report T03–T04.

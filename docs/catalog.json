@@ -6,6 +6,81 @@
       "index": "docs/architecture/_INDEX.md",
       "documents": [
         {
+          "path": "docs/architecture/adaptive-memory-orchestration.md",
+          "sections": [
+            {
+              "title": "Orchestrazione adattiva della memoria e caricamento on-demand dei pesi",
+              "level": 1,
+              "start": 1,
+              "end": 216,
+              "summary": "Specifica architetturale di riferimento per l'orchestrazione della memoria su"
+            },
+            {
+              "title": "1. Principi vincolanti",
+              "level": 2,
+              "start": 9,
+              "end": 48,
+              "summary": "Ogni modello LLM, encoder vision, generatore/editor immagini, modello di"
+            },
+            {
+              "title": "2. Contratto lifecycle esaustivo per famiglie LLM (`ds4_lifecycle_caps.h`)",
+              "level": 2,
+              "start": 49,
+              "end": 72,
+              "summary": "Le capability di lifecycle del motore (`can_trim_cache`, `can_park_session`,"
+            },
+            {
+              "title": "3. Ciclo di vita vision on-demand (tutti i modelli e backend)",
+              "level": 2,
+              "start": 73,
+              "end": 98,
+              "summary": "Il percorso vision in ds4.c, ds4_image.c,"
+            },
+            {
+              "title": "4. Reclaim esperti MoE e demotion `VRAM → RAM`",
+              "level": 2,
+              "start": 99,
+              "end": 126,
+              "summary": "Per tutti i modelli MoE tierizzati (`Qwen4-35B-A3B`, `Flash Next`,"
+            },
+            {
+              "title": "5. Pianificazione adattiva, tiling VAE e handoff simmetrico della suite",
+              "level": 2,
+              "start": 127,
+              "end": 173,
+              "summary": "In ds4_qwen_image_vae.c e"
+            },
+            {
+              "title": "Pipeline Qwen-Image e futuri adapter ad alta risoluzione",
+              "level": 3,
+              "start": 129,
+              "end": 153,
+              "summary": "In ds4_qwen_image_vae.c e"
+            },
+            {
+              "title": "Handoff simmetrico della suite (`ds4_server_suite.inc`)",
+              "level": 3,
+              "start": 154,
+              "end": 173,
+              "summary": "In ds4_server_suite.inc:"
+            },
+            {
+              "title": "6. Checklist per futuri modelli, adapter e backend",
+              "level": 2,
+              "start": 174,
+              "end": 203,
+              "summary": "Prima di integrare un nuovo modello LLM, un nuovo encoder vision, un nuovo"
+            },
+            {
+              "title": "7. Stato di verifica hardware",
+              "level": 2,
+              "start": 204,
+              "end": 216,
+              "summary": "`Qwen4-35B-A3B-Q8_0` (`EXPERT_POLICY=stable`, `--ctx 65536`),"
+            }
+          ]
+        },
+        {
           "path": "docs/architecture/clean-code-client-review-20261015.md",
           "sections": [
             {
@@ -1821,7 +1896,7 @@
               "title": "Servizio e client multimodale nativo",
               "level": 1,
               "start": 1,
-              "end": 249,
+              "end": 255,
               "summary": "Implementazione T17/T18 del 22 ottobre 2026."
             },
             {
@@ -1835,42 +1910,42 @@
               "title": "SDK standard",
               "level": 2,
               "start": 31,
-              "end": 87,
+              "end": 93,
               "summary": "Un solo client e una sola base URL servono chat, immagini ed embedding:"
             },
             {
               "title": "Client tipizzato ExMekh",
               "level": 2,
-              "start": 88,
-              "end": 120,
+              "start": 94,
+              "end": 126,
               "summary": "`Client.native_suite()` usa il medesimo oggetto OpenAI di `LocalProvider`."
             },
             {
               "title": "Tool e frontend",
               "level": 2,
-              "start": 121,
-              "end": 149,
+              "start": 127,
+              "end": 155,
               "summary": "`generate-image` è la capability registrata nel catalogo ExMekh."
             },
             {
               "title": "Accettazione live della libreria e del frontend",
               "level": 2,
-              "start": 150,
-              "end": 192,
+              "start": 156,
+              "end": 198,
               "summary": "La suite completa usa la wheel installata nell'agente e un solo server reale,"
             },
             {
               "title": "Lifetime e osservabilità",
               "level": 2,
-              "start": 193,
-              "end": 237,
+              "start": 199,
+              "end": 243,
               "summary": "Il contratto del progresso image definisce SSE,"
             },
             {
               "title": "Geometria delle immagini",
               "level": 2,
-              "start": 238,
-              "end": 249,
+              "start": 244,
+              "end": 255,
               "summary": "Il client e il tool `generate-image` espongono due `ImageDimension` Literal"
             }
           ]
@@ -1882,7 +1957,7 @@
               "title": "Suite nativa: build, streaming e accettazione",
               "level": 1,
               "start": 1,
-              "end": 236,
+              "end": 249,
               "summary": "La suite usa un server C/CUDA e un client configurato con una sola base URL."
             },
             {
@@ -1903,21 +1978,21 @@
               "title": "Policy e misure",
               "level": 2,
               "start": 89,
-              "end": 146,
-              "summary": "Il planner valuta l'intera operazione, incluso il ritorno al LLM."
+              "end": 157,
+              "summary": "Il planner valuta l'intera operazione, incluso il ritorno al LLM, seguendo la"
             },
             {
               "title": "Ricette e accettazione",
               "level": 2,
-              "start": 147,
-              "end": 190,
+              "start": 158,
+              "end": 203,
               "summary": "La guida client contiene generazione, editing,"
             },
             {
               "title": "Pacchetto e recupero",
               "level": 2,
-              "start": 191,
-              "end": 236,
+              "start": 204,
+              "end": 249,
               "summary": "`tools/package_native_suite.py` copia eseguibile, codec nativi, indici,"
             }
           ]
@@ -1929,7 +2004,7 @@
               "title": "Runtime e contesti della suite nativa",
               "level": 1,
               "start": 1,
-              "end": 110,
+              "end": 137,
               "summary": "Implementazione T02 del 20 ottobre 2026."
             },
             {
@@ -1950,8 +2025,15 @@
               "title": "Compatibilità e verifiche",
               "level": 2,
               "start": 79,
-              "end": 110,
+              "end": 111,
               "summary": "Per Metal e ROCm il riferimento runtime resta interno all'engine e non si"
+            },
+            {
+              "title": "Orchestrazione adattiva e contratti di memoria (aggiornamento 10 dicembre 2026)",
+              "level": 2,
+              "start": 112,
+              "end": 137,
+              "summary": "Le policy di residenza e handoff sono state unificate nella specifica"
             }
           ]
         },
@@ -2502,7 +2584,7 @@
               "title": "Qwen4-35B-A3B · Motore di memoria SSD/RAM/VRAM (M2: T15–T17)",
               "level": 1,
               "start": 1,
-              "end": 125,
+              "end": 144,
               "summary": "Questo documento registra il confronto con le sorgenti upstream, il profiling"
             },
             {
@@ -2565,8 +2647,15 @@
               "title": "5. Verifica dei gate M2 (RTX 3090 `sm_86`, `UD-Q6_K_XL`)",
               "level": 2,
               "start": 108,
-              "end": 125,
+              "end": 126,
               "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "6. Estensione 2026-12-10: reclaim cooperativo sotto `EXPERT_POLICY=stable` e demotion `VRAM → RAM`",
+              "level": 2,
+              "start": 127,
+              "end": 144,
+              "summary": "L'evoluzione del reclaim multi-modello (suite nativa e vision) è specificata in"
             }
           ]
         },

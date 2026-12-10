@@ -43821,6 +43821,7 @@ struct ds4_engine {
     bool mtp_ready;
     bool vision_ready;
     bool vision_map_ready;
+    uint32_t vision_batch_depth;
     bool share_session_prefill_workspace;
 #ifndef DS4_NO_GPU
     bool shared_prefill_workspace_ready;
@@ -76260,10 +76261,6 @@ int ds4_engine_create_with_gpu_config(ds4_engine **out,
 }
 
 #ifndef DS4_NO_GPU
-static bool engine_vision_uses_transient_projector(void) {
-    return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN35 || ds4_model_is_qwen4_35b();
-}
-
 static bool engine_vision_map_projector(ds4_engine *e) {
     if (e->vision_map_ready) return true;
     const ds4_model *model = &e->vision_model;
@@ -76276,6 +76273,17 @@ static bool engine_vision_map_projector(ds4_engine *e) {
                                   offset, model->size - offset) != 0;
 #endif
     return e->vision_map_ready;
+}
+
+static bool engine_vision_release_projector(ds4_engine *e) {
+    if (!e || !e->vision_map_ready) return true;
+    if (!ds4_gpu_release_aux_model_map(e->vision_model.map)) return false;
+#ifdef __APPLE__
+    if (e->vision_model.map && e->vision_model.size)
+        (void)madvise((void *)e->vision_model.map, e->vision_model.size, MADV_DONTNEED);
+#endif
+    e->vision_map_ready = false;
+    return true;
 }
 #endif
 
@@ -77678,7 +77686,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 fprintf(stderr, "ds4: invalid Flash CUDA cache configuration\n");
                 ds4_engine_close(e); *out = NULL; return 1;
             }
-            ds4_gpu_qwen4_set_reclaimable_experts(tiered && ds4_model_is_qwen4_35b() &&
+            ds4_gpu_qwen4_set_reclaimable_experts(tiered &&
                                                    opt->qwen4_reclaimable_experts);
             if (tiered) {
                 const uint32_t plan_ctx = opt->context_size > 0 ? (uint32_t)opt->context_size
@@ -77791,14 +77799,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     e->mtp_model.size - e->mtp_model.tensor_data_pos);
             }
         }
-        if (e->vision_ready && !engine_vision_uses_transient_projector() &&
-            !engine_vision_map_projector(e)) {
-            fprintf(stderr, "ds4: %s failed to map the vision projector\n",
-                    ds4_backend_name(e->backend));
-            ds4_engine_close(e);
-            *out = NULL;
-            return 1;
-        }
+        /* Vision projectors are mapped lazily on demand during image encode
+         * and released afterward so chat weights/experts/KV keep full VRAM. */
         fprintf(stderr, "ds4: %s backend initialized for graph diagnostics\n",
                 ds4_backend_name(e->backend));
     }
@@ -78525,17 +78527,57 @@ done:
 #endif
 }
 
-#if defined(DS4_HAS_QWEN4_GPU) && !defined(__APPLE__)
-static uint64_t qwen4_cuda_vision_required_bytes(const ds4_engine *e, const ds4_image *image) {
-    uint32_t width, height;
-    if (!ds4_image_qwen3vl_plan(image->width, image->height, 64u, qwen4_vision_max_tokens(),
-                               &width, &height))
-        return UINT64_MAX;
-    const uint32_t patches = (width / 16u) * (height / 16u);
-    const uint64_t scratch = ds4_gpu_qwen4_vision_scratch_bytes(&e->qwen4_vision_weights, patches);
-    const uint64_t projector = e->vision_model.size - e->vision_model.tensor_data_pos;
-    /* Shared cuBLAS workspace and the bounded dense weight conversion tile. */
+#ifndef DS4_NO_GPU
+static uint64_t engine_vision_free_memory(const ds4_engine *e, bool *known_out) {
+#ifdef __APPLE__
+    (void)ds4_gpu_metal_resources_reconcile();
+    ds4_resources *rs = ds4_engine_resources(e);
+    uint64_t available = 0;
+    if (rs && ds4_resources_available(rs, DS4_MEMORY_DEVICE, &available) == DS4_STATUS_OK) {
+        if (known_out) *known_out = true;
+        return available;
+    }
+    if (known_out) *known_out = false;
+    return 0;
+#else
+    (void)e;
+    const uint64_t free_b = ds4_gpu_tier_free_vram(0);
+    if (known_out) *known_out = free_b > 0;
+    return free_b;
+#endif
+}
+
+static uint64_t engine_vision_required_bytes(const ds4_engine *e, const ds4_image *image) {
+    const uint64_t projector = e->vision_map_ready ? 0 :
+        (e->vision_model.size > e->vision_model.tensor_data_pos
+             ? e->vision_model.size - e->vision_model.tensor_data_pos : 0);
+    /* Shared BLAS workspace and bounded weight conversion scratch. */
     const uint64_t workspace = 256ull * 1048576ull;
+    uint64_t scratch = 0;
+    if (e->vision_kind == DS4_VISION_QWEN4) {
+#ifdef DS4_HAS_QWEN4_GPU
+        uint32_t width = 0, height = 0;
+        if (!ds4_image_qwen3vl_plan(image->width, image->height, 64u, qwen4_vision_max_tokens(),
+                                    &width, &height))
+            return UINT64_MAX;
+        const uint32_t patches = (width / 16u) * (height / 16u);
+        scratch = ds4_gpu_qwen4_vision_scratch_bytes(&e->qwen4_vision_weights, patches);
+#else
+        (void)image;
+#endif
+    } else if (e->vision_kind == DS4_VISION_GLM53) {
+        uint32_t gw = 0, gh = 0;
+        if (!ds4_image_glm53_plan(image->width, image->height, 16u, 8000u, &gw, &gh))
+            return UINT64_MAX;
+        scratch = ds4_gpu_glm53_vision_scratch_bytes(gw, gh);
+    } else if (e->vision_kind == DS4_VISION_DEEPSEEK4) {
+        uint32_t gw = 0, gh = 0, lw = 0, lh = 0;
+        if (!ds4_image_deepseek4_plan(image->width, image->height,
+                                      DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 ? 1 : 0,
+                                      &gw, &gh, &lw, &lh))
+            return UINT64_MAX;
+        scratch = ds4_gpu_deepseek4_vision_scratch_bytes(gw, gh);
+    }
     return ds4_add_sat_u64(ds4_add_sat_u64(projector, scratch), workspace);
 }
 #endif
@@ -78564,31 +78606,34 @@ typedef struct {
     uint64_t free_available;
     uint64_t required;
     uint64_t reclaimed_experts;
+    bool budget_known;
     bool suspend_sessions;
 } engine_vision_vram_plan;
+
+static bool lifecycle_session_supported(const ds4_engine *e);
+#ifdef __APPLE__
+static bool lifecycle_can_trim_cache(const ds4_engine *e);
+#endif
 
 static bool engine_vision_prepare_vram(ds4_engine *e, const ds4_image *image,
                                        engine_vision_vram_plan *plan,
                                        char *err, size_t errlen) {
-    (void)e;
-    (void)image;
-    (void)err;
-    (void)errlen;
-    const uint64_t before = ds4_gpu_tier_free_vram(0);
+    bool known = false;
+    const uint64_t before = engine_vision_free_memory(e, &known);
     *plan = (engine_vision_vram_plan){
         .free_before = before,
         .free_available = before,
-        .suspend_sessions = true,
+        .budget_known = known,
+        .suspend_sessions = false,
     };
-#if defined(DS4_HAS_QWEN4_GPU) && !defined(__APPLE__)
-    if (ds4_model_is_qwen4_35b()) {
-        plan->required = qwen4_cuda_vision_required_bytes(e, image);
-        if (plan->required == UINT64_MAX) {
-            payload_set_err(err, errlen, "Qwen4 image exceeds vision preprocessing limits");
-            return false;
-        }
-#ifndef DS4_ROCM_BUILD
-        if (plan->required > plan->free_available) {
+    plan->required = engine_vision_required_bytes(e, image);
+    if (plan->required == UINT64_MAX) {
+        payload_set_err(err, errlen, "image exceeds vision preprocessing limits");
+        return false;
+    }
+    if (known && plan->required > plan->free_available) {
+#if defined(DS4_HAS_QWEN4_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+        if (ds4_model_is_qwen4()) {
             const ds4_status status = ds4_gpu_qwen4_expert_reclaim_idle(
                 plan->required - plan->free_available, &plan->reclaimed_experts);
             if (status != DS4_STATUS_OK) {
@@ -78596,19 +78641,27 @@ static bool engine_vision_prepare_vram(ds4_engine *e, const ds4_image *image,
                 return false;
             }
             if (plan->reclaimed_experts)
-                plan->free_available = ds4_gpu_tier_free_vram(0);
+                plan->free_available = engine_vision_free_memory(e, &plan->budget_known);
+        }
+#elif defined(__APPLE__)
+        if (lifecycle_can_trim_cache(e) && !e->weights_evicted) {
+            if (ds4_gpu_qwen4_stream_trim(e->model.map, e->model.size)) {
+                e->ssd_streaming_cache_bytes = 0;
+                plan->free_available = engine_vision_free_memory(e, &plan->budget_known);
+            }
         }
 #endif
-        plan->suspend_sessions = plan->required > plan->free_available;
     }
-#endif
+    plan->suspend_sessions = plan->budget_known
+        ? (plan->required > plan->free_available)
+        : lifecycle_session_supported(e);
     return true;
 }
 #endif
 
 static int ds4_engine_vision_encode_image(ds4_engine *e, const ds4_image *image,
         ds4_vision_embedding *out, char *err, size_t errlen) {
-    bool suspend = true;
+    bool suspend = false;
 #ifndef DS4_NO_GPU
     engine_vision_vram_plan vram;
     if (!engine_vision_prepare_vram(e, image, &vram, err, errlen)) return 0;
@@ -78617,18 +78670,20 @@ static int ds4_engine_vision_encode_image(ds4_engine *e, const ds4_image *image,
     if (suspend && !engine_vision_suspend_sessions(e, err, errlen)) return 0;
     int ok;
 #ifndef DS4_NO_GPU
-    const uint64_t parked = suspend ? ds4_gpu_tier_free_vram(0) : vram.free_available;
-    if (vram.required > parked) {
-        payload_set_err(err, errlen, "Qwen4 vision projector and workspace exceed available CUDA memory");
+    bool parked_known = vram.budget_known;
+    const uint64_t parked = suspend ? engine_vision_free_memory(e, &parked_known) : vram.free_available;
+    if (parked_known && vram.required > parked) {
+        payload_set_err(err, errlen, "vision projector and workspace exceed available device memory");
         ok = 0;
     } else
 #endif
     ok = ds4_engine_vision_encode_image_internal(e, image, out, err, errlen);
-#if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
-    if (engine_vision_uses_transient_projector() && e->vision_map_ready) {
-        if (ds4_gpu_release_aux_model_map(e->vision_model.map)) {
-            e->vision_map_ready = false;
-        } else if (ok) {
+#ifndef DS4_NO_GPU
+    /* Release the vision projector right after encoding unless inside an
+     * active multi-image batch where sessions stayed resident. Always release
+     * before resuming parked sessions so text graphs fit cleanly. */
+    if (e->vision_map_ready && (suspend || e->vision_batch_depth == 0)) {
+        if (!engine_vision_release_projector(e) && ok) {
             payload_set_err(err, errlen, "unable to release vision weights before restoring text state");
             ok = 0;
         }
@@ -78636,14 +78691,32 @@ static int ds4_engine_vision_encode_image(ds4_engine *e, const ds4_image *image,
 #endif
     if (!engine_vision_resume_sessions(e, ok ? err : NULL, ok ? errlen : 0)) ok = 0;
 #ifndef DS4_NO_GPU
-    if (ds4_env_flag_enabled("DS4_VISION_TIMING", 0))
+    if (ds4_env_flag_enabled("DS4_VISION_TIMING", 0)) {
+        bool after_known = false;
         fprintf(stderr, "VISION_MEMORY free_before=%" PRIu64 " free_parked=%" PRIu64 " free_restored=%" PRIu64
                 " reclaimed_experts=%" PRIu64 " parked_sessions=%d\n",
-                vram.free_before, parked, ds4_gpu_tier_free_vram(0),
+                vram.free_before, parked, engine_vision_free_memory(e, &after_known),
                 vram.reclaimed_experts, suspend);
+    }
 #endif
     if (!ok) ds4_vision_embedding_free(out);
     return ok;
+}
+
+void ds4_engine_vision_batch_begin(ds4_engine *e) {
+    if (!e) return;
+    e->vision_batch_depth++;
+}
+
+void ds4_engine_vision_batch_end(ds4_engine *e) {
+    if (!e || !e->vision_batch_depth) return;
+    e->vision_batch_depth--;
+#ifndef DS4_NO_GPU
+    if (e->vision_batch_depth == 0 && e->vision_map_ready) {
+        DS4_ENGINE_MAINTENANCE_SCOPE(e);
+        (void)engine_vision_release_projector(e);
+    }
+#endif
 }
 
 int ds4_engine_vision_encode_file(
@@ -81424,8 +81497,7 @@ static void ds4_session_note_prefill_progress(void *ud, const char *event, int c
 
 #ifndef DS4_NO_GPU
 static bool engine_vision_uses_session_parking(const ds4_engine *e) {
-    return lifecycle_weight_reclaim_supported(e) ||
-           (ds4_model_is_qwen4_35b() && lifecycle_session_supported(e));
+    return lifecycle_session_supported(e);
 }
 #endif
 

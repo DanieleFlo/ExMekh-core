@@ -88,20 +88,31 @@ Il server suite rifiuta combinazioni non qualificate prima del compute.
 
 ## Policy e misure
 
-Il planner valuta l'intera operazione, incluso il ritorno al LLM. Considera
-prima i piani senza vittime; poi cache, sessioni e pesi con costi espliciti.
-Le varianti image coprono DiT residente, gruppi mantenuti e gruppi streamed,
-prefix cache device/host e componenti seriali. I limiti si ricavano dai byte
-reali dei gruppi e dal workload; non esiste un numero fisso di blocchi per GPU.
-Gemma applica lo stesso contratto ai rami testo, vision e audio.
+Il planner valuta l'intera operazione, incluso il ritorno al LLM, seguendo la
+specifica [Orchestrazione adattiva della memoria](adaptive-memory-orchestration.md).
+Considera prima i piani senza vittime; poi cache recuperabili (inclusi esperti
+MoE tierizzati anche con `EXPERT_POLICY=stable` con demotion asincrona
+`VRAM → RAM`), sessioni e pesi con costi espliciti. Le varianti image coprono
+DiT residente, gruppi mantenuti e gruppi streamed, prefix cache device/host,
+componenti seriali e **VAE decode/encode tiled adattivi** (`core = {0, 65, 33, 17, 9, 5, 3}`
+per decode; tiling con `halo = 14` e `va_mid` globale esatto per encode su
+`/v1/images/edits`), così che `core=0` vinca sempre quando entra in VRAM mentre
+il tiling abilita i formati 2K (incluso `2048×2048`) ed espande la cache DiT su
+GPU consumer senza parcheggiare sessioni o fallire con `503`. I limiti si
+ricavano dai byte reali dei gruppi e dalla memoria libera a runtime; non esiste
+un numero fisso di blocchi o di bucket per GPU. Gemma e futuri adapter applicano
+lo stesso contratto ai rami testo, vision e audio.
 
-Nel servizio HTTP Gemma può riusare i pesi tra richieste consecutive quando
-il piano completo entra insieme alla chat. Se serve spazio, il planner può
-salvare il grafo della sessione su SSD e liberarlo come per la visione di
-Qwen27. I pesi della chat rimangono residenti. Il server rilascia Gemma
-prima di ripristinare il checkpoint e pubblicare gli embedding. Quando la
-chat riprende dopo un piano senza checkpoint, libera la cache Gemma prima
-del prefill per riservare spazio ai buffer temporanei di chat e visione.
+Nel servizio HTTP gli adapter registrati in `SUITE_MODELS` (Gemma, Qwen-Image e
+futuri modelli multimodali) possono riusare i pesi tra richieste consecutive
+quando il piano completo entra insieme alla chat. Se serve spazio, il planner
+cede prima cache/esperti recuperabili (con demotion in RAM quando disponibile)
+e solo se insufficiente salva il grafo della sessione su SSD. Quando la chat
+riprende dopo un piano senza checkpoint, `suite_prepare_chat` itera
+simmetricamente su tutti gli adapter di `SUITE_MODELS` e rilascia quelli
+inattivi quando l'headroom scende sotto la soglia hardware di
+`ds4_suite_chat_should_release_adapter`, lasciando memoria ai buffer temporanei
+di chat, esperti e vision on-demand.
 
 Una coda persistente legge il mapping in due slot pinned di massimo 2 MiB
 ciascuno. Il budget pinned può ridurre questi slot; sotto 64 KiB per slot resta
@@ -154,7 +165,9 @@ supportate e parametri ignorati nominalmente vengono rifiutati.
 
 ```sh
 make test-resources test-executor test-transfer test-numeric-lifetime \
-  test-suite-http test-bundle test-suite-release
+  test-suite-http test-bundle test-suite-release \
+  test-memory-policy-contracts test-memory-policy-matrix \
+  test-qwen4-reclaim-plan test-qwen-image-cache-budget
 DS4_SUITE_HTTP_URL=http://127.0.0.1:18095/v1 \
   agent/.venv/bin/python -m unittest tests.test_suite_http_live \
   tests.test_suite_exmekh_live -v

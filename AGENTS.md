@@ -38,3 +38,35 @@ with Flash Next Q2 streamed, then Qwen3.8-27B streamed.
 - Track small gains and evaluate coherent bundles against a frozen baseline.
   Do not reject a component solely because it gains less than 1–2%; distinguish
   measured gains from noise and validate bundle correctness and total speedup.
+
+# Adaptive memory orchestration and demand-driven residency
+
+Follow `docs/architecture/adaptive-memory-orchestration.md` for all current and
+future LLMs, vision encoders, native suite adapters (image, embedding, audio,
+video) and accelerator backends.
+
+- **Hardware-adaptive sizing**: derive budgets, tiling tiers, cache expansion
+  and reclaim buckets from actual runtime free/total memory (`VRAM/Unified →
+  RAM → SSD`), never from fixed GPU-specific constants or single-model
+  whitelists.
+- **Demand-driven weight loading**: never eagerly map optional/auxiliary
+  weights (vision projectors, image/embedding/media adapters) at startup. Load
+  weights only when a request needs them, keep them resident across a logical
+  batch (e.g. `ds4_engine_vision_batch_begin`/`end`), and release them once the
+  operation finishes whenever headroom is needed by experts, KV cache, or other
+  models.
+- **Hierarchy-preserving reclaim**: tiered MoE expert caches must remain
+  reclaimable under `EXPERT_POLICY=stable` (using `ds4_qwen4_reclaim_plan.h`),
+  demote hot evicted slots `VRAM → RAM` asynchronously before freeing device
+  memory when host RAM allows, and prefer untiled/resident fast paths whenever
+  headroom suffices before scaling progressively to tiled/streamed execution
+  and only lastly session parking.
+- **Exhaustive contracts**: register every `ds4_model_family` in
+  `ds4_lifecycle_caps.h` (exhaustive `switch` with `-Werror=switch`), keep
+  `suite_prepare_chat` and `suite_collect_victims` symmetric across all
+  `SUITE_MODELS`, and run `make test-memory-policy-contracts
+  test-memory-policy-matrix test-qwen4-reclaim-plan
+  test-qwen-image-cache-budget` after any lifecycle, planner, vision, config,
+  or suite memory change. Keep CPU-only contract tests and hardware-verified
+  gates explicitly separated (`NOT_VERIFIED_ON_HARDWARE` for untested backends
+  or models).

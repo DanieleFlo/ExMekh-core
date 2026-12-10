@@ -16,17 +16,20 @@
 enum { ENCODER, DIT, VAE, COMPONENT_COUNT };
 enum { ENCODE_REFERENCES, ENCODE_PROMPT, DENOISE, DECODE, PHASE_COUNT };
 enum { RESIDENT_VARIANTS = 4, STREAM_LEVELS = 5,
-       VARIANT_COUNT = RESIDENT_VARIANTS + STREAM_LEVELS * 2,
+       BASE_VARIANT_COUNT = RESIDENT_VARIANTS + STREAM_LEVELS * 2,
+       DECODE_TIER_MAX = 8,
+       VARIANT_COUNT = BASE_VARIANT_COUNT * DECODE_TIER_MAX,
        DIT_CACHE_MISS_COST = 7 };
+static const uint64_t VAE_TILE_LATENT_COST = 262144;
 static const uint32_t phase_component[PHASE_COUNT] = {
     [ENCODE_REFERENCES] = VAE, [ENCODE_PROMPT] = ENCODER,
     [DENOISE] = DIT, [DECODE] = VAE};
 static uint64_t component_bit(uint32_t id) { return UINT64_C(1) << id; }
-static bool host_cache(size_t variant) {
-  return variant < RESIDENT_VARIANTS ? variant >= 2 : variant % 2 != 0;
+static bool base_host_cache(size_t base) {
+  return base < RESIDENT_VARIANTS ? base >= 2 : base % 2 != 0;
 }
-static bool retain_components(size_t variant) {
-  return variant < RESIDENT_VARIANTS && variant % 2 == 0;
+static bool base_retain_components(size_t base) {
+  return base < RESIDENT_VARIANTS && base % 2 == 0;
 }
 struct ds4_qwen_image_pipeline {
   ds4_qwen_image_encoder *encoder;
@@ -54,7 +57,13 @@ struct ds4_qwen_image_job {
   ds4_resource *account, *conditioning_account;
   ds4_num_buffer *latent;
   ds4_qwen_image_rgba *results[DS4_QWEN_IMAGE_BATCH_MAX];
-  ds4_qwen_image_vae_plan decode;
+  uint32_t width, height;
+  bool explicit_vae_core;
+  ds4_qwen_image_vae_plan decode_plans[DECODE_TIER_MAX];
+  uint32_t decode_plan_count;
+  uint32_t variant_decode[VARIANT_COUNT];
+  uint32_t variant_encode_core[VARIANT_COUNT];
+  bool variant_host_cache[VARIANT_COUNT];
   ds4_qwen_image_observer observer;
   ds4_qwen_image_report report;
   ds4_execution *execution;
@@ -226,8 +235,8 @@ static ds4_status release(void *opaque) {
 static ds4_status drain(void *opaque) {
   ds4_qwen_image_job *j = opaque;
   ds4_status s = ds4_numeric_fence(j->pipeline->num);
-  if (s || !ds4_execution_get_plan(j->execution) ||
-      ds4_execution_get_plan(j->execution)->variant < RESIDENT_VARIANTS) return s;
+  const ds4_execution_plan *plan = ds4_execution_get_plan(j->execution);
+  if (s || !plan || !j->variants[plan->variant].streamed) return s;
   /* Streamed groups are phase temporaries rather than executor groups. They
    * must also survive a failed drain/free so recovery can retry their release. */
   for (uint32_t i = 0; i < COMPONENT_COUNT && !s; i++) {
@@ -268,13 +277,15 @@ static ds4_status stage(void *opaque, uint32_t id) {
   const char *phases[] = {"references", "conditioning", "generation", "decode"};
   pipeline_progress(j, phases[id], id - (j->references ? 0 : 1));
   size_t variant = ds4_execution_get_plan(j->execution)->variant;
+  bool streamed = j->variants[variant].streamed;
   uint32_t active = phase_component[id];
-  if (variant >= RESIDENT_VARIANTS)
+  if (streamed)
     TRY(weight_limit(p, active, j->weight_limits[variant][active], NULL));
   if (id == ENCODE_REFERENCES) {
     uint64_t offset = 0;
+    uint32_t encode_core = j->variant_encode_core[variant];
     for (uint32_t i = 0; i < j->references; i++) {
-      TRY(ds4_qwen_image_vae_encode(p->vae, j->refs + i, o, &a));
+      TRY(qi_vae_encode_with_core(p->vae, j->refs + i, encode_core, o, &a));
       ds4_num_view v = ds4_num_data(a);
       TRY(ds4_num_read(n, v, j->reference_latents + offset, v.count * 2));
       offset += v.count;
@@ -304,7 +315,7 @@ static ds4_status stage(void *opaque, uint32_t id) {
         ds4_num_data(a), prepared.image_mask + prepared.drop, j->text};
     TRY(ds4_qwen_image_dit_prepare(p->dit, c, ds4_num_data(b), j->shapes,
                                    j->references + 1, &input));
-    if (host_cache(ds4_execution_get_plan(j->execution)->variant))
+    if (j->variant_host_cache[variant])
       TRY(ds4_qwen_image_dit_cache_place(input, DS4_MEMORY_HOST));
     TRY(ds4_num_free(a));
     a = NULL;
@@ -313,11 +324,13 @@ static ds4_status stage(void *opaque, uint32_t id) {
     TRY(qi_dit_generate_batch(p->dit, input, j->noise, j->report.seed, j->images,
                               o, &j->latent));
   } else if (id == DECODE) {
+    const ds4_qwen_image_vae_plan *decode =
+        &j->decode_plans[j->variant_decode[variant]];
     for (uint32_t item = 0; item < j->images; item++) {
       if (item) model_observer.trace = NULL;
       ds4_num_view latent = ds4_num_slice(ds4_num_data(j->latent),
                                         item * j->target_count, j->target_count);
-      TRY(ds4_qwen_image_vae_decode(p->vae, latent, &j->decode,
+      TRY(ds4_qwen_image_vae_decode(p->vae, latent, decode,
                                     o, &j->results[item]));
     }
     TRY(ds4_num_free(j->latent));
@@ -337,7 +350,7 @@ cleanup:
       s = t;
     if (!status)
       status = s;
-    if (variant >= RESIDENT_VARIANTS) {
+    if (streamed) {
       s = release(j->components + active);
       if (!s) s = weight_limit(p, active, UINT64_MAX, NULL);
       if (!status) status = s;
@@ -430,13 +443,20 @@ cleanup:
   }
   return status;
 }
+static ds4_status plan_decode_impl(ds4_qwen_image_job *j,
+                                   ds4_qwen_image_vae *vae, uint32_t width,
+                                   uint32_t height, uint32_t core,
+                                   uint64_t vae_weights) {
+  j->width = width;
+  j->height = height;
+  j->explicit_vae_core = core != 0;
+  return qi_vae_decode_tiers(vae, width, height, core, vae_weights,
+                             j->decode_plans, DECODE_TIER_MAX,
+                             &j->decode_plan_count);
+}
 static ds4_status plan_decode(ds4_qwen_image_job *j, uint32_t width,
                               uint32_t height, uint32_t core) {
-  ds4_qwen_image_vae *vae = j->pipeline->vae;
-  return core ? ds4_qwen_image_vae_plan_tiled(vae, height / 16, width / 16,
-                                            core, &j->decode)
-              : ds4_qwen_image_vae_plan_decode(vae, height / 16, width / 16,
-                                             UINT64_MAX, &j->decode);
+  return plan_decode_impl(j, j->pipeline->vae, width, height, core, 0);
 }
 static ds4_status prepare_inputs(ds4_qwen_image_job *j,
                                  const ds4_qwen_image_request *r) {
@@ -498,7 +518,7 @@ static ds4_status expand_stream_cache(ds4_qwen_image_job *j, ds4_resources *reso
   ds4_status status = ds4_execution_plan_build(resources, &j->request, &initial);
   if (status == DS4_STATUS_NOMEM)
     return DS4_STATUS_OK; /* The normal cache-victim fallback still owns admission. */
-  if (status || initial.variant < RESIDENT_VARIANTS)
+  if (status || !j->variants[initial.variant].streamed)
     return status;
   size_t variant = initial.variant;
   ds4_execution_request trial = j->request;
@@ -535,121 +555,232 @@ static ds4_status refine_stream_cache(ds4_qwen_image_job *j) {
     return status;
   return expand_stream_cache(j, ds4_numeric_resources(j->pipeline->num, NULL));
 }
-static ds4_status configure_plan(ds4_qwen_image_job *j,
-                                 const ds4_execution_victim *victims,
-                                 size_t count) {
-  ds4_status status = DS4_STATUS_OK;
-  ds4_qwen_image_pipeline *p = j->pipeline;
-  uint64_t largest_ref = 0;
-  ds4_runtime_estimate vae_encode = {0};
-  for (uint32_t i = 0; i < j->references; i++) {
-    uint64_t pixels = (uint64_t)j->refs[i].width * j->refs[i].height;
-    if (pixels > largest_ref) {
-      largest_ref = pixels;
-      qi_vae_encode_memory(j->refs + i, &vae_encode);
+typedef struct {
+  uint64_t weights[COMPONENT_COUNT];
+  uint64_t resident[COMPONENT_COUNT];
+  uint64_t min_weights[COMPONENT_COUNT];
+  uint64_t vae_encode_device, vae_encode_host;
+  uint32_t max_ref_width, max_ref_height;
+  uint64_t enc_device, enc_host;
+  ds4_qwen_image_dit_memory dit;
+  uint64_t persistent_denoise;
+} plan_metrics;
+
+typedef struct {
+  uint32_t decode_tier;
+  uint32_t encode_core;
+  uint64_t encode_device;
+  uint64_t encode_host;
+} plan_tier_spec;
+
+static uint32_t build_tier_specs(const ds4_qwen_image_job *j,
+                                 const plan_metrics *m,
+                                 uint64_t latent_device,
+                                 plan_tier_spec *specs, uint32_t cap) {
+  uint64_t floor_peak =
+      m->dit.first_step + m->persistent_denoise + m->min_weights[DIT];
+  uint64_t enc_floor = m->enc_device + m->min_weights[ENCODER];
+  if (enc_floor > floor_peak)
+    floor_peak = enc_floor;
+  uint32_t count = 0;
+  for (uint32_t tier = 0; tier < j->decode_plan_count && count < cap; tier++) {
+    uint64_t decode_peak =
+        j->decode_plans[tier].device + latent_device + m->min_weights[VAE];
+    uint64_t ceiling = decode_peak > floor_peak ? decode_peak : floor_peak;
+    if (tier == 0) {
+      specs[count++] =
+          (plan_tier_spec){0, 0, m->vae_encode_device, m->vae_encode_host};
+      /* If untiled reference encode exceeds both decode and denoise (e.g., 2K
+       * reference edited to 1K target), add an untiled-decode + tiled-encode tier. */
+      if (j->references && m->max_ref_width && m->max_ref_height &&
+          m->vae_encode_device + m->min_weights[VAE] > ceiling && count < cap) {
+        uint64_t edev = m->vae_encode_device, ehost = m->vae_encode_host;
+        uint32_t ec = qi_vae_select_encode_core(
+            m->max_ref_height, m->max_ref_width, m->weights[VAE],
+            m->min_weights[VAE], ceiling, &edev, &ehost);
+        if (ec)
+          specs[count++] = (plan_tier_spec){0, ec, edev, ehost};
+      }
+    } else {
+      uint64_t edev = m->vae_encode_device, ehost = m->vae_encode_host;
+      uint32_t ec = 0;
+      if (j->references && m->max_ref_width && m->max_ref_height) {
+        ec = qi_vae_select_encode_core(
+            m->max_ref_height, m->max_ref_width, m->weights[VAE],
+            m->min_weights[VAE], ceiling, &edev, &ehost);
+      }
+      specs[count++] = (plan_tier_spec){tier, ec, edev, ehost};
+    }
+    if (decode_peak <= floor_peak)
+      break;
+  }
+  if (!count && j->decode_plan_count)
+    specs[count++] =
+        (plan_tier_spec){0, 0, m->vae_encode_device, m->vae_encode_host};
+  return count;
+}
+
+static void build_variant_entry(ds4_qwen_image_job *j, const plan_metrics *m,
+                                size_t variant, uint32_t base,
+                                const plan_tier_spec *spec,
+                                const uint64_t devices[PHASE_COUNT],
+                                const uint64_t hosts[PHASE_COUNT],
+                                uint64_t tile_cost) {
+  bool streamed = base >= RESIDENT_VARIANTS;
+  bool use_host_cache = base_host_cache(base);
+  bool retain = base_retain_components(base);
+  j->variant_decode[variant] = spec->decode_tier;
+  j->variant_encode_core[variant] = spec->encode_core;
+  j->variant_host_cache[variant] = use_host_cache;
+  if (streamed) {
+    uint32_t level = (base - RESIDENT_VARIANTS) / 2;
+    for (uint32_t i = 0; i < COMPONENT_COUNT; i++) {
+      uint64_t cap =
+          level == STREAM_LEVELS - 1 ? 0 : m->weights[i] >> (level + 1);
+      j->weight_limits[variant][i] =
+          cap < m->min_weights[i] ? m->min_weights[i] : cap;
     }
   }
-  uint64_t weights[COMPONENT_COUNT], resident[COMPONENT_COUNT];
-  qi_encoder_memory(p->encoder, j->references != 0, weights + ENCODER,
-                    resident + ENCODER);
-  ds4_qwen_image_dit_memory dm;
-  uint32_t query_span = j->text;
-  if (j->target_count / 64 > query_span)
-    query_span = j->target_count / 64;
-  if (largest_ref / 256 > query_span)
-    query_span = largest_ref / 256;
-  qi_dit_memory(p->dit, j->total, j->target_count / 64, j->prefix, query_span,
-                j->images, &dm, resident + DIT);
-  weights[DIT] = dm.weights;
-  qi_vae_memory(p->vae, weights + VAE, resident + VAE);
+  uint64_t live = 0;
+  uint32_t k = 0;
+  for (uint32_t i = j->references ? ENCODE_REFERENCES : ENCODE_PROMPT;
+       i < PHASE_COUNT; i++) {
+    uint32_t active = phase_component[i];
+    uint64_t bit = component_bit(active);
+    live |= bit;
+    ds4_execution_step *s = &j->steps[variant][k++];
+    *s = (ds4_execution_step){.id = i,
+                              .groups = streamed ? 0 : bit,
+                              .retain = retain ? live : 0};
+    s->working.bytes[DS4_MEMORY_DEVICE] = devices[i];
+    s->working.bytes[DS4_MEMORY_HOST] = hosts[i];
+    if (streamed)
+      s->working.bytes[DS4_MEMORY_DEVICE] += j->weight_limits[variant][active];
+    if (use_host_cache && i == DENOISE) {
+      s->working.bytes[DS4_MEMORY_DEVICE] -= m->dit.prefix_cache;
+      s->working.bytes[DS4_MEMORY_HOST] += m->dit.prefix_cache;
+    }
+  }
+  uint64_t cost = variant + tile_cost;
+  if (use_host_cache)
+    cost += m->dit.prefix_cache * 8;
+  if (streamed) {
+    uint64_t repeated_dit_bytes =
+        m->dit.weights - j->weight_limits[variant][DIT] + m->min_weights[DIT];
+    cost += m->weights[ENCODER] + m->weights[VAE] * (j->references + 1) +
+            m->dit.weights;
+    cost += DIT_CACHE_MISS_COST * repeated_dit_bytes;
+  }
+  j->variants[variant] = (ds4_execution_variant){
+      .steps = j->steps[variant],
+      .step_count = k,
+      .cost = cost,
+      .streamed = streamed,
+      .keep = streamed ? 0 : retain ? live : component_bit(VAE)};
+  /* Serial execution retains only the final VAE cache. Every intermediate
+   * release follows admission of this complete request. */
+  j->steps[variant][k - 1].retain |= j->variants[variant].keep;
+}
+
+static void build_plan_variants(ds4_qwen_image_job *j, const plan_metrics *m,
+                                const ds4_execution_victim *victims,
+                                size_t count) {
+  j->request.resident_groups = 0;
   for (uint32_t i = 0; i < COMPONENT_COUNT; i++) {
     j->components[i] = (component){j, i};
     j->groups[i] = (ds4_execution_group){.context = j->components + i,
                                          .load = load,
                                          .release = release,
-                                         .load_cost = weights[i]};
-    j->resident[i] = resident[i];
-    j->groups[i].memory.bytes[DS4_MEMORY_DEVICE] = weights[i];
+                                         .load_cost = m->weights[i]};
+    j->resident[i] = m->resident[i];
+    j->groups[i].memory.bytes[DS4_MEMORY_DEVICE] = m->weights[i];
     /* Already-resident adapter weights are retained by their owner. */
-    if (resident[i] == weights[i])
+    if (m->resident[i] == m->weights[i])
       j->request.resident_groups |= component_bit(i);
   }
-  ds4_runtime_estimate enc;
-  TRY(ds4_qwen_image_encoder_estimate(p->encoder, j->input, &enc));
-  uint64_t enc_device =
-      enc.device_bytes - (weights[ENCODER] - resident[ENCODER]);
-  uint64_t persistent =
-      j->target_count * 4 + j->ref_count * 4 + (uint64_t)j->text * 16384;
-  uint32_t additional = j->images - 1;
+  uint32_t additional = j->images > 1 ? j->images - 1 : 0;
   /* The VAE decodes one slice while retaining prior host RGBA. */
-  uint64_t retained_rgba = additional * ds4_qwen_image_rgba_bytes(
-      j->decode.latent_width * 16, j->decode.latent_height * 16);
-  uint64_t devices[] = {vae_encode.device_bytes, enc_device,
-                        dm.prefix_cache + dm.first_step + persistent,
-                        j->decode.device + j->images * j->target_count * 4};
-  uint64_t hosts[] = {vae_encode.host_bytes, enc.host_bytes, dm.host,
-                      j->decode.host + retained_rgba};
-  ds4_weight_budget budgets[COMPONENT_COUNT];
-  for (uint32_t i = 0; i < COMPONENT_COUNT; i++)
-    TRY(weight_limit(p, i, 0, budgets + i));
-  for (uint32_t variant = 0; variant < VARIANT_COUNT; variant++) {
-    bool streamed = variant >= RESIDENT_VARIANTS;
-    if (streamed) {
-      uint32_t level = (variant - RESIDENT_VARIANTS) / 2;
-      for (uint32_t i = 0; i < COMPONENT_COUNT; i++) {
-        uint64_t cap = level == STREAM_LEVELS - 1 ? 0 : weights[i] >> (level + 1);
-        j->weight_limits[variant][i] = cap < budgets[i].minimum ? budgets[i].minimum : cap;
-      }
-    }
-    uint64_t live = 0;
-    uint32_t k = 0;
-    for (uint32_t i = j->references ? ENCODE_REFERENCES : ENCODE_PROMPT;
-         i < PHASE_COUNT; i++) {
-      uint32_t active = phase_component[i];
-      uint64_t bit = component_bit(active);
-      live |= bit;
-      ds4_execution_step *s = &j->steps[variant][k++];
-      *s =
-          (ds4_execution_step){.id = i,
-                               .groups = streamed ? 0 : bit,
-                               .retain = retain_components(variant) ? live : 0};
-      s->working.bytes[DS4_MEMORY_DEVICE] = devices[i];
-      s->working.bytes[DS4_MEMORY_HOST] = hosts[i];
-      if (streamed)
-        s->working.bytes[DS4_MEMORY_DEVICE] += j->weight_limits[variant][active];
-      if (host_cache(variant) && i == DENOISE) {
-        s->working.bytes[DS4_MEMORY_DEVICE] -= dm.prefix_cache;
-        s->working.bytes[DS4_MEMORY_HOST] += dm.prefix_cache;
-      }
-    }
-    uint64_t cost = variant;
-    if (host_cache(variant))
-      cost += dm.prefix_cache * 8;
-    if (streamed) {
-      uint64_t repeated_dit_bytes =
-          dm.weights - j->weight_limits[variant][DIT] + budgets[DIT].minimum;
-      cost += weights[ENCODER] + weights[VAE] * (j->references + 1) + dm.weights;
-      cost += DIT_CACHE_MISS_COST * repeated_dit_bytes;
-    }
-    j->variants[variant] = (ds4_execution_variant){
-        .steps = j->steps[variant],
-        .step_count = k,
-        .cost = cost,
-        .streamed = streamed,
-        .keep = streamed ? 0 : retain_components(variant) ? live : component_bit(VAE)};
-    /* Serial execution retains only the final VAE cache. Every intermediate
-     * release follows admission of this complete request. */
-    j->steps[variant][k - 1].retain |= j->variants[variant].keep;
+  uint64_t retained_rgba =
+      additional * ds4_qwen_image_rgba_bytes(j->width, j->height);
+  uint64_t latent_device = j->images * j->target_count * 4;
+  plan_tier_spec tier_specs[DECODE_TIER_MAX];
+  uint32_t spec_count =
+      build_tier_specs(j, m, latent_device, tier_specs, DECODE_TIER_MAX);
+  size_t total_variants = 0;
+  for (uint32_t si = 0; si < spec_count; si++) {
+    const ds4_qwen_image_vae_plan *dp =
+        &j->decode_plans[tier_specs[si].decode_tier];
+    uint64_t devices[PHASE_COUNT] = {
+        tier_specs[si].encode_device, m->enc_device,
+        m->dit.prefix_cache + m->dit.first_step + m->persistent_denoise,
+        dp->device + latent_device};
+    uint64_t hosts[PHASE_COUNT] = {tier_specs[si].encode_host, m->enc_host,
+                                   m->dit.host, dp->host + retained_rgba};
+    uint64_t tile_cost =
+        qi_vae_decode_extra_latents(dp) * VAE_TILE_LATENT_COST * j->images +
+        qi_vae_encode_extra_latents(m->max_ref_height, m->max_ref_width,
+                                    tier_specs[si].encode_core) *
+            VAE_TILE_LATENT_COST * j->references;
+    for (uint32_t base = 0; base < BASE_VARIANT_COUNT; base++)
+      build_variant_entry(j, m, total_variants++, base, tier_specs + si,
+                          devices, hosts, tile_cost);
   }
   if (count)
     memcpy(j->victims, victims, count * sizeof(*victims));
   j->request.groups = j->groups;
   j->request.group_count = COMPONENT_COUNT;
   j->request.variants = j->variants;
-  j->request.variant_count = VARIANT_COUNT;
+  j->request.variant_count = total_variants;
   j->request.victims = j->victims;
   j->request.victim_count = count;
   j->external_victims = count;
+}
+
+static ds4_status configure_plan(ds4_qwen_image_job *j,
+                                 const ds4_execution_victim *victims,
+                                 size_t count) {
+  ds4_status status = DS4_STATUS_OK;
+  ds4_qwen_image_pipeline *p = j->pipeline;
+  uint64_t largest_ref = 0;
+  uint32_t largest_ref_w = 0, largest_ref_h = 0;
+  ds4_runtime_estimate vae_encode = {0};
+  for (uint32_t i = 0; i < j->references; i++) {
+    uint64_t pixels = (uint64_t)j->refs[i].width * j->refs[i].height;
+    if (pixels > largest_ref) {
+      largest_ref = pixels;
+      largest_ref_w = j->refs[i].width;
+      largest_ref_h = j->refs[i].height;
+      qi_vae_encode_memory(j->refs + i, &vae_encode);
+    }
+  }
+  plan_metrics m = {0};
+  m.max_ref_width = largest_ref_w;
+  m.max_ref_height = largest_ref_h;
+  qi_encoder_memory(p->encoder, j->references != 0, m.weights + ENCODER,
+                    m.resident + ENCODER);
+  uint32_t query_span = j->text;
+  if (j->target_count / 64 > query_span)
+    query_span = j->target_count / 64;
+  if (largest_ref / 256 > query_span)
+    query_span = largest_ref / 256;
+  qi_dit_memory(p->dit, j->total, j->target_count / 64, j->prefix, query_span,
+                j->images, &m.dit, m.resident + DIT);
+  m.weights[DIT] = m.dit.weights;
+  qi_vae_memory(p->vae, m.weights + VAE, m.resident + VAE);
+  ds4_runtime_estimate enc;
+  TRY(ds4_qwen_image_encoder_estimate(p->encoder, j->input, &enc));
+  m.enc_device = enc.device_bytes - (m.weights[ENCODER] - m.resident[ENCODER]);
+  m.enc_host = enc.host_bytes;
+  m.vae_encode_device = vae_encode.device_bytes;
+  m.vae_encode_host = vae_encode.host_bytes;
+  m.persistent_denoise =
+      j->target_count * 4 + j->ref_count * 4 + (uint64_t)j->text * 16384;
+  for (uint32_t i = 0; i < COMPONENT_COUNT; i++) {
+    ds4_weight_budget budget;
+    TRY(weight_limit(p, i, 0, &budget));
+    m.min_weights[i] = budget.minimum;
+  }
+  build_plan_variants(j, &m, victims, count);
 cleanup:
   return status;
 }
@@ -832,6 +963,9 @@ static uint32_t admitted_blocks(const ds4_qwen_image_job *j, ds4_resources *rs,
                                  ds4_qwen_image_size original, uint32_t high,
                                  bool allow_victims) {
   uint32_t best = 0;
+  ds4_qwen_image_job *trial = calloc(1, sizeof(*trial));
+  if (!trial)
+    return 0;
   /* The failed job still owns the prepared host input. Include it in the
    * budget check and rebuild only the shape-dependent plan descriptors. */
   for (uint32_t low = 1; low < high;) {
@@ -839,21 +973,26 @@ static uint32_t admitted_blocks(const ds4_qwen_image_job *j, ds4_resources *rs,
       break;
     uint32_t middle = low + (high - low) / 2;
     ds4_qwen_image_size candidate = scaled_size(original, middle);
-    ds4_qwen_image_job trial = {.pipeline = j->pipeline, .images = 1, .input = j->input,
-                               .references = j->references, .text = j->text,
-                               .prefix = j->prefix, .ref_count = j->ref_count,
-                               .target_count = (uint64_t)candidate.width * candidate.height / 4};
-    memcpy(trial.refs, j->refs, j->references * sizeof(*j->refs));
-    trial.total = trial.prefix + trial.target_count / 64;
-    ds4_status status = plan_decode(&trial, candidate.width, candidate.height, 0);
+    memset(trial, 0, sizeof(*trial));
+    trial->pipeline = j->pipeline;
+    trial->images = 1;
+    trial->input = j->input;
+    trial->references = j->references;
+    trial->text = j->text;
+    trial->prefix = j->prefix;
+    trial->ref_count = j->ref_count;
+    trial->target_count = (uint64_t)candidate.width * candidate.height / 4;
+    memcpy(trial->refs, j->refs, j->references * sizeof(*j->refs));
+    trial->total = trial->prefix + trial->target_count / 64;
+    ds4_status status = plan_decode(trial, candidate.width, candidate.height, 0);
     if (!status)
-      status = configure_plan(&trial, j->victims, allow_victims ? j->external_victims : 0);
+      status = configure_plan(trial, j->victims, allow_victims ? j->external_victims : 0);
     if (status)
       break;
     ds4_execution_plan plan;
-    status = ds4_execution_plan_build(rs, &trial.request, &plan);
-    if (status == DS4_STATUS_NOMEM && allow_victims && add_cache_victims(&trial))
-      status = ds4_execution_plan_build(rs, &trial.request, &plan);
+    status = ds4_execution_plan_build(rs, &trial->request, &plan);
+    if (status == DS4_STATUS_NOMEM && allow_victims && add_cache_victims(trial))
+      status = ds4_execution_plan_build(rs, &trial->request, &plan);
     if (!status) {
       best = middle;
       low = middle + 1;
@@ -863,12 +1002,13 @@ static uint32_t admitted_blocks(const ds4_qwen_image_job *j, ds4_resources *rs,
       break;
     }
   }
+  free(trial);
   return best;
 }
 
 ds4_qwen_image_admission ds4_qwen_image_job_admission_hint(const ds4_qwen_image_job *j) {
   ds4_qwen_image_admission hint = {0};
-  if (!j || j->images != 1 || j->decode.core)
+  if (!j || j->images != 1 || j->explicit_vae_core)
     return hint;
   if (!ds4_qwen_image_job_admission_pending(j)) {
     ds4_execution_recovery recovery;
@@ -881,8 +1021,7 @@ ds4_qwen_image_admission ds4_qwen_image_job_admission_hint(const ds4_qwen_image_
   if (status && status != DS4_STATUS_UNSUPPORTED)
     return hint;
   ds4_resources *rs = ds4_numeric_resources(num, NULL);
-  ds4_qwen_image_size original = {j->decode.latent_width * 16,
-                                   j->decode.latent_height * 16};
+  ds4_qwen_image_size original = {j->width, j->height};
   uint32_t longer = original.width >= original.height ? original.width : original.height;
   uint32_t limit_blocks = admitted_blocks(j, rs, original, longer / 32, true);
   if (limit_blocks) {
@@ -916,7 +1055,7 @@ ds4_status ds4_qwen_image_job_run(ds4_qwen_image_job *j) {
     w->hits -= j->weights_before[i].hits;
     w->evictions -= j->weights_before[i].evictions;
     w->transferred -= j->weights_before[i].transferred;
-    if (j->report.plan.variant >= RESIDENT_VARIANTS)
+    if (j->variants[j->report.plan.variant].streamed)
       w->limit = j->weight_limits[j->report.plan.variant][i];
   }
   return s;

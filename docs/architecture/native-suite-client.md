@@ -59,8 +59,14 @@ con al massimo 4.194.304 pixel totali. Una richiesta `n > 1` usa lo stesso
 prompt e gli stessi riferimenti, con seed consecutivi e PNG restituiti in
 ordine. La pipeline nativa esegue il denoising in gruppi di massimo due
 immagini. I gruppi condividono conditioning e pesi e la dimensione scende
-a uno se il piano a due supera il budget. La decodifica VAE procede per
-singola immagine. Client, helper e tool ExMekh usano 2048×2048 per default; accettano le dimensioni minori richieste esplicitamente.
+a uno se il piano a due supera il budget. La decodifica VAE procede per singola immagine con scelta adattiva tra percorso
+untiled (`core=0`, sempre preferito quando entra in memoria) e tiling senza
+sliver tile (`core = {65, 33, 17, 9, 5, 3}`), mentre `/v1/images/edits` usa lo
+stesso criterio per il VAE encode tiled (`va_mid` globale esatto), abilitando
+tutti i formati 2K (inclusi `2048×2048`, `2048×1536`, `1536×2048`, `2048×1152`
+ed edit 2K) su GPU da 24 GiB accanto a `Qwen4-35B` e `Qwen3.8-27B` (vedi
+[Orchestrazione adattiva della memoria](adaptive-memory-orchestration.md)).
+Client, helper e tool ExMekh usano 2048×2048 per default; accettano le dimensioni minori richieste esplicitamente.
 La descrizione del tool suggerisce 2048×1536 per paesaggi, 1536×2048 per
 ritratti e 2048×1152 per 16:9. Per più immagini 2048×2048 servono chiamate
 separate, dato il limite totale del batch. Il default del protocollo HTTP
@@ -70,14 +76,14 @@ devono essere allineati e già ammessi dal piano Qwen3-VL. Geometrie che richied
 un resize implicito vengono rifiutate prima del compute; per esempio usare
 riferimenti 256×256, non l'output diagnostico 64×96, per il round trip di editing.
 
-Se un job Image già preparato supera il budget di memoria, l'errore
-`insufficient_resources` può includere `ds4.image_admission` con
+Se un job Image già preparato supera il budget di memoria anche con VAE tiled,
+l'errore `insufficient_resources` può includere `ds4.image_admission` con
 `estimated_max_pixels_per_image`, `suggested_width` e `suggested_height`.
 Il messaggio riporta gli stessi dati anche nel terminale SSE, così il tool
 può riproporre una dimensione più piccola. La stima usa la memoria corrente,
-il prompt, i riferimenti e un formato vicino a quello richiesto. Le
-dimensioni consigliate privilegiano un piano senza rilascio di altre risorse
-e lasciano margine quando il minimo allineato di 32×32 lo consente.
+il prompt, i riferimenti, i tier VAE tiled ammessi e un formato vicino a quello
+richiesto. Le dimensioni consigliate privilegiano un piano senza rilascio di
+altre risorse e lasciano margine quando il minimo allineato di 32×32 lo consente.
 
 Il catalogo nativo espone anche `ds4.accepting_requests`. Il campo indica
 se il modello configurato può ricevere richieste, soggette ad ammissione

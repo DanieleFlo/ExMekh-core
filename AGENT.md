@@ -23,6 +23,7 @@ where Metal requires it and Metal kernels under `metal/`.
 - Keep the CPU backend CPU-only and use it only as reference/debug code.
 - Preserve correctness before speed. Do not keep a faster path with unexplained attention, KV cache, or logits drift.
 - Make long local agent sessions practical through live KV reuse and disk KV checkpoints.
+- Follow `docs/architecture/adaptive-memory-orchestration.md` for memory hierarchy (`VRAM/Unified → RAM → SSD`), strictly on-demand auxiliary weight loading (vision projectors and suite adapters), symmetric suite handoff (`SUITE_MODELS`), and exhaustive `ds4_lifecycle_caps.h` registration.
 
 ## Quality Rules
 

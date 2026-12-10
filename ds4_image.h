@@ -106,6 +106,11 @@ int ds4_image_preprocess_qwen3vl_raw(ds4_image_patches *, const ds4_image *,
         uint32_t min_image_tokens, uint32_t max_image_tokens, char *, size_t);
 int ds4_image_qwen3vl_plan(uint32_t width,uint32_t height,uint32_t min_tokens,
         uint32_t max_tokens,uint32_t *resized_width,uint32_t *resized_height);
+int ds4_image_glm53_plan(uint32_t width, uint32_t height, uint32_t min_tokens,
+        uint32_t max_tokens, uint32_t *grid_width, uint32_t *grid_height);
+int ds4_image_deepseek4_plan(uint32_t width, uint32_t height, int v41,
+        uint32_t *grid_width, uint32_t *grid_height,
+        uint32_t *llm_width, uint32_t *llm_height);
 
 void ds4_image_patches_free(ds4_image_patches *patches);
 
