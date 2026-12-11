@@ -5,14 +5,15 @@ The current wheel is built from ExMekh Lib revision
 [`exmekh-lib-agent-overlay-36f462d.patch`](exmekh-lib-agent-overlay-36f462d.patch),
 [`exmekh-lib-readable-text.patch`](exmekh-lib-readable-text.patch),
 [`exmekh-lib-tool-examples.patch`](exmekh-lib-tool-examples.patch),
-[`exmekh-lib-active-scope-guidance.patch`](exmekh-lib-active-scope-guidance.patch), and
-[`exmekh-lib-tool-scope-fallback.patch`](exmekh-lib-tool-scope-fallback.patch).
+[`exmekh-lib-active-scope-guidance.patch`](exmekh-lib-active-scope-guidance.patch),
+[`exmekh-lib-tool-scope-fallback.patch`](exmekh-lib-tool-scope-fallback.patch), and
+[`exmekh-lib-skill-opening-example.patch`](exmekh-lib-skill-opening-example.patch).
 The SDK revision provides deep-skill restoration. The overlay records the
 Agent's replay, compaction, tool-result and usage behavior. The wheel contains
 353 entries under `exmekh_lib/`.
 
 The wheel SHA-256 recorded in `agent/uv.lock` is
-`8ea33a6990e6ef661066a83f2601c9d72ab7684e0da9b3e14fd866cea7e22621`.
+`1a661107e462fb3d0d019bfc83e9791b6a4e6be34fc68ad95fd5050570529da5`.
 From the repository root, prepare a clean `exmekh_lib/` checkout at the pinned
 revision, apply the patches, and build with the pinned backend.
 
@@ -22,8 +23,12 @@ git -C exmekh_lib apply \
   "$PWD/agent/vendor-patches/exmekh-lib-readable-text.patch" \
   "$PWD/agent/vendor-patches/exmekh-lib-tool-examples.patch" \
   "$PWD/agent/vendor-patches/exmekh-lib-active-scope-guidance.patch" \
-  "$PWD/agent/vendor-patches/exmekh-lib-tool-scope-fallback.patch"
+  "$PWD/agent/vendor-patches/exmekh-lib-tool-scope-fallback.patch" \
+  "$PWD/agent/vendor-patches/exmekh-lib-skill-opening-example.patch"
 sed -i 's/\r$//' exmekh_lib/src/exmekh_lib/capabilities/deep-skill/file-processing.md
+sed -i 's/\r\?$/\r/' \
+  exmekh_lib/src/exmekh_lib/capabilities/deep-skill/deep-thinking.md \
+  exmekh_lib/src/exmekh_lib/capabilities/hds/main.md
 uv build exmekh_lib --force-pep517 --wheel \
   --build-constraint <(printf '%s\n' 'uv-build==0.11.33')
 ~~~
@@ -33,7 +38,8 @@ tool. It returns paths and navigation steps in the standard XML result format.
 It shares path filtering with `search_tool_outputs`.
 
 The scope guidance patch advertises the callable tools and skills at root and on
-skill entry. The prompt describes lookup by skill path or output ID and the meaning
+skill entry. The prompt shows that opening a skill means calling a tool with
+the exact skill name. It describes lookup by skill path or output ID and the meaning
 of result headers. Deep Thinking hands workspace edits back to its caller.
 See the [incident report](../../docs/diagnostics/agent-deep-skill-tool-scope-20261211.md).
 

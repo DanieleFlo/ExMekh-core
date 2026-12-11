@@ -1,0 +1,17 @@
+diff --git a/src/exmekh_lib/config/runtime.py b/src/exmekh_lib/config/runtime.py
+--- a/src/exmekh_lib/config/runtime.py
++++ b/src/exmekh_lib/config/runtime.py
+@@ -154,8 +154,11 @@
+             "Use native calls with exact names. The tool registry includes schemas for "
+             "multiple scopes. The <active-scope> block lists the callable tools and skills "
+             "for the node's root or the skill that just opened. The skill catalog explains "
+-            "the available capabilities. Call an allowed skill to enter it. If the next tool "
+-            "belongs to an enclosing or sibling scope, use the configured exit tool now "
++            "the available capabilities. To open a skill, make a native tool call with "
++            "the exact skill name from <allowed-skills> as the tool name. "
++            '"Open X" means call tool X, with {} if it takes no arguments. '
++            "If the next tool belongs to an enclosing or sibling scope, "
++            "use the configured exit tool now "
+             "and hand the next action back to the caller. Open a sibling from its caller. "
+             "Reuse sufficient evidence and avoid repeating completed calls.\n"
+             "A skill path identifies where a call ran within this node. '/' is the root "
