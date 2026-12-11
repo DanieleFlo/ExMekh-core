@@ -9,9 +9,12 @@ from exmekh_lib.core.agents.node import DefaultCapabilities
 
 from exmekh_agent.config import AppConfig
 from exmekh_agent.config.approvals import DEFAULT_SHELL_DENYLIST
+from exmekh_agent.config.environment import ENVIRONMENT_FIELDS
 
 
-def test_app_config_defaults() -> None:
+def test_app_config_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    for variable in ENVIRONMENT_FIELDS.values():
+        monkeypatch.delenv(variable, raising=False)
     cfg = AppConfig()
     assert cfg.base_url.startswith("http")
     assert cfg.port > 0

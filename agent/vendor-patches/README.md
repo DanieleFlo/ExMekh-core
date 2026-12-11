@@ -2,21 +2,50 @@
 
 The current wheel is built from ExMekh Lib revision
 `36f462d4b954e3f376549a50f8f5c80f150e74f0` plus
-[`exmekh-lib-agent-overlay-36f462d.patch`](exmekh-lib-agent-overlay-36f462d.patch).
+[`exmekh-lib-agent-overlay-36f462d.patch`](exmekh-lib-agent-overlay-36f462d.patch)
+and [`exmekh-lib-readable-text.patch`](exmekh-lib-readable-text.patch).
 The SDK revision provides deep-skill restoration. The overlay records the
 Agent's replay, compaction, tool-result and usage behavior. The wheel contains
 the 296 verified SDK source and data files.
 
 The wheel SHA-256 recorded in `agent/uv.lock` is
-`b5304c37a1e6114e259ff58f34b45d72207667bca8db59001f18b3d7e984b10d`.
+`4af1fa55a3b232ddc2c8fcd62512931ee5642c535ffaf03e080cfac3149eea3c`.
 From the repository root, prepare a clean `exmekh_lib/` checkout at the pinned
-revision, apply the overlay, and build with the pinned backend.
+revision, apply both patches, and build with the pinned backend.
 
 ~~~sh
-git -C exmekh_lib apply "$PWD/agent/vendor-patches/exmekh-lib-agent-overlay-36f462d.patch"
+git -C exmekh_lib apply \
+  "$PWD/agent/vendor-patches/exmekh-lib-agent-overlay-36f462d.patch" \
+  "$PWD/agent/vendor-patches/exmekh-lib-readable-text.patch"
 uv build exmekh_lib --force-pep517 --wheel \
   --build-constraint <(printf '%s\n' 'uv-build==0.11.33')
 ~~~
+
+The reading fix uses decoded text to produce bounded ranges and preserves parser
+diagnostics for malformed Python, JSON, YAML and XML. A file report owns the
+verification of its delivered evidence. Metadata-only inspections return the
+diagnostic and file metadata without granting read access. Regression tests
+cover explicit inspection, automatic recovery and metadata-only validation.
+
+The source change is ExMekh Lib commit
+`e909615258e9cb4d19b179070660a91e0023f40d`. In a clean source snapshot with
+this patch, `python -m pytest -q -n 4 --dist=loadgroup -m 'not live' -p no:cacheprovider`
+passed all 3,788 offline tests. All 553 file-inspection tests also passed when
+importing the installed wheel. Two SDK capability-catalog tests expect the
+upstream tool inventory and fail with the Agent overlay in both wheels.
+
+The frontend default-configuration test now clears supported environment
+overrides inside the test. The first offline suite run reached 100% branch
+coverage and passed 1,619 tests. The only failure was the assertion for the
+default reasoning effort when the local environment supplied `high`.
+The full rerun with the installed wheel passed all 1,620 offline tests and
+reported 100% branch coverage with
+`uv run --frozen --offline --no-sync pytest -q -n 8 -m 'not live' -p no:cacheprovider`.
+
+Compared with the previous locally built Python fix
+(`e873c68186cda0e0c36f85a98a3f5ab2f92246709de97cb36ee42a3cdda610db`),
+the new wheel changes `file_inspection/service.py`, `file_inspection/evidence.py`,
+`file_inspection/runtime.py` and the wheel's `RECORD`.
 
 ## Earlier wheels
 
