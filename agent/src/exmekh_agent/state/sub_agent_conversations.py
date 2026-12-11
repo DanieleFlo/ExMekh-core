@@ -43,6 +43,8 @@ def apply_sub_agent_event(
         conversation.add_tool_event(event.tool_event)
     elif event.action == "skill" and event.skill_node:
         conversation.add_skill_event(event.skill_node, event.skill_action)
+    elif event.action == "timing":
+        conversation.observe_inference_timing(event.timing, now=event.timestamp)
     elif event.action == "history":
         conversation.set_raw_history(event.raw_history, event.skill_history_tree)
     elif event.action == "compaction" and event.compaction_progress:

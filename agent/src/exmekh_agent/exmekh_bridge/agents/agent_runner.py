@@ -212,16 +212,25 @@ def _execute_agent_turn_sync_unlocked(request: AgentTurnRequest) -> str:
     """Synchronous execution of a turn using exmekh_lib, dispatched in background thread."""
     reasoning_effort = parse_reasoning_effort(request.reasoning_effort_str)
 
+    feedback = ToolFeedback()
+    event_router = SubAgentEventRouter(
+        request.on_sub_agent_event, feedback=feedback, on_root_timing=request.on_timing
+    )
+    observe_timing = (
+        event_router.observe_timing
+        if request.on_timing is not None or request.on_sub_agent_event is not None
+        else None
+    )
     with ExitStack() as resources:
         options = {}
         cancellation = request.cancellation_event
         if isinstance(cancellation, TurnCancellation):
             options["http_client"] = resources.enter_context(
-                timing_client(request.on_timing, transport=TurnTransport(cancellation))
+                timing_client(observe_timing, transport=TurnTransport(cancellation))
             )
-        elif request.on_timing is not None:
+        elif observe_timing is not None:
             options["http_client"] = resources.enter_context(
-                timing_client(request.on_timing)
+                timing_client(observe_timing)
             )
         provider = LocalProvider(
             model=request.model,
@@ -231,10 +240,15 @@ def _execute_agent_turn_sync_unlocked(request: AgentTurnRequest) -> str:
             api_key=request.api_key,
             **options,
         )
-        return _run_agent_with_provider(request, provider)
+        return _run_agent_with_provider(request, provider, event_router, feedback)
 
 
-def _run_agent_with_provider(request: AgentTurnRequest, provider: LocalProvider) -> str:
+def _run_agent_with_provider(
+    request: AgentTurnRequest,
+    provider: LocalProvider,
+    event_router: SubAgentEventRouter,
+    feedback: ToolFeedback,
+) -> str:
     content = user_content(request.user_prompt, request.image_urls or [])
     if request.resume is not None:
         prior_exmekh = list(request.resume.prior_messages)
@@ -291,7 +305,6 @@ def _run_agent_with_provider(request: AgentTurnRequest, provider: LocalProvider)
             for model in provider.native_suite().models()
         )
 
-    feedback = ToolFeedback()
     effective_approval_mode = (
         request.tool_approval_mode
         if request.tool_approval_mode is not None
@@ -329,7 +342,6 @@ def _run_agent_with_provider(request: AgentTurnRequest, provider: LocalProvider)
         if request.capabilities_paths
         else [cap_path]
     )
-    event_router = SubAgentEventRouter(request.on_sub_agent_event, feedback=feedback)
     if request.agent_mode == "quick_chat":
         root_node = build_quick_agent(tool_hooks, request.agent_context_id)
         children = []

@@ -30,12 +30,18 @@ from PIL import Image
 
 from exmekh_agent.config import config
 from exmekh_agent.exmekh_bridge.agents import agent_runner
+from exmekh_agent.exmekh_bridge.models.inference_timing import (
+    InferenceTiming,
+    TimingObserver,
+)
+from exmekh_agent.exmekh_bridge.providers.stream_timing import timing_client
 from exmekh_agent.main import main
 from exmekh_agent.state.session_manager import session_manager
 from tests.mock_client import MockProvider
 
 GATES: dict[str, Event] = {
     "reasoning_1": Event(),
+    "tool_arguments": Event(),
     "open_skill": Event(),
     "skill_reasoning": Event(),
     "skill_exit": Event(),
@@ -116,6 +122,7 @@ class ScriptedSubAgentStreamingProvider(MockProvider):
         self.root_turn = 0
         self.root_step = 0
         self.child_step = 0
+        self.observe_timing: TimingObserver = lambda _: None
 
     def native_suite(self) -> NativeSuiteClient:
         return NativeSuiteClient(self.transport)
@@ -123,12 +130,14 @@ class ScriptedSubAgentStreamingProvider(MockProvider):
     def _call_child(self, request) -> ProviderResponse:
         self.child_step += 1
         if self.child_step == 1:
+            self.observe_timing(InferenceTiming("prefill", 125, 25))
             request.execute_on_stream_event(
                 ProviderStreamEvent(
                     ProviderStreamEventType.REASONING, "Planning file creation."
                 )
             )
             _wait_gate("reasoning_1")
+            self.observe_timing(InferenceTiming("reasoning", 42))
             for chunk in (
                 " Checking workspace.",
                 " Preparing file-processing.",
@@ -138,7 +147,10 @@ class ScriptedSubAgentStreamingProvider(MockProvider):
                     ProviderStreamEvent(ProviderStreamEventType.REASONING, chunk)
                 )
                 time.sleep(0.15)
+            _wait_gate("tool_arguments")
+            self.observe_timing(InferenceTiming("tool", 20))
             _wait_gate("open_skill")
+            self.observe_timing(InferenceTiming("tool", None, awaiting_tool=True))
             return ProviderResponse(
                 AssistantMessage(
                     None,
@@ -233,18 +245,21 @@ class ScriptedSubAgentStreamingProvider(MockProvider):
             return ProviderResponse(AssistantMessage(answer))
 
         # Turn 2 child call (dedicated child_chat_container streaming check)
+        self.observe_timing(InferenceTiming("prefill", 250, 50))
         request.execute_on_stream_event(
             ProviderStreamEvent(
                 ProviderStreamEventType.REASONING, "Second turn chunk A"
             )
         )
         _wait_gate("turn2_reasoning")
+        self.observe_timing(InferenceTiming("decode", 60))
         for chunk in (" + chunk B", " + chunk C"):
             request.execute_on_stream_event(
                 ProviderStreamEvent(ProviderStreamEventType.REASONING, chunk)
             )
             time.sleep(0.15)
         _wait_gate("turn2_answer")
+        self.observe_timing(None)
         answer = "Second child reply."
         request.execute_on_stream_event(
             ProviderStreamEvent(ProviderStreamEventType.RESPONSE, answer)
@@ -405,6 +420,14 @@ class ScriptedSubAgentStreamingProvider(MockProvider):
 
 
 PROVIDER = ScriptedSubAgentStreamingProvider()
+
+
+def observe_mock_timing(observe: TimingObserver, **kwargs):
+    PROVIDER.observe_timing = observe
+    return timing_client(observe, **kwargs)
+
+
+agent_runner.timing_client = observe_mock_timing
 agent_runner.LocalProvider = lambda *args, **kwargs: PROVIDER
 agent_runner.generate_chat_title_sync = lambda *args, **kwargs: "Sub-agent stream test"
 config.default_model = "mock-sub-agent-stream"

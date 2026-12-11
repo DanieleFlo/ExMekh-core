@@ -63,6 +63,81 @@ def test_out_of_order_sub_agent_exit_preserves_the_active_routing_stack() -> Non
         router.leave(child)
 
 
+@pytest.mark.parametrize("observe_root", [True, False])
+def test_inference_timing_follows_the_active_conversation(observe_root: bool) -> None:
+    session = ChatSession()
+    states = []
+
+    def record(event: SubAgentEvent) -> None:
+        conversation = apply_sub_agent_event(session, event)
+        latest = conversation.latest_message()
+        if event.action == "timing":
+            assert latest is not None
+            assert latest.inference_timing == event.timing
+            assert "inference_timing" not in latest.model_dump()
+            states.append((event.path, latest.inference_timing))
+
+    root_timings = []
+    router = SubAgentEventRouter(
+        record, on_root_timing=root_timings.append if observe_root else None
+    )
+    observe = router.observe_timing
+    prefill = InferenceTiming("prefill", 125.0, 25)
+    decode = InferenceTiming("decode", 42.0)
+    parent = ObservedNode(path="/worker", event_router=router, name_hds="worker")
+    child = ObservedNode(path="/worker/nested", event_router=router, name_hds="nested")
+
+    def run(node, _prompt):
+        if node is parent:
+            observe(prefill)
+            child.run("Nested request")
+            observe(decode)
+        else:
+            observe(prefill)
+            observe(None)
+        return MagicMock(history=[], get_message=lambda: "Done")
+
+    observe(prefill)
+    with patch.object(Node, "run", autospec=True, side_effect=run):
+        parent.run("Worker request")
+    observe(decode)
+    assert states == [
+        ("/worker", prefill),
+        ("/worker/nested", prefill),
+        ("/worker/nested", None),
+        ("/worker", decode),
+    ]
+    assert root_timings == ([prefill, decode] if observe_root else [])
+    assert all(
+        conversation.messages[-1].inference_timing is None
+        for conversation in session.sub_agent_conversations
+    )
+
+
+def test_tool_timing_ends_at_the_start_of_a_new_invocation() -> None:
+    message = ChatMessage(role="assistant", timestamp=10, is_streaming=True)
+    running = ToolEvent(tool_name="lookup", tool_call_id="first", status="running")
+    message.add_tool_event(running)
+    message.append_reasoning("Choose a tool", timestamp=10)
+    preparing = InferenceTiming("tool", 20)
+    message.observe_inference_timing(preparing, now=12)
+    assert message.reasoning_blocks[-1].end_time == 12
+
+    waiting = InferenceTiming("tool", None, awaiting_tool=True)
+    message.observe_inference_timing(waiting, now=13)
+    message.add_tool_event(running)
+    assert message.inference_timing == waiting
+    assert message.reasoning_blocks[-1].end_time == 12
+
+    message.add_tool_event(
+        ToolEvent(tool_name="lookup", tool_call_id="second", status="running")
+    )
+    assert message.inference_timing is None
+
+    message.finish("completed", now=15)
+    assert message.elapsed_seconds(now=20) == 5
+
+
 def test_repeated_and_nested_tool_ids_keep_their_own_delegations():
     router = SubAgentEventRouter(None)
     child = MagicMock(spec=ObservedNode)

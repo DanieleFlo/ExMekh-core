@@ -1472,7 +1472,7 @@ class ChatPageController:
                 self.sidebar.render_sessions()
             if self.chat_view:
                 self.chat_view.update_sub_agent(session, event)
-            if self._is_session_visible(session):
+            if event.action != "timing" and self._is_session_visible(session):
                 force = event.changes_status or event.action in {
                     "tool",
                     "skill",

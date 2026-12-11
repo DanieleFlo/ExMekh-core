@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from nicegui import ui
@@ -13,11 +14,15 @@ from exmekh_agent.exmekh_bridge.models import (
     ReasoningBlock,
     SkillNode,
     ToolEvent,
-    ToolInvocationKey,
 )
 from exmekh_agent.ui.chat.compaction_progress import CompactionProgressView
-from exmekh_agent.ui.chat.image_progress import ImageProgressView, image_status_text
+from exmekh_agent.ui.chat.image_progress import ImageProgressBindings
+from exmekh_agent.ui.chat.inference_timing import (
+    TIMING_LABEL_CLASSES,
+    format_inference_timing,
+)
 from exmekh_agent.ui.shared.markdown_parser import parse_markdown_to_html
+from exmekh_agent.utils.execution_clock import execution_timestamp
 from exmekh_agent.utils.formatting import format_duration
 
 
@@ -56,24 +61,50 @@ class SubAgentStreamSlot:
     _compactions: dict[str, CompactionProgressView] = field(
         default_factory=dict, init=False
     )
-    _image_progress: dict[ToolInvocationKey, list[ImageProgressView]] = field(
-        default_factory=dict, init=False
-    )
-    _image_status: dict[ToolInvocationKey, list[ui.label]] = field(
-        default_factory=dict, init=False
+    image_progress: ImageProgressBindings = field(
+        default_factory=ImageProgressBindings, init=False
     )
     _last_execution_snapshot: ChatMessage | None = field(default=None, init=False)
+    _timing_label: ui.label | None = field(default=None, init=False)
+    _timing_message: ChatMessage | None = field(default=None, init=False)
 
     def is_alive(self) -> bool:
         return not self.container.is_deleted
+
+    @contextmanager
+    def rebuild(self, message: ChatMessage) -> Iterator[None]:
+        """Replace the activity and reattach its incremental updates."""
+        self.reset_views()
+        self.container.clear()
+        with self.container:
+            yield
+            self.bind_timing(message, ui.label().classes(TIMING_LABEL_CLASSES))
+        self.record_snapshot(message)
 
     def reset_views(self) -> None:
         self._reasoning.clear()
         self._content.clear()
         self._timers.clear()
         self._compactions.clear()
-        self._image_progress.clear()
-        self._image_status.clear()
+        self.image_progress.clear()
+        self._timing_label = None
+        self._timing_message = None
+
+    def bind_timing(self, message: ChatMessage, label: ui.label) -> None:
+        self._timing_label = label
+        self._timing_message = message
+        self._refresh_timing(execution_timestamp())
+
+    def _refresh_timing(self, now: float) -> None:
+        label, message = self._timing_label, self._timing_message
+        if label is None or label.is_deleted or message is None:
+            return
+        timing = message.inference_timing
+        label.set_visibility(timing is not None)
+        if timing is not None:
+            label.set_text(
+                format_inference_timing(message.elapsed_seconds(now), timing)
+            )
 
     def record_snapshot(self, message: ChatMessage) -> None:
         self._last_execution_snapshot = message.model_copy(deep=True)
@@ -82,10 +113,7 @@ class SubAgentStreamSlot:
         previous = self._last_execution_snapshot
         return previous is not None and (
             message.has_same_execution_details(previous)
-            and [(block.id, block.end_time) for block in message.reasoning_blocks]
-            == [(block.id, block.end_time) for block in previous.reasoning_blocks]
-            and [block.id for block in message.content_blocks]
-            == [block.id for block in previous.content_blocks]
+            and message.has_same_activity_blocks(previous)
         )
 
     def register_reasoning(
@@ -106,16 +134,20 @@ class SubAgentStreamSlot:
     ) -> None:
         self._compactions[activity_id] = view
 
-    def register_image_progress(
-        self, key: ToolInvocationKey, view: ImageProgressView
-    ) -> None:
-        self._image_progress.setdefault(key, []).append(view)
-
-    def register_image_status(self, key: ToolInvocationKey, label: ui.label) -> None:
-        self._image_status.setdefault(key, []).append(label)
-
     def apply_event(self, action: str, message: ChatMessage) -> bool:
         """Apply a streaming update in place; return False when a slot rebuild is needed."""
+        if action in {"timing", "tool"}:
+            self._timing_message = message
+            self._refresh_timing(execution_timestamp())
+        if action == "timing":
+            previous = self._last_execution_snapshot
+            timing = message.inference_timing
+            return (
+                timing is None
+                or not timing.preparing_tool
+                or previous is None
+                or message.has_same_activity_blocks(previous)
+            )
         if action == "reasoning":
             return bool(message.reasoning_blocks) and self.update_reasoning(
                 message.reasoning_blocks[-1]
@@ -126,7 +158,7 @@ class SubAgentStreamSlot:
             )
         if action == "tool":
             if self.has_same_execution_details(message):
-                self.update_image_progress(message.iter_tool_events())
+                self.image_progress.update(message.iter_tool_events())
                 return True
             return False
         if action == "compaction":
@@ -148,29 +180,16 @@ class SubAgentStreamSlot:
         element.content = parse_markdown_to_html(block.content)
         return True
 
-    def update_image_progress(self, events: Iterable[ToolEvent]) -> None:
-        if not self._image_progress and not self._image_status:
-            return
-        for event in events:
-            for label in self._image_status.get(event.invocation_key, ()):
-                if not label.is_deleted:
-                    label.set_text(image_status_text(event))
-            for view in self._image_progress.get(event.invocation_key, ()):
-                if not view.is_deleted:
-                    view.show(event)
-
     def tick_timers(self, now: float) -> None:
         if not self.is_alive():
             return
+        self._refresh_timing(now)
         for view in list(self._reasoning.values()):
             view.tick(now)
         for activity, label in list(self._timers):
             if not label.is_deleted:
                 label.text = format_duration(activity.elapsed_seconds(now))
-        for views in self._image_progress.values():
-            for view in views:
-                if not view.is_deleted:
-                    view.refresh()
+        self.image_progress.tick()
         for view in self._compactions.values():
             view.refresh()
 

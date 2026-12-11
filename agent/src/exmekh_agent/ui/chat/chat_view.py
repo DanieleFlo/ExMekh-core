@@ -35,7 +35,6 @@ from exmekh_agent.exmekh_bridge.models import (
     SteeringInsertion,
     SubAgentConversation,
     ToolEvent,
-    ToolInvocationKey,
     record_tool_event,
 )
 from exmekh_agent.exmekh_bridge.models.execution import record_skill_snapshot
@@ -53,7 +52,15 @@ from exmekh_agent.ui.chat.compaction_progress import (
     render_applied_compaction,
 )
 from exmekh_agent.ui.chat.image_attachment import render_image_attachment
-from exmekh_agent.ui.chat.image_progress import ImageProgressView, image_status_text
+from exmekh_agent.ui.chat.image_progress import (
+    ImageProgressBindings,
+    ImageProgressView,
+    image_status_text,
+)
+from exmekh_agent.ui.chat.inference_timing import (
+    TIMING_LABEL_CLASSES,
+    format_inference_timing,
+)
 from exmekh_agent.ui.chat.message_editor import EditMessageCallback, MessageEditor
 from exmekh_agent.ui.chat.message_text import message_display_text
 from exmekh_agent.ui.chat.sub_agent_stream import (
@@ -155,8 +162,7 @@ class ChatViewComponent:
         self.streaming_tools: list[ToolEvent] = []
         self.live_skill_timer_labels: list[tuple[SkillNode, ui.label]] = []
         self.live_tool_timer_labels: list[tuple[ToolEvent, ui.label]] = []
-        self.image_progress_views: dict[ToolInvocationKey, list[ImageProgressView]] = {}
-        self.image_status_labels: dict[ToolInvocationKey, list[ui.label]] = {}
+        self._image_progress = ImageProgressBindings()
         self._sub_agent_streams = SubAgentStreamRegistry()
         self._last_rendered_activity: ChatMessage | None = None
         self._rendering_sub_agent_slot: SubAgentStreamSlot | None = None
@@ -1789,7 +1795,7 @@ class ChatViewComponent:
                 .props(UI_PRESENTATION["image_generation.props.status"])
             )
             if generating:
-                self._register_image_status(event.invocation_key, label)
+                self._image_progress_for_render().add_label(event, label)
         with ui.row().classes(UI_PRESENTATION["image_generation.classes.gallery"]):
             for index in range(len(urls) if urls else count):
                 with ui.column().classes(
@@ -1806,7 +1812,9 @@ class ChatViewComponent:
                         )
                         if generating:
                             progress_view = ImageProgressView(event, index)
-                            self._register_image_progress(event.invocation_key, progress_view)
+                            self._image_progress_for_render().add_view(
+                                event, progress_view
+                            )
 
     def _render_generated_image(self, url: str, index: int, gallery: list[str]) -> None:
         render_image_thumbnail(
@@ -1913,8 +1921,7 @@ class ChatViewComponent:
         self._streaming_steering_messages.clear()
         self.live_skill_timer_labels.clear()
         self.live_tool_timer_labels.clear()
-        self.image_progress_views.clear()
-        self.image_status_labels.clear()
+        self._image_progress.clear()
         self.current_live_reasoning_container = None
         self.current_live_reasoning_block = None
         self.current_live_reasoning_timer_label = None
@@ -1953,9 +1960,7 @@ class ChatViewComponent:
                         UI_PRESENTATION["start_assistant_stream.classes.w_full_gap_2"]
                     )
                     self.stream_duration_label = ui.label(format_duration(0)).classes(
-                        UI_PRESENTATION[
-                            "start_assistant_stream.classes.message_time_text_10px_font_mono_self_end"
-                        ]
+                        TIMING_LABEL_CLASSES
                     )
                     self.stream_timer = ui.timer(
                         EXECUTION_DEFAULTS["stream_duration_interval_seconds"],
@@ -2023,7 +2028,7 @@ class ChatViewComponent:
             if self.current_live_reasoning_block is not None:
                 self.current_live_reasoning_block = self.streaming_reasoning_blocks[-1]
                 self._update_live_reasoning()
-            self._update_image_progress(message.iter_tool_events())
+            self._image_progress.update(message.iter_tool_events())
 
     def update_stream_history(self, message: ChatMessage) -> None:
         """Publish newly recorded output even when no tool or skill changes state."""
@@ -2042,18 +2047,7 @@ class ChatViewComponent:
         ):
             self._refresh_streaming_activity()
         else:
-            self._update_image_progress(message.iter_tool_events())
-
-    def _update_image_progress(self, events: Iterable[ToolEvent]) -> None:
-        if not self.image_progress_views and not self.image_status_labels:
-            return
-        for event in events:
-            for label in self.image_status_labels.get(event.invocation_key, ()):
-                if not label.is_deleted:
-                    label.set_text(image_status_text(event))
-            for view in self.image_progress_views.get(event.invocation_key, ()):
-                if not view.is_deleted:
-                    view.show(event)
+            self._image_progress.update(message.iter_tool_events())
 
     def _update_stream_steering(self, message: ChatMessage) -> bool:
         insertions = message.confirmed_steering_insertions()
@@ -2091,10 +2085,7 @@ class ChatViewComponent:
                 )
 
     def _update_stream_duration(self) -> None:
-        for views in self.image_progress_views.values():
-            for view in views:
-                if not view.is_deleted:
-                    view.refresh()
+        self._image_progress.tick()
         for view in self.live_compaction_views.values():
             view.refresh()
         self._update_stream_duration_label()
@@ -2141,31 +2132,11 @@ class ChatViewComponent:
     def _update_stream_duration_label(self) -> None:
         if self.stream_duration_label is None or self.stream_started_at is None:
             return
-        duration = format_duration(time.monotonic() - self.stream_started_at)
-        timing = self._inference_timing
-        if timing is not None:
-            phase = ui_text(f"chat.chat_view.timing_{timing.phase}")
-            if timing.percent is not None:
-                phase = ui_text(
-                    "chat.chat_view.timing_percentage",
-                    phase=phase,
-                    percent=timing.percent,
-                )
-            activity = (
-                phase
-                if timing.tokens_per_second is None
-                else ui_text(
-                    "chat.chat_view.timing_rate",
-                    phase=phase,
-                    rate=timing.tokens_per_second,
-                )
+        self.stream_duration_label.set_text(
+            format_inference_timing(
+                time.monotonic() - self.stream_started_at, self._inference_timing
             )
-            duration = ui_text(
-                "chat.chat_view.timing_with_duration",
-                timing=activity,
-                duration=duration,
-            )
-        self.stream_duration_label.set_text(duration)
+        )
 
     def _close_live_reasoning_block(self) -> None:
         """Finalize end_time and duration_seconds on the currently active live thinking block."""
@@ -2249,17 +2220,10 @@ class ChatViewComponent:
         else:
             self.live_compaction_views[activity_id] = view
 
-    def _register_image_progress(self, key: ToolInvocationKey, view: ImageProgressView) -> None:
+    def _image_progress_for_render(self) -> ImageProgressBindings:
         if self._rendering_sub_agent_slot is not None:
-            self._rendering_sub_agent_slot.register_image_progress(key, view)
-        else:
-            self.image_progress_views.setdefault(key, []).append(view)
-
-    def _register_image_status(self, key: ToolInvocationKey, label: ui.label) -> None:
-        if self._rendering_sub_agent_slot is not None:
-            self._rendering_sub_agent_slot.register_image_status(key, label)
-        else:
-            self.image_status_labels.setdefault(key, []).append(label)
+            return self._rendering_sub_agent_slot.image_progress
+        return self._image_progress
 
     def _render_streaming_reasoning(self, active_block: ReasoningBlock) -> None:
         with ui.column().classes(
@@ -2350,8 +2314,7 @@ class ChatViewComponent:
             return
         self.live_skill_timer_labels.clear()
         self.live_tool_timer_labels.clear()
-        self.image_progress_views.clear()
-        self.image_status_labels.clear()
+        self._image_progress.clear()
         self.live_content_elements.clear()
         self.live_compaction_views.clear()
         self.current_live_reasoning_block = None
@@ -2401,7 +2364,7 @@ class ChatViewComponent:
         if updated is None or action != "updated":
             self._refresh_streaming_activity()
         else:
-            self._update_image_progress(updated.iter_tool_events())
+            self._image_progress.update(updated.iter_tool_events())
 
     def add_tool_event(self, ev: ToolEvent) -> None:
         existing = next(
@@ -2414,7 +2377,7 @@ class ChatViewComponent:
         )
         if existing is not None and ev.is_progress_update_for(existing):
             existing.merge_update(ev)
-            self._update_image_progress((existing,))
+            self._image_progress.update((existing,))
             return
         if existing is None:
             if (
@@ -2444,18 +2407,15 @@ class ChatViewComponent:
     ) -> None:
         if not slot.is_alive():
             return
-        slot.reset_views()
         previous_slot = self._rendering_sub_agent_slot
         previous_session = self._rendering_session
         self._rendering_sub_agent_slot = slot
         self._rendering_session = session
         try:
-            with slot.container:
-                slot.container.clear()
+            with slot.rebuild(message):
                 self._render_turn_activity(message, live=True)
                 if message.unsegmented_content:
                     self._render_response_text(message.unsegmented_content)
-            slot.record_snapshot(message)
         finally:
             self._rendering_sub_agent_slot = previous_slot
             self._rendering_session = previous_session
@@ -2582,8 +2542,7 @@ class ChatViewComponent:
         self.streaming_tools.clear()
         self.live_skill_timer_labels.clear()
         self.live_tool_timer_labels.clear()
-        self.image_progress_views.clear()
-        self.image_status_labels.clear()
+        self._image_progress.clear()
 
     def _set_live_compactions(self, activities: list[CompactionActivity]) -> bool:
         changed = [item.id for item in activities] != [

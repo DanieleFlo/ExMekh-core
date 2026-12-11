@@ -192,10 +192,18 @@ def test_skeleton_only_shows_percentage_and_time_without_replacing_labels(monkey
                 arguments={"width": 256, "height": 256, "n": 2},
             )
             view.add_tool_event(event)
-            overlays = view.image_progress_views[event.invocation_key]
+
+            def image_overlays():
+                return [
+                    widget
+                    for widget in view.current_activity_container.descendants()
+                    if isinstance(widget, image_progress.ImageProgressView)
+                ]
+
+            overlays = image_overlays()
             labels = [item.label for item in overlays]
             view.add_tool_event(event.model_copy(update={"image_progress": progress()}))
-            assert view.image_progress_views[event.invocation_key] == overlays
+            assert image_overlays() == overlays
             assert overlays[0].label is labels[0]
             assert overlays[0].label.text == "42% · 12s"
             assert overlays[1].label.text == "—% · 12s"
@@ -206,7 +214,7 @@ def test_skeleton_only_shows_percentage_and_time_without_replacing_labels(monkey
                 seq=2, item_count=2, item_index=1, overall_fraction=0.75
             )
             view.add_tool_event(event.model_copy(update={"image_progress": next_item}))
-            assert view.image_progress_views[event.invocation_key] == overlays
+            assert image_overlays() == overlays
             assert overlays[0].label.text == "99% · 12s"
             assert overlays[1].label.text == "50% · 12s"
             overlays[1].show(event.model_copy(update={"image_progress": progress()}))

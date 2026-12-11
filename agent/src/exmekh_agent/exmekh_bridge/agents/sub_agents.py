@@ -37,6 +37,10 @@ from exmekh_agent.exmekh_bridge.models import (
     SubAgentConversation,
     ToolEvent,
 )
+from exmekh_agent.exmekh_bridge.models.inference_timing import (
+    InferenceTiming,
+    TimingObserver,
+)
 from exmekh_agent.exmekh_bridge.tools.tool_events import tool_event_from_execution
 from exmekh_agent.exmekh_bridge.tools.tool_feedback import ToolFeedback
 from exmekh_agent.utils.execution_clock import execution_timestamp
@@ -51,6 +55,7 @@ class SubAgentEvent:
         "tool",
         "skill",
         "compaction",
+        "timing",
         "completed",
         "error",
         "history",
@@ -72,6 +77,7 @@ class SubAgentEvent:
     compaction_progress: DeepAgentCompactionProgressEvent | None = None
     delegation_id: str | None = None
     timestamp: float = field(default_factory=execution_timestamp)
+    timing: InferenceTiming | None = None
 
     @property
     def changes_status(self) -> bool:
@@ -92,8 +98,10 @@ class SubAgentEventRouter:
         on_event: Callable[[SubAgentEvent], None] | None,
         *,
         feedback: ToolFeedback | None = None,
+        on_root_timing: TimingObserver | None = None,
     ) -> None:
         self._on_event = on_event
+        self._on_root_timing = on_root_timing
         self._feedback = feedback
         self._active_nodes: list[ObservedNode] = []
         self._delegations: dict[ObservedNode | None, _Delegation] = {}
@@ -147,6 +155,13 @@ class SubAgentEventRouter:
     def _notify(self, event: SubAgentEvent) -> None:
         if self._on_event:
             self._on_event(event)
+
+    def observe_timing(self, timing: InferenceTiming | None) -> None:
+        node = self._active_node
+        if node is not None:
+            node.publish_timing(timing)
+        elif self._on_root_timing is not None:
+            self._on_root_timing(timing)
 
     def route(self, event: DeepAgentEvent) -> bool:
         if not self._active_nodes:
@@ -230,6 +245,11 @@ class ObservedNode(Node):
             on_tool_event=publish_tool,
             on_skill_event=publish_skill,
             clock=execution_timestamp,
+        )
+
+    def publish_timing(self, timing: InferenceTiming | None) -> None:
+        self._event_router.publish(
+            SubAgentEvent(action="timing", timing=timing, **self._shared_event_fields())
         )
 
     def forward_stream_event(self, event: DeepAgentEvent) -> None:

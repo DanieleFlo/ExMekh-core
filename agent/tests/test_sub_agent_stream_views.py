@@ -10,6 +10,7 @@ from exmekh_agent.exmekh_bridge.models import (
     SkillNode,
     ToolEvent,
 )
+from exmekh_agent.exmekh_bridge.models.inference_timing import InferenceTiming
 from exmekh_agent.ui.chat.sub_agent_stream import (
     SubAgentCardSlot,
     SubAgentStreamRegistry,
@@ -67,6 +68,41 @@ def test_stream_updates_only_existing_rendered_blocks(slot):
     assert not slot.apply_event("reasoning", message)
 
 
+def test_inference_timing_restores_and_updates_in_place(slot, monkeypatch):
+    monkeypatch.setattr(
+        "exmekh_agent.ui.chat.sub_agent_stream.execution_timestamp", lambda: 12.0
+    )
+    message = ChatMessage(role="assistant", timestamp=10)
+    message.observe_inference_timing(InferenceTiming("prefill", 125, 25), now=10)
+    label = Mock(is_deleted=False)
+    slot.bind_timing(message, label)
+    label.set_text.assert_called_once_with("Prefill 25% 125.0 tok/s · 2s")
+    label.set_visibility.assert_called_once_with(True)
+
+    message.observe_inference_timing(InferenceTiming("decode", 42), now=12)
+    assert slot.apply_event("timing", message)
+    label.set_text.assert_called_with("Decode 42.0 tok/s · 2s")
+
+    slot.tick_timers(15)
+    label.set_text.assert_called_with("Decode 42.0 tok/s · 5s")
+
+    message.append_reasoning("Choose a tool", timestamp=15)
+    slot.record_snapshot(message)
+    message.observe_inference_timing(InferenceTiming("tool", 20), now=16)
+    assert not slot.apply_event("timing", message)
+
+    slot.record_snapshot(message)
+    message.observe_inference_timing(
+        InferenceTiming("tool", None, awaiting_tool=True), now=17
+    )
+    assert slot.apply_event("timing", message)
+    label.set_text.assert_called_with("Starting tool… · 2s")
+
+    message.observe_inference_timing(None, now=18)
+    assert slot.apply_event("timing", message)
+    label.set_visibility.assert_called_with(False)
+
+
 def test_progress_updates_and_ticks_skip_deleted_widgets(slot):
     tool = ToolEvent(tool_name="generate_image", status="running", timestamp=5)
     message = ChatMessage(role="assistant", tool_events=[tool])
@@ -79,16 +115,16 @@ def test_progress_updates_and_ticks_skip_deleted_widgets(slot):
     progress = Mock(is_deleted=False)
     deleted_progress = Mock(is_deleted=True)
     for widget in (label, deleted_label):
-        slot.register_image_status(tool.invocation_key, widget)
+        slot.image_progress.add_label(tool, widget)
     for widget in (progress, deleted_progress):
-        slot.register_image_progress(tool.invocation_key, widget)
+        slot.image_progress.add_view(tool, widget)
     assert slot.apply_event("tool", message)
     label.set_text.assert_called_once()
     progress.show.assert_called_once_with(tool)
     deleted_label.set_text.assert_not_called()
     deleted_progress.show.assert_not_called()
 
-    slot.update_image_progress([ToolEvent(tool_name="other")])
+    slot.image_progress.update([ToolEvent(tool_name="other")])
     label.set_text.assert_called_once()
     timer = SimpleNamespace(is_deleted=False, text="")
     deleted_timer = SimpleNamespace(is_deleted=True, text="")

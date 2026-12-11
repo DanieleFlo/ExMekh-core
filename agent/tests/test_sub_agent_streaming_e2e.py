@@ -38,6 +38,12 @@ async def test_sub_agent_streaming_zero_flicker_skills_outputs_and_child_view(
                 await expect(parent_image).to_have_count(1, timeout=15000)
 
                 sub_body = page.locator(".sub-agent-activity")
+                await expect(
+                    sub_body.get_by_text("Prefill 25% 125.0 tok/s", exact=False)
+                ).to_be_visible(timeout=15000)
+                await expect(
+                    page.get_by_text("Prefill 25% 125.0 tok/s", exact=False)
+                ).to_have_count(1)
                 live_reasoning = sub_body.locator(".live-reasoning")
                 await expect(live_reasoning).to_contain_text(
                     "Planning file creation.", timeout=15000
@@ -56,6 +62,9 @@ async def test_sub_agent_streaming_zero_flicker_skills_outputs_and_child_view(
                 await expect(live_reasoning).to_contain_text(
                     "Ready to open skill.", timeout=15000
                 )
+                await expect(
+                    sub_body.get_by_text("Reasoning 42.0 tok/s", exact=False)
+                ).to_be_visible()
                 await page.wait_for_timeout(1200)
                 assert (
                     await page.locator("[data-image-marker='preserved']").count() == 1
@@ -65,8 +74,17 @@ async def test_sub_agent_streaming_zero_flicker_skills_outputs_and_child_view(
                     == 1
                 )
 
+                await page.request.post(url + "/test/release/tool_arguments")
+                await expect(
+                    sub_body.get_by_text("Tool arguments 20.0 tok/s", exact=False)
+                ).to_be_visible()
+                await expect(live_reasoning).to_have_count(0)
+
                 # Sub-agent enters file-processing skill: verify skill recognition + live reasoning.
                 await page.request.post(url + "/test/release/open_skill")
+                await expect(
+                    sub_body.get_by_text("Starting tool…", exact=False)
+                ).to_have_count(0)
                 active_skill = sub_body.locator(".skill-container-active")
                 await expect(active_skill).to_have_count(1, timeout=15000)
                 await expect(active_skill).to_contain_text("file-processing")
@@ -158,13 +176,12 @@ async def test_sub_agent_streaming_zero_flicker_skills_outputs_and_child_view(
                         has_text="Tool: new-file"
                     )
                     await expect(new_file_card).to_have_count(1, timeout=10000)
-                    await new_file_card.click()
-                    await expect(
-                        skill_card.locator(".tool-output-panel")
-                        .filter(has_text="<name>new-file</name>")
-                        .filter(has_text="greeting.txt")
-                        .first
-                    ).to_be_visible(timeout=10000)
+                    if await new_file_card.get_attribute("aria-expanded") == "false":
+                        await new_file_card.click()
+                    new_file_output = new_file_card.locator("+ div .tool-output-panel")
+                    await expect(new_file_output).to_be_visible(timeout=10000)
+                    await expect(new_file_output).to_contain_text("<name>new-file</name>")
+                    await expect(new_file_output).to_contain_text("greeting.txt")
 
                     skill_output_toggle = skill_card.locator(".q-expansion-item").filter(
                         has_text="Skill output"
@@ -191,6 +208,11 @@ async def test_sub_agent_streaming_zero_flicker_skills_outputs_and_child_view(
                 await expect(child_messages.first).to_contain_text(
                     "Sub-agent finished greeting.txt.", timeout=15000
                 )
+                await expect(
+                    child_messages.last.get_by_text(
+                        "Prefill 50% 250.0 tok/s", exact=False
+                    )
+                ).to_be_visible(timeout=15000)
                 child_live_reasoning = page.locator(".live-reasoning:visible")
                 await expect(child_live_reasoning).to_contain_text(
                     "Second turn chunk A", timeout=15000
@@ -220,12 +242,19 @@ async def test_sub_agent_streaming_zero_flicker_skills_outputs_and_child_view(
                     == 1
                 )
 
+                await expect(
+                    child_messages.last.get_by_text("Decode 60.0 tok/s", exact=False)
+                ).to_be_visible()
+
                 # Finish Turn 2 and inspect Raw History tab for the sub-agent's skill tree.
                 await page.request.post(url + "/test/release/turn2_answer")
                 await wait_turn_completion(page)
-                await expect(page.locator(".msg-assistant:visible").last).to_contain_text(
+                await expect(child_messages.last).to_contain_text(
                     "Second child reply.", timeout=15000
                 )
+                await expect(
+                    child_messages.last.get_by_text("Decode 60.0 tok/s", exact=False)
+                ).to_have_count(0)
 
                 await page.get_by_role("tab", name="Raw History", exact=True).click()
                 await expect(page.locator("body")).to_contain_text(

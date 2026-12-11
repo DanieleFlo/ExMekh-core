@@ -37,6 +37,7 @@ from exmekh_agent.exmekh_bridge.models.execution import (
     record_skill_snapshot,
     record_tool_event,
 )
+from exmekh_agent.exmekh_bridge.models.inference_timing import InferenceTiming
 from exmekh_agent.exmekh_bridge.models.timeline import (
     ExecutionTimeline,
     SteeringInsertion,
@@ -134,6 +135,7 @@ class QueuedMessage(MessageAttachments):
 
 class ChatMessage(MessageAttachments):
     _receiving_content: bool = PrivateAttr(default=False)
+    _inference_timing: InferenceTiming | None = PrivateAttr(default=None)
 
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     role: MessageRole
@@ -199,6 +201,14 @@ class ChatMessage(MessageAttachments):
             == [tool.execution_details() for tool in other.tool_events]
             and self.steering_insertions == other.steering_insertions
         )
+
+    def has_same_activity_blocks(self, other: ChatMessage) -> bool:
+        """Compare the rendered blocks without comparing their streaming text."""
+        return [(block.id, block.end_time) for block in self.reasoning_blocks] == [
+            (block.id, block.end_time) for block in other.reasoning_blocks
+        ] and [block.id for block in self.content_blocks] == [
+            block.id for block in other.content_blocks
+        ]
 
     @property
     def unsegmented_content(self) -> str:
@@ -588,18 +598,44 @@ class ChatMessage(MessageAttachments):
             )
         )
 
+    @property
+    def inference_timing(self) -> InferenceTiming | None:
+        return self._inference_timing
+
+    def elapsed_seconds(self, now: float) -> float:
+        if self.duration_seconds is not None:
+            return self.duration_seconds
+        return max(0.0, now - self.timestamp)
+
+    def observe_inference_timing(
+        self, timing: InferenceTiming | None, *, now: float
+    ) -> None:
+        previous = self._inference_timing
+        self._inference_timing = timing
+        if (
+            timing
+            and timing.preparing_tool
+            and not (previous and previous.preparing_tool)
+        ):
+            self._finish_stream_block(now=now)
+
+    def _finish_stream_block(self, *, now: float | None = None) -> None:
+        self.close_reasoning(now=now)
+        self._receiving_content = False
+
     def add_tool_event(self, event: ToolEvent) -> None:
         count = len(self.tool_events)
         record_tool_event(self.tool_events, event)
         if len(self.tool_events) != count:
-            self.close_reasoning()
-            self._receiving_content = False
+            timing = self._inference_timing
+            if event.is_running and timing and timing.preparing_tool:
+                self._inference_timing = None
+            self._finish_stream_block()
 
     def add_skill_event(self, node: SkillNode, action: str = "opened") -> None:
         """Record or update a skill invocation through the shared snapshot API."""
         if action != "updated":
-            self.close_reasoning()
-            self._receiving_content = False
+            self._finish_stream_block()
         record_skill_snapshot(self.skills, node.receive_snapshot(action))
 
     def set_recorded_history(
@@ -618,8 +654,7 @@ class ChatMessage(MessageAttachments):
         if update_compaction_activity(
             self.compaction_progress, event, timestamp=timestamp
         ):
-            self.close_reasoning(now=timestamp)
-            self._receiving_content = False
+            self._finish_stream_block(now=timestamp)
 
     def close_reasoning(self, *, now: float | None = None) -> None:
         for block in self.reasoning_blocks:
@@ -637,9 +672,9 @@ class ChatMessage(MessageAttachments):
     ) -> None:
         """Finalize owned reasoning, tools and skills through their lifecycle APIs."""
         current = now if now is not None else time.time()
-        self._receiving_content = False
         self.compaction_progress.clear()
-        self.close_reasoning(now=current)
+        self._inference_timing = None
+        self._finish_stream_block(now=current)
         for event in self.tool_events:
             event.finalize_timing(status, now=current)
         for skill in self.skills:
@@ -775,6 +810,11 @@ class SubAgentConversation(BaseModel):
         self._active_assistant().append_reasoning(
             token, skill_path, depth, timestamp=timestamp
         )
+
+    def observe_inference_timing(
+        self, timing: InferenceTiming | None, *, now: float
+    ) -> None:
+        self._active_assistant().observe_inference_timing(timing, now=now)
 
     def add_tool_event(self, event: ToolEvent) -> None:
         self._active_assistant().add_tool_event(event)
