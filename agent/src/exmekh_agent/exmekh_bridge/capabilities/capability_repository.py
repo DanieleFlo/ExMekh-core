@@ -15,7 +15,6 @@ from uuid import uuid4
 
 import yaml
 from exmekh_lib.config.capabilities import CAPABILITY_FORMAT
-from exmekh_lib.config.default_capabilities import DEFAULT_CAPABILITIES
 from exmekh_lib.config.runtime import RUNTIME
 from exmekh_lib.core.agents.deep_skill.metadata import (
     DeepSkillMetadataParser,
@@ -167,7 +166,7 @@ class CapabilityRepository:
         dependencies = set()
         for item in catalog:
             if item.kind == "skill" and item.name in harness:
-                dependencies.update(name for _, name in self._skill_dependencies(item))
+                dependencies.update(name for _, name in self._declared_dependencies(item))
         selected = sorted(harness - dependencies)
         if profile in AGENT_DEFAULTS["coding_profiles"]:
             selected.append(AGENT_DEFAULTS["shell_tool"])
@@ -192,14 +191,20 @@ class CapabilityRepository:
                 BOARD_DEFAULTS["sub_agent_y"],
             )
             design.add_positioned_node(child, root.id)
-            for name in (
-                AGENT_DEFAULTS["shell_tool"],
-                DEFAULT_CAPABILITIES.inspect_file,
-                DEFAULT_CAPABILITIES.read_file,
-            ):
-                if tool := design.capability("tool", name):
+        design = self.expand_skill_connections(design)
+        if child := design.capability("hds", AGENT_DEFAULTS["coding_capability"]):
+            tool_names = [
+                name
+                for kind, name in self._declared_dependencies(child)
+                if kind == "tool" and name in harness
+            ]
+            for name in [AGENT_DEFAULTS["shell_tool"], *tool_names]:
+                tool = design.capability("tool", name)
+                if tool and set(DefaultCapabilities.catalog[name].dependencies).issubset(
+                    tool_names
+                ):
                     design.connect(child.id, tool.id)
-        return self.expand_skill_connections(design)
+        return design
 
     def refresh_from_disk(
         self,
@@ -241,12 +246,12 @@ class CapabilityRepository:
             if source is None or source.content == node.content:
                 continue
             previous = (
-                set(self._skill_dependencies(node)) if node.kind == "skill" else set()
+                set(self._declared_dependencies(node)) if node.kind == "skill" else set()
             )
             node.content = source.content
             if node.kind != "skill":
                 continue
-            dependencies = self._skill_dependencies(node)
+            dependencies = self._declared_dependencies(node)
             additions = [item for item in dependencies if item not in previous]
             children = self._connect_dependencies(updated, available, node, additions)
             self._expand_dependencies(updated, available, children)
@@ -309,13 +314,13 @@ class CapabilityRepository:
         while pending:
             skill = pending.popleft()
             children = self._connect_dependencies(
-                design, catalog, skill, self._skill_dependencies(skill)
+                design, catalog, skill, self._declared_dependencies(skill)
             )
             pending.extend(children)
 
     @staticmethod
-    def _skill_dependencies(skill: DesignNode) -> list[tuple[str, str]]:
-        metadata, _ = markdown_parts(skill.content)
+    def _declared_dependencies(capability: DesignNode) -> list[tuple[str, str]]:
+        metadata, _ = markdown_parts(capability.content)
         dependencies = []
         for kind, key in (
             ("skill", "sub-skills"),

@@ -30,7 +30,7 @@ from tests.mock_client import MockProvider
 @pytest.mark.parametrize(
     "paths", [[TEST_CAPABILITIES], [DefaultCapabilities.CAPABILITIES_PATH]]
 )
-def test_generic_coding_agent_can_open_its_workspace_file_skill(tmp_path, paths):
+def test_generic_coding_agent_exposes_workspace_tools_directly(tmp_path, paths):
     _, children = build_generic_agent(
         paths,
         SubAgentEventRouter(None),
@@ -47,8 +47,7 @@ def test_generic_coding_agent_can_open_its_workspace_file_skill(tmp_path, paths)
     assert file_skill.direct and file_skill.reachable
     for name in ("inspect-file", "read-file", "edit-file", "new-file", "delete-file"):
         tool = next(entry for entry in inventory.entries if entry.name == name)
-        assert tool.reachable
-        assert tool.direct == (name in {"inspect-file", "read-file"})
+        assert tool.direct and tool.reachable
 
 
 @pytest.mark.parametrize("profile", ["generic", "programmer", "creative", "custom"])
@@ -72,6 +71,11 @@ def test_profiles_compile_real_library_hierarchy(tmp_path: Path, profile: str):
         if children:
             assert children[0].persistent_history
             assert children[0].path == "agent-root/coding-agent"
+            child = children[0]
+            capabilities = child.load_capabilities(work_root=tmp_path)
+            assert {"edit-file", "new-file", "delete-file"} <= set(
+                capabilities.get_hds(child.name_hds).get_sub_tool_names()
+            )
 
 
 def test_chat_override_is_persistent_independent_and_new_chats_inherit(tmp_path: Path):
@@ -617,7 +621,11 @@ def test_default_board_uses_current_harness_selection(tmp_path: Path):
 
 def test_programmer_design_skips_tools_removed_from_harness(tmp_path):
     repository = CapabilityRepository(tmp_path)
-    selected = DefaultCapabilities().selected_names - {"inspect-file", "read-file"}
+    selected = DefaultCapabilities().selected_names - {
+        "inspect-file",
+        "read-file",
+        "new-file",
+    }
     with patch.object(
         DefaultCapabilities,
         "selected_names",
@@ -627,7 +635,10 @@ def test_programmer_design_skips_tools_removed_from_harness(tmp_path):
         design = repository.default_design("programmer")
     child = design.capability("hds", "coding-agent")
     assert child is not None
-    assert {node.name for node in design.children(child.id, kind="tool")} == {"bash"}
+    assert {node.name for node in design.children(child.id, kind="tool")} == {
+        "bash",
+        "delete-file",
+    }
 
 
 def test_copy_reports_io_failure_when_no_competing_capability_exists(tmp_path):

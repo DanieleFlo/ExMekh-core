@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from exmekh_lib.config.file_editing import FILE_EDIT_FORMAT
 from exmekh_lib.core.agents.deep_agent import (
     DeepAgentExecutionEvent,
     DeepAgentExecutionEventType,
@@ -617,6 +618,107 @@ def test_live_persistent_child_reuses_block_and_history_across_root_turns(
         "Child answer",
         "Continue work",
         "Child answer",
+    ]
+
+
+@pytest.mark.parametrize("profile", ["generic", "programmer"])
+def test_coding_agent_creates_edits_and_deletes_files_in_its_root_scope(
+    tmp_path: Path, profile: str
+) -> None:
+    obsolete = tmp_path / "obsolete.txt"
+    obsolete.write_text("Remove this file.\n", encoding="utf-8")
+    delegated = FunctionCall(
+        "call_sub_agent", {"sub_agent": "coding-agent", "text": "Update workspace files"}
+    )
+    child_calls = iter(
+        [
+            FunctionCall(
+                "new-file", {"document": '<new-exmekh-file path="note.txt"/>Draft\n'}
+            ),
+            FunctionCall("inspect-file", {"path": "note.txt"}),
+            FunctionCall(
+                "read-file", {"path": "note.txt", "start_index": 1, "end_index": 1}
+            ),
+            FunctionCall(
+                "edit-file",
+                {
+                    "edits": (
+                        '<exmekh_edit path="note.txt" id="123"/>Draft\n'
+                        '<exmekh_new_text id="123"/>Final\n'
+                    )
+                },
+            ),
+            FunctionCall("delete-file", {"paths": ["obsolete.txt"]}),
+        ]
+    )
+    parent_calls = iter([delegated])
+    edit_results: list[object] = []
+
+    class WorkspaceProvider(MockProvider):
+        def call(self, request):
+            system = str(request.get_messages()[0].get_message() or "")
+            is_child = "You are a coding agent" in system
+            if is_child:
+                assert {"edit-file", "new-file", "delete-file"} <= set(
+                    request.get_tools().list_tools()
+                )
+            call = next(child_calls if is_child else parent_calls, None)
+            if call and call.name == "delete-file":
+                edit_results.append(request.get_messages()[-1].get_message())
+            if call is None:
+                return ProviderResponse(AssistantMessage("Done"))
+            tool_call = ToolCall(call.name, call)
+            if call.name == "edit-file":
+                handler = request.interactive_handler
+                assert handler is not None
+                handler.begin()
+                reply = handler.prepare(
+                    {
+                        "call_id": tool_call.get_id(),
+                        "request": {"edit_index": 1, "values": {"path": "note.txt"}},
+                    },
+                    {"behavior": FILE_EDIT_FORMAT.behavior},
+                )
+                assert reply["status"] == "provide", reply
+                handler.validate_completed([tool_call])
+            return ProviderResponse(AssistantMessage(None, tool_calls=[tool_call]))
+
+    events: list[SubAgentEvent] = []
+    with patch(
+        "exmekh_agent.exmekh_bridge.agents.agent_runner.LocalProvider",
+        return_value=WorkspaceProvider(),
+    ):
+        result = execute_agent_turn_sync(
+            user_prompt="Delegate creation, editing and deletion to the coding agent",
+            model="scripted",
+            base_url="http://localhost:8080/v1",
+            api_key="",
+            api_type="responses",
+            reasoning_effort_str="none",
+            agent_mode="deep_agent",
+            capabilities_path_str="",
+            name_hds="main",
+            agent_profile=profile,
+            work_root=str(tmp_path),
+            on_token=lambda _: None,
+            on_reasoning=lambda _: None,
+            on_tool_event=lambda _: None,
+            on_sub_agent_event=events.append,
+        )
+
+    assert result == "Done"
+    assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "Final\n", edit_results
+    assert not obsolete.exists()
+    assert [
+        (event.tool_event.tool_name, event.tool_event.skill_path)
+        for event in events
+        if event.tool_event is not None and not event.tool_event.is_running
+    ] == [
+        ("new-file", "/"),
+        ("inspect-file", "/"),
+        ("read-file", "/"),
+        ("edit-file", "/"),
+        ("delete-file", "/"),
     ]
 
 
