@@ -65,9 +65,12 @@ prefill_args=()
 memory_args=()
 gguf_dir="${DS4_GGUF_DIR:-gguf}"
 load_cuda_env_file() {
-    local env_file="$1"
-    while IFS='=' read -r name default; do
-        [[ -z "$name" || "$name" == \#* ]] && continue
+    local env_file="$1" line name default value
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        name="${line%%=*}"
+        default="${line#*=}"
         value="${!name:-$default}"
         if [[ "$name" == DS4_PREFILL_CHUNK ]]; then
             prefill_args=(--prefill-chunk "$value")
