@@ -69103,6 +69103,12 @@ struct ds4_session_device_frontier {
     ds4_gpu_tensor *conv_state[DS4_MAX_LAYER];
     ds4_gpu_tensor *recurrent_state[DS4_MAX_LAYER];
     ds4_gpu_tensor *mtp_pending_h;
+#ifdef DS4_HAS_QWEN4_GPU
+    ds4_gpu_tensor *ple_hist;
+    int ple_prev[DS4_MAX_PLE_NGRAM];
+    uint32_t qwen4_pos;
+    int32_t qwen4_mrope_delta;
+#endif
 #endif
     float *logits;
     float *mtp_logits;
@@ -69128,6 +69134,9 @@ void ds4_session_device_frontier_free(
         ds4_gpu_tensor_free(frontier->recurrent_state[il]);
     }
     ds4_gpu_tensor_free(frontier->mtp_pending_h);
+#ifdef DS4_HAS_QWEN4_GPU
+    ds4_gpu_tensor_free(frontier->ple_hist);
+#endif
 #endif
     free(frontier->logits);
     free(frontier->mtp_logits);
@@ -69150,16 +69159,96 @@ static bool qwen_device_frontier_alloc_tensor(ds4_gpu_tensor **dst,
 }
 #endif
 
-int ds4_session_capture_device_frontier(
+#if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
+static int qwen4_capture_device_frontier(ds4_session *s,
+                                         ds4_session_device_frontier **out,
+                                         char *err, size_t errlen) {
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    if (!out || s->distributed || ds4_session_has_vision_state(s) ||
+        !s->qwen4_graph_ready || !s->checkpoint_valid || s->qwen4_rewound ||
+        !s->logits || g->pos != (uint32_t)s->checkpoint.len) {
+        payload_set_err(err, errlen, "invalid Qwen4 device frontier capture");
+        return 1;
+    }
+    if (ds4_session_cancelled(s)) return DS4_SESSION_SYNC_INTERRUPTED;
+    ds4_session_device_frontier *f = *out;
+    if (!f) {
+        f = calloc(1, sizeof(*f));
+        if (!f) goto fail;
+        *out = f;
+    }
+    f->valid = false;
+    uint64_t bytes = qwen4_payload_ple_hist_bytes();
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (g->layer_lin_state[il])
+            bytes += qwen4_payload_lin_state_bytes() + qwen4_payload_lin_hist_bytes();
+    }
+    uint64_t available = 0;
+    if ((!f->ple_hist && ds4_gpu_device_memory_info(&available, NULL) && bytes > available) ||
+        !qwen4_graph_ensure_snapshot(g, f->recurrent_state, f->conv_state, &f->ple_hist)) goto fail;
+    const size_t logits_bytes = (size_t)DS4_N_VOCAB * sizeof(float);
+    if (!f->logits) f->logits = malloc(logits_bytes);
+    if (!f->logits || !qwen4_graph_state_copy_set(g, true, f->recurrent_state, f->conv_state,
+            &f->ple_hist, f->ple_prev, &f->qwen4_pos, &f->qwen4_mrope_delta)) goto fail;
+    memcpy(f->logits, s->logits, logits_bytes);
+    f->session_id = s->skill_state_session_id;
+    f->model_bytes = s->engine->model.size;
+    f->token_hash = skill_state_token_hash(&s->checkpoint);
+    f->token_count = (uint32_t)s->checkpoint.len;
+    f->ctx_size = (uint32_t)s->ctx_size;
+    f->device_bytes = bytes;
+    f->mtp_cache_len = g->mtp_pos;
+    f->valid = true;
+    return 0;
+
+fail:
+    payload_set_err(err, errlen, "failed to capture the Qwen4 recurrent device frontier");
+    return 1;
+}
+
+static int qwen4_restore_device_frontier(ds4_session *s,
+                                         const ds4_session_device_frontier *f,
+                                         const ds4_tokens *tokens, char *err, size_t errlen) {
+    if (!s->qwen4_graph_ready || !f->ple_hist || f->qwen4_pos != (uint32_t)tokens->len) {
+        payload_set_err(err, errlen, "incompatible Qwen4 device frontier");
+        return 1;
+    }
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    g->mtp_pos = f->mtp_cache_len;
+    /* The copy helper writes metadata only for capture. */
+    ds4_session_device_frontier saved = *f;
+    if (!qwen4_graph_state_copy_set(g, false, saved.recurrent_state, saved.conv_state,
+            &saved.ple_hist, saved.ple_prev, &saved.qwen4_pos, &saved.qwen4_mrope_delta)) {
+        ds4_session_invalidate(s);
+        payload_set_err(err, errlen, "failed to restore the Qwen4 recurrent device frontier");
+        return 1;
+    }
+    ds4_tokens_copy(&s->checkpoint, tokens);
+    memcpy(s->logits, f->logits, (size_t)DS4_N_VOCAB * sizeof(float));
+    s->checkpoint_valid = true;
+    s->qwen4_rewound = false;
+    /* Draft work buffers are transient. Target decode refreshes them. */
+    s->mtp_draft_valid = false;
+    g->mtp_last_rows = 0;
+    g->snap_valid = g->snap2_valid = g->snap0_valid = false;
+    ds4_session_dspark_capture_invalidate(s);
+    return 0;
+}
+#endif
+
+static int session_capture_device_frontier(
         ds4_session *s, ds4_session_device_frontier **frontier_out,
         char *err, size_t errlen) {
-    DS4_ENGINE_SCOPE((s ? s->engine : NULL), -1);
 #ifdef DS4_NO_GPU
     (void)s; (void)frontier_out;
     payload_set_err(err, errlen,
                     "device frontiers require the Qwen GPU backend");
     return 1;
 #else
+#ifdef DS4_HAS_QWEN4_GPU
+    if (ds4_session_is_qwen4(s))
+        return qwen4_capture_device_frontier(s, frontier_out, err, errlen);
+#endif
     if (!s || !frontier_out || ds4_session_has_vision_state(s) || !ds4_session_is_qwen(s) ||
         !s->qwen_graph_ready || !s->checkpoint_valid || !s->logits) {
         payload_set_err(err, errlen, "invalid Qwen device frontier capture");
@@ -69261,6 +69350,18 @@ int ds4_session_capture_device_frontier(
 #endif
 }
 
+int ds4_session_capture_device_frontier(
+        ds4_session *s, ds4_session_device_frontier **frontier_out,
+        char *err, size_t errlen) {
+    DS4_ENGINE_SCOPE((s ? s->engine : NULL), -1);
+    const int rc = session_capture_device_frontier(s, frontier_out, err, errlen);
+    if (rc != 0 && frontier_out) {
+        ds4_session_device_frontier_free(*frontier_out);
+        *frontier_out = NULL;
+    }
+    return rc;
+}
+
 int ds4_session_restore_device_frontier(
         ds4_session *s, const ds4_session_device_frontier *frontier,
         const ds4_tokens *tokens, char *err, size_t errlen) {
@@ -69271,15 +69372,27 @@ int ds4_session_restore_device_frontier(
                     "device frontiers require the Qwen GPU backend");
     return 1;
 #else
-    if (!s || !frontier || !frontier->valid || !frontier->logits ||
-        !tokens || tokens->len <= 0 || !ds4_session_is_qwen(s) ||
-        !s->qwen_graph_ready || !s->logits ||
+    if (!s || !frontier || !frontier->valid || !frontier->logits || !s->logits ||
+        !tokens || tokens->len <= 0 ||
         frontier->session_id != s->skill_state_session_id ||
         frontier->model_bytes != s->engine->model.size ||
         frontier->ctx_size != (uint32_t)s->ctx_size ||
         frontier->token_count != (uint32_t)tokens->len ||
-        frontier->token_hash != skill_state_token_hash(tokens)) {
-        payload_set_err(err, errlen, "incompatible Qwen device frontier");
+        frontier->token_hash != skill_state_token_hash(tokens) ||
+        ds4_session_common_prefix(s, tokens) != tokens->len) {
+        payload_set_err(err, errlen, "incompatible device frontier or missing live KV prefix");
+        return 1;
+    }
+    if (ds4_session_cancelled(s)) {
+        payload_set_err(err, errlen, "device frontier restore cancelled");
+        return DS4_SESSION_SYNC_INTERRUPTED;
+    }
+#ifdef DS4_HAS_QWEN4_GPU
+    if (ds4_session_is_qwen4(s))
+        return qwen4_restore_device_frontier(s, frontier, tokens, err, errlen);
+#endif
+    if (!ds4_session_is_qwen(s) || !s->qwen_graph_ready) {
+        payload_set_err(err, errlen, "device frontiers require a Qwen GPU session");
         return 1;
     }
     ds4_qwen_gpu_graph *g = &s->qwen_graph;
@@ -69289,10 +69402,6 @@ int ds4_session_restore_device_frontier(
           frontier->mtp_cache_len > (uint32_t)tokens->len))) {
         payload_set_err(err, errlen, "incompatible Qwen MTP device frontier");
         return 1;
-    }
-    if (ds4_session_cancelled(s)) {
-        payload_set_err(err, errlen, "Qwen device frontier restore cancelled");
-        return DS4_SESSION_SYNC_INTERRUPTED;
     }
 
     bool ok = true;

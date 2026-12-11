@@ -4,6 +4,7 @@ import math
 from typing import Any, Literal
 
 from exmekh_lib.config.history_compaction import HISTORY_COMPACTION
+from exmekh_lib.core.agents.deep_skill.paths import render_skill_path, split_skill_path
 from pydantic import BaseModel, Field
 
 from exmekh_agent.config import config
@@ -223,17 +224,13 @@ def _append_steering_node(
 
 
 def _normalize_skill_path(skill_path: str | None) -> str:
-    clean = (skill_path or "/").strip("/")
-    return f"/{clean}" if clean else "/"
+    return render_skill_path(split_skill_path(skill_path or ""))
 
 
 def _path_step_depth(skill_path: str, fallback_depth: int = 0) -> int:
     """Return a deterministic step count for a skill_path so all nodes in the same path share the exact same offset."""
-    norm = _normalize_skill_path(skill_path)
-    if norm == "/":
-        return 0
-    segments = [seg for seg in norm.strip("/").split("/") if seg]
-    return max(1, len(segments), fallback_depth)
+    segments = split_skill_path(skill_path)
+    return max(len(segments), fallback_depth) if segments else 0
 
 
 def _build_tool_triplet_events(

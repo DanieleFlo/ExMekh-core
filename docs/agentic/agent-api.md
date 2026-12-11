@@ -201,6 +201,46 @@ Il motore deve impedire al modello di chiamare qualsiasi nome non appartenente a
 
 Un nome presente in entrambi gli insiemi, duplicato o non registrato deve produrre un errore di validazione prima dell'inferenza.
 
+## Sostituzione di un tentativo fuori scope
+
+Nelle richieste Responses con grammatica DSML o Qwen nativa, il client può
+configurare un tool ordinario ammesso come destinazione per un nome fuori scope.
+
+~~~json
+{
+  "agentic": {
+    "agent_context_id": "agent-run-42:root",
+    "allowed_tools": ["inspect-file", "search_tool_name"],
+    "allowed_skills": [],
+    "on_denied_tool": {"tool": "search_tool_name", "query_arg": "query"}
+  }
+}
+~~~
+
+
+Il registry contiene anche le capability delle altre skill. La configurazione
+esplicita richiede uno schema che accetti una call con il solo argomento
+indicato. Quando la richiesta ammette il tool convenzionale `search_tool_name`,
+DS4 lo usa automaticamente con `query`. I client precedenti possono continuare
+a invocarlo come tool ordinario. La configurazione esplicita richiede un
+server con supporto per `on_denied_tool`.
+
+Il decoder valuta in privato l'intestazione di una call e riconosce i nomi del
+registry. Un nome ammesso prosegue con il proprio schema. Per un nome fuori
+scope, DS4 torna alla frontiera precedente ai token privati e chiude la
+risposta con il jolly, passando il nome tentato. Gli argomenti della call
+sostituita non sono elaborati. Le chiamate ammesse precedenti mantengono
+l'ordine. Se una frontiera residente è indisponibile, il server ricostruisce
+la sessione dagli ID già confermati.
+
+`search_tool_name` cerca nelle capability del nodo anche in assenza di
+esecuzioni precedenti. Il risultato XML include il percorso e le chiamate
+necessarie per raggiungere la skill. `skill_path` è facoltativo. `/` indica
+la radice. Un nome semplice cerca le skill con quel nome, mentre un percorso
+assoluto seleziona uno scope preciso. La normalizzazione accetta slash
+duplicati e finali.
+
+
 Il cambio di `allowed_tools` o `allowed_skills`:
 
 ```text

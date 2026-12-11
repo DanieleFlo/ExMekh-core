@@ -2,24 +2,50 @@
 
 The current wheel is built from ExMekh Lib revision
 `36f462d4b954e3f376549a50f8f5c80f150e74f0` plus
-[`exmekh-lib-agent-overlay-36f462d.patch`](exmekh-lib-agent-overlay-36f462d.patch)
-and [`exmekh-lib-readable-text.patch`](exmekh-lib-readable-text.patch).
+[`exmekh-lib-agent-overlay-36f462d.patch`](exmekh-lib-agent-overlay-36f462d.patch),
+[`exmekh-lib-readable-text.patch`](exmekh-lib-readable-text.patch),
+[`exmekh-lib-tool-examples.patch`](exmekh-lib-tool-examples.patch),
+[`exmekh-lib-active-scope-guidance.patch`](exmekh-lib-active-scope-guidance.patch), and
+[`exmekh-lib-tool-scope-fallback.patch`](exmekh-lib-tool-scope-fallback.patch).
 The SDK revision provides deep-skill restoration. The overlay records the
 Agent's replay, compaction, tool-result and usage behavior. The wheel contains
-the 296 verified SDK source and data files.
+353 entries under `exmekh_lib/`.
 
 The wheel SHA-256 recorded in `agent/uv.lock` is
-`4af1fa55a3b232ddc2c8fcd62512931ee5642c535ffaf03e080cfac3149eea3c`.
+`8ea33a6990e6ef661066a83f2601c9d72ab7684e0da9b3e14fd866cea7e22621`.
 From the repository root, prepare a clean `exmekh_lib/` checkout at the pinned
-revision, apply both patches, and build with the pinned backend.
+revision, apply the patches, and build with the pinned backend.
 
 ~~~sh
 git -C exmekh_lib apply \
   "$PWD/agent/vendor-patches/exmekh-lib-agent-overlay-36f462d.patch" \
-  "$PWD/agent/vendor-patches/exmekh-lib-readable-text.patch"
+  "$PWD/agent/vendor-patches/exmekh-lib-readable-text.patch" \
+  "$PWD/agent/vendor-patches/exmekh-lib-tool-examples.patch" \
+  "$PWD/agent/vendor-patches/exmekh-lib-active-scope-guidance.patch" \
+  "$PWD/agent/vendor-patches/exmekh-lib-tool-scope-fallback.patch"
+sed -i 's/\r$//' exmekh_lib/src/exmekh_lib/capabilities/deep-skill/file-processing.md
 uv build exmekh_lib --force-pep517 --wheel \
   --build-constraint <(printf '%s\n' 'uv-build==0.11.33')
 ~~~
+
+The scope fallback patch adds the configurable `search_tool_name` runtime
+tool. It returns paths and navigation steps in the standard XML result format.
+It shares path filtering with `search_tool_outputs`.
+
+The scope guidance patch advertises the callable tools and skills at root and on
+skill entry. The prompt describes lookup by skill path or output ID and the meaning
+of result headers. Deep Thinking hands workspace edits back to its caller.
+See the [incident report](../../docs/diagnostics/agent-deep-skill-tool-scope-20261211.md).
+
+The recorded `edit-file` calls supplied closing tags in the replacement string.
+The model-facing description now specifies the two self-closing markers and the
+end of the literal replacement. Generic examples show replacing and removing a
+line. The SDK tests verify one or two examples for each of the 23 native calls,
+including skill entry and exit, across the root and skill prompts. They also
+apply both edit examples to temporary files. The offline source suite passed all
+3,792 tests with `python -m pytest -q -n 4 --dist=loadgroup -m 'not live' -p no:cacheprovider`.
+The installed wheel passed all 16 example and interactive-edit tests, and the
+Agent passed its 14 tool-contract and configuration tests.
 
 The reading fix uses decoded text to produce bounded ranges and preserves parser
 diagnostics for malformed Python, JSON, YAML and XML. A file report owns the
@@ -44,7 +70,7 @@ reported 100% branch coverage with
 
 Compared with the previous locally built Python fix
 (`e873c68186cda0e0c36f85a98a3f5ab2f92246709de97cb36ee42a3cdda610db`),
-the new wheel changes `file_inspection/service.py`, `file_inspection/evidence.py`,
+the readable-text wheel changed `file_inspection/service.py`, `file_inspection/evidence.py`,
 `file_inspection/runtime.py` and the wheel's `RECORD`.
 
 ## Earlier wheels

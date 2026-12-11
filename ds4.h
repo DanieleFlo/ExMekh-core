@@ -993,6 +993,8 @@ int ds4_session_load_skill_state(ds4_session *s, FILE *fp,
  * copied device-to-device so response cleanup never crosses PCIe or storage.
  * Host RAM is used only for the small CPU-side logits and metadata. */
 typedef struct ds4_session_device_frontier ds4_session_device_frontier;
+/* Capture reuses the supplied buffer when possible. A failure disposes it and
+ * clears the caller's pointer. Restore requires the original live KV prefix. */
 int ds4_session_capture_device_frontier(
         ds4_session *s, ds4_session_device_frontier **frontier,
         char *err, size_t errlen);

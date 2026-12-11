@@ -42,6 +42,9 @@ int main(int argc, char **argv) {
             parse_int_arg(getenv("DS4_TEST_PREFILL_CHUNK"), "DS4_TEST_PREFILL_CHUNK") : 2048,
     };
     resident_kv_frontier frontier = {0}, local = {0};
+    agentic_tool_frontier tool_frontier = {.pos = -1};
+    ds4_tokens probe_tokens = {0}, fallback_tokens = {0};
+    buf tool_text = {0}, fallback_suffix = {0};
     char skill_dir[] = "/tmp/qs-skill-regression.XXXXXX";
     server srv = {0};
     server_slot slot = {0};
@@ -201,8 +204,74 @@ int main(int argc, char **argv) {
     REQUIRE(ds4_session_copy_logits(session, actual, vocab) == vocab);
     REQUIRE(memcmp(expected, actual, (size_t)vocab * sizeof(float)) == 0);
     fprintf(stderr, "PASS: system/skill restore, corruption rejection, and compact rollback are bit-exact\n");
+    if (model && model->kind == DS4_MODEL_QWEN4_35B_A3B) {
+        request fallback_request = {
+            .model_syntax = SERVER_MODEL_SYNTAX_QWEN4,
+            .qwen4_35b = true,
+            .denied_tool_fallback = "search_tool_name",
+            .denied_tool_query_arg = "query",
+        };
+        REQUIRE(ds4_session_sync(session, &prefix, err, sizeof(err)) == 0);
+        buf_puts(&tool_text, "<tool_call>\n");
+        REQUIRE(append_rendered_suffix_to_live_session(&srv, &slot, tool_text.ptr,
+                                                        NULL, err, sizeof(err)));
+        agentic_name_probe probe = {
+            .syntax = &qwen_tool_syntax,
+            .denied_name = "edit-file",
+            .invoke_start = tool_text.len,
+        };
+        int completion = 0;
+        agentic_tool_frontier_capture(&srv, &slot, &tool_frontier,
+                                      tool_text.len, completion, probe.invoke_start);
+        REQUIRE(ds4_session_device_frontier_bytes(tool_frontier.device) > 0);
+        agentic_append_fallback_invocation(&fallback_suffix, &fallback_request, &probe);
+        ds4_tokenize_rendered_chat(engine, fallback_suffix.ptr, &fallback_tokens);
+        for (int i = 0; i < fallback_tokens.len; i++)
+            REQUIRE(ds4_session_eval(session, fallback_tokens.v[i], err, sizeof(err)) == 0);
+        REQUIRE(ds4_session_copy_logits(session, expected, vocab) == vocab);
+        REQUIRE(agentic_tool_frontier_restore(&srv, &slot, &fallback_request,
+                                              &tool_frontier, err, sizeof(err)));
+        ds4_tokenize_rendered_chat(engine, "<function=edit-", &probe_tokens);
+        REQUIRE(probe_tokens.len > 0);
+        for (int i = 0; i < probe_tokens.len; i++)
+            REQUIRE(ds4_session_eval(session, probe_tokens.v[i], err, sizeof(err)) == 0);
+        buf_puts(&tool_text, "<function=edit-");
+        ++completion;
+        /* The closing piece includes text the rejected name cannot commit. */
+        const bool committed = agentic_commit_fallback(&srv, &slot, &fallback_request,
+            &tool_frontier, &probe, &tool_text, "file><parameter=path>",
+            &completion, 64, err, sizeof(err));
+        free(fallback_request.qwen4_sampled_markers.v);
+        REQUIRE(committed && completion == fallback_tokens.len);
+        REQUIRE(!strcmp(tool_text.ptr + probe.invoke_start, fallback_suffix.ptr));
+        REQUIRE(ds4_session_copy_logits(session, actual, vocab) == vocab);
+        REQUIRE(memcmp(expected, actual, (size_t)vocab * sizeof(float)) == 0);
+        fprintf(stderr, "PASS: Qwen4 denied-name rollback restores all %d logits bit-exact\n",
+                vocab);
+
+        REQUIRE(agentic_tool_frontier_restore(&srv, &slot, &fallback_request,
+                                              &tool_frontier, err, sizeof(err)));
+        REQUIRE(ds4_session_copy_logits(session, expected, vocab) == vocab);
+        tool_text.len = tool_frontier.text_len;
+        tool_text.ptr[tool_text.len] = '\0';
+        buf_puts(&tool_text, "<function=edit-");
+        for (int i = 0; i < probe_tokens.len; i++)
+            REQUIRE(ds4_session_eval(session, probe_tokens.v[i], err, sizeof(err)) == 0);
+        completion = probe_tokens.len;
+        agentic_tool_frontier_discard(&srv, &slot, false, &tool_frontier,
+                                       &tool_text, &completion);
+        REQUIRE(!strcmp(tool_text.ptr, "<tool_call>\n") && completion == 0);
+        REQUIRE(ds4_session_copy_logits(session, actual, vocab) == vocab);
+        REQUIRE(memcmp(expected, actual, (size_t)vocab * sizeof(float)) == 0);
+        fprintf(stderr, "PASS: discarding an unfinished name retains the committed KV and logits\n");
+    }
     rc = 0;
 done:
+    agentic_tool_frontier_clear(&srv, &tool_frontier);
+    ds4_tokens_free(&probe_tokens);
+    ds4_tokens_free(&fallback_tokens);
+    buf_free(&tool_text);
+    buf_free(&fallback_suffix);
     skill_frames_clear_locked(&srv, &slot);
     if (skill_dir_created) rmdir(skill_dir);
     pthread_mutex_destroy(&srv.tool_mu);

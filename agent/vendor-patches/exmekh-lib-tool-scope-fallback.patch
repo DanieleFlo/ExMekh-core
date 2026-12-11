@@ -1,0 +1,623 @@
+diff --git a/src/exmekh_lib/capabilities/tools/search_tool_name/main.py b/src/exmekh_lib/capabilities/tools/search_tool_name/main.py
+new file mode 100644
+--- /dev/null
++++ b/src/exmekh_lib/capabilities/tools/search_tool_name/main.py
+@@ -0,0 +1,22 @@
++"""Expose the node's capability lookup to the model."""
++
++from collections.abc import Callable
++from pathlib import Path
++
++from exmekh_lib.config.runtime import RUNTIME
++from exmekh_lib.core.agents.tools.decorator import deep_tool
++
++
++@deep_tool(
++    name=RUNTIME.capability_search_tool_name,
++    description=RUNTIME.capability_search_description,
++    background_enabled=False,
++)
++def run(
++    work_root: Path,
++    search: Callable[[str, str | None], dict[str, object]],
++    query: str,
++    skill_path: str | None = None,
++) -> dict[str, object]:
++    del work_root
++    return search(query, skill_path)
+diff --git a/src/exmekh_lib/capabilities/tools/search_tool_name/tool.py b/src/exmekh_lib/capabilities/tools/search_tool_name/tool.py
+new file mode 100644
+--- /dev/null
++++ b/src/exmekh_lib/capabilities/tools/search_tool_name/tool.py
+@@ -0,0 +1,13 @@
++from collections.abc import Callable
++from pathlib import Path
++
++from exmekh_lib.core.agents.tools.deep_tool import DeepTool
++from exmekh_lib.core.models.tool import Tool
++
++from .main import run
++
++
++def create_tool(
++    search: Callable[[str, str | None], dict[str, object]], work_root: Path
++) -> Tool:
++    return DeepTool(run, work_root, search, cache_result=False)
+diff --git a/src/exmekh_lib/capabilities/tools/search_tool_outputs/query.py b/src/exmekh_lib/capabilities/tools/search_tool_outputs/query.py
+--- a/src/exmekh_lib/capabilities/tools/search_tool_outputs/query.py
++++ b/src/exmekh_lib/capabilities/tools/search_tool_outputs/query.py
+@@ -4,6 +4,7 @@
+ from dataclasses import dataclass, field
+ 
+ from exmekh_lib.config.runtime import RUNTIME
++from exmekh_lib.core.agents.deep_skill.paths import SkillPathFilter, split_skill_path
+ from exmekh_lib.core.cache.tool_call_record import ToolCallRecord
+ from exmekh_lib.utils.tool_errors import ToolInputError, ToolTypeError
+ 
+@@ -16,6 +17,7 @@
+     offset: int = 0
+     limit: int = RUNTIME.memory_default_page_limit
+     _terms: tuple[str, ...] = field(init=False, repr=False)
++    _scope: SkillPathFilter = field(init=False, repr=False)
+ 
+     def __post_init__(self) -> None:
+         if not isinstance(self.query, str):
+@@ -32,11 +34,10 @@
+                 RUNTIME.output_skill_path_required, code="invalid_output_filter"
+             )
+         tool = self._normalize_filter(self.tool_name)
+-        path = self._normalize_filter(self.skill_path)
+         object.__setattr__(self, "tool_name", tool)
+-        object.__setattr__(
+-            self, "skill_path", None if path is None else "/" + path.lstrip("/")
+-        )
++        scope = SkillPathFilter.parse(self.skill_path)
++        object.__setattr__(self, "skill_path", scope.text)
++        object.__setattr__(self, "_scope", scope)
+         if type(self.offset) is not int or self.offset < 0:
+             raise ToolInputError(
+                 RUNTIME.output_offset_required, code="invalid_output_filter"
+@@ -59,7 +60,7 @@
+ 
+     def matches_scope(self, record: ToolCallRecord) -> bool:
+         return (self.tool_name is None or record.name == self.tool_name) and (
+-            self.skill_path is None or record.skill_path == self.skill_path
++            self._scope.matches(split_skill_path(record.skill_path))
+         )
+ 
+     def missing_terms(self, record: ToolCallRecord) -> tuple[str, ...]:
+diff --git a/src/exmekh_lib/config/default_capabilities.py b/src/exmekh_lib/config/default_capabilities.py
+--- a/src/exmekh_lib/config/default_capabilities.py
++++ b/src/exmekh_lib/config/default_capabilities.py
+@@ -26,6 +26,7 @@
+     exit_agent: str = "exit_agent"
+     get_execution_history: str = "get_execution_history"
+     search_tool_outputs: str = "search_tool_outputs"
++    search_tool_name: str = "search_tool_name"
+     read_tool_output: str = "read_tool_output"
+     control_tool_execution: str = "control_tool_execution"
+     bash: str = "bash"
+diff --git a/src/exmekh_lib/config/runtime.py b/src/exmekh_lib/config/runtime.py
+--- a/src/exmekh_lib/config/runtime.py
++++ b/src/exmekh_lib/config/runtime.py
+@@ -56,6 +56,15 @@
+     sub_agent_children_required: str = "SubAgentTool requires at least one child"
+     sub_agent_duplicate_names: str = "Direct child HDS names must be unique: {names}"
+     search_tool_name: str = DEFAULT_CAPABILITIES.search_tool_outputs
++    capability_search_tool_name: str = DEFAULT_CAPABILITIES.search_tool_name
++    capability_search_description: str = (
++        "Find where a tool or skill is available, even if it has never run. "
++        "Pass the exact name as query, or use keywords from its name or description. "
++        "If a tool is outside the current scope, follow the returned steps to leave "
++        "the current skill or open the skill that provides it. "
++        "Omit skill_path to search across the reachable skills. "
++        "Use '/' for root, a full path such as '/file-processing', or a bare skill name."
++    )
+     unavailable_execution_message: str = (
+         "Execution is unavailable in this runtime; it was not resumed. "
+         "The saved running response is not a final result. "
+@@ -130,6 +139,7 @@
+             {
+                 self.history_tool_name,
+                 self.search_tool_name,
++                self.capability_search_tool_name,
+                 self.read_tool_name,
+                 self.execution_tool_name,
+                 self.bash_tool_name,
+@@ -165,8 +175,12 @@
+             "</if-tool>"
+             f'<if-tool name="{self.search_tool_name}">'
+             f"Use {self.search_tool_name} to find saved or running outputs and saved steering "
+-            "by keywords, tool name or exact skill_path. Omit skill_path to search across "
+-            "all skills in this node. Use '/' to search the root only. "
++            "by keywords, tool name or skill_path. Use '/' for root, a full path for "
++            "one scope, or a bare skill name for any scope with that name. "
++            "Omit skill_path to search the whole node. "
++            "</if-tool>"
++            f'<if-tool name="{self.capability_search_tool_name}">'
++            f"Use {self.capability_search_tool_name} to find a capability and the steps to reach it. "
+             "</if-tool>"
+             f'<if-tool name="{self.read_tool_name}">'
+             f"Pass the result's id as output_id to {self.read_tool_name} to recover details "
+@@ -252,7 +266,12 @@
+     search_tool_outputs_description: str = (
+         "Find saved/running outputs and steering across this node's skills. "
+         "query matches all keywords in arguments, metadata or available output text, ignoring case. "
+-        "Omit skill_path to search all skills. Use '/' for root or '/deep-thinking' for one exact skill. "
++        "Omit skill_path to search all saved outputs. Use '/' for root or a full path "
++        "such as '/deep-thinking' for one exact scope, or a bare skill name for any "
++        "scope with that name. "
++        f'<if-tool name="{DEFAULT_CAPABILITIES.search_tool_name}">'
++        f"Use {DEFAULT_CAPABILITIES.search_tool_name} to find where a capability can be called. "
++        "</if-tool>"
+         "tool_name is optional and exact. Continue with next-offset. Pass a result's id as "
+         "output_id to read_tool_output for the full result or its file paths."
+     )
+diff --git a/src/exmekh_lib/config/tool_examples.py b/src/exmekh_lib/config/tool_examples.py
+--- a/src/exmekh_lib/config/tool_examples.py
++++ b/src/exmekh_lib/config/tool_examples.py
+@@ -169,6 +169,9 @@
+             "read a known public page",
+             {"url": "https://example.com/", "output_mode": "markdown"},
+         ),
++    ),
++    NAMES.search_tool_name: (
++        ("find the scope that offers the file editing tool", {"query": "edit-file"}),
+     ),
+     NAMES.search_tool_outputs: (
+         (
+diff --git a/src/exmekh_lib/core/agents/capabilities/contracts.py b/src/exmekh_lib/core/agents/capabilities/contracts.py
+--- a/src/exmekh_lib/core/agents/capabilities/contracts.py
++++ b/src/exmekh_lib/core/agents/capabilities/contracts.py
+@@ -46,6 +46,9 @@
+ 
+ 
+ RUNTIME_CONTRACTS = {
++    DEFAULT_CAPABILITIES.search_tool_name: ToolRuntimeContract(
++        ("query", "skill_path"), dict, ("query",)
++    ),
+     DEFAULT_CAPABILITIES.read_tool_output: ToolRuntimeContract(
+         ("output_id", "cursor", "summary_mode"), PreformattedToolResult, ("output_id",)
+     ),
+diff --git a/src/exmekh_lib/core/agents/deep_skill/paths.py b/src/exmekh_lib/core/agents/deep_skill/paths.py
+new file mode 100644
+--- /dev/null
++++ b/src/exmekh_lib/core/agents/deep_skill/paths.py
+@@ -0,0 +1,52 @@
++"""User-facing references to skill scopes."""
++
++from dataclasses import dataclass
++
++type SkillPath = tuple[str, ...]
++
++
++def split_skill_path(path: str) -> SkillPath:
++    return tuple(part for part in path.split("/") if part)
++
++
++def render_skill_path(path: SkillPath) -> str:
++    return "/" + "/".join(path)
++
++
++@dataclass(frozen=True, slots=True)
++class SkillPathFilter:
++    """An absolute scope, a leaf name, or an unfiltered search."""
++
++    _parts: SkillPath | None
++    _leaf: bool
++
++    @classmethod
++    def parse(cls, value: str | None) -> "SkillPathFilter":
++        raw = (value or "").strip()
++        if not raw or raw.casefold() == "null":
++            return cls(None, False)
++        parts = split_skill_path(raw)
++        return cls(parts, len(parts) == 1 and not raw.startswith("/"))
++
++    @property
++    def text(self) -> str | None:
++        if self._parts is None:
++            return None
++        return self._parts[0] if self._leaf else render_skill_path(self._parts)
++
++    @property
++    def is_exact(self) -> bool:
++        return self._parts is not None and not self._leaf
++
++    def matches(self, path: SkillPath) -> bool:
++        if self._parts is None:
++            return True
++        if self._leaf:
++            return path[-1:] == self._parts
++        return path == self._parts
++
++    def may_contain(self, path: SkillPath) -> bool:
++        """Whether this scope or one of its descendants can match."""
++        if self._parts is None or self._leaf:
++            return True
++        return self._parts[: len(path)] == path
+diff --git a/src/exmekh_lib/core/agents/node/agentic_scope.py b/src/exmekh_lib/core/agents/node/agentic_scope.py
+--- a/src/exmekh_lib/core/agents/node/agentic_scope.py
++++ b/src/exmekh_lib/core/agents/node/agentic_scope.py
+@@ -46,6 +46,10 @@
+         return self._hds.get_name()
+ 
+     @property
++    def exit_tool_name(self) -> str:
++        return self._exit_tool_name
++
++    @property
+     def pending_return_call_id(self) -> str | None:
+         return self._pending_return_skill_call_id
+ 
+@@ -54,9 +58,7 @@
+         active_skills: tuple[DeepSkill, ...],
+         depth: int,
+     ) -> dict[str, dict[str, object]]:
+-        capability = active_skills[-1] if active_skills else self._hds
+-        allowed_tools = self.get_allowed_tool_names(active_skills, depth)
+-        allowed_skills = list(capability.get_sub_skill_names())
++        allowed_tools, allowed_skills = self.allowed_capabilities(active_skills, depth)
+ 
+         agentic: dict[str, object] = {
+             "agent_context_id": self._agent_context_id,
+@@ -76,9 +78,7 @@
+         depth: int,
+     ) -> None:
+         """Check calls against the same capabilities advertised to the provider."""
+-        capability = active_skills[-1] if active_skills else self._hds
+-        allowed_tools = self.get_allowed_tool_names(active_skills, depth)
+-        allowed_skills = list(capability.get_sub_skill_names())
++        allowed_tools, allowed_skills = self.allowed_capabilities(active_skills, depth)
+         allowed = set(allowed_tools) | set(allowed_skills)
+         for call in calls:
+             if call.get_name() not in allowed:
+@@ -97,6 +97,15 @@
+ 
+     def acknowledge_extra(self) -> None:
+         self._pending_return_skill_call_id = None
++
++    def allowed_capabilities(
++        self, active_skills: tuple[DeepSkill, ...], depth: int
++    ) -> tuple[list[str], list[str]]:
++        capability = active_skills[-1] if active_skills else self._hds
++        return (
++            self.get_allowed_tool_names(active_skills, depth),
++            list(capability.get_sub_skill_names()),
++        )
+ 
+     def get_allowed_tool_names(
+         self,
+diff --git a/src/exmekh_lib/core/agents/node/capability_search.py b/src/exmekh_lib/core/agents/node/capability_search.py
+new file mode 100644
+--- /dev/null
++++ b/src/exmekh_lib/core/agents/node/capability_search.py
+@@ -0,0 +1,118 @@
++"""Find callable capabilities and routes through a node's skill graph."""
++
++from __future__ import annotations
++
++from collections import deque
++from collections.abc import Iterator
++
++from exmekh_lib.core.agents.capabilities.data import CapabilitiesData
++from exmekh_lib.core.agents.deep_skill.deep_skill import DeepSkill
++from exmekh_lib.core.agents.deep_skill.paths import (
++    SkillPath,
++    SkillPathFilter,
++    render_skill_path,
++)
++from exmekh_lib.core.models.tool import Tool
++
++from .agentic_scope import AgenticScope
++
++
++def _skill_names(chain: tuple[DeepSkill, ...]) -> SkillPath:
++    return tuple(skill.get_name() for skill in chain)
++
++
++def _steps(
++    current: SkillPath, destination: SkillPath, exit_tool: str
++) -> tuple[str, ...]:
++    common = 0
++    for active, target in zip(current, destination):
++        if active != target:
++            break
++        common += 1
++    return (exit_tool,) * (len(current) - common) + destination[common:]
++
++
++class CapabilitySearch:
++    def __init__(
++        self, capabilities: CapabilitiesData, runtime_tools: tuple[Tool, ...]
++    ) -> None:
++        self._capabilities = capabilities
++        self._catalog = {
++            tool.get_name(): tool
++            for tool in (*capabilities.get_all_tools(), *runtime_tools)
++        }
++
++    def find(
++        self,
++        scope: AgenticScope,
++        active_skills: tuple[DeepSkill, ...],
++        depth: int,
++        query: str,
++        skill_path: str | None,
++    ) -> dict[str, object]:
++        normalized_query = query.strip().casefold()
++        current = _skill_names(active_skills)
++        current_scope = render_skill_path(current)
++        if not normalized_query:
++            return {"status": "query_required", "current_scope": current_scope}
++
++        terms = normalized_query.split()
++        path_filter = SkillPathFilter.parse(skill_path)
++        root_depth = depth - len(active_skills)
++        exact_matches = []
++        keyword_matches = []
++        for path, available in self._scopes(
++            scope, active_skills, root_depth, path_filter
++        ):
++            target = render_skill_path(path)
++            steps = _steps(current, path, scope.exit_tool_name)
++            for name in available:
++                if name.casefold() == normalized_query:
++                    exact_matches.append((name, target, steps))
++                else:
++                    description = self._catalog[name].get_description()
++                    searchable = f"{name} {description}".casefold()
++                    if all(term in searchable for term in terms):
++                        keyword_matches.append((name, target, steps))
++
++        matches = exact_matches or keyword_matches
++        matches.sort(key=lambda match: (len(match[2]), match[0], match[1]))
++        return {
++            "status": "found" if matches else "not_found",
++            "current_scope": current_scope,
++            "matches": [
++                {
++                    "name": name,
++                    "skill_path": target,
++                    "available_here": not steps,
++                    "steps": list(steps),
++                }
++                for name, target, steps in matches[:12]
++            ],
++        }
++
++    def _scopes(
++        self,
++        scope: AgenticScope,
++        active_skills: tuple[DeepSkill, ...],
++        root_depth: int,
++        path_filter: SkillPathFilter,
++    ) -> Iterator[tuple[SkillPath, tuple[str, ...]]]:
++        pending = deque(
++            active_skills[:size] for size in range(len(active_skills), -1, -1)
++        )
++        visited: set[SkillPath] = set()
++        while pending:
++            chain = pending.popleft()
++            path = _skill_names(chain)
++            if path in visited or not path_filter.may_contain(path):
++                continue
++            visited.add(path)
++            tools, children = scope.allowed_capabilities(chain, root_depth + len(chain))
++            if path_filter.matches(path):
++                yield path, tuple(dict.fromkeys((*tools, *children)))
++            for name in children:
++                # Broad searches visit each skill once per branch. An explicit path
++                # can name recursive invocations up to its stated depth.
++                if path_filter.is_exact or name not in path:
++                    pending.append((*chain, self._capabilities.get_deep_skill(name)))
+diff --git a/src/exmekh_lib/core/agents/node/node_runtime.py b/src/exmekh_lib/core/agents/node/node_runtime.py
+--- a/src/exmekh_lib/core/agents/node/node_runtime.py
++++ b/src/exmekh_lib/core/agents/node/node_runtime.py
+@@ -12,6 +12,9 @@
+     ExecutionControlTool,
+ )
+ from exmekh_lib.capabilities.tools.read_tool_output.summary import SummaryMode
++from exmekh_lib.capabilities.tools.search_tool_name.tool import (
++    create_tool as create_capability_search_tool,
++)
+ from exmekh_lib.config.history_compaction import HISTORY_COMPACTION
+ from exmekh_lib.config.runtime import RUNTIME
+ from exmekh_lib.config.runtime_text import RUNTIME_TEXT
+@@ -68,6 +71,7 @@
+ from exmekh_lib.interfaces.message import Message
+ from exmekh_lib.interfaces.provider import ProviderRequestRejectedError
+ 
++from .capability_search import CapabilitySearch
+ from .node_runtime_config import NodeRuntimeConfig
+ from .thinking_annotation import ThinkingAnnotationResolver
+ from .tool_call_executor import ToolCallExecutor
+@@ -140,6 +144,7 @@
+             *self._memory_tools.tools,
+             self._execution_control,
+             BashTool(work_root=config.work_root),
++            create_capability_search_tool(self._search_tool_name, config.work_root),
+         )
+         harness_tools = _DefaultToolComposer(defaults).compose_runtime_tools(
+             harness_tools
+@@ -161,6 +166,7 @@
+             exit_tool=capabilities.get_exit_tool(prepared.hds.get_exit_tool_name()),
+             runtime_tools=self._runtime_tools,
+         )
++        self._capability_search = CapabilitySearch(capabilities, self._runtime_tools)
+         self._resolver = ToolCallResolver(
+             capabilities,
+             self._runtime_tools,
+@@ -759,6 +765,13 @@
+         with self._executor.record_automatic_tool_call(call):
+             return self._execute_tool_call(self._resolver.resolve(call))
+ 
++    def _search_tool_name(
++        self, query: str, skill_path: str | None = None
++    ) -> dict[str, object]:
++        return self._executor.search_capabilities(
++            self._capability_search, query, skill_path
++        )
++
+     def _has_read_tool(self) -> bool:
+         return any(
+             tool.get_name() == RUNTIME.read_tool_name for tool in self._runtime_tools
+diff --git a/src/exmekh_lib/core/agents/node/tool_call_executor.py b/src/exmekh_lib/core/agents/node/tool_call_executor.py
+--- a/src/exmekh_lib/core/agents/node/tool_call_executor.py
++++ b/src/exmekh_lib/core/agents/node/tool_call_executor.py
+@@ -56,6 +56,7 @@
+ )
+ 
+ from .agentic_scope import AgenticScope
++from .capability_search import CapabilitySearch
+ from .tool_call_resolver import ResolvedToolCall
+ from .types import (
+     CacheIdentity,
+@@ -350,6 +351,17 @@
+             extra["agentic"],
+         )
+         return extra
++
++    def search_capabilities(
++        self, search: CapabilitySearch, query: str, skill_path: str | None
++    ) -> dict[str, object]:
++        return search.find(
++            self._agentic_scope,
++            self._skill_executions.active_skills,
++            self._depth,
++            query,
++            skill_path,
++        )
+ 
+     def acknowledge_agentic_extra(self) -> None:
+         self._agentic_scope.acknowledge_extra()
+diff --git a/tests/core/agents/node/test_node.py b/tests/core/agents/node/test_node.py
+--- a/tests/core/agents/node/test_node.py
++++ b/tests/core/agents/node/test_node.py
+@@ -57,6 +57,7 @@
+ from exmekh_lib.utils.xml import stringify_tool_result
+ from tests.event_handler import as_agent_handler
+ from tests.tokenizer_support import StubTokenizer
++from tests.tool_result_support import parse_tool_result
+ 
+ _RUNTIME_TOOL_NAMES = [
+     "get_execution_history",
+@@ -64,6 +65,7 @@
+     "read_tool_output",
+     "control_tool_execution",
+     "bash",
++    "search_tool_name",
+ ]
+ 
+ 
+@@ -751,7 +753,7 @@
+         "<active-scope>\n"
+         "  <skill-path>/mock-skill</skill-path>\n"
+         "  <allowed-tools>bash, control_tool_execution, exit_agent, get_execution_history, "
+-        "read_tool_output, search_tool_outputs</allowed-tools>\n"
++        "read_tool_output, search_tool_name, search_tool_outputs</allowed-tools>\n"
+         "  <allowed-skills></allowed-skills>\n"
+         "</active-scope>"
+     )
+@@ -974,6 +976,101 @@
+     assert stringify_tool_result(failed_exit.result) == _output_body(
+         provider.requests[2].get_messages()[-1].get_message()
+     )
++
++
++@pytest.mark.parametrize("skill_path", ["nested-skill/", "/mock-skill//nested-skill/"])
++def test_search_tool_name_routes_to_a_skill_without_execution_history(
++    tmp_path: Path, skill_path: str
++) -> None:
++    provider = SequenceProvider(
++        [
++            AssistantMessage(
++                "", tool_calls=[_function_call("mock-skill", {}, call_id="skill")]
++            ),
++            AssistantMessage(
++                "",
++                tool_calls=[
++                    _function_call(
++                        "search_tool_name",
++                        {"query": "nested-sub-tool", "skill_path": skill_path},
++                        call_id="lookup",
++                    )
++                ],
++            ),
++            AssistantMessage(
++                "",
++                tool_calls=[
++                    _function_call(
++                        "exit_agent",
++                        {"text": "finished", "items": []},
++                        call_id="exit",
++                    )
++                ],
++            ),
++            AssistantMessage("final"),
++        ]
++    )
++    node = Node([_write_nested_capabilities(tmp_path)], name_hds="main")
++    node.initialize(provider, work_root=tmp_path)
++    assert node.run("start").get_message() == "final"
++    scope = provider.requests[1].get_extra()["agentic"]
++    assert "search_tool_name" in scope["allowed_tools"]
++    assert "nested-sub-tool" not in scope["allowed_tools"]
++    result = cast(ToolMessage, provider.requests[2].get_messages()[-1])
++    assert result.get_tool_call_id() == "lookup"
++    assert parse_tool_result(result.get_message()) == {
++        "status": "found",
++        "current_scope": "/mock-skill",
++        "matches": [
++            {
++                "name": "nested-sub-tool",
++                "skill_path": "/mock-skill/nested-skill",
++                "available_here": False,
++                "steps": ["nested-skill"],
++            }
++        ],
++    }
++
++
++def test_search_tool_name_matches_runtime_tool_descriptions(tmp_path: Path) -> None:
++    provider = SequenceProvider(
++        [
++            AssistantMessage(
++                "",
++                tool_calls=[
++                    _function_call(
++                        "search_tool_name",
++                        {"query": "fresh shell", "skill_path": "/"},
++                        call_id="lookup",
++                    )
++                ],
++            ),
++            AssistantMessage("final"),
++        ]
++    )
++    node = Node([_write_runnable_capabilities(tmp_path)], name_hds="main")
++    node.initialize(provider, work_root=tmp_path)
++    node.run("find the shell")
++    result = provider.requests[1].get_messages()[-1]
++    assert parse_tool_result(result.get_message())["matches"] == [
++        {"name": "bash", "skill_path": "/", "available_here": True, "steps": []}
++    ]
++
++
++def test_search_tool_can_be_excluded_from_the_harness(tmp_path: Path) -> None:
++    provider = SequenceProvider([AssistantMessage("final")])
++    node = Node(
++        name_hds="main",
++        default_capabilities=DefaultCapabilities(
++            include={"main"}, exclude={"search_tool_name"}
++        ),
++    )
++    node.initialize(provider, work_root=tmp_path)
++    node.run("finish")
++    request = provider.requests[0]
++    assert "search_tool_name" not in request.get_extra()["agentic"]["allowed_tools"]
++    assert "search_tool_name" not in request.get_tools().list_tools()
++    assert "search_tool_name" not in request.get_messages()[0].get_message()
+ 
+ 
+ def test_agentic_scope_tracks_nested_skills_and_returns(tmp_path: Path) -> None:
