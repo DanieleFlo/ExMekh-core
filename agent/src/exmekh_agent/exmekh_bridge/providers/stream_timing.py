@@ -18,6 +18,8 @@ _MAX_TIMING_LINE = 128
 _TIMING_LINE = re.compile(
     rb": ds4-timing (prefill|decode|reasoning|tool) (\d{1,10}) (\d{1,12})(?: (\d{1,10}))?\r?"
 )
+_RESPONSES_COMPLETED = b'data: {"type":"response.completed",'
+_TERMINAL_LINES = (b"data: [DONE]", b"event: response.completed")
 
 
 class _TimingStream(SyncByteStream):
@@ -25,9 +27,10 @@ class _TimingStream(SyncByteStream):
         self._stream = stream
         self._observe = observe
         self._line = b""
-        self._discard_line = False
+        self._line_truncated = False
         self._last: InferenceTiming | None = None
-        self._drained = False
+        self._terminal_event = False
+        self._completed = False
 
     @staticmethod
     def _read_timing(line: bytes) -> InferenceTiming | None:
@@ -45,23 +48,32 @@ class _TimingStream(SyncByteStream):
         )
         return InferenceTiming(cast(InferencePhase, phase.decode()), rate, percent)
 
+    def _buffer_line(self, chunk: bytes, start: int, end: int) -> None:
+        # A Responses completion includes the full reply on the same line.
+        # Keep only the head used for framing and forward the original bytes.
+        room = _MAX_TIMING_LINE - len(self._line)
+        self._line += chunk[start : min(end, start + room)]
+        self._line_truncated |= end - start > room
+
+    def _finish_line(self) -> InferenceTiming | None:
+        line, truncated = self._line, self._line_truncated
+        self._line = b""
+        self._line_truncated = False
+        line = line.rstrip(b"\r")
+        if not line:
+            self._completed |= self._terminal_event
+            self._terminal_event = False
+        if line.startswith(_RESPONSES_COMPLETED) or (
+            not truncated and line in _TERMINAL_LINES
+        ):
+            self._terminal_event = True
+        return None if truncated else self._read_timing(line)
+
     def _consume(self, chunk: bytes) -> Iterator[bytes]:
         forwarded = start = 0
         while (end := chunk.find(b"\n", start)) != -1:
-            timing = None
-            if (
-                not self._discard_line
-                and len(self._line) + end - start <= _MAX_TIMING_LINE
-            ):
-                line = self._line + chunk[start:end]
-                timing = self._read_timing(line)
-                if line.rstrip(b"\r") in (
-                    b"data: [DONE]",
-                    b"event: response.completed",
-                ):
-                    self._drained = True
-            self._line = b""
-            self._discard_line = False
+            self._buffer_line(chunk, start, end)
+            timing = self._finish_line()
             start = end + 1
             if timing is not None:
                 # Let the SSE consumer process earlier events before changing phase.
@@ -69,26 +81,20 @@ class _TimingStream(SyncByteStream):
                 forwarded = start
                 self._last = timing
                 self._observe(timing)
-        if not self._discard_line:
-            if len(self._line) + len(chunk) - start <= _MAX_TIMING_LINE:
-                self._line += chunk[start:]
-            else:
-                self._line = b""
-                self._discard_line = True
+        self._buffer_line(chunk, start, len(chunk))
         if forwarded < len(chunk):
             yield chunk[forwarded:]
 
     def __iter__(self) -> Iterator[bytes]:
         for chunk in self._stream:
             yield from self._consume(chunk)
-        self._drained = True
 
     def close(self) -> None:
         try:
             self._stream.close()
         finally:
             if self._last is not None:
-                waiting = self._drained and self._last.preparing_tool
+                waiting = self._completed and self._last.preparing_tool
                 self._last = None
                 self._observe(
                     InferenceTiming("tool", None, awaiting_tool=True)

@@ -4,7 +4,8 @@ import math
 from dataclasses import dataclass
 from statistics import median
 
-SUITE_FEATURES = {"images", "embeddings"}
+from managed_catalog import SUITE_IDS
+
 SAMPLE_COUNT = 5
 
 
@@ -13,6 +14,46 @@ class _StartupSample:
     differences: tuple[bool, bool, int]
     duration: float
     phase_offsets: dict[str, float]
+
+    @classmethod
+    def from_job(cls, job, profile, features):
+        loaded = job.get("loaded_profile")
+        duration = job.get("native_load_seconds")
+        if (
+            job.get("state") != "completed"
+            or type(duration) not in {int, float}
+            or not math.isfinite(duration)
+            or duration <= 0
+            or not isinstance(loaded, dict)
+            or loaded.get("model_id") != profile["model_id"]
+            or loaded.get("mode_id") != profile["mode_id"]
+        ):
+            return None
+
+        loaded_features = loaded.get("features", ())
+        context = loaded.get("context_tokens", 0)
+        if (
+            not isinstance(loaded_features, (list, tuple))
+            or not all(isinstance(feature, str) for feature in loaded_features)
+            or type(context) is not int
+            or context < 0
+        ):
+            return None
+        previous = set(loaded_features)
+        # A text-only sample misses the suite's startup work.
+        if previous & SUITE_IDS.keys() != features & SUITE_IDS.keys():
+            return None
+
+        offsets = job.get("native_phase_offsets")
+        return cls(
+            differences=(
+                ("vision" in previous) != ("vision" in features),
+                loaded.get("mtp") != profile.get("mtp"),
+                abs(context - profile["context_tokens"]),
+            ),
+            duration=duration,
+            phase_offsets=offsets if isinstance(offsets, dict) else {},
+        )
 
     def remaining_at(self, phase):
         offset = self.phase_offsets.get(phase)
@@ -23,41 +64,15 @@ class _StartupSample:
 
 class StartupEstimate:
     def __init__(self, jobs, profile, *, required_phases=()):
+        required_phases = tuple(required_phases)
         candidates = []
         features = set(profile.get("features", ()))
         for job in reversed(tuple(jobs)):
-            loaded = job.get("loaded_profile") or {}
-            duration = job.get("native_load_seconds")
-            if (
-                job.get("state") != "completed"
-                or type(duration) not in {int, float}
-                or not math.isfinite(duration)
-                or duration <= 0
-                or loaded.get("model_id") != profile["model_id"]
-                or loaded.get("mode_id") != profile["mode_id"]
+            sample = _StartupSample.from_job(job, profile, features)
+            if sample and all(
+                sample.remaining_at(phase) is not None for phase in required_phases
             ):
-                continue
-            previous = set(loaded.get("features", ()))
-            # The suite starts its own loaders. A text-only sample misses that cost.
-            if previous & SUITE_FEATURES != features & SUITE_FEATURES:
-                continue
-            offsets = job.get("native_phase_offsets")
-            offsets = offsets if isinstance(offsets, dict) else {}
-            if not all(phase in offsets for phase in required_phases):
-                continue
-            candidates.append(
-                _StartupSample(
-                    differences=(
-                        ("vision" in previous) != ("vision" in features),
-                        loaded.get("mtp") != profile.get("mtp"),
-                        abs(
-                            loaded.get("context_tokens", 0) - profile["context_tokens"]
-                        ),
-                    ),
-                    duration=duration,
-                    phase_offsets=offsets,
-                )
-            )
+                candidates.append(sample)
         candidates.sort(key=lambda item: item.differences)
         best = candidates[0].differences[:2] if candidates else None
         self._samples = [item for item in candidates if item.differences[:2] == best][

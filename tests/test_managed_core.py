@@ -1734,7 +1734,15 @@ signal.pause()
             "native_phase_offsets": {"registering_image": 2},
         }
         estimate = StartupEstimate(
-            [job(90, 12000), after_deferred_loading],
+            [
+                job(90, 12000),
+                after_deferred_loading,
+                {**after_deferred_loading, "native_phase_offsets": {"registering_image": 9}},
+                {
+                    **after_deferred_loading,
+                    "loaded_profile": {**profile, "context_tokens": None},
+                },
+            ],
             profile,
             required_phases=("registering_image",),
         )

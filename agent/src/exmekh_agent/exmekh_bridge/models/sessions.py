@@ -354,6 +354,8 @@ class ChatSession(BaseModel):
         persistent_history: bool,
         user_message: str,
         delegation_id: str | None = None,
+        *,
+        timestamp: float | None = None,
     ) -> SubAgentConversation:
         conversation = self.find_sub_agent_conversation(conversation_id)
         if conversation is None:
@@ -375,7 +377,7 @@ class ChatSession(BaseModel):
                     value_1=conversation_id,
                 )
             )
-        conversation.start_call(user_message, delegation_id)
+        conversation.start_call(user_message, delegation_id, timestamp=timestamp)
         return conversation
 
     def delegated_call_for(

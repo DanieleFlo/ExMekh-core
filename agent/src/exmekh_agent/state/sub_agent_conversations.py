@@ -17,6 +17,7 @@ def apply_sub_agent_event(
             persistent_history=event.persistent_history,
             user_message=event.user_message,
             delegation_id=event.delegation_id,
+            timestamp=event.timestamp,
         )
 
     conversation = session.find_sub_agent_conversation(event.id)
@@ -46,7 +47,9 @@ def apply_sub_agent_event(
     elif event.action == "timing":
         conversation.observe_inference_timing(event.timing, now=event.timestamp)
     elif event.action == "history":
-        conversation.set_raw_history(event.raw_history, event.skill_history_tree)
+        conversation.set_raw_history(
+            event.raw_history, event.skill_history_tree, model_context=event.model_context
+        )
     elif event.action == "compaction" and event.compaction_progress:
         conversation.set_compaction_progress(
             event.compaction_progress, timestamp=event.timestamp
@@ -56,13 +59,9 @@ def apply_sub_agent_event(
             event.response,
             event.raw_history,
             skill_history_tree=event.skill_history_tree,
+            model_context=event.model_context,
+            timestamp=event.timestamp,
         )
-    if event.model_context is not None:
-        conversation.set_model_context(
-            event.model_context,
-            event.raw_history,
-            skill_history_tree=event.skill_history_tree,
-        )
-    if event.action == "error":
-        conversation.fail_call()
+    elif event.action == "error":
+        conversation.fail_call(timestamp=event.timestamp)
     return conversation

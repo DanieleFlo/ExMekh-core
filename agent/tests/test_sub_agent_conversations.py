@@ -28,6 +28,7 @@ from exmekh_agent.exmekh_bridge.agents.sub_agents import (
     SubAgentEvent,
     SubAgentEventRouter,
 )
+from exmekh_agent.exmekh_bridge.history.compaction import ModelContextCheckpoint
 from exmekh_agent.exmekh_bridge.models import (
     ChatMessage,
     ChatSession,
@@ -383,6 +384,55 @@ def test_sub_agent_call_rejects_out_of_order_events() -> None:
         apply_sub_agent_event(
             session, SubAgentEvent(action="token", token="late", **base)
         )
+
+
+@pytest.mark.parametrize("terminal", ["completed", "error"])
+def test_child_snapshot_and_duration_use_the_event_boundary(terminal) -> None:
+    session = ChatSession()
+    scope = {"id": "child", "path": "main/child", "persistent_history": True}
+    child = apply_sub_agent_event(
+        session, SubAgentEvent(action="started", timestamp=10, **scope)
+    )
+    live_history = [{"role": "user", "content": "input"}]
+    apply_sub_agent_event(
+        session,
+        SubAgentEvent(
+            action="history",
+            raw_history=live_history,
+            model_context=ModelContextCheckpoint(history=live_history, turn_start=0),
+            timestamp=11,
+            **scope,
+        ),
+    )
+    history = [*live_history, {"role": "assistant", "content": "answer"}]
+    event = (
+        SubAgentEvent(
+            action="completed",
+            response="answer",
+            raw_history=history,
+            model_context=ModelContextCheckpoint(history=history, turn_start=1),
+            timestamp=15,
+            **scope,
+        )
+        if terminal == "completed"
+        else SubAgentEvent(action="error", timestamp=15, **scope)
+    )
+    apply_sub_agent_event(session, event)
+    assert child.status == terminal
+    message = child.latest_message()
+    assert message.timestamp == 10
+    assert message.duration_seconds == 5
+    assert message.model_context is not None
+    if terminal == "completed":
+        assert message.content_blocks[-1].timestamp == 15
+        assert message.raw_history_start == 1
+        assert child.raw_history == message.raw_history == history
+        history[-1]["content"] = "mutated event"
+        assert message.model_context.history[-1]["content"] == "answer"
+        assert child.raw_history[-1]["content"] == "answer"
+    else:
+        assert message.raw_history_start == 0
+        assert child.raw_history == message.raw_history == live_history
 
 
 def test_child_reasoning_blocks_follow_skill_boundaries() -> None:

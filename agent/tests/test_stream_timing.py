@@ -96,6 +96,49 @@ def test_finished_tool_arguments_keep_a_status_until_execution() -> None:
 
 
 @pytest.mark.parametrize(
+    ("terminal", "next_timing"),
+    [
+        (
+            b'data: {"type":"response.completed","sequence_number":7,"response":"'
+            + b"x" * 256
+            + b'"}\r\n\r\n',
+            InferenceTiming("tool", None, awaiting_tool=True),
+        ),
+        (
+            b"event: response.completed\n\n",
+            InferenceTiming("tool", None, awaiting_tool=True),
+        ),
+        (b'data: {"type":"response.failed","response":{}}\n\n', None),
+        (b'data: {"type":"response.completed","response":{}}\n', None),
+        (b"", None),
+    ],
+)
+def test_responses_tool_handoff_requires_a_terminal_success(terminal, next_timing):
+    observed = []
+    timing = b": ds4-timing tool 50 1000\n\n"
+    chunks = [terminal[:16], terminal[16:]] if terminal else []
+    stream = Chunks(timing, *chunks)
+
+    def reply(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200, headers={"Content-Type": "text/event-stream"}, stream=stream
+        )
+
+    with timing_client(
+        observed.append, transport=httpx2.MockTransport(reply)
+    ) as client:
+        with client.stream("POST", "http://core/v1/responses") as response:
+            parts = response.iter_raw()
+            assert next(parts) + next(parts) == timing
+            if terminal:
+                # The SDK may stop as soon as it receives the terminal event.
+                assert next(parts) + next(parts) == terminal
+            else:
+                assert list(parts) == []
+    assert observed == [InferenceTiming("tool", 50.0), next_timing]
+
+
+@pytest.mark.parametrize(
     ("method", "path", "content_type", "encoding", "opted_in"),
     [
         ("GET", "responses", "text/event-stream", "identity", False),
