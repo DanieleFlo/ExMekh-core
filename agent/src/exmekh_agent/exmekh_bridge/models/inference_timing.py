@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
-InferencePhase = Literal["prefill", "decode", "reasoning", "tool"]
+InferencePhase = Literal["preparing", "prefill", "decode", "reasoning", "tool"]
 
 
 @dataclass(frozen=True, slots=True)

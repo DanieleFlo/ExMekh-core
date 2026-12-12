@@ -18306,6 +18306,7 @@ typedef struct {
     bool stream_failed;
     double last_keepalive;
     double last_timing;
+    bool timed_prefill_tokens;
     job *request_job;
 } server_prefill_progress;
 
@@ -19850,10 +19851,9 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
         }
     }
     if (p->stream_failed) return;
-    const bool timing = p->stream && p->headers_sent && p->request_job &&
-                        p->request_job->req.stream_timing &&
-                        (p->last_timing == 0.0 || now - p->last_timing >= stream_timing_interval);
-    if (is_display && !timing) return;
+    const bool timed_stream = p->stream && p->headers_sent && p->request_job &&
+                              p->request_job->req.stream_timing;
+    if (is_display && !timed_stream) return;
     double elapsed = now - p->t0;
     int display_start = p->cached_tokens;
     if (display_start < 0 || display_start > p->prompt_tokens) display_start = 0;
@@ -19865,6 +19865,9 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
     int display_current = current - display_start;
     if (display_current < 0) display_current = 0;
     if (display_current > display_total) display_current = display_total;
+    const bool timing = timed_stream && (p->last_timing == 0.0 ||
+                         (display_current > 0 && !p->timed_prefill_tokens) ||
+                         now - p->last_timing >= stream_timing_interval);
     if (timing) {
         if (!sse_timing(p->fd, "prefill", display_current, elapsed, display_total)) {
             p->stream_failed = true;
@@ -19872,6 +19875,7 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
             return;
         }
         p->last_timing = now;
+        p->timed_prefill_tokens |= display_current > 0;
     }
     if (is_display) return;
     if (p->seen && current == p->last_current) {
@@ -19882,9 +19886,9 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
     }
     double pct = display_total > 0 ? 100.0 * (double)display_current / (double)display_total : 100.0;
     double avg_tps = elapsed > 0.0 ? (double)display_current / elapsed : 0.0;
-    int interval_tokens = p->seen ? current - p->last_current : 0;
+    int interval_tokens = p->seen ? current - p->last_current : display_current;
     if (interval_tokens < 0) interval_tokens = 0;
-    double interval_s = p->seen ? now - p->last_t : 0.0;
+    double interval_s = p->seen ? now - p->last_t : elapsed;
     double chunk_tps = interval_s > 0.0 ? (double)interval_tokens / interval_s : 0.0;
     p->last_current = current;
     p->last_t = now;
@@ -21777,6 +21781,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                req_flags);
     ds4_session_set_progress(slot->session, server_progress_cb, &progress);
     ds4_session_set_display_progress(slot->session, server_progress_cb, &progress);
+    if (j->req.stream_timing && cached < sync_prompt_tokens)
+        server_progress_cb(&progress, "prefill_display", cached, sync_prompt_tokens);
 
     /* Keep the shared agent/system prefix hot in RAM before the request tail
      * overwrites the recurrent state.  Failure is non-fatal: the ordinary disk
@@ -31611,6 +31617,39 @@ static void test_cancelled_progress_callback_is_inert(void) {
     test_cancel_job_destroy(&j);
 }
 
+static void test_prefill_timing_publishes_first_processed_tokens(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        TEST_ASSERT(false);
+        return;
+    }
+    job j;
+    test_cancel_job_init(&j);
+    j.req.stream_timing = true;
+    server_prefill_progress progress = {
+        .request_job = &j,
+        .prompt_tokens = 100,
+        .cached_tokens = 90,
+        .t0 = now_sec(),
+        .fd = sv[0],
+        .stream = true,
+    };
+    server_progress_cb(&progress, "prefill_display", 90, 100);
+    TEST_ASSERT(!progress.timed_prefill_tokens);
+    server_progress_cb(&progress, "prefill_display", 93, 100);
+    TEST_ASSERT(progress.timed_prefill_tokens);
+
+    shutdown(sv[0], SHUT_WR);
+    char *out = read_socket_text(sv[1]);
+    const char *initial = strstr(out, ": ds4-timing prefill 0 ");
+    const char *first_tokens = strstr(out, ": ds4-timing prefill 3 ");
+    TEST_ASSERT(initial && first_tokens && initial < first_tokens);
+    free(out);
+    close(sv[0]);
+    close(sv[1]);
+    test_cancel_job_destroy(&j);
+}
+
 static void test_cancel_server_init(server *s) {
     memset(s, 0, sizeof(*s));
     pthread_mutex_init(&s->mu, NULL);
@@ -36373,6 +36412,7 @@ void ds4_server_unit_tests_run(void) {
     test_client_socket_nonblocking_flag();
     test_client_disconnect_probe();
     test_cancelled_progress_callback_is_inert();
+    test_prefill_timing_publishes_first_processed_tokens();
     test_waiting_job_cancels_on_client_close();
     test_cancel_unlinks_queued_jobs();
     test_priority_queue_bounds_background_deferral();

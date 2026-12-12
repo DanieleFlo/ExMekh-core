@@ -11,6 +11,7 @@ from tests.browser_support import BrowserTestServer, send_command, wait_turn_com
 async def test_response_timer_shows_request_timing_only_while_inference_is_streaming(
     tmp_path,
 ):
+    prefill_started = Event()
     advance = Event()
     measure_tool = Event()
     decode = Event()
@@ -41,6 +42,8 @@ async def test_response_timer_shows_request_timing_only_while_inference_is_strea
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
+            self.wfile.write(b": ds4-timing prefill 0 1 300\n\n")
+            assert prefill_started.wait(25)
             self.wfile.write(b": ds4-timing prefill 150 500 300\n\n")
             self.send_chunk({"role": "assistant"})
             self.send_chunk({"reasoning_content": "Consider using a tool"})
@@ -95,6 +98,10 @@ async def test_response_timer_shows_request_timing_only_while_inference_is_strea
                         await page.goto(url)
                         await send_command(page, "Check live throughput")
                         timer = page.locator(".msg-assistant .live-turn-timing")
+                        preparing = timer.filter(has_text="Preparing context")
+                        await expect(preparing).to_be_visible()
+                        await expect(preparing).not_to_contain_text("tok/s")
+                        prefill_started.set()
                         prefill = timer.filter(
                             has_text=re.compile(r"^Prefill 50% 300\.0 tok/s · \d+s$")
                         )
@@ -138,6 +145,7 @@ async def test_response_timer_shows_request_timing_only_while_inference_is_strea
                             page.get_by_text("Timing verified", exact=True)
                         ).to_be_visible()
                     finally:
+                        prefill_started.set()
                         advance.set()
                         measure_tool.set()
                         decode.set()

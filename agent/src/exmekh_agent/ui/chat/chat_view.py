@@ -1324,14 +1324,11 @@ class ChatViewComponent:
                     body_ref = body
                     self._render_skill_activity(node)
 
-                with ui.column().classes(
-                    UI_PRESENTATION["render_skill_node.classes.output"]
-                ):
-                    self._render_scoped_text(
-                        ui_text("chat.chat_view.skill_output"),
-                        output_key,
-                        self._output_for_call(node.opening_tool_call_id),
-                    )
+                self._render_scoped_text(
+                    ui_text("chat.chat_view.skill_output"),
+                    output_key,
+                    self._output_for_call(node.opening_tool_call_id),
+                )
 
                 image_tools = [
                     tool
@@ -1540,16 +1537,14 @@ class ChatViewComponent:
                     self._sub_agent_streams.register_stream_slot(slot)
                     self._render_sub_agent_slot(slot, session, message)
                 else:
-                    output = self._output_for_call(event.tool_call_id)
                     self._render_turn_activity(message, omit_answer=True)
-                    self._render_scoped_text(
-                        ui_text("chat.chat_view.sub_agent_output"),
-                        f"sub-agent-output:{message.id}",
-                        output
-                        if output is not None
-                        else (message.error or message.content),
-                    )
             if not live:
+                output = self._output_for_call(event.tool_call_id)
+                self._render_scoped_text(
+                    ui_text("chat.chat_view.sub_agent_output"),
+                    f"sub-agent-output:{message.id}",
+                    output if output is not None else (message.error or message.content),
+                )
                 Disclosure(
                     header,
                     body,
@@ -1603,6 +1598,7 @@ class ChatViewComponent:
         text: str | None,
     ) -> None:
         with (
+            ui.column().classes(UI_PRESENTATION["render_skill_node.classes.output"]),
             ui.expansion(
                 title,
                 icon=UI_PRESENTATION["render_skill_node.icon.output"],

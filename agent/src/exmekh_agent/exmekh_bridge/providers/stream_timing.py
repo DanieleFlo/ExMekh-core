@@ -38,6 +38,8 @@ class _TimingStream(SyncByteStream):
         count, elapsed = int(tokens), int(milliseconds)
         rate = count * 1000 / elapsed if count and elapsed else None
         total = int(total_tokens or b"0")
+        if phase == b"prefill" and not count:
+            return InferenceTiming("preparing", None)
         percent = (
             count * 100 // total if phase == b"prefill" and 0 < total >= count else None
         )

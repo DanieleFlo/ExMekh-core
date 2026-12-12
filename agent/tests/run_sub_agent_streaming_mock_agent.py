@@ -45,6 +45,7 @@ GATES: dict[str, Event] = {
     "open_skill": Event(),
     "skill_reasoning": Event(),
     "skill_exit": Event(),
+    "root_resume": Event(),
     "turn2_reasoning": Event(),
     "turn2_answer": Event(),
 }
@@ -317,6 +318,9 @@ class ScriptedSubAgentStreamingProvider(MockProvider):
                         ],
                     )
                 )
+            self.observe_timing(InferenceTiming("preparing", None))
+            _wait_gate("root_resume")
+            self.observe_timing(None)
             answer = "All done with image and sub-agent."
             request.execute_on_stream_event(
                 ProviderStreamEvent(ProviderStreamEventType.RESPONSE, answer)

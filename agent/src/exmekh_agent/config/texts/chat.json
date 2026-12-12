@@ -125,6 +125,7 @@
   "input_bar.only_the_first_of_pages_will_be": "{attachment_filename}: only the first {len_attachment_image_urls} of {attachment_pdf_pages} pages will be sent",
   "input_bar.unable_to_prepare_pasted_input": "Unable to prepare pasted input: {error}",
   "input_bar.model_context_tokens": "Model: {self_model_name} • Context tokens: {self_used_tokens:,} / {self_context_length:,} ({pct_str})",
+  "chat_view.timing_preparing": "Preparing context…",
   "chat_view.timing_prefill": "Prefill",
   "chat_view.timing_percentage": "{phase} {percent}%",
   "chat_view.starting_tool_call": "Starting tool…",

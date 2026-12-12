@@ -364,6 +364,69 @@ static void check_real_hardware_matrix(void) {
   }
 }
 
+static void check_256k_chat_image_admission(void) {
+  ds4_resources *resources = NULL;
+  ds4_numeric *numeric = NULL;
+  ds4_runtime *runtime = NULL;
+  ds4_resource *chat = NULL;
+  assert(!ds4_resources_create(&resources));
+  assert(!ds4_numeric_cpu(&numeric, resources, 500));
+  assert(!ds4_runtime_create(&runtime, NULL, NULL));
+
+  /* RTX 3090 after a 21k-token prompt in a 256k Qwen4 Q8 context.
+   * Model the observed physical headroom and the six reclaim groups.
+   * The ledger's device usage is lower than the total driver usage. */
+  const uint64_t occupied = UINT64_C(21942150912);
+  const uint64_t free_device = 1070 * MIB;
+  ds4_resource_budget device = {.limit = 24 * GIB, .margin = 256 * MIB};
+  ds4_resource_budget host = {.limit = 48 * GIB, .margin = 512 * MIB};
+  assert(!ds4_resources_set_budget(resources, DS4_MEMORY_DEVICE, &device));
+  assert(!ds4_resources_set_budget(resources, DS4_MEMORY_HOST, &host));
+  ds4_resource_spec session = {.owner = 10, .location = DS4_MEMORY_DEVICE,
+                              .allocated = occupied, .requested = occupied,
+                              .live = occupied};
+  assert(!ds4_resource_register(resources, &session, &chat));
+  assert(!ds4_resources_reconcile(resources, DS4_MEMORY_DEVICE, free_device, true));
+
+  const uint64_t expert_bytes[] = {348270592, 536870912, 1073741824,
+                                   2147483648, 4294967296, 3863248896};
+  ds4_execution_victim experts[sizeof(expert_bytes) / sizeof(*expert_bytes)];
+  for (size_t i = 0; i < sizeof(experts) / sizeof(*experts); i++) {
+    experts[i] = (ds4_execution_victim){
+        .kind = DS4_RECLAIM_CACHE,
+        .cost_reclaim = true,
+        .cost = expert_bytes[i] * 2,
+        .reclaimed.bytes = {[DS4_MEMORY_DEVICE] = expert_bytes[i]},
+        .release = idle};
+  }
+  ds4_qwen_image_pipeline pipeline = {.num = numeric, .runtime = runtime};
+  ds4_qwen_image_job *job = calloc(1, sizeof(*job));
+  assert(job);
+  ds4_execution_plan plan;
+  make_real_qwen_image_job(job, 2048, 1536, 0, NULL, 0);
+  job->pipeline = &pipeline;
+  assert(!create_execution(job));
+  assert(ds4_qwen_image_job_plan(job, &plan) == DS4_STATUS_NOMEM);
+  assert(!ds4_execution_close(job->execution));
+
+  make_real_qwen_image_job(job, 2048, 1536, 0,
+                           experts, sizeof(experts) / sizeof(*experts));
+  job->pipeline = &pipeline;
+  assert(!create_execution(job));
+  assert(!ds4_qwen_image_job_plan(job, &plan));
+  assert(plan.victims && plan.peak.bytes[DS4_MEMORY_DEVICE] > free_device);
+  assert(job->decode_plans[job->variant_decode[plan.variant]].core != 0);
+  assert(job->width == 2048 && job->height == 1536);
+  ds4_resource_info live;
+  assert(!ds4_resource_inspect(chat, &live) && live.spec.live == occupied);
+  assert(!ds4_execution_close(job->execution));
+  free(job);
+  assert(!ds4_resource_release(chat));
+  assert(!ds4_numeric_close(numeric));
+  ds4_runtime_release(runtime);
+  assert(!ds4_resources_close(resources));
+}
+
 int main(void) {
   ds4_qwen_image_size landscape = scaled_size((ds4_qwen_image_size){2048, 1152}, 42);
   assert(landscape.width == 1344 && landscape.height == 768);
@@ -385,5 +448,6 @@ int main(void) {
   check_refusal();
   check_fallback_retry();
   check_real_hardware_matrix();
-  puts("Image cache budget: PASS byte limits, unified reserve, victim planning, retry, and hardware matrix");
+  check_256k_chat_image_admission();
+  puts("Image cache budget: PASS byte limits, unified reserve, retry, hardware matrix, and 256k chat pressure");
 }

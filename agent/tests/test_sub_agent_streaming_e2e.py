@@ -117,8 +117,19 @@ async def test_sub_agent_streaming_zero_flicker_skills_outputs_and_child_view(
                 )
                 await expect(live_output.first).to_be_visible(timeout=10000)
 
-                # Release skill exit and finish Turn 1.
+                # The child output is available while the root prepares its next reply.
                 await page.request.post(url + "/test/release/skill_exit")
+                await expect(
+                    page.get_by_text("Preparing context…", exact=False)
+                ).to_be_visible(timeout=15000)
+                await expect(sub_body).to_be_hidden()
+                result = page.locator(".sub-agent-container > .skill-result").first
+                await result.get_by_text("Sub-agent output", exact=True).click()
+                await expect(result.locator(".output-text")).to_contain_text(
+                    "Sub-agent finished greeting.txt."
+                )
+                await expect(sub_body).to_be_hidden()
+                await page.request.post(url + "/test/release/root_resume")
                 await wait_turn_completion(page)
                 await expect(page.locator(".msg-assistant").last).to_contain_text(
                     "All done with image and sub-agent.", timeout=15000
