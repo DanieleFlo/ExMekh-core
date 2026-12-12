@@ -14,6 +14,7 @@
       goto cleanup;                                                            \
   } while (0)
 struct ds4_gemma_visual {
+  ds4_bundle *bundle;
   ds4_embedding_gemma2 *text;
   ds4_gemma_vision *vision;
   ds4_gemma_audio *audio;
@@ -67,6 +68,7 @@ ds4_status ds4_gemma_visual_open(ds4_gemma_visual **out, ds4_bundle *bundle,
   TRY(ds4_host_alloc(rs, owner, sizeof(*e), &account));
   e = account.data;
   e->account = account;
+  e->bundle = bundle;
   e->num = num;
   e->runtime = runtime;
   e->resources = rs;
@@ -163,6 +165,44 @@ ds4_status ds4_gemma_visual_input_tokens(const ds4_gemma_visual_input *in,
                                          size_t item, const uint32_t **tokens,
                                          uint32_t *count) {
   return ds4_gemma_input_tokens(in ? in->backbone : NULL, item, tokens, count);
+}
+ds4_status ds4_gemma_multimodal_input_usage(const ds4_gemma_multimodal_input *in,
+                                            ds4_gemma_usage *out) {
+  if (!in || !out)
+    return DS4_STATUS_INVALID;
+  ds4_gemma_usage usage = {0};
+  const visual_item *items = in->items.data;
+  for (size_t i = 0; i < in->count; i++) {
+    const uint32_t *tokens;
+    uint32_t count;
+    ds4_status status = ds4_gemma_input_tokens(in->backbone, i, &tokens, &count);
+    if (status)
+      return status;
+    usage.tokens += count;
+    usage.image_tokens += items[i].images;
+    usage.video_tokens += items[i].videos;
+    usage.audio_tokens += items[i].audio;
+  }
+  *out = usage;
+  return DS4_STATUS_OK;
+}
+ds4_status ds4_gemma_multimodal_map_weights(const ds4_gemma_multimodal_input *in,
+                                            bool (*cancel)(void *), void *context) {
+  ds4_gemma_usage usage;
+  ds4_status status = ds4_gemma_multimodal_input_usage(in, &usage);
+  if (status)
+    return status;
+  const char *components[5] = {"text"};
+  size_t count = 1;
+  if (usage.image_tokens || usage.video_tokens) {
+    components[count++] = "vision";
+    components[count++] = "vision_projection";
+  }
+  if (usage.audio_tokens) {
+    components[count++] = "audio";
+    components[count++] = "audio_projection";
+  }
+  return ds4_bundle_map_weights(in->adapter->bundle, components, count, cancel, context);
 }
 typedef struct {
   char *data;

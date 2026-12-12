@@ -381,6 +381,35 @@ async def test_cancel_closes_stream_waiting_for_more_bytes():
     assert closed.is_set()
 
 
+async def test_turn_transport_forwards_already_decoded_response():
+    async def respond(request):
+        assert await request.aread() == b"request"
+        response = httpx2.Response(200, content=b"decoded")
+        response.headers.update(
+            {"Content-Encoding": "gzip", "Content-Length": "99", "X-Source": "fixture"}
+        )
+        return response
+
+    token = TurnCancellation(asyncio.get_running_loop())
+    transport = TurnTransport(
+        token, httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    )
+
+    def consume():
+        try:
+            return transport.handle_request(
+                httpx2.Request("POST", "http://local.test", content=b"request")
+            )
+        finally:
+            transport.close()
+
+    response = await asyncio.to_thread(consume)
+    assert response.content == b"decoded"
+    assert response.headers["content-length"] == "7"
+    assert "content-encoding" not in response.headers
+    assert response.headers["x-source"] == "fixture"
+
+
 @pytest.mark.asyncio
 async def test_slow_attachment_preparation_preserves_cross_page_send_order(
     tmp_path, monkeypatch
@@ -657,6 +686,23 @@ def test_folder_picker_remains_optional(monkeypatch):
     monkeypatch.setattr(folder_picker, "tkinter", None)
     with pytest.raises(OSError, match="Enter the folder path manually"):
         folder_picker.pick_folder_dialog()
+
+
+def test_folder_picker_translates_tk_display_error(monkeypatch):
+    class DisplayError(Exception):
+        pass
+
+    window = Mock()
+    toolkit = Mock(TclError=DisplayError)
+    toolkit.Tk.return_value = window
+    choose = Mock()
+    choose.askdirectory.side_effect = DisplayError("Display disconnected")
+    monkeypatch.setattr(folder_picker, "tkinter", toolkit)
+    monkeypatch.setattr(folder_picker, "filedialog", choose)
+    with pytest.raises(OSError, match="Display disconnected") as error:
+        folder_picker.pick_folder_dialog()
+    assert isinstance(error.value.__cause__, DisplayError)
+    window.destroy.assert_called_once()
 
 
 def test_unicode_filename_fits_component_limit(tmp_path):

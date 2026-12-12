@@ -44,8 +44,8 @@ A Python frontend inspired by modern local LLM interfaces such as **LM Studio**,
   the context remain unchanged. An oversized request that cannot be reduced
   enough is stopped with its originals retained. The bundled SDK patch and
   rebuild instructions are recorded in [vendor-patches](vendor-patches/README.md).
-  The bundled coding agent can open file-processing for workspace inspection,
-  reading and changes; file tools retain their skill scope and authorization.
+  The bundled coding agent can inspect, read, create, edit and delete workspace
+  files directly. Editing requires inspection and reading in the same scope.
 
   With a known server limit, a request budget also protects against tool batches
   jumping across the threshold: compaction externalizes large outputs when needed,

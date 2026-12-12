@@ -273,6 +273,34 @@ def test_catches_unnecessary_cold_prefill_on_same_context_and_shared_system() ->
     assert (3, "SHARED_SYSTEM_COLD_PREFILL") in codes
 
 
+@pytest.mark.parametrize(("disk_tokens", "shared_prefix_is_cached"), [(86, True), (81920, False)])
+def test_disk_restore_establishes_shared_cache_only_at_system_boundary(
+    disk_tokens: int, shared_prefix_is_cached: bool
+) -> None:
+    snapshot = ServerSnapshot(kv_disk_enabled=True, qwen_session_cache=True)
+    restore = _req(
+        seq=36,
+        agent_context_id="",
+        system_prefix_tokens=86,
+        cache_source="disk-text",
+        disk_cached_tokens=disk_tokens,
+        cached_tokens=disk_tokens,
+        prompt_tokens=88096,
+        prefill_tokens=88096 - disk_tokens,
+    )
+    compacted = _req(
+        seq=37,
+        agent_context_id="",
+        system_prefix_tokens=86,
+        cached_tokens=0,
+        prompt_tokens=157,
+        prefill_tokens=157,
+    )
+    report = evaluate_trace(snapshot, snapshot, [restore, compacted], [])
+    findings = [(f.req_seq, f.code) for f in report.violations]
+    assert ((37, "SHARED_SYSTEM_COLD_PREFILL") in findings) is shared_prefix_is_cached
+
+
 def test_catches_broken_state_transitions_and_checkpoint_bugs() -> None:
     start = ServerSnapshot(active_skill_frames=0)
     end = ServerSnapshot(active_skill_frames=1, skill_checkpoint_live_bytes=1234)

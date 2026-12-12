@@ -109,3 +109,11 @@ e il suggerimento 1024×576 produce un PNG verificato in 58,690 s, variante
 8 senza vittime. Conditioning 5,449 s, DiT 51,788 s e decode VAE 1,421 s.
 Il turno Flash successivo riusa 27 token e restituisce il codice ricordato.
 Exit 0. Metal hardware resta da verificare.
+
+> **Aggiornamento 2026-12-10**: la limitazione che impediva i formati 2K con
+> VAE untiled è stata risolta dall'introduzione del VAE decode/encode tiled
+> adattivo e del reclaim esperti compatibile con `EXPERT_POLICY=stable`
+> ([Orchestrazione adattiva della memoria](../architecture/adaptive-memory-orchestration.md),
+> [report 2026-12-10](adaptive-memory-orchestration-20261210.md)).
+> `ds4_qwen_image_job_admission_hint` valuta ora anche i piani VAE tiled prima
+> di suggerire riduzioni di geometria.

@@ -2,6 +2,20 @@
 
 Indice generato; non modificare a mano.
 
+## [Orchestrazione adattiva della memoria e caricamento on-demand dei pesi](adaptive-memory-orchestration.md)
+
+Ogni modello LLM, encoder vision, generatore/editor immagini, modello di
+
+- righe 9–48: **1. Principi vincolanti** — Ogni modello LLM, encoder vision, generatore/editor immagini, modello di
+- righe 49–72: **2. Contratto lifecycle esaustivo per famiglie LLM (`ds4_lifecycle_caps.h`)** — Le capability di lifecycle del motore (`can_trim_cache`, `can_park_session`,
+- righe 73–98: **3. Ciclo di vita vision on-demand (tutti i modelli e backend)** — Il percorso vision in ds4.c, ds4_image.c,
+- righe 99–126: **4. Reclaim esperti MoE e demotion `VRAM → RAM`** — Per tutti i modelli MoE tierizzati (`Qwen4-35B-A3B`, `Flash Next`,
+- righe 127–173: **5. Pianificazione adattiva, tiling VAE e handoff simmetrico della suite** — In ds4_qwen_image_vae.c e
+  - righe 129–153: **Pipeline Qwen-Image e futuri adapter ad alta risoluzione** — In ds4_qwen_image_vae.c e
+  - righe 154–173: **Handoff simmetrico della suite (`ds4_server_suite.inc`)** — In ds4_server_suite.inc:
+- righe 174–203: **6. Checklist per futuri modelli, adapter e backend** — Prima di integrare un nuovo modello LLM, un nuovo encoder vision, un nuovo
+- righe 204–216: **7. Stato di verifica hardware** — `Qwen4-35B-A3B-Q8_0` (`EXPERT_POLICY=stable`, `--ctx 65536`),
+
 ## [Revisione del client e dell'agente — 15 ottobre 2026](clean-code-client-review-20261015.md)
 
 `ProviderResponse.history_messages()` possiede la costruzione della history
@@ -361,25 +375,25 @@ l'engine conosce shape e modello; il backend possiede stream e allocazioni;
 
 ## [Servizio e client multimodale nativo](native-suite-client.md)
 
-`ds4-server-suite` è un target esplicito, selezionato dal launcher Qwen27
+`ds4-server-suite` è un target esplicito.
 
-- righe 8–31: **Avvio** — `ds4-server-suite` è un target esplicito, selezionato dal launcher Qwen27
-- righe 32–73: **SDK standard** — Un solo client e una sola base URL servono chat, immagini ed embedding:
-- righe 74–106: **Client tipizzato ExMekh** — `Client.native_suite()` usa il medesimo oggetto OpenAI di `LocalProvider`.
-- righe 107–135: **Tool e frontend** — `generate-image` è la capability registrata nel catalogo ExMekh.
-- righe 136–164: **Accettazione live della libreria e del frontend** — La suite completa usa la wheel installata nell'agente e un solo server reale,
-- righe 165–209: **Lifetime e osservabilità** — Il contratto del progresso image definisce SSE,
-- righe 210–221: **Geometria delle immagini** — Il client e il tool `generate-image` espongono due `ImageDimension` Literal
+- righe 8–30: **Avvio** — `ds4-server-suite` è un target esplicito.
+- righe 31–93: **SDK standard** — Un solo client e una sola base URL servono chat, immagini ed embedding:
+- righe 94–126: **Client tipizzato ExMekh** — `Client.native_suite()` usa il medesimo oggetto OpenAI di `LocalProvider`.
+- righe 127–155: **Tool e frontend** — `generate-image` è la capability registrata nel catalogo ExMekh.
+- righe 156–198: **Accettazione live della libreria e del frontend** — La suite completa usa la wheel installata nell'agente e un solo server reale,
+- righe 199–243: **Lifetime e osservabilità** — Il contratto del progresso image definisce SSE,
+- righe 244–255: **Geometria delle immagini** — Il client e il tool `generate-image` espongono due `ImageDimension` Literal
 
 ## [Suite nativa: build, streaming e accettazione](native-suite-release.md)
 
 Revisioni, dimensioni e SHA-256 sono nei manifest
 
 - righe 13–29: **Modelli e profili** — Revisioni, dimensioni e SHA-256 sono nei manifest
-- righe 30–87: **Preparazione offline e build** — Scaricare solo gli artefatti del manifest esplicito; il downloader verifica
-- righe 88–146: **Policy e misure** — Il planner valuta l'intera operazione, incluso il ritorno al LLM.
-- righe 147–190: **Ricette e accettazione** — La guida client contiene generazione, editing,
-- righe 191–236: **Pacchetto e recupero** — `tools/package_native_suite.py` copia eseguibile, codec nativi, indici,
+- righe 30–88: **Preparazione offline e build** — Scaricare solo gli artefatti del manifest esplicito; il downloader verifica
+- righe 89–157: **Policy e misure** — Il planner valuta l'intera operazione, incluso il ritorno al LLM, seguendo la
+- righe 158–203: **Ricette e accettazione** — La guida client contiene generazione, editing,
+- righe 204–249: **Pacchetto e recupero** — `tools/package_native_suite.py` copia eseguibile, codec nativi, indici,
 
 ## [Runtime e contesti della suite nativa](native-suite-runtime-lifecycle.md)
 
@@ -387,7 +401,8 @@ Il runtime possiede mutex ricorsivo, fence e teardown condiviso.
 
 - righe 8–48: **Proprietari e alternanza** — Il runtime possiede mutex ricorsivo, fence e teardown condiviso.
 - righe 49–78: **Inventario dello stato globale** — La classificazione si applica anche alle cache statiche interne alle funzioni:
-- righe 79–110: **Compatibilità e verifiche** — Per Metal e ROCm il riferimento runtime resta interno all'engine e non si
+- righe 79–111: **Compatibilità e verifiche** — Per Metal e ROCm il riferimento runtime resta interno all'engine e non si
+- righe 112–137: **Orchestrazione adattiva e contratti di memoria (aggiornamento 10 dicembre 2026)** — Le policy di residenza e handoff sono state unificate nella specifica
 
 ## [Revisione clean code di T11/T12](native-suite-t11-t12-clean-code-review-20261021.md)
 
@@ -488,6 +503,39 @@ The 2026-10-01 merge audit qualifies this
 - righe 70–92: **Frontend behavior** — Both `ds4` and `ds4-server` recognize the stable model ID
 - righe 93–118: **Test and oracle isolation** — `make test-qwen38` validates the pinned metadata snapshots, embedded and
 - righe 119–129: **CUDA runtime status** — The Qwen3.6 graph is reused, while Q3_K, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
+
+## [Qwen4-35B-A3B · preparazione e compatibilità](qwen4-35b-compatibility.md)
+
+Rilevazione del 4 dicembre 2026 su `feature/qwen4-35b`, creato dal commit
+
+- righe 11–48: **T00 · Ambiente e revisioni** — Rilevazione del 4 dicembre 2026 su `feature/qwen4-35b`, creato dal commit
+- righe 49–141: **T01 · Audit del codice Flash Next** — Al commit iniziale, il punto di ingresso `config_validate_qwen4_model` in ds4.c selezionava
+  - righe 101–120: **Riscontro degli header IQ4_XS** — Il lettore ggml del commit R02 ha aperto gli header dei due shard Unsloth
+  - righe 121–141: **Percorsi sperimentali già esaminati** — La ricerca locale sui percorsi sperimentali è fissata in
+- righe 142–145: **T02 · Oracle esterni** — Procedura, corpus, campi esportati e stato dei gate nel
+
+## [Qwen4-35B-A3B · Motore di memoria SSD/RAM/VRAM (M2: T15–T17)](qwen4-memory-engine.md)
+
+Misure acquisite sul commit `323ef94` con `ds4-bench --cuda` su
+
+- righe 9–19: **1. Confronto con sorgenti upstream e ricerca locale (pre-implementazione)** — Sezione strutturale; consultare il contenuto locale indicato.
+- righe 20–76: **2. Evidenze di profiling baseline (RTX 3090 `sm_86`, 22,4 GiB VRAM liberi, 42,5 GiB RAM disponibili, PCIe Gen4 ×2)** — Misure acquisite sul commit `323ef94` con `ds4-bench --cuda` su
+  - righe 25–40: **Località per dominio (512 prefill + 64 decode per dominio, 40 layer × 256 esperti)** — Sovrapposizione Jaccard media dei top-64 esperti tra domini (40 layer):
+  - righe 41–59: **Confronto trace multi-dominio (2048 prefill + 128 decode, 4 domini in sequenza)** — Simulazione su trace reale `multidomain.trace.csv` (esperti interi 3×860 KiB = 2,46 MiB):
+  - righe 60–76: **Misure live baseline sotto pressione (1024 ctx + 64 decode, 2 rep, 4 GiB VRAM esperti)** — Colli di bottiglia identificati direttamente dai numeri:
+- righe 77–95: **3. Approccio scelto per T15–T17** — Nessuna modifica alla matematica del router, alla quantizzazione o ai kernel aritmetici: tutti i logit devono rimanere **bit-identici** tra policy e modalità di memoria.
+- righe 96–107: **4. Implementazione finale e raffinamento post-profiling** — Sezione strutturale; consultare il contenuto locale indicato.
+  - righe 98–107: **Moduli aggiunti e aggiornati** — Sezione strutturale; consultare il contenuto locale indicato.
+- righe 108–126: **5. Verifica dei gate M2 (RTX 3090 `sm_86`, `UD-Q6_K_XL`)** — Sezione strutturale; consultare il contenuto locale indicato.
+- righe 127–144: **6. Estensione 2026-12-10: reclaim cooperativo sotto `EXPERT_POLICY=stable` e demotion `VRAM → RAM`** — L'evoluzione del reclaim multi-modello (suite nativa e vision) è specificata in
+
+## [Provenienza Qwen4-35B-A3B](qwen4-upstream-provenance.md)
+
+Il driver degli oracle
+
+- righe 3–9: **Codice originale della milestone M0** — Il driver degli oracle
+- righe 10–24: **Codice di produzione e attribuzioni preesistenti** — Il porting parte da ExMekh-core
+- righe 25–38: **Riferimenti tecnici** — Revisioni esatte, dimensioni e hash ·
 
 ## [Qwen3.6-27B Q4_K_S — Architettura completa, memoria ricorrente e quantizzazione](qwen_architecture.md)
 

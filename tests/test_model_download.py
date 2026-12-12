@@ -2,12 +2,17 @@
 """Offline downloader checks with small, genuinely hashed artifact fixtures."""
 import hashlib
 import os
-from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+from managed_assets import Artifact, PinnedStore
+
 Q2 = "DeepSeek-V4.1-Flash-Q2.gguf"
 Q4 = "DeepSeek-V4.1-Flash-Q4.gguf"
 PART1, PART2 = Q4 + ".part1", Q4 + ".part2"
@@ -16,15 +21,16 @@ QWEN_Q2 = "Qwen3.8-Flash-Next-Q2.gguf"
 QWEN_Q4 = "Qwen3.8-Flash-Next-Q4.gguf"
 QWEN27_VISION_REMOTE = "mmproj-F16.gguf"
 QWEN27_VISION = "mmproj-Qwen3.8-27B-F16.gguf"
-QWEN4_SHARD1_REMOTE = "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
-QWEN4_SHARD2_REMOTE = "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
-QWEN4_SHARD1 = "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
-QWEN4_SHARD2 = "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+QWEN4_SHARD1_REMOTE = "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
+QWEN4_SHARD2_REMOTE = "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
+QWEN4_SHARD1 = "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
+QWEN4_SHARD2 = "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
+QWEN4_Q6_SHARD2 = "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
 QWEN4_VISION_REMOTE = "mmproj-F16.gguf"
 QWEN4_VISION = "mmproj-Qwen4-35B-A3B-F16.gguf"
 ARTIFACTS = {
     QWEN27_VISION_REMOTE: (927607488, "cbb841a9ee0636b2ec172f5bb8df2ea8dfeb01e90fe7c6126581d662a0b4e43e"),
-    QWEN4_SHARD1_REMOTE: (30450999392, "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d"),
+    QWEN4_SHARD1_REMOTE: (38232743776, "6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04"),
     QWEN4_SHARD2_REMOTE: (21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
     QWEN4_VISION: (899283200, "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"),
     QWEN_Q2: (147207127040, "b1b93fa69aca5f187b0fb813aca8f3ec1beb5cf8cf0bd38cf041b93e0b6ccac9"),
@@ -55,6 +61,7 @@ class DownloadTests(unittest.TestCase):
         self.bin.mkdir()
         self.out = self.root / "gguf files"
         self.script = self.root / "download_model.sh"
+        (self.root / "tools").symlink_to(ROOT / "tools", target_is_directory=True)
         text = (ROOT / "download_model.sh").read_text()
         for name, (size, sha) in ARTIFACTS.items():
             data = payload(name)
@@ -71,10 +78,10 @@ import sys
 args = sys.argv[1:]
 assert args[0] == 'download'
 if args[1] == 'unsloth/Qwen4-35B-A3B-GGUF':
-    assert args[args.index('--revision') + 1] == '85a51187d937d87d799be9a10fa30732ee31432c'
+    assert args[args.index('--revision') + 1] == '9bf175881f7277a5721b020e78d42b0983b07cb1'
     assert args[2] in (
-        'UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf',
-        'UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf',
+        'Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf',
+        'Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf',
         'mmproj-F16.gguf',
     )
 elif args[2] == 'mmproj-F16.gguf':
@@ -83,21 +90,27 @@ elif args[2] == 'mmproj-F16.gguf':
 else:
     assert args[1] == ('antirez/qwen3.8-flash-next-gguf' if args[2].startswith('Qwen')
                        else 'antirez/deepseek-v4.1-flash-gguf')
+if log_path := os.environ.get('HF_LOG'):
+    with open(log_path, 'a', encoding='utf-8') as log:
+        log.write(args[2] + '\\n')
 if os.environ.get('FAIL_DOWNLOAD'):
     sys.exit(7)
 out = Path(args[args.index('--local-dir') + 1])
 dest = out / args[2]
 dest.parent.mkdir(parents=True, exist_ok=True)
-dest.write_bytes((args[2] + '\\n').encode())
+data = (args[2] + '\\n').encode()
+if args[2] == os.environ.get('CORRUPT_DOWNLOAD'):
+    data = bytes(len(data))
+dest.write_bytes(data)
 """)
         hf.chmod(0o755)
         self.env = dict(os.environ, HOME=str(self.root / "home"), HF_TOKEN="",
                         PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         DS4_GGUF_DIR=str(self.out))
 
-    def run_download(self, target, ok=True):
+    def run_download(self, target, ok=True, *, cwd=None):
         result = subprocess.run(["sh", str(self.script), target], env=self.env,
-                                text=True, capture_output=True, timeout=30)
+                                cwd=cwd, text=True, capture_output=True, timeout=30, check=False)
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
@@ -157,7 +170,7 @@ dest.write_bytes((args[2] + '\\n').encode())
         selected = self.root / "ds4flash.gguf"
         result = subprocess.run(
             ["sh", str(self.script), "qwen38-q2", "--no-link"],
-            env=self.env, text=True, capture_output=True, timeout=30)
+            env=self.env, text=True, capture_output=True, timeout=30, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(selected.resolve(), self.out / Q2)
         self.assertEqual((self.out / QWEN_Q2).read_bytes(), payload(QWEN_Q2))
@@ -227,14 +240,14 @@ dest.write_bytes((args[2] + '\\n').encode())
         self.run_download("ds41f-q4")
         self.assertEqual((self.out / Q4).read_bytes(), payload(Q4))
 
-    def test_qwen4_ud_q6_k_xl_shards_vision_and_disk_space(self):
-        out = self.run_download("qwen4-q6")
+    def test_qwen4_q8_0_shards_vision_and_disk_space(self):
+        out = self.run_download("qwen4-q8")
         self.assertIn("Verifying SHA-256", out)
         shard1 = self.out / QWEN4_SHARD1
         shard2 = self.out / QWEN4_SHARD2
         self.assertEqual(shard1.read_bytes(), payload(QWEN4_SHARD1_REMOTE))
         self.assertEqual(shard2.read_bytes(), payload(QWEN4_SHARD2_REMOTE))
-        self.assertFalse((self.out / "UD-Q6_K_XL").exists())
+        self.assertFalse((self.out / "Q8_0").exists())
         link = self.root / "ds4flash.gguf"
         self.assertEqual(link.resolve(), shard1)
         self.assertIn("Already downloaded", self.run_download("qwen4-35b"))
@@ -248,7 +261,7 @@ dest.write_bytes((args[2] + '\\n').encode())
 
         # Corrupt shard 2 must fail verification and leave no bad link update.
         shard2.write_bytes(b"x" * len(payload(QWEN4_SHARD2_REMOTE)))
-        self.assertIn("Checksum mismatch", self.run_download("qwen4-q6", ok=False))
+        self.assertIn("Checksum mismatch", self.run_download("qwen4-q8", ok=False))
 
         # Insufficient total disk space (even if enough for shard 1 alone) must
         # abort before downloading any shard.
@@ -261,19 +274,125 @@ dest.write_bytes((args[2] + '\\n').encode())
         )
         self.env["PYTHONPATH"] = str(self.bin)
         self.env["FAIL_DOWNLOAD"] = "1"
-        self.assertIn("Not enough disk space", self.run_download("qwen4-q6", ok=False))
+        self.assertIn("Not enough disk space", self.run_download("qwen4-q8", ok=False))
         self.assertFalse(shard1.exists())
         self.assertFalse(shard2.exists())
         del self.env["PYTHONPATH"]
         del self.env["FAIL_DOWNLOAD"]
+
+    def test_qwen4_q8_standalone_download_skips_optional_ple_import(self):
+        (self.root / "tools").unlink()
+        self.out.mkdir()
+        (self.out / QWEN4_Q6_SHARD2).write_bytes(payload(QWEN4_SHARD2_REMOTE))
+        hf_log = self.root / "hf.log"
+        self.env["HF_LOG"] = str(hf_log)
+
+        output = self.run_download("qwen4-q8")
+
+        self.assertNotIn("Traceback", output)
+        self.assertEqual(hf_log.read_text().splitlines(), [
+            QWEN4_SHARD1_REMOTE, QWEN4_SHARD2_REMOTE,
+        ])
+
+    def test_qwen4_q8_does_not_publish_corrupt_remote_shard(self):
+        self.env["CORRUPT_DOWNLOAD"] = QWEN4_SHARD2_REMOTE
+        output = self.run_download("qwen4-q8", ok=False)
+        self.assertIn("Checksum mismatch", output)
+        self.assertTrue((self.out / QWEN4_SHARD2_REMOTE).exists())
+        self.assertFalse((self.out / QWEN4_SHARD2).exists())
+        self.assertFalse((self.root / "ds4flash.gguf").exists())
+        del self.env["CORRUPT_DOWNLOAD"]
+        self.run_download("qwen4-q8")
+        self.assertEqual((self.out / QWEN4_SHARD2).read_bytes(), payload(QWEN4_SHARD2_REMOTE))
+        self.assertEqual((self.root / "ds4flash.gguf").resolve(), self.out / QWEN4_SHARD1)
+
+    def test_qwen4_q8_preflight_accounts_for_reflink(self):
+        self.out.mkdir()
+        (self.out / QWEN4_Q6_SHARD2).write_bytes(payload(QWEN4_SHARD2_REMOTE))
+        hf_log = self.root / "hf.log"
+        self.env["HF_LOG"] = str(hf_log)
+        self.env["PYTHONPATH"] = str(self.bin)
+        enough_for_backbone = len(payload(QWEN4_SHARD1_REMOTE))
+        (self.bin / "sitecustomize.py").write_text(
+            "import fcntl\nimport os\nimport shutil\nfrom collections import namedtuple\n"
+            "def clone(dst, operation, src):\n"
+            "    assert operation == 0x40049409\n"
+            "    os.pwrite(dst, os.pread(src, os.fstat(src).st_size, 0), 0)\n"
+            "fcntl.ioctl = clone\n"
+            "shutil.disk_usage = lambda _: namedtuple('usage', 'total used free')"
+            f"(1, 0, {enough_for_backbone})\n"
+        )
+
+        self.assertIn("Reused verified PLE shard", self.run_download("qwen4-q8"))
+        self.assertEqual(hf_log.read_text().splitlines(), [QWEN4_SHARD1_REMOTE])
+        self.assertEqual((self.out / QWEN4_SHARD2).read_bytes(), payload(QWEN4_SHARD2_REMOTE))
+
+    def test_qwen4_q8_reuses_verified_q6_ple_and_survives_source_removal(self):
+        self.out.mkdir(parents=True)
+        q6_ple = self.out / QWEN4_Q6_SHARD2
+        q6_ple.write_bytes(payload(QWEN4_SHARD2_REMOTE))
+        hf_log = self.root / "hf.log"
+        self.env["HF_LOG"] = str(hf_log)
+
+        # Run from an unrelated CWD to verify path resolution and link creation.
+        with tempfile.TemporaryDirectory() as other_cwd:
+            out = self.run_download("qwen4-q8", cwd=other_cwd)
+        self.assertIn("Reused verified PLE shard", out)
+        self.assertEqual(hf_log.read_text().splitlines(), [QWEN4_SHARD1_REMOTE])
+        shard2 = self.out / QWEN4_SHARD2
+        self.assertTrue(shard2.is_file() and not shard2.is_symlink())
+        self.assertEqual(shard2.read_bytes(), payload(QWEN4_SHARD2_REMOTE))
+        st_q6 = q6_ple.lstat()
+        st_q8_before = shard2.lstat()
+        self.assertNotEqual(st_q6.st_ino, st_q8_before.st_ino)
+        self.assertEqual(st_q8_before.st_nlink, 1)
+        ple_bytes = payload(QWEN4_SHARD2_REMOTE)
+        artifact = Artifact(QWEN4_SHARD2, "", len(ple_bytes), hashlib.sha256(ple_bytes).hexdigest())
+        store = PinnedStore(self.out)
+        self.assertTrue(store.inspect(artifact).installed)
+
+        # Removing the Q6 PLE source must leave Q8 shard 2 intact and ctime unchanged.
+        q6_ple.unlink()
+        st_q8_after = shard2.lstat()
+        self.assertEqual(st_q8_after.st_ino, st_q8_before.st_ino)
+        self.assertEqual(st_q8_after.st_ctime_ns, st_q8_before.st_ctime_ns)
+        self.assertTrue(store.inspect(artifact).installed)
+        self.assertIn("Already downloaded", self.run_download("qwen4-35b"))
+        self.assertEqual(hf_log.read_text().splitlines(), [QWEN4_SHARD1_REMOTE])
+
+        # A symlinked Q6 PLE must not be reused; download shard 2 instead.
+        shard2.unlink()
+        external = self.root / "external-ple.gguf"
+        external.write_bytes(payload(QWEN4_SHARD2_REMOTE))
+        q6_ple.symlink_to(external)
+        hf_log.unlink()
+        out = self.run_download("qwen4-q8")
+        self.assertNotIn("Reused verified PLE shard", out)
+        self.assertEqual(hf_log.read_text().splitlines(), [QWEN4_SHARD2_REMOTE])
+        self.assertTrue(shard2.is_file() and not shard2.is_symlink())
+
+        # A same-sized corrupt Q6 PLE must not be reused or modified; fall back to download.
+        shard2.unlink()
+        q6_ple.unlink()
+        corrupt = b"!" * len(payload(QWEN4_SHARD2_REMOTE))
+        q6_ple.write_bytes(corrupt)
+        hf_log.unlink()
+        out = self.run_download("qwen4-q8")
+        self.assertNotIn("Reused verified PLE shard", out)
+        self.assertEqual(hf_log.read_text().splitlines(), [QWEN4_SHARD2_REMOTE])
+        self.assertEqual(q6_ple.read_bytes(), corrupt)
+        self.assertEqual(shard2.read_bytes(), payload(QWEN4_SHARD2_REMOTE))
+        self.assertFalse((self.out / (QWEN4_SHARD2 + ".reuse.tmp")).exists())
 
     def test_help_and_invalid_target(self):
         help_text = self.run_download("--help")
         self.assertIn("ds41f-q2", help_text)
         self.assertIn("ds41f-q4", help_text)
         self.assertIn("ds41f-vision", help_text)
-        self.assertIn("qwen4-q6", help_text)
+        self.assertIn("qwen4-q8", help_text)
+        self.assertNotIn("qwen4-q6", help_text)
         self.assertIn("qwen4-vision", help_text)
+        self.assertIn("Unknown model", self.run_download("qwen4-q6", ok=False))
         self.assertIn("Unknown model", self.run_download("nonexistent", ok=False))
         self.assertFalse(self.out.exists())
 

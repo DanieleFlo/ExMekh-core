@@ -3,6 +3,10 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import pytest
+from exmekh_lib.core.agents.deep_agent import (
+    DeepAgentExecutionEvent,
+    DeepAgentExecutionEventType,
+)
 from exmekh_lib.core.models.assistant_message import FunctionCall, ToolCall
 
 from exmekh_agent.exmekh_bridge.agents.agent_runner import convert_to_exmekh_messages
@@ -97,17 +101,27 @@ def test_handler_failure_publishes_failed_skill_and_pending_root_tool() -> None:
         lambda node, action: skills.append((node, action)),
         None,
     )
-    skill = SkillNode()
-    tool = ToolEvent(tool_name="root", status="running")
-    handler.skill_stack.append(skill)
-    handler.active_tools[tool.invocation_key] = tool
+    handler.handle(_root_tool_start())
+    handler.restore_active_skills([SkillNode(path="/skill", depth=1)])
     handler.finish("error")
-    assert skills == [(skill, "error")]
-    assert tools == [tool]
-    assert tool.status == skill.status == "error"
-    assert not handler.active_tools
+    assert len(skills) == 1
+    failed_skill, action = skills[0]
+    assert action == failed_skill.status == tools[-1].status == "error"
+    assert tools[-1].tool_name == "root"
     handler.finish("error")
-    assert len(tools) == 1
+    assert len(tools) == 2
+
+
+def _root_tool_start() -> DeepAgentExecutionEvent:
+    return DeepAgentExecutionEvent(
+        type=DeepAgentExecutionEventType.TOOL_START,
+        depth=0,
+        skill_path="/",
+        history=[],
+        history_tree=[],
+        tool_name="root",
+        tool_call_id="root-call",
+    )
 
 
 def test_missing_tool_name_matches_id_instead_of_batch_order() -> None:
@@ -158,9 +172,7 @@ def test_handler_finish_updates_collected_tool_without_duplicating_it(
         collector.append_skill,
         None,
     )
-    event = ToolEvent(tool_name="root", event_type="tool_start", status="running")
-    collector.append_tool(event)
-    handler.active_tools[event.invocation_key] = event
+    handler.handle(_root_tool_start())
     handler.finish(status)
     message = collector.build_message(error="failed" if status == "error" else None)
     assert len(message.tool_events) == 1

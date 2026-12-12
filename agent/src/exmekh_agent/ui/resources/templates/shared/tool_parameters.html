@@ -1,0 +1,28 @@
+{%- macro fields(values) -%}
+<dl class="tool-parameter-fields">
+    {% for name, value in values.items() %}
+    <div class="tool-parameter-field">
+        <dt>{{ name }}</dt>
+        <dd>{{ render_value(value) }}</dd>
+    </div>
+    {% endfor %}
+</dl>
+{%- endmacro -%}
+
+{%- macro render_value(value) -%}
+    {%- if value is mapping and value -%}
+        {{ fields(value) }}
+    {%- elif value is sequence and value is not string and value -%}
+        <ol class="tool-parameter-list">
+            {% for item in value %}<li>{{ render_value(item) }}</li>{% endfor %}
+        </ol>
+    {%- elif value is boolean or value is none -%}
+        <span class="tool-parameter-tag">{{ 'true' if value is sameas true else 'false' if value is sameas false else 'null' }}</span>
+    {%- elif value is string -%}
+        <span class="tool-parameter-value">{{ value if value else '""' }}</span>
+    {%- else -%}
+        <span class="tool-parameter-value">{{ '{}' if value is mapping else '[]' if value is sequence else value }}</span>
+    {%- endif -%}
+{%- endmacro -%}
+
+{{- fields(arguments) -}}

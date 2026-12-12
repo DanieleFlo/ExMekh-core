@@ -6,6 +6,7 @@ hierarchical skill nodes, and multi-path reasoning block segmentation.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
 
@@ -61,9 +62,44 @@ class TurnStreamCollector:
         self._compactions: list[CompactionActivity] = []
         self._preparing_tool = False
 
+    def seed_from_message(
+        self,
+        preserved: ChatMessage,
+        *,
+        history_start: int | None = None,
+        image_content: Mapping[str, list[dict[str, Any]]] | None = None,
+    ) -> None:
+        """Initialize the collector from a rewound turn prefix before resuming."""
+        copied = preserved.model_copy(deep=True)
+        self.content_blocks = copied.content_blocks
+        self.current_content_block = None
+        self.reasoning_blocks = copied.reasoning_blocks
+        for block in self.reasoning_blocks:
+            block.finalize_timing()
+        self.current_reasoning_block = None
+        self.tools = copied.tool_events
+        self.skills = copied.skills
+        self.raw_history = copied.raw_history
+        self.skill_history_tree = copied.skill_history_tree
+        self.model_context = copied.model_context
+        self.context_usage = copied.context_usage
+        self.steering.seed(
+            copied.steering_messages,
+            copied.confirmed_steering_insertions(),
+            history_start=history_start
+            if history_start is not None
+            else copied.raw_history_start,
+            image_content=image_content,
+        )
+
     def observe_inference_timing(self, timing: InferenceTiming | None) -> bool:
         """Close the current block when generation enters tool arguments."""
-        preparing = timing is not None and timing.preparing_tool
+        has_active_sub_agent = any(tool.is_running_sub_agent for tool in self.tools)
+        preparing = (
+            timing is not None
+            and timing.preparing_tool
+            and not has_active_sub_agent
+        )
         entered_tool = preparing and not self._preparing_tool
         self._preparing_tool = preparing
         if entered_tool:

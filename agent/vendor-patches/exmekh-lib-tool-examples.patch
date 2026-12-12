@@ -1,0 +1,553 @@
+diff --git a/src/exmekh_lib/capabilities/deep-skill/deep-thinking.md b/src/exmekh_lib/capabilities/deep-skill/deep-thinking.md
+index 12e0d14..7aafa48 100644
+--- a/src/exmekh_lib/capabilities/deep-skill/deep-thinking.md
++++ b/src/exmekh_lib/capabilities/deep-skill/deep-thinking.md
+@@ -9,6 +9,7 @@ description: >-
+   <if-tool name="logic-check">Verify formal conclusions with Z3.</if-tool>
+   <if-tool name="logic-consistency">Check premise consistency.</if-tool>
+   <if-tool name="logic-counterexample">Find formal counterexamples.</if-tool>
++  Example to open this skill for a claim that needs checking `{}`
+ inherits-parent-tools: [inspect-file, read-file]
+ optional-sub-tools:
+   - search-web
+diff --git a/src/exmekh_lib/capabilities/deep-skill/file-processing.md b/src/exmekh_lib/capabilities/deep-skill/file-processing.md
+index 4bf9060..0456f7f 100644
+--- a/src/exmekh_lib/capabilities/deep-skill/file-processing.md
++++ b/src/exmekh_lib/capabilities/deep-skill/file-processing.md
+@@ -6,6 +6,7 @@ description: >-
+   <if-tool name="edit-file">Edit.</if-tool>
+   <if-tool name="new-file">Create.</if-tool>
+   <if-tool name="delete-file">Delete.</if-tool>
++  Example to open this skill before editing a workspace file `{}`
+ inherits-parent-tools: [inspect-file, read-file]
+ optional-sub-tools:
+   - edit-file
+@@ -56,9 +57,11 @@ Check per-path results and current state before retrying failures; earlier delet
+ </if-tool>
+ <if-tool name="edit-file" scope="direct">
+ `edit-file(edits)` changes existing text after inspect then read; both full results
+-must remain visible for unchanged content. Follow the literal document syntax in its
+-parameter documentation. Old text starts at a physical line boundary, includes indentation
+-and occurs once globally; all selections use the initial snapshot and must not overlap.
++must remain visible for unchanged content. {{config.FILE_EDITING.marker_guidance}}
++To replace or remove a whole line, copy its full text and newline into the old
++selection. Omit the line-number labels from `read-file`.
++Old text starts at a physical line boundary, includes indentation and occurs once
++globally. All selections use the initial snapshot and must not overlap.
+ Reinspect/reread after changes. Validation errors prevent writes; a later filesystem
+ error can leave earlier files committed, so check reported effects before retrying.
+ </if-tool>
+diff --git a/src/exmekh_lib/capabilities/exit-tool/finish/main.py b/src/exmekh_lib/capabilities/exit-tool/finish/main.py
+index 43b0150..65d5102 100644
+--- a/src/exmekh_lib/capabilities/exit-tool/finish/main.py
++++ b/src/exmekh_lib/capabilities/exit-tool/finish/main.py
+@@ -1,5 +1,6 @@
+ from exmekh_lib.config.capabilities import CAPABILITY_FORMAT, CAPABILITY_TEXT
+ from exmekh_lib.config.runtime import RUNTIME
++from exmekh_lib.config.tool_examples import with_tool_examples
+ from exmekh_lib.core.agents.exit_tool.data import ExitToolData
+ from exmekh_lib.core.agents.exit_tool.decorator import exit_tool
+ 
+@@ -7,7 +8,9 @@ from exmekh_lib.core.agents.exit_tool.decorator import exit_tool
+ @exit_tool(
+     name=RUNTIME.exit_tool_name,
+     instructions_path=CAPABILITY_FORMAT.exit_tool_instructions_filename,
+-    description=CAPABILITY_TEXT.exit_tool_description,
++    description=with_tool_examples(
++        RUNTIME.exit_tool_name, CAPABILITY_TEXT.exit_tool_description
++    ),
+ )
+ def exit_agent(text: str, items: list[str]) -> ExitToolData:
+     return ExitToolData(text=text, items=items)
+diff --git a/src/exmekh_lib/capabilities/tools/call_sub_agent/sub_agent_tool.py b/src/exmekh_lib/capabilities/tools/call_sub_agent/sub_agent_tool.py
+index bfc32d9..8818bfa 100644
+--- a/src/exmekh_lib/capabilities/tools/call_sub_agent/sub_agent_tool.py
++++ b/src/exmekh_lib/capabilities/tools/call_sub_agent/sub_agent_tool.py
+@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Annotated, Any
+ from xml.etree.ElementTree import Element, SubElement
+ 
+ from exmekh_lib.config.runtime import RUNTIME
++from exmekh_lib.config.tool_examples import sub_agent_example
+ from exmekh_lib.core.agents.tools.deep_tool import DeepTool
+ from exmekh_lib.utils.xml import append_text_element, render_xml
+ 
+@@ -52,8 +53,9 @@ class SubAgentTool(DeepTool):
+             append_text_element(agent, "name", name)
+             append_text_element(agent, "description", descriptions.get(name, ""))
+         xml = render_xml(agents)
++        example = sub_agent_example(self._child_names[0])
+         return RUNTIME.sub_agent_catalog_description.format(
+-            description=RUNTIME.call_sub_agent_description,
++            description=f"{RUNTIME.call_sub_agent_description} {example}",
+             names=", ".join(self._child_names),
+             catalog=xml,
+         )
+diff --git a/src/exmekh_lib/config/file_editing.py b/src/exmekh_lib/config/file_editing.py
+index 9fa5192..088c536 100644
+--- a/src/exmekh_lib/config/file_editing.py
++++ b/src/exmekh_lib/config/file_editing.py
+@@ -8,6 +8,13 @@ from dataclasses import dataclass
+ 
+ from exmekh_lib.config.default_capabilities import DEFAULT_CAPABILITIES
+ 
++EDIT_MARKER_GUIDANCE = (
++    "Use the self-closing <exmekh_edit .../> and <exmekh_new_text .../> markers. "
++    "End the argument at the end of the replacement, or at the separator for an empty replacement. "
++    "Do not append </exmekh_new_text> or </exmekh_edit> as delimiters; "
++    "they would be written into the file as literal text."
++)
++
+ 
+ @dataclass(frozen=True, slots=True)
+ class FileEditingSettings:
+@@ -42,12 +49,16 @@ class FileEditingSettings:
+         "old_text does not start at a physical line boundary, including indentation."
+     )
+     conflict_error: str = "Edits of the same canonical file must use the initial snapshot without overlapping selections."
++    marker_guidance: str = EDIT_MARKER_GUIDANCE
+     document_description: str = (
+         'One string: <exmekh_edit path="file.txt" id="123" />old text'
+         '<exmekh_new_text id="123"/>new text. The server supplies the opening ID; '
+         "copy it into the separator; omit IDs only for unambiguous framing. "
+         "Bodies are exact literal text: preserve whitespace/newlines; no entity or CDATA decoding. "
+         "Append edits with fresh IDs; new text ends at the next opening or string end. "
++        f"{EDIT_MARKER_GUIDANCE} "
++        "To replace or remove a whole line, include its full text and newline in the old selection. "
++        "Omit line-number labels. "
+         "Empty new text removes the selection, not the file. Insert by retaining an anchor "
+         "in new text. Empty old text requires an existing empty file. No command tags."
+     )
+@@ -152,6 +163,7 @@ class FileEditingSettings:
+             "Replace literal selections in existing text files. Requires visible inspect then read "
+             "of unchanged content. Select unique text from line start, including indentation; "
+             "initial-snapshot selections cannot overlap. Rejected resources prevent writes. "
++            f"{self.marker_guidance} "
+             f'<if-tool name="{DEFAULT_CAPABILITIES.new_file}" scope="selected">'
+             f"Use {DEFAULT_CAPABILITIES.new_file} to create a file.</if-tool> "
+             f'<if-tool name="{DEFAULT_CAPABILITIES.delete_file}" scope="selected">'
+@@ -166,7 +178,7 @@ class FileEditingSettings:
+ 
+     argument_guidance: str = (
+         "Supply one literal two-marker edits string. Inspect and read existing files "
+-        "first."
++        f"first. {EDIT_MARKER_GUIDANCE}"
+     )
+ 
+     @property
+diff --git a/src/exmekh_lib/core/agents/capabilities/tool_composer.py b/src/exmekh_lib/core/agents/capabilities/tool_composer.py
+index e27cccb..f74a76c 100644
+--- a/src/exmekh_lib/core/agents/capabilities/tool_composer.py
++++ b/src/exmekh_lib/core/agents/capabilities/tool_composer.py
+@@ -2,6 +2,7 @@ from __future__ import annotations
+ 
+ from collections.abc import Sequence
+ 
++from exmekh_lib.config.tool_examples import with_tool_examples
+ from exmekh_lib.core.agents.capabilities.contracts import apply_runtime_contract
+ from exmekh_lib.core.agents.capabilities.defaults import DefaultCapabilities
+ from exmekh_lib.core.models.tool import Tool
+@@ -21,16 +22,25 @@ class _DefaultToolComposer:
+ 
+     def compose_runtime_tool(self, tool: Tool) -> Tool | None:
+         if self._defaults is None:
+-            return tool
++            return self._with_examples(tool)
+         name = tool.get_name()
+         if not self._defaults.includes(name):
+             return None
+         replacement = self._defaults.tool_override(name)
+-        if replacement is not None:
+-            replacement = apply_runtime_contract(replacement)
+-        composed = self.apply_hooks(tool if replacement is None else replacement)
++        selected = (
++            self._with_examples(tool)
++            if replacement is None
++            else apply_runtime_contract(replacement)
++        )
++        composed = self.apply_hooks(selected)
+         return composed.with_execution_policy_of(tool)
+ 
++    @staticmethod
++    def _with_examples(tool: Tool) -> Tool:
++        description = tool.get_description_template()
++        documented = with_tool_examples(tool.get_name(), description)
++        return tool if documented == description else tool.with_description(documented)
++
+     def compose_runtime_tools(self, tools: Sequence[Tool]) -> tuple[Tool, ...]:
+         composed = []
+         for tool in tools:
+diff --git a/src/exmekh_lib/core/agents/tools/deep_tools.py b/src/exmekh_lib/core/agents/tools/deep_tools.py
+index be5b197..c6a6c84 100644
+--- a/src/exmekh_lib/core/agents/tools/deep_tools.py
++++ b/src/exmekh_lib/core/agents/tools/deep_tools.py
+@@ -8,6 +8,7 @@ from typing import Final
+ 
+ from exmekh_lib.config.agent_text import AGENT_TEXT
+ from exmekh_lib.config.capabilities import CAPABILITY_FORMAT
++from exmekh_lib.config.tool_examples import with_tool_examples
+ from exmekh_lib.core.agents.tools.decorator import (
+     ToolDefinition,
+     ToolFunction,
+@@ -104,8 +105,14 @@ class DeepTools:
+                     )
+                 )
+ 
++            name = definition.name or tool_path.name
++            if (
++                tool_path.parent.parent.resolve()
++                == CAPABILITY_FORMAT.bundled_root.resolve()
++            ):
++                description = with_tool_examples(name, description)
+             return DeepTool(
+-                function, self._work_root, name=definition.name or tool_path.name
++                function, self._work_root, name=name, description=description
+             )
+         except Exception:
+             self._module_importer.unload_module(tool_path)
+diff --git a/src/exmekh_lib/config/tool_examples.py b/src/exmekh_lib/config/tool_examples.py
+new file mode 100644
+index 0000000..17f4c52
+--- /dev/null
++++ b/src/exmekh_lib/config/tool_examples.py
+@@ -0,0 +1,209 @@
++"""Native argument examples for the tools distributed with the harness."""
++
++import json
++
++from .default_capabilities import DEFAULT_CAPABILITIES as NAMES
++
++_EXAMPLES: dict[str, tuple[tuple[str, dict[str, object]], ...]] = {
++    NAMES.bash: (
++        ("show the working directory", {"command": "pwd"}),
++        (
++            "start a command and keep its returned IDs",
++            {"command": "python -m pytest -q", "execution_mode": "background"},
++        ),
++    ),
++    NAMES.calculate: (
++        (
++            "differentiate with respect to x",
++            {"operation": "differentiate", "expression": "x**3 + 2*x", "variable": "x"},
++        ),
++        (
++            "evaluate a definite integral",
++            {
++                "operation": "integrate",
++                "expression": "x**2",
++                "lower_bound": "0",
++                "upper_bound": "1",
++            },
++        ),
++    ),
++    NAMES.control_tool_execution: (
++        (
++            "wait using the real tool-call ID from the launch response",
++            {"tool_call_id": "call_example", "action": "wait", "wait_seconds": 10},
++        ),
++    ),
++    NAMES.date_time: (
++        (
++            "check the current time in Rome",
++            {"operation": "now", "timezone": "Europe/Rome"},
++        ),
++        (
++            "convert an ISO timestamp with an offset",
++            {
++                "operation": "convert",
++                "value": "2026-01-15T12:00:00+00:00",
++                "timezone": "Europe/Rome",
++            },
++        ),
++    ),
++    NAMES.delete_file: (
++        (
++            "delete a known disposable workspace file",
++            {"paths": ["scratch/preview.txt"]},
++        ),
++    ),
++    NAMES.edit_file: (
++        (
++            "replace a line after inspect and read, using the supplied ID during an interactive edit",
++            {
++                "edits": '<exmekh_edit path="settings.py" id="123"/>enabled = False\n<exmekh_new_text id="123"/>enabled = True\n'
++            },
++        ),
++        (
++            "remove a complete line by leaving the replacement empty",
++            {
++                "edits": '<exmekh_edit path="settings.py" id="123"/>obsolete = True\n<exmekh_new_text id="123"/>'
++            },
++        ),
++    ),
++    NAMES.exit_agent: (
++        (
++            "return a concise result to the caller",
++            {"text": "The file was checked and the tests passed.", "items": []},
++        ),
++    ),
++    NAMES.generate_image: (
++        (
++            "generate an original image",
++            {
++                "prompt": "A watercolor illustration of a red teapot on a wooden table",
++                "width": 1024,
++                "height": 1024,
++            },
++        ),
++    ),
++    NAMES.get_execution_history: (("review recent executions", {"limit": 5}),),
++    NAMES.inspect_file: (
++        ("get the read plan for a file", {"path": "src/settings.py"}),
++        (
++            "find a named region before reading it",
++            {"path": "src/settings.py", "query": "load_settings"},
++        ),
++    ),
++    NAMES.interact_web_page: (
++        (
++            "scroll a public page and inspect the resulting AST",
++            {
++                "url": "https://example.com/",
++                "actions": [{"kind": "scroll", "delta_y": 400}],
++                "output_mode": "ast",
++            },
++        ),
++    ),
++    NAMES.logic_check: (
++        (
++            "check whether the conclusion follows",
++            {
++                "variables": {"P": "Bool", "Q": "Bool"},
++                "premises": [
++                    {"var": "P"},
++                    {"op": "implies", "left": {"var": "P"}, "right": {"var": "Q"}},
++                ],
++                "conclusion": {"var": "Q"},
++            },
++        ),
++    ),
++    NAMES.logic_consistency: (
++        (
++            "check whether two bounds are compatible",
++            {
++                "variables": {"x": "Int"},
++                "premises": [
++                    {"op": ">=", "left": {"var": "x"}, "right": {"const": 3}},
++                    {"op": "<", "left": {"var": "x"}, "right": {"const": 5}},
++                ],
++            },
++        ),
++    ),
++    NAMES.logic_counterexample: (
++        (
++            "find an integer refuting a proposed bound",
++            {
++                "variables": {"x": "Int"},
++                "premises": [{"op": ">=", "left": {"var": "x"}, "right": {"const": 0}}],
++                "conclusion": {"op": ">", "left": {"var": "x"}, "right": {"const": 0}},
++            },
++        ),
++    ),
++    NAMES.new_file: (
++        (
++            "create a text file in an existing directory",
++            {"document": '<new-exmekh-file path="notes.txt"/>First line\n'},
++        ),
++        (
++            "create the parent before its file",
++            {
++                "document": '<new-exmekh-dir path="scratch"/><new-exmekh-file path="scratch/notes.txt"/>First line\n'
++            },
++        ),
++    ),
++    NAMES.read_file: (
++        (
++            "read two physical lines listed in the visible inspection report",
++            {"path": "src/settings.py", "start_index": 3, "end_index": 4},
++        ),
++        (
++            "read an image attachment",
++            {"path": "images/preview.png", "start_index": 0, "end_index": 0},
++        ),
++    ),
++    NAMES.read_tool_output: (
++        (
++            "read an output using its real saved output ID",
++            {"output_id": "saved_output_example"},
++        ),
++    ),
++    NAMES.read_web_page: (
++        (
++            "read a known public page",
++            {"url": "https://example.com/", "output_mode": "markdown"},
++        ),
++    ),
++    NAMES.search_tool_outputs: (
++        (
++            "find a saved test result and use the ID it returns",
++            {"query": "tests passed", "tool_name": "bash", "limit": 5},
++        ),
++    ),
++    NAMES.search_web: (
++        (
++            "find primary documentation",
++            {"query": "Python pathlib official documentation", "max_results": 3},
++        ),
++    ),
++}
++
++
++def _argument_example(context: str, arguments: dict[str, object]) -> str:
++    encoded = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
++    return f"Example to {context} `{encoded}`"
++
++
++def with_tool_examples(name: str, description: str) -> str:
++    return "\n".join(
++        (
++            description,
++            *(
++                _argument_example(context, args)
++                for context, args in _EXAMPLES.get(name, ())
++            ),
++        )
++    )
++
++
++def sub_agent_example(name: str) -> str:
++    return _argument_example(
++        "delegate a concrete task to an available child",
++        {"sub_agent": name, "text": "Summarize the test failures."},
++    )
+diff --git a/tests/core/agents/capabilities/test_tool_examples.py b/tests/core/agents/capabilities/test_tool_examples.py
+new file mode 100644
+index 0000000..d8e10f6
+--- /dev/null
++++ b/tests/core/agents/capabilities/test_tool_examples.py
+@@ -0,0 +1,126 @@
++"""Verify native argument examples in the scopes where models can use them."""
++
++import json
++import re
++from xml.etree import ElementTree as ET
++
++import pytest
++
++from exmekh_lib.config.capabilities import CAPABILITY_FORMAT
++from exmekh_lib.config.tool_examples import with_tool_examples
++from exmekh_lib.core.agents.capabilities.default_catalog import (
++    DEFAULT_CAPABILITY_CATALOG,
++)
++from exmekh_lib.core.agents.deep_agent.deep_agent import DeepAgent
++from exmekh_lib.core.agents.node import DefaultCapabilities, Node
++from exmekh_lib.core.file_inspection.editing import (
++    approve_edit,
++    edit_files,
++    file_edit_context,
++)
++from exmekh_lib.core.file_inspection.reading import file_read_context, read_file
++from exmekh_lib.core.models.assistant_message import AssistantMessage
++from exmekh_lib.core.models.edit_document import EditDocument
++from exmekh_lib.core.models.tool_message import ToolMessage
++from tests.core.agents.node.steering_support import call, tool_reply
++from tests.core.agents.node.test_node import SequenceProvider
++from tests.file_inspection_support import inspect_file
++
++
++def examples(description):
++    return [
++        json.loads(value)
++        for value in re.findall(r"Example to [^`]+ `([^`]+)`", description)
++    ]
++
++
++@pytest.mark.parametrize("parameter_descriptions_in_schema", [False, True])
++def test_all_builtin_calls_show_examples_to_the_model(
++    tmp_path, parameter_descriptions_in_schema
++):
++    handoff = {"text": "Checked the available tools.", "items": []}
++    provider = SequenceProvider(
++        [
++            tool_reply(call("file-processing", call_id="open-files")),
++            tool_reply(call("exit_agent", handoff, "close-files")),
++            tool_reply(call("deep-thinking", call_id="open-thinking")),
++            tool_reply(call("exit_agent", handoff, "close-thinking")),
++            AssistantMessage("done"),
++        ]
++    )
++    root = Node(
++        name_hds="main",
++        children=[
++            Node(
++                name_hds="quick",
++                default_capabilities=DefaultCapabilities(include={"quick"}),
++            )
++        ],
++        default_capabilities=DefaultCapabilities(include={"main"}),
++    )
++    agent = DeepAgent(
++        provider=provider,
++        node=root,
++        work_root=tmp_path,
++        parameter_descriptions_in_schema=parameter_descriptions_in_schema,
++    )
++    assert agent.run("Review the available tools").get_message() == "done"
++
++    documented = set()
++    for request in provider.requests:
++        scope = request.get_extra()["agentic"]
++        allowed = {*scope["allowed_tools"], *scope["allowed_skills"]}
++        scoped_descriptions = {}
++        tag = CAPABILITY_FORMAT.catalog_tag
++        for message in request.get_messages():
++            if not isinstance(message, ToolMessage):
++                continue
++            match = re.search(rf"<{tag}>.*?</{tag}>", message.get_message(), re.DOTALL)
++            if match is not None:
++                catalog = ET.fromstring(match.group())
++                for entry in catalog.findall("./sub-tools/tool"):
++                    scoped_descriptions[entry.attrib["name"]] = entry.text or ""
++        for tool in request.get_tools().get_tools():
++            name = tool.get_name()
++            if name not in allowed:
++                continue
++            description = scoped_descriptions.get(name, tool.get_description())
++            native_examples = examples(description)
++            assert 1 <= len(native_examples) <= 2, (name, description)
++            for arguments in native_examples:
++                tool.get_signature().bind(**arguments)
++            if name == "call_sub_agent":
++                assert native_examples[0]["sub_agent"] == "quick"
++            if name == "edit-file":
++                assert (
++                    "Do not append </exmekh_new_text> or </exmekh_edit>" in description
++                )
++            documented.add(name)
++
++    assert documented == {
++        name
++        for name, entry in DEFAULT_CAPABILITY_CATALOG.items()
++        if entry.kind != "hds"
++    }
++
++
++@pytest.mark.parametrize(
++    ("example_index", "expected"), [(0, "enabled = True\n"), (1, "")]
++)
++def test_edit_example_writes_only_the_replacement(tmp_path, example_index, expected):
++    description = with_tool_examples("edit-file", "Replace literal file text.")
++    document = examples(description)[example_index]["edits"]
++    (element,) = EditDocument.parse(document).elements
++    target = tmp_path / element.path
++    untouched = "keep = 1\n"
++    target.write_text(element.old_text + untouched)
++
++    inspection = inspect_file(tmp_path, element.path)
++    with file_read_context((inspection.evidence,)):
++        read = read_file(tmp_path, element.path, 1, 1)
++    evidence = (inspection.evidence, read.evidence)
++    approval = approve_edit(tmp_path, element.path, evidence)
++    with file_edit_context((approval,), evidence):
++        assert edit_files(tmp_path, document)["ok"]
++
++    assert target.read_text() == expected + untouched

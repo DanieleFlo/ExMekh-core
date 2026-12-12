@@ -1,5 +1,5 @@
 /* Real-model mixed prefill/decode replay, including the sparse boundary.
- * Usage: test_qwen4_prefill MODEL PROMPT [MAX_CONTEXT [DUMP_DIRECTORY]] */
+ * Usage: test_qwen4_prefill [--target-only] MODEL PROMPT [MAX_CONTEXT [DUMP_DIRECTORY]] */
 #define _POSIX_C_SOURCE 200809L
 #include "../ds4.h"
 #include <assert.h>
@@ -34,8 +34,13 @@ static void sync_prefix(ds4_session *s, ds4_tokens *tokens, int n) {
 }
 
 int main(int argc, char **argv) {
+    const bool target_only = argc > 1 && strcmp(argv[1], "--target-only") == 0;
+    if (target_only) {
+        --argc;
+        ++argv;
+    }
     if (argc < 3 || argc > 5) {
-        fprintf(stderr, "Usage: %s MODEL PROMPT [MAX_CONTEXT [DUMP_DIRECTORY]]\n", argv[0]);
+        fprintf(stderr, "Usage: test_qwen4_prefill [--target-only] MODEL PROMPT [MAX_CONTEXT [DUMP_DIRECTORY]]\n");
         return 1;
     }
     char *end = NULL;
@@ -49,7 +54,7 @@ int main(int argc, char **argv) {
     assert(text && fread(text, 1, bytes, fp) == (size_t)bytes);
     fclose(fp);
     ds4_engine_options opt = {.model_path = argv[1], .context_size = (int)max+8,
-        .prefill_chunk = 1024, .glm_mtp = true, .dspark_exact_sampling = true,
+        .prefill_chunk = 1024, .glm_mtp = !target_only, .dspark_exact_sampling = true,
 #ifdef __APPLE__
         .backend = DS4_BACKEND_METAL
 #else

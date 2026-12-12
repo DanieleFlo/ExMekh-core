@@ -143,7 +143,7 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     title(fp, c, "Model And Runtime");
     opt(fp, c, "-m, --model FILE", "GGUF model path. Qwen: Qwen3.8-27B-UD-Q4_K_S. Default: ds4flash.gguf");
     if (tool == DS4_HELP_DS4) {
-        opt(fp, c, "--ple FILE", "Inspect Qwen4-35B-A3B UD-Q6_K_XL with a separate Q8_0 embedding table.");
+        opt(fp, c, "--ple FILE", "Use a separate Q8_0 embedding table with Qwen4-35B-A3B.");
     }
     if (tool == DS4_HELP_DS4 || tool == DS4_HELP_SERVER) {
         opt(fp, c, "--vision FILE", "Vision encoder GGUF for the selected model.");

@@ -3244,7 +3244,7 @@ static void model_attach_qwen4_ple(ds4_model *m, const char *path, bool explicit
     if (side.n_tensors != 1 || !ds4_streq(side.tensors[0].name, "per_layer_token_embd.weight"))
         ds4_die("Qwen4 PLE shard must contain only per_layer_token_embd.weight");
     if (side.tensors[0].type != DS4_TENSOR_Q8_0)
-        ds4_die("Qwen4-35B-A3B UD-Q6_K_XL requires a Q8_0 PLE table");
+        ds4_die("Qwen4-35B-A3B requires a Q8_0 PLE table");
     model_validate_qwen4_storage(&side);
     model_validate_qwen4_ple_split(&side, explicit_path, total);
     /* Standalone PLE files can omit model metadata. Compare it when supplied. */
@@ -3289,7 +3289,7 @@ static void model_open_qwen4_35b_ple(ds4_model *m, const char *path, const char 
     const bool have_index = model_get_split_u16(m, "split.no", &index);
     if (index != 0) ds4_die("open the first Qwen4 GGUF shard, numbered 00001");
     if (!have_index || !model_get_split_u16(m, "split.count", &count) || count != 2)
-        ds4_die("Qwen4-35B-A3B UD-Q6_K_XL requires a backbone and one PLE shard");
+        ds4_die("Qwen4-35B-A3B requires a backbone and one PLE shard");
 
     int total = 0;
     if (!model_get_token_id(m, "split.tensors.count", &total) ||
@@ -3330,10 +3330,10 @@ static void model_open_with_ple(ds4_model *m, const char *path, const char *ple_
         if (ple_path && !qwen4_35b) ds4_die("--ple requires a Qwen4-35B-A3B GGUF backbone");
         if (qwen4_35b) {
             /* GGUF general.file_type uses llama_ftype, not the tensor type. */
-            enum { QWEN4_GGUF_MOSTLY_Q6_K = 18 };
+            enum { QWEN4_GGUF_MOSTLY_Q8_0 = 7 };
             uint32_t file_type = 0;
-            if (!model_get_u32(m, "general.file_type", &file_type) || file_type != QWEN4_GGUF_MOSTLY_Q6_K)
-                ds4_die("Qwen4-35B-A3B requires the Unsloth UD-Q6_K_XL GGUF");
+            if (!model_get_u32(m, "general.file_type", &file_type) || file_type != QWEN4_GGUF_MOSTLY_Q8_0)
+                ds4_die("Qwen4-35B-A3B requires the Unsloth Q8_0 GGUF");
             model_validate_qwen4_storage(m);
             model_open_qwen4_35b_ple(m, path, ple_path);
             prefetch_cpu = false;
@@ -6103,11 +6103,10 @@ static bool weights_qwen4_layer_has_required(const ds4_layer_weights *l, uint32_
     return true;
 }
 
-/* Dense Qwen projections: Q8_0, F16 or F32, plus BF16 and Q4_0 from the upstream GGUF. */
+/* Q4_0 dense projections are used by other Qwen4-family GGUFs. */
 static bool tensor_type_is_qwen4_dense(uint32_t type) {
     return type == DS4_TENSOR_Q8_0 || type == DS4_TENSOR_F16 || type == DS4_TENSOR_F32 ||
-           type == DS4_TENSOR_BF16 || type == DS4_TENSOR_Q4_0 ||
-           (ds4_model_is_qwen4_35b() && tensor_type_is_dense_quant(type));
+           type == DS4_TENSOR_BF16 || (type == DS4_TENSOR_Q4_0 && !ds4_model_is_qwen4_35b());
 }
 
 static void tensor_expect_qwen4_dense_layout(
@@ -6126,8 +6125,7 @@ static void tensor_expect_qwen4_expert_layout(
     if (!t) ds4_die("internal error: missing tensor while validating layout");
     if (!tensor_is_routed_expert_type(t->type) &&
         t->type != DS4_TENSOR_F16 && t->type != DS4_TENSOR_F32 &&
-        t->type != DS4_TENSOR_Q4_0 &&
-        !(ds4_model_is_qwen4_35b() && tensor_type_is_qwen4_dense(t->type))) {
+        t->type != DS4_TENSOR_Q4_0) {
         fprintf(stderr, "ds4: routed expert tensor %.*s has unsupported type %u\n",
                 (int)t->name.len, t->name.ptr, t->type);
         exit(1);
@@ -6248,9 +6246,8 @@ static void weights_validate_qwen4_layout(
             exit(1);
         }
         if (ds4_model_is_qwen4_35b()) {
-            const uint32_t type = ds4_qwen4_layer_is_nextn(il) ? DS4_TENSOR_Q8_0 : DS4_TENSOR_Q6_K;
-            if (l->ffn_gate_exps->type != type || l->ffn_down_exps->type != type) {
-                fprintf(stderr, "ds4: layer %u has incompatible UD-Q6_K_XL expert tensor types\n", il);
+            if (l->ffn_gate_exps->type != DS4_TENSOR_Q8_0 || l->ffn_down_exps->type != DS4_TENSOR_Q8_0) {
+                fprintf(stderr, "ds4: layer %u requires Q8_0 routed expert tensors\n", il);
                 exit(1);
             }
         }
@@ -43824,6 +43821,7 @@ struct ds4_engine {
     bool mtp_ready;
     bool vision_ready;
     bool vision_map_ready;
+    uint32_t vision_batch_depth;
     bool share_session_prefill_workspace;
 #ifndef DS4_NO_GPU
     bool shared_prefill_workspace_ready;
@@ -60239,15 +60237,17 @@ static bool qwen4_prepare_cuda_weights(const ds4_model *model, const ds4_weights
             model->map, model->size, offsets, sizes, count, expert_min, expert_max);
     free(offsets); free(sizes);
     if (!ready) return false;
+    uint32_t active_layers = DS4_N_LAYER;
+    if (!mtp && ds4_model_is_qwen4_35b()) active_layers -= DS4_N_NEXTN_PREDICT;
     ds4_gpu_qwen4_expert_layout layouts[DS4_MAX_LAYER] = {{0}};
-    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+    for (uint32_t il = 0; il < active_layers; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         layouts[il] = (ds4_gpu_qwen4_expert_layout){l->ffn_gate_exps->abs_offset,
             l->ffn_up_exps->abs_offset, l->ffn_down_exps->abs_offset,
             l->ffn_gate_exps->type, l->ffn_down_exps->type,
             DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_FF_EXP};
     }
-    return ds4_gpu_qwen4_runtime_prepare(model->map, model->size, layouts, DS4_N_LAYER,
+    return ds4_gpu_qwen4_runtime_prepare(model->map, model->size, layouts, active_layers,
                                           cap_tokens, mtp ? DS4_N_NEXTN_PREDICT : 0u) != 0;
 }
 #endif
@@ -61557,12 +61557,13 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
          * Flush keeps the same ordered queue and retains pending buffers;
          * end_commands below waits for both batches before inputs are reused. */
         if (ok && il + 1u == flush_layer) ok = ds4_gpu_flush_commands() != 0;
-        if (!ok) fprintf(stderr, "ds4: Flash layer %u failed (pos=%u rows=%u)\n", il, pos0, T);
+        if (!ok) fprintf(stderr, "ds4: %s layer %u failed (pos=%u rows=%u)\n",
+                         DS4_MODEL_SHAPE_NAME, il, pos0, T);
     }
     if (prof_on) {
-        fprintf(stderr, "ds4: Qwen3.8 prefill stage ms/chunk (pos=%u T=%u ok=%d): "
+        fprintf(stderr, "ds4: %s prefill stage ms/chunk (pos=%u T=%u ok=%d): "
                 "ple %.1f hc_attn %.1f gdn %.1f attn %.1f hc_ffn %.1f moe %.1f\n",
-                pos0, T, ok ? 1 : 0, 1000.0 * prof[0], 1000.0 * prof[1],
+                DS4_MODEL_SHAPE_NAME, pos0, T, ok ? 1 : 0, 1000.0 * prof[0], 1000.0 * prof[1],
                 1000.0 * prof[2], 1000.0 * prof[3], 1000.0 * prof[4], 1000.0 * prof[5]);
     }
 #undef QWEN4_PROF
@@ -61597,7 +61598,8 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
         static int n_calls;
         acc[0] += t1 - t0; acc[1] += t2 - t1; acc[2] += t3 - t2; acc[3] += now_sec() - t3;
         if (++n_calls % 50 == 0) {
-            fprintf(stderr, "ds4: Qwen3.8 forward(T=%u) avg ms: stage %.3f encode %.3f gpu %.3f read %.3f\n", T,
+            fprintf(stderr, "ds4: %s forward(T=%u) avg ms: stage %.3f encode %.3f gpu %.3f read %.3f\n",
+                    DS4_MODEL_SHAPE_NAME, T,
                     1e3 * acc[0] / 50, 1e3 * acc[1] / 50, 1e3 * acc[2] / 50, 1e3 * acc[3] / 50);
             memset(acc, 0, sizeof(acc));
         }
@@ -61754,7 +61756,6 @@ static bool qwen4_graph_ensure_snapshot(ds4_qwen4_gpu_graph *g,
                                         ds4_gpu_tensor **state, ds4_gpu_tensor **hist,
                                         ds4_gpu_tensor **ple) {
     if (*ple) return true;
-    if (!g->snap_ple_hist) return false;
     const uint64_t conv_dim = DS4_N_LIN_CONV_DIM;
     const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
     const uint64_t state_n = v_dim * DS4_N_LIN_HEAD_DIM;
@@ -61763,7 +61764,7 @@ static bool qwen4_graph_ensure_snapshot(ds4_qwen4_gpu_graph *g,
                                               (uint64_t)DS4_N_EMBD * DS4_N_HC);
     if (!*ple) return false;
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        if (!g->snap_lin_state[il]) continue;
+        if (!g->layer_lin_state[il]) continue;
         state[il] = qwen4_graph_alloc_f32(state_n);
         hist[il] = qwen4_graph_alloc_f32(hist_n);
         if (!state[il] || !hist[il]) {
@@ -61782,7 +61783,8 @@ static bool qwen4_graph_ensure_snapshot(ds4_qwen4_gpu_graph *g,
 
 /* Depth-2 sessions never pay for the second verifier snapshot. */
 static bool qwen4_graph_ensure_snap2(ds4_qwen4_gpu_graph *g) {
-    return qwen4_graph_ensure_snapshot(g, g->snap2_lin_state, g->snap2_lin_hist, &g->snap2_ple_hist);
+    return g->snap_ple_hist &&
+           qwen4_graph_ensure_snapshot(g, g->snap2_lin_state, g->snap2_lin_hist, &g->snap2_ple_hist);
 }
 
 /* Allocate the pre-verify snapshot set on the first exact-sampling cycle.
@@ -61790,7 +61792,8 @@ static bool qwen4_graph_ensure_snap2(ds4_qwen4_gpu_graph *g) {
  * failed allocation only means boundary resamples fall back to the old
  * reset-and-replay rewind. */
 static bool qwen4_graph_ensure_snap0(ds4_qwen4_gpu_graph *g) {
-    return qwen4_graph_ensure_snapshot(g, g->snap0_lin_state, g->snap0_lin_hist, &g->snap0_ple_hist);
+    return g->snap_ple_hist &&
+           qwen4_graph_ensure_snapshot(g, g->snap0_lin_state, g->snap0_lin_hist, &g->snap0_ple_hist);
 }
 
 /* Same swap-restore against the second snapshot (state after row 1) for a
@@ -66430,6 +66433,7 @@ int ds4_engine_routed_quant_bits(ds4_engine *e) {
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const ds4_tensor *gate = e->weights.layer[il].ffn_gate_exps;
         if (!gate) continue;
+        if (gate->type == DS4_TENSOR_Q8_0) return 8;
         return (gate->type == DS4_TENSOR_Q4_K ||
                 gate->type == DS4_TENSOR_MXFP4) ? 4 : 2;
     }
@@ -68573,6 +68577,11 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
     return bytes;
 }
 
+bool ds4_session_supports_direct_payload(ds4_session *s) {
+    DS4_ENGINE_SCOPE((s ? s->engine : NULL), false);
+    return s && (ds4_model_is_qwen4_35b() || ds4_engine_is_qwen_q4_k_s(s->engine));
+}
+
 int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
     DS4_ENGINE_SCOPE((s ? s->engine : NULL), -1);
     if (!s || !fp || !s->checkpoint_image_count)
@@ -69108,6 +69117,12 @@ struct ds4_session_device_frontier {
     ds4_gpu_tensor *conv_state[DS4_MAX_LAYER];
     ds4_gpu_tensor *recurrent_state[DS4_MAX_LAYER];
     ds4_gpu_tensor *mtp_pending_h;
+#ifdef DS4_HAS_QWEN4_GPU
+    ds4_gpu_tensor *ple_hist;
+    int ple_prev[DS4_MAX_PLE_NGRAM];
+    uint32_t qwen4_pos;
+    int32_t qwen4_mrope_delta;
+#endif
 #endif
     float *logits;
     float *mtp_logits;
@@ -69133,6 +69148,9 @@ void ds4_session_device_frontier_free(
         ds4_gpu_tensor_free(frontier->recurrent_state[il]);
     }
     ds4_gpu_tensor_free(frontier->mtp_pending_h);
+#ifdef DS4_HAS_QWEN4_GPU
+    ds4_gpu_tensor_free(frontier->ple_hist);
+#endif
 #endif
     free(frontier->logits);
     free(frontier->mtp_logits);
@@ -69155,16 +69173,96 @@ static bool qwen_device_frontier_alloc_tensor(ds4_gpu_tensor **dst,
 }
 #endif
 
-int ds4_session_capture_device_frontier(
+#if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
+static int qwen4_capture_device_frontier(ds4_session *s,
+                                         ds4_session_device_frontier **out,
+                                         char *err, size_t errlen) {
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    if (!out || s->distributed || ds4_session_has_vision_state(s) ||
+        !s->qwen4_graph_ready || !s->checkpoint_valid || s->qwen4_rewound ||
+        !s->logits || g->pos != (uint32_t)s->checkpoint.len) {
+        payload_set_err(err, errlen, "invalid Qwen4 device frontier capture");
+        return 1;
+    }
+    if (ds4_session_cancelled(s)) return DS4_SESSION_SYNC_INTERRUPTED;
+    ds4_session_device_frontier *f = *out;
+    if (!f) {
+        f = calloc(1, sizeof(*f));
+        if (!f) goto fail;
+        *out = f;
+    }
+    f->valid = false;
+    uint64_t bytes = qwen4_payload_ple_hist_bytes();
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (g->layer_lin_state[il])
+            bytes += qwen4_payload_lin_state_bytes() + qwen4_payload_lin_hist_bytes();
+    }
+    uint64_t available = 0;
+    if ((!f->ple_hist && ds4_gpu_device_memory_info(&available, NULL) && bytes > available) ||
+        !qwen4_graph_ensure_snapshot(g, f->recurrent_state, f->conv_state, &f->ple_hist)) goto fail;
+    const size_t logits_bytes = (size_t)DS4_N_VOCAB * sizeof(float);
+    if (!f->logits) f->logits = malloc(logits_bytes);
+    if (!f->logits || !qwen4_graph_state_copy_set(g, true, f->recurrent_state, f->conv_state,
+            &f->ple_hist, f->ple_prev, &f->qwen4_pos, &f->qwen4_mrope_delta)) goto fail;
+    memcpy(f->logits, s->logits, logits_bytes);
+    f->session_id = s->skill_state_session_id;
+    f->model_bytes = s->engine->model.size;
+    f->token_hash = skill_state_token_hash(&s->checkpoint);
+    f->token_count = (uint32_t)s->checkpoint.len;
+    f->ctx_size = (uint32_t)s->ctx_size;
+    f->device_bytes = bytes;
+    f->mtp_cache_len = g->mtp_pos;
+    f->valid = true;
+    return 0;
+
+fail:
+    payload_set_err(err, errlen, "failed to capture the Qwen4 recurrent device frontier");
+    return 1;
+}
+
+static int qwen4_restore_device_frontier(ds4_session *s,
+                                         const ds4_session_device_frontier *f,
+                                         const ds4_tokens *tokens, char *err, size_t errlen) {
+    if (!s->qwen4_graph_ready || !f->ple_hist || f->qwen4_pos != (uint32_t)tokens->len) {
+        payload_set_err(err, errlen, "incompatible Qwen4 device frontier");
+        return 1;
+    }
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    g->mtp_pos = f->mtp_cache_len;
+    /* The copy helper writes metadata only for capture. */
+    ds4_session_device_frontier saved = *f;
+    if (!qwen4_graph_state_copy_set(g, false, saved.recurrent_state, saved.conv_state,
+            &saved.ple_hist, saved.ple_prev, &saved.qwen4_pos, &saved.qwen4_mrope_delta)) {
+        ds4_session_invalidate(s);
+        payload_set_err(err, errlen, "failed to restore the Qwen4 recurrent device frontier");
+        return 1;
+    }
+    ds4_tokens_copy(&s->checkpoint, tokens);
+    memcpy(s->logits, f->logits, (size_t)DS4_N_VOCAB * sizeof(float));
+    s->checkpoint_valid = true;
+    s->qwen4_rewound = false;
+    /* Draft work buffers are transient. Target decode refreshes them. */
+    s->mtp_draft_valid = false;
+    g->mtp_last_rows = 0;
+    g->snap_valid = g->snap2_valid = g->snap0_valid = false;
+    ds4_session_dspark_capture_invalidate(s);
+    return 0;
+}
+#endif
+
+static int session_capture_device_frontier(
         ds4_session *s, ds4_session_device_frontier **frontier_out,
         char *err, size_t errlen) {
-    DS4_ENGINE_SCOPE((s ? s->engine : NULL), -1);
 #ifdef DS4_NO_GPU
     (void)s; (void)frontier_out;
     payload_set_err(err, errlen,
                     "device frontiers require the Qwen GPU backend");
     return 1;
 #else
+#ifdef DS4_HAS_QWEN4_GPU
+    if (ds4_session_is_qwen4(s))
+        return qwen4_capture_device_frontier(s, frontier_out, err, errlen);
+#endif
     if (!s || !frontier_out || ds4_session_has_vision_state(s) || !ds4_session_is_qwen(s) ||
         !s->qwen_graph_ready || !s->checkpoint_valid || !s->logits) {
         payload_set_err(err, errlen, "invalid Qwen device frontier capture");
@@ -69266,6 +69364,18 @@ int ds4_session_capture_device_frontier(
 #endif
 }
 
+int ds4_session_capture_device_frontier(
+        ds4_session *s, ds4_session_device_frontier **frontier_out,
+        char *err, size_t errlen) {
+    DS4_ENGINE_SCOPE((s ? s->engine : NULL), -1);
+    const int rc = session_capture_device_frontier(s, frontier_out, err, errlen);
+    if (rc != 0 && frontier_out) {
+        ds4_session_device_frontier_free(*frontier_out);
+        *frontier_out = NULL;
+    }
+    return rc;
+}
+
 int ds4_session_restore_device_frontier(
         ds4_session *s, const ds4_session_device_frontier *frontier,
         const ds4_tokens *tokens, char *err, size_t errlen) {
@@ -69276,15 +69386,27 @@ int ds4_session_restore_device_frontier(
                     "device frontiers require the Qwen GPU backend");
     return 1;
 #else
-    if (!s || !frontier || !frontier->valid || !frontier->logits ||
-        !tokens || tokens->len <= 0 || !ds4_session_is_qwen(s) ||
-        !s->qwen_graph_ready || !s->logits ||
+    if (!s || !frontier || !frontier->valid || !frontier->logits || !s->logits ||
+        !tokens || tokens->len <= 0 ||
         frontier->session_id != s->skill_state_session_id ||
         frontier->model_bytes != s->engine->model.size ||
         frontier->ctx_size != (uint32_t)s->ctx_size ||
         frontier->token_count != (uint32_t)tokens->len ||
-        frontier->token_hash != skill_state_token_hash(tokens)) {
-        payload_set_err(err, errlen, "incompatible Qwen device frontier");
+        frontier->token_hash != skill_state_token_hash(tokens) ||
+        ds4_session_common_prefix(s, tokens) != tokens->len) {
+        payload_set_err(err, errlen, "incompatible device frontier or missing live KV prefix");
+        return 1;
+    }
+    if (ds4_session_cancelled(s)) {
+        payload_set_err(err, errlen, "device frontier restore cancelled");
+        return DS4_SESSION_SYNC_INTERRUPTED;
+    }
+#ifdef DS4_HAS_QWEN4_GPU
+    if (ds4_session_is_qwen4(s))
+        return qwen4_restore_device_frontier(s, frontier, tokens, err, errlen);
+#endif
+    if (!ds4_session_is_qwen(s) || !s->qwen_graph_ready) {
+        payload_set_err(err, errlen, "device frontiers require a Qwen GPU session");
         return 1;
     }
     ds4_qwen_gpu_graph *g = &s->qwen_graph;
@@ -69294,10 +69416,6 @@ int ds4_session_restore_device_frontier(
           frontier->mtp_cache_len > (uint32_t)tokens->len))) {
         payload_set_err(err, errlen, "incompatible Qwen MTP device frontier");
         return 1;
-    }
-    if (ds4_session_cancelled(s)) {
-        payload_set_err(err, errlen, "Qwen device frontier restore cancelled");
-        return DS4_SESSION_SYNC_INTERRUPTED;
     }
 
     bool ok = true;
@@ -76280,10 +76398,6 @@ int ds4_engine_create_with_gpu_config(ds4_engine **out,
 }
 
 #ifndef DS4_NO_GPU
-static bool engine_vision_uses_transient_projector(void) {
-    return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN35 || ds4_model_is_qwen4_35b();
-}
-
 static bool engine_vision_map_projector(ds4_engine *e) {
     if (e->vision_map_ready) return true;
     const ds4_model *model = &e->vision_model;
@@ -76296,6 +76410,17 @@ static bool engine_vision_map_projector(ds4_engine *e) {
                                   offset, model->size - offset) != 0;
 #endif
     return e->vision_map_ready;
+}
+
+static bool engine_vision_release_projector(ds4_engine *e) {
+    if (!e || !e->vision_map_ready) return true;
+    if (!ds4_gpu_release_aux_model_map(e->vision_model.map)) return false;
+#ifdef __APPLE__
+    if (e->vision_model.map && e->vision_model.size)
+        (void)madvise((void *)e->vision_model.map, e->vision_model.size, MADV_DONTNEED);
+#endif
+    e->vision_map_ready = false;
+    return true;
 }
 #endif
 
@@ -77698,7 +77823,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 fprintf(stderr, "ds4: invalid Flash CUDA cache configuration\n");
                 ds4_engine_close(e); *out = NULL; return 1;
             }
-            ds4_gpu_qwen4_set_reclaimable_experts(tiered && ds4_model_is_qwen4_35b() &&
+            ds4_gpu_qwen4_set_reclaimable_experts(tiered &&
                                                    opt->qwen4_reclaimable_experts);
             if (tiered) {
                 const uint32_t plan_ctx = opt->context_size > 0 ? (uint32_t)opt->context_size
@@ -77811,14 +77936,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     e->mtp_model.size - e->mtp_model.tensor_data_pos);
             }
         }
-        if (e->vision_ready && !engine_vision_uses_transient_projector() &&
-            !engine_vision_map_projector(e)) {
-            fprintf(stderr, "ds4: %s failed to map the vision projector\n",
-                    ds4_backend_name(e->backend));
-            ds4_engine_close(e);
-            *out = NULL;
-            return 1;
-        }
+        /* Vision projectors are mapped lazily on demand during image encode
+         * and released afterward so chat weights/experts/KV keep full VRAM. */
         fprintf(stderr, "ds4: %s backend initialized for graph diagnostics\n",
                 ds4_backend_name(e->backend));
     }
@@ -78545,17 +78664,57 @@ done:
 #endif
 }
 
-#if defined(DS4_HAS_QWEN4_GPU) && !defined(__APPLE__)
-static uint64_t qwen4_cuda_vision_required_bytes(const ds4_engine *e, const ds4_image *image) {
-    uint32_t width, height;
-    if (!ds4_image_qwen3vl_plan(image->width, image->height, 64u, qwen4_vision_max_tokens(),
-                               &width, &height))
-        return UINT64_MAX;
-    const uint32_t patches = (width / 16u) * (height / 16u);
-    const uint64_t scratch = ds4_gpu_qwen4_vision_scratch_bytes(&e->qwen4_vision_weights, patches);
-    const uint64_t projector = e->vision_model.size - e->vision_model.tensor_data_pos;
-    /* Shared cuBLAS workspace and the bounded dense weight conversion tile. */
+#ifndef DS4_NO_GPU
+static uint64_t engine_vision_free_memory(const ds4_engine *e, bool *known_out) {
+#ifdef __APPLE__
+    (void)ds4_gpu_metal_resources_reconcile();
+    ds4_resources *rs = ds4_engine_resources(e);
+    uint64_t available = 0;
+    if (rs && ds4_resources_available(rs, DS4_MEMORY_DEVICE, &available) == DS4_STATUS_OK) {
+        if (known_out) *known_out = true;
+        return available;
+    }
+    if (known_out) *known_out = false;
+    return 0;
+#else
+    (void)e;
+    const uint64_t free_b = ds4_gpu_tier_free_vram(0);
+    if (known_out) *known_out = free_b > 0;
+    return free_b;
+#endif
+}
+
+static uint64_t engine_vision_required_bytes(const ds4_engine *e, const ds4_image *image) {
+    const uint64_t projector = e->vision_map_ready ? 0 :
+        (e->vision_model.size > e->vision_model.tensor_data_pos
+             ? e->vision_model.size - e->vision_model.tensor_data_pos : 0);
+    /* Shared BLAS workspace and bounded weight conversion scratch. */
     const uint64_t workspace = 256ull * 1048576ull;
+    uint64_t scratch = 0;
+    if (e->vision_kind == DS4_VISION_QWEN4) {
+#ifdef DS4_HAS_QWEN4_GPU
+        uint32_t width = 0, height = 0;
+        if (!ds4_image_qwen3vl_plan(image->width, image->height, 64u, qwen4_vision_max_tokens(),
+                                    &width, &height))
+            return UINT64_MAX;
+        const uint32_t patches = (width / 16u) * (height / 16u);
+        scratch = ds4_gpu_qwen4_vision_scratch_bytes(&e->qwen4_vision_weights, patches);
+#else
+        (void)image;
+#endif
+    } else if (e->vision_kind == DS4_VISION_GLM53) {
+        uint32_t gw = 0, gh = 0;
+        if (!ds4_image_glm53_plan(image->width, image->height, 16u, 8000u, &gw, &gh))
+            return UINT64_MAX;
+        scratch = ds4_gpu_glm53_vision_scratch_bytes(gw, gh);
+    } else if (e->vision_kind == DS4_VISION_DEEPSEEK4) {
+        uint32_t gw = 0, gh = 0, lw = 0, lh = 0;
+        if (!ds4_image_deepseek4_plan(image->width, image->height,
+                                      DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 ? 1 : 0,
+                                      &gw, &gh, &lw, &lh))
+            return UINT64_MAX;
+        scratch = ds4_gpu_deepseek4_vision_scratch_bytes(gw, gh);
+    }
     return ds4_add_sat_u64(ds4_add_sat_u64(projector, scratch), workspace);
 }
 #endif
@@ -78584,31 +78743,34 @@ typedef struct {
     uint64_t free_available;
     uint64_t required;
     uint64_t reclaimed_experts;
+    bool budget_known;
     bool suspend_sessions;
 } engine_vision_vram_plan;
+
+static bool lifecycle_session_supported(const ds4_engine *e);
+#ifdef __APPLE__
+static bool lifecycle_can_trim_cache(const ds4_engine *e);
+#endif
 
 static bool engine_vision_prepare_vram(ds4_engine *e, const ds4_image *image,
                                        engine_vision_vram_plan *plan,
                                        char *err, size_t errlen) {
-    (void)e;
-    (void)image;
-    (void)err;
-    (void)errlen;
-    const uint64_t before = ds4_gpu_tier_free_vram(0);
+    bool known = false;
+    const uint64_t before = engine_vision_free_memory(e, &known);
     *plan = (engine_vision_vram_plan){
         .free_before = before,
         .free_available = before,
-        .suspend_sessions = true,
+        .budget_known = known,
+        .suspend_sessions = false,
     };
-#if defined(DS4_HAS_QWEN4_GPU) && !defined(__APPLE__)
-    if (ds4_model_is_qwen4_35b()) {
-        plan->required = qwen4_cuda_vision_required_bytes(e, image);
-        if (plan->required == UINT64_MAX) {
-            payload_set_err(err, errlen, "Qwen4 image exceeds vision preprocessing limits");
-            return false;
-        }
-#ifndef DS4_ROCM_BUILD
-        if (plan->required > plan->free_available) {
+    plan->required = engine_vision_required_bytes(e, image);
+    if (plan->required == UINT64_MAX) {
+        payload_set_err(err, errlen, "image exceeds vision preprocessing limits");
+        return false;
+    }
+    if (known && plan->required > plan->free_available) {
+#if defined(DS4_HAS_QWEN4_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+        if (ds4_model_is_qwen4()) {
             const ds4_status status = ds4_gpu_qwen4_expert_reclaim_idle(
                 plan->required - plan->free_available, &plan->reclaimed_experts);
             if (status != DS4_STATUS_OK) {
@@ -78616,19 +78778,27 @@ static bool engine_vision_prepare_vram(ds4_engine *e, const ds4_image *image,
                 return false;
             }
             if (plan->reclaimed_experts)
-                plan->free_available = ds4_gpu_tier_free_vram(0);
+                plan->free_available = engine_vision_free_memory(e, &plan->budget_known);
+        }
+#elif defined(__APPLE__)
+        if (lifecycle_can_trim_cache(e) && !e->weights_evicted) {
+            if (ds4_gpu_qwen4_stream_trim(e->model.map, e->model.size)) {
+                e->ssd_streaming_cache_bytes = 0;
+                plan->free_available = engine_vision_free_memory(e, &plan->budget_known);
+            }
         }
 #endif
-        plan->suspend_sessions = plan->required > plan->free_available;
     }
-#endif
+    plan->suspend_sessions = plan->budget_known
+        ? (plan->required > plan->free_available)
+        : lifecycle_session_supported(e);
     return true;
 }
 #endif
 
 static int ds4_engine_vision_encode_image(ds4_engine *e, const ds4_image *image,
         ds4_vision_embedding *out, char *err, size_t errlen) {
-    bool suspend = true;
+    bool suspend = false;
 #ifndef DS4_NO_GPU
     engine_vision_vram_plan vram;
     if (!engine_vision_prepare_vram(e, image, &vram, err, errlen)) return 0;
@@ -78637,18 +78807,20 @@ static int ds4_engine_vision_encode_image(ds4_engine *e, const ds4_image *image,
     if (suspend && !engine_vision_suspend_sessions(e, err, errlen)) return 0;
     int ok;
 #ifndef DS4_NO_GPU
-    const uint64_t parked = suspend ? ds4_gpu_tier_free_vram(0) : vram.free_available;
-    if (vram.required > parked) {
-        payload_set_err(err, errlen, "Qwen4 vision projector and workspace exceed available CUDA memory");
+    bool parked_known = vram.budget_known;
+    const uint64_t parked = suspend ? engine_vision_free_memory(e, &parked_known) : vram.free_available;
+    if (parked_known && vram.required > parked) {
+        payload_set_err(err, errlen, "vision projector and workspace exceed available device memory");
         ok = 0;
     } else
 #endif
     ok = ds4_engine_vision_encode_image_internal(e, image, out, err, errlen);
-#if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
-    if (engine_vision_uses_transient_projector() && e->vision_map_ready) {
-        if (ds4_gpu_release_aux_model_map(e->vision_model.map)) {
-            e->vision_map_ready = false;
-        } else if (ok) {
+#ifndef DS4_NO_GPU
+    /* Release the vision projector right after encoding unless inside an
+     * active multi-image batch where sessions stayed resident. Always release
+     * before resuming parked sessions so text graphs fit cleanly. */
+    if (e->vision_map_ready && (suspend || e->vision_batch_depth == 0)) {
+        if (!engine_vision_release_projector(e) && ok) {
             payload_set_err(err, errlen, "unable to release vision weights before restoring text state");
             ok = 0;
         }
@@ -78656,14 +78828,32 @@ static int ds4_engine_vision_encode_image(ds4_engine *e, const ds4_image *image,
 #endif
     if (!engine_vision_resume_sessions(e, ok ? err : NULL, ok ? errlen : 0)) ok = 0;
 #ifndef DS4_NO_GPU
-    if (ds4_env_flag_enabled("DS4_VISION_TIMING", 0))
+    if (ds4_env_flag_enabled("DS4_VISION_TIMING", 0)) {
+        bool after_known = false;
         fprintf(stderr, "VISION_MEMORY free_before=%" PRIu64 " free_parked=%" PRIu64 " free_restored=%" PRIu64
                 " reclaimed_experts=%" PRIu64 " parked_sessions=%d\n",
-                vram.free_before, parked, ds4_gpu_tier_free_vram(0),
+                vram.free_before, parked, engine_vision_free_memory(e, &after_known),
                 vram.reclaimed_experts, suspend);
+    }
 #endif
     if (!ok) ds4_vision_embedding_free(out);
     return ok;
+}
+
+void ds4_engine_vision_batch_begin(ds4_engine *e) {
+    if (!e) return;
+    e->vision_batch_depth++;
+}
+
+void ds4_engine_vision_batch_end(ds4_engine *e) {
+    if (!e || !e->vision_batch_depth) return;
+    e->vision_batch_depth--;
+#ifndef DS4_NO_GPU
+    if (e->vision_batch_depth == 0 && e->vision_map_ready) {
+        DS4_ENGINE_MAINTENANCE_SCOPE(e);
+        (void)engine_vision_release_projector(e);
+    }
+#endif
 }
 
 int ds4_engine_vision_encode_file(
@@ -79684,6 +79874,63 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     if (!rc && out && *out) { (*out)->engine_next = e->sessions; e->sessions = *out; }
     return rc;
 }
+
+#if defined(DS4_TEST_HOOKS) && defined(DS4_HAS_QWEN4_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+uint64_t ds4_test_qwen4_authoritative_payload_bytes(ds4_session *s) {
+    DS4_ENGINE_SCOPE((s ? s->engine : NULL), 0);
+    if (!s || !ds4_model_is_qwen4_35b() || s->checkpoint_image_count != 0) return 0;
+    const uint64_t bytes = ds4_session_payload_bytes(s);
+    const uint64_t cache = ds4_gpu_qwen4_expert_state_bytes();
+    if (!cache) return bytes;
+    return cache + sizeof(uint32_t) < bytes ? bytes - cache - sizeof(uint32_t) : 0;
+}
+
+/* Exercise target verify and rollback with teacher-forced IDs. No drafter
+ * is needed, and the normal 35B loader still requires MTP to be off. */
+int ds4_test_qwen4_verify_block(ds4_session *s, const int *tokens,
+                               uint32_t count, uint32_t keep, float *rows) {
+    DS4_ENGINE_SCOPE((s ? s->engine : NULL), 1);
+    if (!s || !tokens || !rows || !ds4_model_is_qwen4_35b() ||
+        s->engine->backend != DS4_BACKEND_CUDA || s->engine->glm_mtp ||
+        !s->checkpoint_valid || !s->qwen4_graph_ready || s->qwen4_rewound ||
+        s->checkpoint_image_count != 0 || count < 2 || count > 3 || !keep || keep > count)
+        return 1;
+
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    if (g->pos != (uint32_t)s->checkpoint.len || count > g->cap_tokens || g->pos + count > g->ctx_cap)
+        return 1;
+    if (g->n_logit_rows < count) {
+        ds4_gpu_tensor *logits = qwen4_graph_alloc_f32(3u * (uint64_t)DS4_N_VOCAB);
+        if (!logits) return 1;
+        ds4_gpu_tensor_free(g->logits);
+        g->logits = logits;
+        g->n_logit_rows = 3u;
+    }
+    const bool deep = count == 3;
+    if (!qwen4_graph_ensure_snapshot(g, g->snap_lin_state, g->snap_lin_hist, &g->snap_ple_hist) ||
+        (deep && !qwen4_graph_ensure_snap2(g))) return 1;
+
+    g->snap_after_first = true;
+    g->snap_after_second = deep;
+    g->snap_valid = g->snap2_valid = false;
+    g->verify_rows_exact = deep;
+    ds4_gpu_qwen4_set_verify_rows_exact(deep);
+    const bool verified = qwen4_graph_verify_tokens(g, &s->engine->model, &s->engine->weights, tokens, count, rows);
+    ds4_gpu_qwen4_set_verify_rows_exact(false);
+    g->verify_rows_exact = g->snap_after_first = g->snap_after_second = false;
+    bool ok = verified;
+    if (ok && keep == 1) ok = g->snap_valid && qwen4_graph_state_swap(g);
+    if (ok && keep == 2 && deep) ok = g->snap2_valid && qwen4_graph_state_swap2(g);
+    g->snap_valid = g->snap2_valid = false;
+    if (!ok) {
+        s->checkpoint_valid = false;
+        return 1;
+    }
+    for (uint32_t i = 0; i < keep; i++) token_vec_push(&s->checkpoint, tokens[i]);
+    memcpy(s->logits, rows + (size_t)(keep - 1) * DS4_N_VOCAB, (size_t)DS4_N_VOCAB * sizeof(float));
+    return 0;
+}
+#endif
 
 void ds4_session_free(ds4_session *s) {
     DS4_ENGINE_SCOPE((s ? s->engine : NULL), );
@@ -81444,8 +81691,7 @@ static void ds4_session_note_prefill_progress(void *ud, const char *event, int c
 
 #ifndef DS4_NO_GPU
 static bool engine_vision_uses_session_parking(const ds4_engine *e) {
-    return lifecycle_weight_reclaim_supported(e) ||
-           (ds4_model_is_qwen4_35b() && lifecycle_session_supported(e));
+    return lifecycle_session_supported(e);
 }
 #endif
 

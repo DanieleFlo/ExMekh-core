@@ -114,6 +114,7 @@ __pycache__/
 /tests/test_qwen4_ranks
 /tests/test_qwen4_tuning
 /tests/test_qwen4_prefill
+/tests/test_qwen4_verify_replay
 /tests/test_read_queue
 /tests/test_file_reader
 /tests/test_ssd_cache
@@ -211,6 +212,8 @@ tests/test_qwen_image_input
 /build/suite-media
 /build/qwen27-vision-server/
 /tests/test_qwen_image_cache_budget
+/tests/test_qwen4_reclaim_plan
+/tests/test_memory_policy_contracts
 /tests/test_bundle_group_hint
 /tests/probe_qwen_skill_return
 /build/metal-t08-20261106/

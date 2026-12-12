@@ -252,3 +252,21 @@ eseguire i test di retrieval con il server già attivo:
 DS4_SUITE_HTTP_URL=http://127.0.0.1:18851/v1 DS4_SUITE_LLM_MODEL=qwen4-35b-a3b \
   agent/.venv/bin/python -m unittest tests.test_suite_embedding_tools_e2e -v
 ```
+
+## Aggiornamento 2026-12-10: `EXPERT_POLICY=stable`, bucket adattivi 85%, demotion RAM e formati 2K
+
+I limiti fissi M6 sopra (`{512 MiB, 1 GiB, 2 GiB, 4 GiB}`, tetto `eligible/2` e
+disabilitazione implicita con `EXPERT_POLICY=stable`) sono superati dal nuovo
+contratto documentato in
+[Orchestrazione adattiva della memoria](../../architecture/adaptive-memory-orchestration.md)
+e misurato su `Qwen4-35B-A3B-Q8_0` (`EXPERT_POLICY=stable`, `--ctx 65536`) in
+[adaptive-memory-orchestration-20261210.md](../../diagnostics/adaptive-memory-orchestration-20261210.md):
+
+- `ds4_qwen4_reclaim_plan.h` + `ds4_qwen4_reclaim.cuh` offrono fino all'85%
+  delle arene non permanenti anche sotto `EXPERT_POLICY=stable`, demotando gli
+  slot caldi `VRAM → RAM` prima di `cudaFree` (al rientro chat 91,9% degli
+  esperti proviene dalla RAM cache con `decode_hit = 93,3%` e `18,01 t/s`).
+- `ds4_qwen_image_pipeline.c` + `ds4_qwen_image_vae.c` attivano il VAE decode
+  e encode tiled adattivo, portando a HTTP 200 con `parked_sessions = 0` tutti
+  i formati `1024×1024`, `2048×1152`, `2048×1536`, `2048×2048` e l'edit
+  `2048×2048 → 2048×2048`.

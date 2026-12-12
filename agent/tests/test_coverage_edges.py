@@ -446,8 +446,8 @@ def test_observed_child_forwards_provider_and_tool_events() -> None:
         provider_event=ProviderStreamEvent(
             type=ProviderStreamEventType.RESPONSE, content="answer"
         ),
-        depth=1,
-        skill_path="/child",
+        depth=0,
+        skill_path="/",
     )
     node.forward_stream_event(response)
     assert published == []
@@ -459,20 +459,31 @@ def test_observed_child_forwards_provider_and_tool_events() -> None:
                 provider_event=ProviderStreamEvent(
                     type=ProviderStreamEventType.REASONING, content="thinking"
                 ),
-                depth=1,
-                skill_path="/child",
+                depth=0,
+                skill_path="/",
             )
         )
         node.forward_stream_event(
             DeepAgentStreamEvent(
-                ProviderStreamEvent(ProviderStreamEventType.END), 1, "/child"
+                ProviderStreamEvent(ProviderStreamEventType.END), 0, "/"
             )
         )
         node.forward_stream_event(
             DeepAgentExecutionEvent(
                 DeepAgentExecutionEventType.TOOL_START,
-                1,
-                "/child",
+                0,
+                "/",
+                [],
+                [],
+                "read",
+                "tool-call",
+            )
+        )
+        node.forward_stream_event(
+            DeepAgentExecutionEvent(
+                DeepAgentExecutionEventType.TOOL_END,
+                0,
+                "/",
                 [],
                 [],
                 "read",
@@ -489,11 +500,13 @@ def test_observed_child_forwards_provider_and_tool_events() -> None:
         "token",
         "reasoning",
         "tool",
+        "tool",
         "completed",
     ]
     assert published[1].token == "answer"
     assert published[2].token == "thinking"
     assert published[3].tool_event.status == "running"
+    assert published[4].tool_event.status == "completed"
 
 
 def test_router_without_callback_accepts_event() -> None:
@@ -654,18 +667,19 @@ def test_complete_skill_recursively_completes_active_sub_skills() -> None:
         on_token=lambda _: None,
         on_reasoning=lambda *_: None,
         on_tool_event=lambda _: None,
-        on_skill_event=lambda node, action: events.append((node.path, action)),
+        on_skill_event=lambda node, action: events.append((node, action)),
         on_raw_history=None,
     )
     child = SkillNode(name="child", path="/root/child", depth=2, status="active")
     parent = SkillNode(
         name="root", path="/root", depth=1, status="active", sub_skills=[child]
     )
-    handler.skill_stack.append(parent)
+    handler.restore_active_skills([parent])
     handler.finish()
-    assert parent.status == "completed"
-    assert child.status == "completed"
-    assert child.end_time is not None
+    completed, action = events[-1]
+    assert action == completed.status == "completed"
+    assert completed.sub_skills[0].status == "completed"
+    assert completed.sub_skills[0].end_time is not None
 
     # Test with preset end_time and duration
     parent2 = SkillNode(
@@ -676,9 +690,9 @@ def test_complete_skill_recursively_completes_active_sub_skills() -> None:
         end_time=100.0,
         duration_seconds=5.0,
     )
-    handler.skill_stack.append(parent2)
+    handler.restore_active_skills([parent2])
     handler.finish()
-    assert parent2.duration_seconds == 5.0
+    assert events[-1][0].duration_seconds == 5.0
 
 
 def test_sub_agent_fail_call_finalizes_active_skills_and_cleanup_method() -> None:

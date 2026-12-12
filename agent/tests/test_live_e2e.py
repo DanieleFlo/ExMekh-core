@@ -385,6 +385,11 @@ async def test_live_e2e_single_skill_file_creation(tmp_path: Path) -> None:
         "items=[]. That returns to root and completes the skill invocation. "
         "At root, answer FRONTEND_INTERACTIVE_OK and stop. Never reopen a skill. "
         "Do not use bash, delegate, or create other files.",
+        settings=ChatSettings(
+            work_root=str(tmp_path),
+            agent_profile="custom",
+            agent_design=file_workflow_design(),
+        ),
         expected_skill="file-processing",
     )
 

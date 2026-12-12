@@ -1,0 +1,350 @@
+diff --git a/src/exmekh_lib/capabilities/deep-skill/deep-thinking.md b/src/exmekh_lib/capabilities/deep-skill/deep-thinking.md
+--- a/src/exmekh_lib/capabilities/deep-skill/deep-thinking.md
++++ b/src/exmekh_lib/capabilities/deep-skill/deep-thinking.md
+@@ -1,6 +1,6 @@
+ ---
+ description: >-
+-  Open a scope for checked research and reasoning.
++  Open a scope for checked research and reasoning. Return to the caller for workspace changes.
+   <if-tool name="search-web">Search web evidence.</if-tool>
+   <if-tool name="read-web-page">Read web sources.</if-tool>
+   <if-tool name="interact-web-page">Interact with web pages.</if-tool>
+@@ -25,6 +25,14 @@
+ 
+ Check the next uncertain claim with the smallest available tool. State assumptions,
+ seek counterexamples and distinguish observations from inference; hand off findings and references.
++
++Use the tools advertised for this scope. Once the evidence is sufficient, or the
++next action needs a tool outside this scope, call the exit tool shown below.
++Return the findings, relevant paths or output IDs, and the next action in `text`.
++For a pending file edit, state in the handoff that the edit is still pending and
++include the precise change the caller should apply. Return once you have the
++evidence needed for that handoff. Reuse an existing inspection or read result
++while the file is unchanged.
+ 
+ <if-tool name="read-file" scope="direct">
+ Use `inspect-file` to identify relevant regions of local evidence, then `read-file`
+diff --git a/src/exmekh_lib/capabilities/hds/main.md b/src/exmekh_lib/capabilities/hds/main.md
+--- a/src/exmekh_lib/capabilities/hds/main.md
++++ b/src/exmekh_lib/capabilities/hds/main.md
+@@ -22,8 +22,11 @@
+ Use `read-file` to read selected lines or PDF pages after inspecting the file.
+ </if-tool>
+ <if-skill name="deep-thinking" scope="direct">
+-Call {{!deep-thinking}} to open research and reasoning work.
++Call {{!deep-thinking}} when a claim still needs research or independent verification.
+ </if-skill>
+ <if-skill name="file-processing" scope="direct">
+-Call {{!file-processing}} to create, edit or delete workspace files.
++For planned workspace edits, open {{!file-processing}} and inspect, read and edit
++in that scope. Also use it for file creation and deletion. When research
++returns and the user's requested edit is still pending, call {{!file-processing}}
++next, apply the edit, and confirm the result after the tool reports success.
+ </if-skill>
+diff --git a/src/exmekh_lib/config/runtime.py b/src/exmekh_lib/config/runtime.py
+--- a/src/exmekh_lib/config/runtime.py
++++ b/src/exmekh_lib/config/runtime.py
+@@ -141,60 +141,71 @@
+     def harness_output_guidance(self) -> str:
+         return (
+             "<harness-output-guidance>\n"
+-            "At root, no skill is open. Open one by calling its exact name through "
+-            "the tool API. Use native calls; never write tool markup yourself. "
+-            "A listed tool can still require an open skill; reading a file does not open it.\n"
+-            "Finish the scoped work, then call the configured exit tool to close one "
+-            "level. Return outcomes, facts and references. A DeepSkill result with "
+-            "<response-type>final</response-type> means the skill closed and the caller "
+-            "is active again. At root, answer directly from a complete result. "
+-            "For example, if the returned file result contains the requested code, "
+-            "give that code without further file calls. Inside a parent skill, "
+-            "continue it or close it when done. Reopen only for new work.\n"
+-            "Example, if available: call deep-thinking with {}, then date-time inside. Close it "
+-            'with text="The clock returned UTC." and items=[]. After the return, answer '
+-            "at root without calling exit again. For a simple skill test, one successful "
+-            "tool call is enough."
+-            "\n"
+-            "Plan for the next consumer: promote saved output IDs in items only if "
+-            "the caller needs their full details immediately. If concise text suffices, "
+-            "use items=[]. If another skill will use the details, return their ID/path "
+-            "and purpose in text, use items=[], and retrieve them there. "
+-            f'<if-tool name="{self.read_tool_name}">'
+-            f"{self.read_tool_name}(output_id) retrieves results and saved steering "
+-            "with attachments across scopes of this node; prefer canonical output IDs. "
++            "Use native calls with exact names. The tool registry includes schemas for "
++            "multiple scopes. The <active-scope> block lists the callable tools and skills "
++            "for the node's root or the skill that just opened. The skill catalog explains "
++            "the available capabilities. Call an allowed skill to enter it. If the next tool "
++            "belongs to an enclosing or sibling scope, use the configured exit tool now "
++            "and hand the next action back to the caller. Open a sibling from its caller. "
++            "Reuse sufficient evidence and avoid repeating completed calls.\n"
++            "A skill path identifies where a call ran within this node. '/' is the root "
++            "and '/outer/inner' is a nested skill. Reopening a skill uses the same path "
++            "for a new invocation. Workspace file paths identify files and go in the "
++            "file tool's path argument.\n"
++            "Read the <header> of a result before choosing the next call. The name and type "
++            "identify the original source, even when received through an output reader. "
++            "The id identifies the output. The tool-call-id identifies the execution. "
++            "Args, when shown, record the original inputs. Status describes the execution. "
++            "Response-type running or partial means work is active. Final delivers the "
++            "complete result. Check the body, including ok or errors, for the outcome. "
++            "Use thinking as a record of prior reasoning and apply the current scope and "
++            "latest user instruction when deciding what to do next.\n"
++            f'<if-tool name="{self.history_tool_name}">'
++            f"Use {self.history_tool_name} to list this node's calls and retrievable output IDs. "
+             "</if-tool>"
+             f'<if-tool name="{self.search_tool_name}">'
+-            f"{self.search_tool_name} locates saved/running outputs across this node. "
+-            "Omit skill_path unless you know the exact path. Use the result's id with read_tool_output."
++            f"Use {self.search_tool_name} to find saved or running outputs and saved steering "
++            "by keywords, tool name or exact skill_path. Omit skill_path to search across "
++            "all skills in this node. Use '/' to search the root only. "
++            "</if-tool>"
++            f'<if-tool name="{self.read_tool_name}">'
++            f"Pass the result's id as output_id to {self.read_tool_name} to recover details "
++            "and attachments across scopes in this node. Use next-cursor for incremental reads. "
+             "</if-tool>\n"
++            "A DeepSkill result with response-type final means the skill closed and the "
++            "caller is active again. Exit replaces the inner transcript with your handoff. "
++            "Put the outcome, facts, references and pending actions in text, including any "
++            "unfulfilled user steering. Used-tools lists saved output IDs with optional "
++            "previews. Promote full outputs in items when the caller needs them immediately. "
++            "Otherwise use items=[] and include relevant IDs and their purpose in text. "
++            "At root, act on any pending user request before answering. A research "
++            "handoff reporting a requested edit is a reason to open the editing skill. "
++            "Verify the tool result before treating the change as complete.\n"
+             "Tools exposing execution_mode accept 'wait' (default) or 'background' "
+             "(return immediately). wait_seconds defaults to "
+             f"{self.default_tool_wait_seconds:g}, >0 and <={self.max_tool_wait_seconds:g}; "
+             "null uses defaults. Wait expiry or user steering leaves work running. "
+             "Skill navigation and control/read tools stay synchronous. "
+             f'<if-tool name="{self.sub_agent_tool_name}">'
+-            f"{self.sub_agent_tool_name} waits for a direct child's final answer; "
+-            "that child has separate history and output IDs."
++            f"{self.sub_agent_tool_name} waits for a direct child's final answer. "
++            "The child has separate history and output IDs."
+             "</if-tool>\n"
+-            "Keep running work's original tool_call_id and output_id. "
+             f'<if-tool name="{self.execution_tool_name}">'
+-            f"{self.execution_tool_name} uses tool_call_id to wait (action='wait') "
+-            "or request supported cancellation (action='cancel'); it does not read output. "
+-            "</if-tool>"
+-            f'<if-tool name="{self.read_tool_name}">'
+-            "Read by output_id; use next-cursor for supported incremental reads. "
+-            "Final reads suppress duplicate automatic delivery, which occurs only in "
+-            "the original scope instance; after exit, read explicitly. "
+-            "</if-tool>"
+-            "Transient outputs expire with the runtime; jobs do not resume after restart.\n"
+-            "Large output manifests list file paths. Use the paths from the latest read; "
+-            "files_available=false identifies expired files. "
++            f"Use the original tool_call_id with {self.execution_tool_name} to wait "
++            "(action='wait') or request supported cancellation (action='cancel'). "
++            "</if-tool>"
++            f'<if-tool name="{self.read_tool_name}">'
++            "Read completed background work by output_id. Final reads suppress duplicate "
++            "automatic delivery, which occurs only in the original scope instance. Read "
++            "explicitly after exit. "
++            "</if-tool>"
++            "Transient outputs expire with the runtime. Jobs do not resume after restart.\n"
++            "Large output manifests list file paths. Use the paths from the latest read. "
++            "Files_available=false identifies expired files. "
+             f'<if-tool name="{DEFAULT_CAPABILITIES.read_file}" scope="reachable">'
+             f"Inspect and read the listed files in order with {DEFAULT_CAPABILITIES.read_file} "
+             "in a scope where it is available. "
+             "</if-tool>"
+-            "Check status and domain results separately: final does not mean success. "
+             "Before retrying failed or partially delivered work, check effects already applied."
+             "</harness-output-guidance>"
+         )
+diff --git a/src/exmekh_lib/core/agents/capability/conditions.py b/src/exmekh_lib/core/agents/capability/conditions.py
+--- a/src/exmekh_lib/core/agents/capability/conditions.py
++++ b/src/exmekh_lib/core/agents/capability/conditions.py
+@@ -21,6 +21,18 @@
+     direct_skills: frozenset[str]
+     reachable_tools: frozenset[str]
+     reachable_skills: frozenset[str]
++
++    def render_scope(self, skill_path: str) -> str:
++        scope = ET.Element("active-scope")
++        ET.SubElement(scope, "skill-path").text = skill_path
++        ET.SubElement(scope, "allowed-tools").text = ", ".join(
++            sorted(self.direct_tools)
++        )
++        ET.SubElement(scope, "allowed-skills").text = ", ".join(
++            sorted(self.direct_skills)
++        )
++        ET.indent(scope)
++        return ET.tostring(scope, encoding="unicode", short_empty_elements=False)
+ 
+     def validate_references(
+         self, names: Iterable[str], additional: Iterable[str] = ()
+diff --git a/src/exmekh_lib/core/agents/node/node_runtime_config.py b/src/exmekh_lib/core/agents/node/node_runtime_config.py
+--- a/src/exmekh_lib/core/agents/node/node_runtime_config.py
++++ b/src/exmekh_lib/core/agents/node/node_runtime_config.py
+@@ -114,4 +114,4 @@
+             content = (
+                 f"{content}\n\n{self.exit_tool.render_prompt_section(context=context)}"
+             )
+-        return SystemMessage(content=content)
++        return SystemMessage(content=f"{content}\n\n{context.render_scope('/')}")
+diff --git a/src/exmekh_lib/core/agents/node/tool_call_executor.py b/src/exmekh_lib/core/agents/node/tool_call_executor.py
+--- a/src/exmekh_lib/core/agents/node/tool_call_executor.py
++++ b/src/exmekh_lib/core/agents/node/tool_call_executor.py
+@@ -436,6 +436,8 @@
+             self._exit_tool.render_prompt_section(context=context),
+             context=context,
+         )
++        if context is not None:
++            content = f"{content}\n\n{context.render_scope(self.skill_path)}"
+         tool_response = ToolMessage(
+             content=content,
+             tool_call_id=called_deep_skill.call_id,
+diff --git a/tests/core/agents/node/test_deep_thinking_workflow.py b/tests/core/agents/node/test_deep_thinking_workflow.py
+--- a/tests/core/agents/node/test_deep_thinking_workflow.py
++++ b/tests/core/agents/node/test_deep_thinking_workflow.py
+@@ -2,13 +2,16 @@
+ 
+ from __future__ import annotations
+ 
++import re
+ import socket
+ from pathlib import Path
+ from unittest.mock import MagicMock
++from xml.etree import ElementTree
+ 
+ import pytest
+ from pydantic import BaseModel
+ 
++from exmekh_lib.config.file_editing import FILE_EDIT_FORMAT
+ from exmekh_lib.core.agents.capabilities.defaults import BUILTIN_CAPABILITIES_PATH
+ from exmekh_lib.core.agents.node import Node
+ from exmekh_lib.core.cache.session_cache import SessionCache
+@@ -69,6 +72,20 @@
+     def call(self, request: ProviderRequest) -> ProviderResponse:
+         self.requests.append(request)
+         message, thinking = self.responses.pop(0)
++        calls = message.get_tool_calls() or []
++        if calls and calls[0].get_name() == "edit-file":
++            handler = request.interactive_handler
++            assert handler is not None
++            handler.begin()
++            reply = handler.prepare(
++                {
++                    "call_id": calls[0].get_id(),
++                    "request": {"edit_index": 1, "values": {"path": "settings.py"}},
++                },
++                {"behavior": FILE_EDIT_FORMAT.behavior},
++            )
++            assert reply["status"] == "provide", reply
++            handler.validate_completed(calls)
+         return ProviderResponse(
+             message, ModelThinking(thinking) if thinking is not None else None
+         )
+@@ -244,3 +261,90 @@
+             call.kwargs["url"] == STATISTICS_URL for call in crawl_page.call_args_list
+         )
+         assert crawl_page.call_args.kwargs["actions"][0]["url"] == MATH_URL
++
++
++def test_research_hands_off_edit_to_file_processing(tmp_path: Path) -> None:
++    target = tmp_path / "settings.py"
++    target.write_text("enabled = False\n", encoding="utf-8")
++    reason = "Inspect the current setting before proposing the edit."
++    handoff = "Update settings.py to enable the setting in file-processing."
++    steps = [
++        (_call("deep-thinking", "research"), None),
++        (_call("inspect-file", "evidence", path=target.name), reason),
++        (_call("exit_agent", "research-exit", text=handoff, items=[]), None),
++        (_call("file-processing", "editing"), None),
++        (_call("inspect-file", "inspect", path=target.name), None),
++        (
++            _call("read-file", "read", path=target.name, start_index=1, end_index=1),
++            None,
++        ),
++        (
++            _call(
++                "edit-file",
++                "edit",
++                edits=(
++                    '<exmekh_edit path="settings.py" id="123"/>enabled = False\n'
++                    '<exmekh_new_text id="123"/>enabled = True\n'
++                ),
++            ),
++            None,
++        ),
++        (
++            _call("exit_agent", "edit-exit", text="The setting is enabled.", items=[]),
++            None,
++        ),
++    ]
++    responses = [
++        (AssistantMessage(None, tool_calls=[call]), thinking)
++        for call, thinking in steps
++    ]
++    responses.append((AssistantMessage("Enabled."), None))
++    with SessionCache(tmp_path / "cache") as session:
++        provider = _ScriptedProvider(session, responses)
++        node = Node([BUILTIN_CAPABILITIES_PATH], name_hds="main")
++        node.initialize(provider, work_root=tmp_path)
++        response = node.run("Check the setting with deep-thinking, then enable it.")
++
++    requests = provider.requests
++    root_prompt = requests[0].get_messages()[0].get_message()
++    assert "Use get_execution_history" in root_prompt
++    assert "Use search_tool_outputs" in root_prompt
++    assert "Pass the result's id as output_id to read_tool_output" in root_prompt
++    for request_index, path, prompt in [
++        (0, "/", root_prompt),
++        (1, "/deep-thinking", _tool_messages(requests[1:2])["research"]),
++        (4, "/file-processing", _tool_messages(requests[4:5])["editing"]),
++    ]:
++        scope_match = re.search(
++            r"<active-scope>\s*<skill-path>.*?</active-scope>", prompt, re.S
++        )
++        assert scope_match is not None
++        scope = ElementTree.fromstring(scope_match[0])
++        assert scope.findtext("skill-path") == path
++        allowed = requests[request_index].get_extra()["agentic"]
++        assert set(filter(None, scope.findtext("allowed-tools").split(", "))) == set(
++            allowed["allowed_tools"]
++        )
++        assert set(filter(None, scope.findtext("allowed-skills").split(", "))) == set(
++            allowed["allowed_skills"]
++        )
++    research_scope = requests[2].get_extra()["agentic"]
++    assert "edit-file" not in research_scope["allowed_tools"]
++    assert "exit_agent" in research_scope["allowed_tools"]
++    evidence = _tool_messages(requests[2:3])["evidence"]
++    assert f"<thinking>{reason}</thinking>" in evidence
++    assert _xml_body(evidence)["ok"] is True
++
++    return_scope = requests[3].get_extra()["agentic"]
++    assert return_scope["operation"] == "return"
++    assert return_scope["skill_call_id"] == "research"
++    assert set(return_scope["allowed_skills"]) == {"deep-thinking", "file-processing"}
++    returned_outputs = _tool_messages(requests[3:4])
++    assert handoff in returned_outputs["research"]
++    assert "<used-tools" in returned_outputs["research"]
++    assert "evidence" not in returned_outputs
++
++    edit_result = _xml_body(_tool_messages(requests[7:8])["edit"])
++    assert edit_result["ok"] is True, edit_result
++    assert target.read_text(encoding="utf-8") == "enabled = True\n"
++    assert response.get_message() == "Enabled."
+diff --git a/tests/core/agents/node/test_node.py b/tests/core/agents/node/test_node.py
+--- a/tests/core/agents/node/test_node.py
++++ b/tests/core/agents/node/test_node.py
+@@ -747,7 +747,13 @@
+     assert skill_message.get_tool_call_id() == "skill-call"
+     assert skill_message.get_message() == (
+         "Mock skill body\n\n<catalog />\n\n"
+-        '<exit-tool name="exit_agent">Finish the agent</exit-tool>'
++        '<exit-tool name="exit_agent">Finish the agent</exit-tool>\n\n'
++        "<active-scope>\n"
++        "  <skill-path>/mock-skill</skill-path>\n"
++        "  <allowed-tools>bash, control_tool_execution, exit_agent, get_execution_history, "
++        "read_tool_output, search_tool_outputs</allowed-tools>\n"
++        "  <allowed-skills></allowed-skills>\n"
++        "</active-scope>"
+     )
+     exit_message = cast(ToolMessage, provider.requests[2].get_messages()[-1])
+     assert _output_body(exit_message.get_message()) == "done"

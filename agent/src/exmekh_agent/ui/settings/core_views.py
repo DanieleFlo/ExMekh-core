@@ -45,6 +45,8 @@ PHASES = {
     "building_worker": ui_text("system_settings.building_the_native_server"),
     "draining": ui_text("system_settings.waiting_for_active_requests"),
     "opening_model": ui_text("system_settings.opening_model_weights"),
+    "registering_image": ui_text("system_settings.startup_register_image"),
+    "registering_embeddings": ui_text("system_settings.startup_register_embeddings"),
     "initializing_runtime": ui_text(
         "system_settings.initializing_the_inference_session"
     ),
@@ -587,7 +589,12 @@ def job_controls(client: CoreClient, job: CoreJob) -> None:
     actions: dict[str, tuple[str, ActionTone]] = {
         "pause": ("system_settings.pause", "caution"),
         "resume": ("system_settings.resume", "positive"),
-        "cancel": ("system_settings.cancel_keep_partial_files", "danger"),
+        "cancel": (
+            "system_settings.stop_model_loading"
+            if job.is_activation
+            else "system_settings.cancel_keep_partial_files",
+            "danger",
+        ),
     }
     if not job.allowed_actions:
         return

@@ -6,7 +6,7 @@ from copy import deepcopy
 import pytest
 
 from exmekh_agent.exmekh_bridge.history.compaction import ModelContextCheckpoint
-from exmekh_agent.exmekh_bridge.models import ChatMessage, ToolEvent
+from exmekh_agent.exmekh_bridge.models import ChatMessage, SkillNode, ToolEvent
 from exmekh_agent.ui.history.json_format import format_json_to_highlighted_html
 from exmekh_agent.ui.shared.output_format import (
     format_output_html,
@@ -185,6 +185,15 @@ def test_skill_prompt_matches_the_opening_batch_in_legacy_nested_history():
     assert message.skill_prompt_for_call("without-prompt") is None
     assert message.skill_prompt_for_call("other") is None
     assert message.skill_prompt_for_call(None) is None
+    skill = SkillNode(
+        name="research", path="/outer/research", depth=2, opening_tool_call_id="nested"
+    )
+    invocation, output = message.skill_opening_output(skill)
+    assert output == instructions
+    assert invocation.skill_path == "/outer" and invocation.depth == 1
+    assert not invocation.has_timing
+    assert message.skill_opening_output(SkillNode(opening_tool_call_id="other")) is None
+    assert message.skill_opening_output(SkillNode()) is None
 
 
 @pytest.mark.parametrize(

@@ -31,9 +31,12 @@ async def test_user_opens_tool_and_skill_outputs_scrolls_and_closes(output_serve
             await expect(first_output.locator(".output-header")).to_contain_text(
                 "<id>first-output</id>"
             )
+            first_parameters = first_details.locator(".tool-parameters-expansion")
+            await first_parameters.get_by_text("Parameters", exact=True).click()
             await expect(
-                first_details.locator(".tool-parameters-expansion")
-            ).to_have_count(0)
+                first_parameters.get_by_text("first command", exact=True)
+            ).to_be_visible()
+            await first_parameters.get_by_text("Parameters", exact=True).click()
             await expect(panels.filter(has_text="FIRST RESULT")).to_contain_text(
                 "FIRST RESULT"
             )
@@ -56,12 +59,18 @@ async def test_user_opens_tool_and_skill_outputs_scrolls_and_closes(output_serve
                 ".tool-parameters-expansion"
             )
             await second_parameters.get_by_text("Parameters", exact=True).click()
+            fields = second_parameters.locator(".tool-parameters-panel")
+            await expect(fields.locator("dt", has_text="command")).to_be_visible()
             await expect(
-                second_parameters.locator(".tool-parameters-panel")
-            ).to_contain_text('"command": "second command"')
+                fields.get_by_text("second command", exact=True)
+            ).to_be_visible()
+            await expect(fields.locator("ol > li")).to_have_text(["<local>", "remote"])
+            await expect(fields.get_by_text("false", exact=True)).to_be_visible()
+            await expect(fields.get_by_text("0", exact=True)).to_be_visible()
             await panels.filter(has_text="FIRST RESULT").evaluate(
                 "element => element.scrollTop = 0"
             )
+            await fields.scroll_into_view_if_needed()
             await page.screenshot(
                 path="screenshots/tool-outputs-desktop.png",
                 full_page=True,
@@ -73,11 +82,10 @@ async def test_user_opens_tool_and_skill_outputs_scrolls_and_closes(output_serve
                 has_text="analysis"
             )
             await expect(skill_header).to_have_attribute("aria-expanded", "false")
-            skill_prompt = skill_header.locator(
-                "+ .skill-activity > .skill-prompt:first-child"
-            )
-            prompt_toggle = skill_prompt.get_by_text("Skill prompt", exact=True)
-            prompt_panel = skill_prompt.locator(".skill-prompt-panel")
+            prompt_toggle = skill_header.locator(
+                "+ .skill-activity .tool-event-card"
+            ).filter(has_text="Tool: analysis")
+            prompt_panel = panels.filter(has_text="Analyze the rendered request.")
             await expect(prompt_toggle).to_be_hidden()
             await skill_header.focus()
             await skill_header.press("Enter")
@@ -87,7 +95,7 @@ async def test_user_opens_tool_and_skill_outputs_scrolls_and_closes(output_serve
             await prompt_toggle.click()
             await expect(prompt_panel).to_be_visible()
             await expect(
-                prompt_panel.get_by_role("button", name="Copy prompt")
+                prompt_panel.get_by_role("button", name="Copy output")
             ).to_be_visible()
             await expect(prompt_panel.locator(".output-header")).to_have_count(0)
             assert await prompt_panel.locator(".output-text").text_content() == (

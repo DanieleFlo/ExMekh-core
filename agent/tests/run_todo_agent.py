@@ -29,10 +29,14 @@ def seed() -> None:
     root_tool = ToolEvent(
         tool_name="bash", tool_call_id="first", arguments={"command": "first command"}
     )
+    second_arguments = {
+        "command": "second command",
+        "options": {"labels": ["<local>", "remote"], "enabled": False, "limit": 0},
+    }
     second_tool = ToolEvent(
         tool_name="bash",
         tool_call_id="second",
-        arguments={"command": "second command"},
+        arguments=second_arguments,
         timestamp=root_tool.timestamp + 1,
     )
     inner_tool = ToolEvent(
@@ -87,7 +91,7 @@ def seed() -> None:
                     "id": "second",
                     "function": {
                         "name": "bash",
-                        "arguments": {"command": "second command"},
+                        "arguments": second_arguments,
                     },
                 }
             ],

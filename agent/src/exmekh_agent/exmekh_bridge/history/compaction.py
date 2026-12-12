@@ -144,13 +144,20 @@ class HistoryArchive:
         self._prior_user_count = 0
         self._progress: dict[str, tuple[float, DeepAgentCompactionProgressEvent]] = {}
 
-    def begin_turn(self, history: list[dict[str, Any]] | None = None) -> None:
+    def begin_turn(
+        self,
+        history: list[dict[str, Any]] | None = None,
+        *,
+        prior_user_count: int | None = None,
+    ) -> None:
         self._checkpoint.compactions = []
         self._progress.clear()
         if history is not None:
             self._checkpoint.history = deepcopy(history)
-        self._prior_user_count = sum(
-            message.get("role") == "user" for message in self._checkpoint.history
+        self._prior_user_count = (
+            sum(message.get("role") == "user" for message in self._checkpoint.history)
+            if prior_user_count is None
+            else prior_user_count
         )
         self._checkpoint.turn_start = None
 

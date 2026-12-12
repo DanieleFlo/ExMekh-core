@@ -12,6 +12,19 @@ Una modifica è utile soltanto se migliora il workload dichiarato di DS4 senza
 - righe 56–66: **Correttezza** — Il harness non sostituisce gli scorer Qwen già presenti in
 - righe 67–74: **Misurazione hardware** — I tempi finali vengono dal percorso sincronizzato di ds4-bench.
 
+## [History compaction decisions · 2 December 2026](history-compaction-decisions-20261202.md)
+
+choices relative to the other outputs in the same request.
+
+- righe 10–44: **Investigation and design before implementation** — choices relative to the other outputs in the same request.
+- righe 45–78: **Benchmark protocol** — Run the same cases with the two SDK wheels, the same native server, model,
+  - righe 64–78: **Initial live discrepancy** — The first candidate run stopped at the Kubernetes readiness fixture.
+- righe 79–111: **Short-context diagnostics** — The first two cohorts characterized request overhead and the structured schema
+- righe 112–161: **Long-context benchmark and model judge** — The primary cohort has 20 distinct conversations.
+- righe 162–217: **Long-context results** — Estimated histories ranged from 16,605 to 18,051
+- righe 218–230: **Verification** — delivery, including both Responses and Chat Completions.
+- righe 231–256: **Review follow-up** — The benchmark above records the wheel and prompt timings from the measured
+
 ## [Decoding dei documenti edit XML — 12 ottobre 2026](interactive-edit-speed-20261012.md)
 
 entità complete e delimitatori risolti.
@@ -31,6 +44,38 @@ Uno stream batch terminava con `incomplete_generation`: il parser ammetteva
 - righe 49–100: **Suite live** — Le prove usano CUDA, RTX 3090, Qwen3.8-27B Q4_K_S, mmproj F16 e sidecar MTP Q4_0.
 - righe 101–122: **Responsabilità e controlli ancora aperti** — Una riscrittura valida o il mancato adempimento di una richiesta delete non
 - righe 123–137: **Tentativi e limiti conservati** — Il primo tentativo MTP usava `--batched-session 1`: il runtime disabilitava MTP.
+
+## [Stima del contesto in Core gestito · 12 novembre 2026](managed-context-capacity-20261112.md)
+
+Su RTX 3090, con 23.853.006.848 byte liberi, Core proponeva al massimo 22.593 token per Qwen27.
+
+- righe 3–15: **Origine e perimetro** — Su RTX 3090, con 23.853.006.848 byte liberi, Core proponeva al massimo 22.593 token per Qwen27.
+- righe 16–21: **Telemetria del worker su WSL** — Nella prima prova CUDA con Qwen27, la chat è arrivata a 37.252 token di input su un contesto di 37.828.
+- righe 22–32: **Verifica** — RTX 3090, WSL, Qwen3.8-27B in VRAM, binario CUDA `sm_86`, stato e cache temporanei, prefill nativo da 2.048 righe.
+- righe 33–40: **Adattamento all'hardware** — In `bb30e2a7f4c45398380aa0a2c396f89ef5d64c5f`, `ds4_cuda.cu:ds4_gpu_init` passa il dispositivo CUDA logico 0 a `ds4_gpu_init_multi`.
+- righe 41–47: **Flash Next con cache CUDA a più livelli** — Core e il launcher manuale usano lo stesso preset standard Flash CUDA, qualificato sulla RTX 3090 con chunk di prefill da 2.048, MTP integrato e cache KV paginata.
+
+## [EmbeddingGemma 2 con contesto Qwen27 residente · 12 novembre 2026](managed-gemma-context-handoff-20261112.md)
+
+Riferimento DS4 `f439aec65e0e6813dba0eb1ee2f02dae32309450`.
+
+- righe 3–21: **Diagnosi e scelta** — Riferimento DS4 `f439aec65e0e6813dba0eb1ee2f02dae32309450`.
+- righe 22–44: **Verifica isolata** — Qwen27 con contesto 22.593, visione e prefill nativo.
+- righe 45–80: **Revisione del ciclo di vita** — In `suite_run_embedding` il planner HTTP rifiutava un piano limitato valido
+
+## [Prefill di Qwen27 in Core gestito · 12 novembre 2026](managed-qwen27-prefill-20261112.md)
+
+Il log dell'11 novembre mostra `RESPPROTO TOOLS`, un prompt da 4.456 token e incrementi da 64 token con media 29–30 token/s.
+
+- righe 3–21: **Diagnosi prima della correzione** — Il log dell'11 novembre mostra `RESPPROTO TOOLS`, un prompt da 4.456 token e incrementi da 64 token con media 29–30 token/s.
+  - righe 16–21: **Prova e scelta** — Il controllo usa il vero supervisore e il binario `ds4-server-suite` SHA-256 `47638a71d15259f23a6b786504e661bd2d8f99a25967f7f4792e51fbba0e4a46`, una RTX 3090, il profilo salvato e uno stato KV temporaneo separato per avv…
+- righe 22–36: **Misure HTTP** — Una richiesta fredda per braccio, stesso binario e SHA-256 della richiesta `ad0d7d3e8c9f12889f03f28f9b972f42a4420b51510402e7bbbfc95849beac94`.
+- righe 37–42: **Verifiche indipendenti** — Sezione strutturale; consultare il contenuto locale indicato.
+- righe 43–81: **Riesame dei 300 e 600 token/s** — Checkout nativo `bb30e2a7f4c45398380aa0a2c396f89ef5d64c5f`, binario CUDA `1b1c6f271d53253f096783a9aa3ee80a319601b5739c22b207651d7b99cf6fcd`, RTX 3090, contesto 22.593, Qwen27 residente, target-only, encoder vision config…
+  - righe 45–54: **Profilo e fonti** — Checkout nativo `bb30e2a7f4c45398380aa0a2c396f89ef5d64c5f`, binario CUDA `1b1c6f271d53253f096783a9aa3ee80a319601b5739c22b207651d7b99cf6fcd`, RTX 3090, contesto 22.593, Qwen27 residente, target-only, encoder vision config…
+  - righe 55–65: **Misure dirette e profilo** — I 246 token freddi hanno preso 7,353 s e il salvataggio su disco 123,8 ms.
+  - righe 66–76: **Confronto con Core e controllo sul checkpoint** — Binario e richieste coincidono fra il controllo nativo, Core e il test con minimo 512.
+  - righe 77–81: **Verifica Metal e protezione dei launcher** — Per Flash Next Q2 SSD e Qwen27 SSD, in quest'ordine, il confronto statico con `config/flash-metal-streamed.env.example`, `config/qwen27-metal-streamed.env.example` e i ledger M5 Pro conferma 64 righe e avvio SSD cold.
 
 ## [Qwen Image in batch sul servizio nativo](native-image-batch-20261110.md)
 

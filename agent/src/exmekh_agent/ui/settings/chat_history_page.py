@@ -69,10 +69,8 @@ def _conversation_records(view: Client) -> None:
                 )
 
     def clear_filters() -> None:
-        if search is not None:
-            search.value = ""
-        if location_filter is not None:
-            location_filter.value = ALL_LOCATIONS
+        search.value = ""
+        location_filter.value = ALL_LOCATIONS
         filter_records()
 
     def render() -> None:

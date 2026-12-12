@@ -9,7 +9,8 @@ from suite_bundle import validate_spec
 
 HF = "https://huggingface.co"
 QWEN_REV = "4ca720788d1e01f1bff70c033e0d0028fd02e502"
-QWEN4_35B_REV = "85a51187d937d87d799be9a10fa30732ee31432c"
+QWEN4_35B_REV = "9bf175881f7277a5721b020e78d42b0983b07cb1"
+_QWEN4_35B_Q6_PLE_PATH = "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
 
 
 def qwen_artifact(path, remote, size, digest):
@@ -18,27 +19,29 @@ def qwen_artifact(path, remote, size, digest):
     )
 
 
-def qwen4_35b_artifact(path, remote, size, digest):
+def qwen4_35b_artifact(path, remote, size, digest, *, reuse_paths=()):
     return Artifact(
         path,
         f"{HF}/unsloth/Qwen4-35B-A3B-GGUF/resolve/{QWEN4_35B_REV}/{remote}",
         size,
         digest,
+        reuse_paths=reuse_paths,
     )
 
 
 _QWEN4_35B_SHARDS = (
     qwen4_35b_artifact(
-        "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
-        "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
-        30450999392,
-        "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d",
+        "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+        "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+        38232743776,
+        "6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04",
     ),
     qwen4_35b_artifact(
-        "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
-        "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+        "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+        "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
         21760487616,
         "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+        reuse_paths=(_QWEN4_35B_Q6_PLE_PATH,),
     ),
 )
 
@@ -46,11 +49,13 @@ _QWEN4_35B_SHARDS = (
 MODELS = {
     "qwen27": {
         "name": "Qwen3.8-27B UD-Q4_K_S",
-        "artifact": qwen_artifact(
-            "Qwen3.8-27B-UD-Q4_K_S.gguf",
-            "Qwen3.8-27B-UD-Q4_K_S.gguf",
-            15358213024,
-            "75bc9c8adba2842e72f0ab5201aaa07133c5010b566305c09187fcbdcd364017",
+        "artifacts": (
+            qwen_artifact(
+                "Qwen3.8-27B-UD-Q4_K_S.gguf",
+                "Qwen3.8-27B-UD-Q4_K_S.gguf",
+                15358213024,
+                "75bc9c8adba2842e72f0ab5201aaa07133c5010b566305c09187fcbdcd364017",
+            ),
         ),
         "vision": qwen_artifact(
             "mmproj-Qwen3.8-27B-F16.gguf",
@@ -69,11 +74,13 @@ MODELS = {
         "name": "Qwen3.8 Flash Next Q2",
         "embedded_mtp": True,
         "default_mtp_modes": frozenset({"tiered"}),
-        "artifact": Artifact(
-            "Qwen3.8-Flash-Next-Q2.gguf",
-            f"{HF}/antirez/qwen3.8-flash-next-gguf/resolve/main/Qwen3.8-Flash-Next-Q2.gguf",
-            147207127040,
-            "b1b93fa69aca5f187b0fb813aca8f3ec1beb5cf8cf0bd38cf041b93e0b6ccac9",
+        "artifacts": (
+            Artifact(
+                "Qwen3.8-Flash-Next-Q2.gguf",
+                f"{HF}/antirez/qwen3.8-flash-next-gguf/resolve/main/Qwen3.8-Flash-Next-Q2.gguf",
+                147207127040,
+                "b1b93fa69aca5f187b0fb813aca8f3ec1beb5cf8cf0bd38cf041b93e0b6ccac9",
+            ),
         ),
         "vision": Artifact(
             "mmproj-Qwen3.8-Flash-Next-Q8_0.gguf",
@@ -83,14 +90,13 @@ MODELS = {
         ),
     },
     "qwen4-35b": {
-        "name": "Qwen4-35B-A3B UD-Q6_K_XL",
+        "name": "Qwen4-35B-A3B Q8_0",
         "embedded_mtp": False,
         "mtp_disabled_reason": (
             "Embedded MTP is disabled in production for Qwen4-35B-A3B "
             "while speculative decoding remains gated."
         ),
-        "artifact": _QWEN4_35B_SHARDS[0],
-        "shards": _QWEN4_35B_SHARDS,
+        "artifacts": _QWEN4_35B_SHARDS,
         "vision": qwen4_35b_artifact(
             "mmproj-Qwen4-35B-A3B-F16.gguf",
             "mmproj-F16.gguf",
@@ -213,10 +219,7 @@ class ModelCatalog:
 
     @staticmethod
     def model_files(model_id):
-        entry = MODELS[model_id]
-        if "shards" in entry:
-            return list(entry["shards"])
-        return [entry["artifact"]]
+        return MODELS[model_id]["artifacts"]
 
     @classmethod
     def model_file(cls, model_id):
@@ -230,11 +233,7 @@ class ModelCatalog:
         return all(self._store.installed(item) for item in self.model_files(model_id))
 
     def remove_model(self, model_id):
-        artifacts = self.model_files(model_id)
-        if len(artifacts) == 1:
-            self._store.remove(artifacts[0])
-        else:
-            self._store.remove_all(artifacts)
+        self._store.remove_all(self.model_files(model_id))
 
     def discard_model_partials(self, model_id):
         for artifact in self.model_files(model_id):
@@ -402,7 +401,7 @@ class ModelCatalog:
             artifacts = self.model_files(key)
             states = [self._store.inspect(artifact) for artifact in artifacts]
             installed = all(state.installed for state in states)
-            importable = not installed and all(state.present for state in states)
+            importable = not installed and all(state.can_import for state in states)
             has_files = any(state.present for state in states)
             options = modes(key, host)
             mtp_modes = [
@@ -414,9 +413,9 @@ class ModelCatalog:
                 {
                     "id": key,
                     "name": model["name"],
-                    "filename": artifacts[0].path,
+                    "filename": self.model_file(key).path,
                     "files": [artifact.path for artifact in artifacts],
-                    "size_bytes": sum(artifact.size for artifact in artifacts),
+                    "size_bytes": self.model_size(key),
                     "max_context_tokens": MODEL_MEMORY[key].max_tokens,
                     "installed": installed,
                     "importable": importable,
@@ -512,6 +511,7 @@ class ModelCatalog:
                         "feature": feature,
                         "size_bytes": artifact.size,
                         "missing_bytes": state.missing_bytes,
+                        "disk_bytes": state.disk_bytes,
                         "installed": state.installed,
                     }
                 )

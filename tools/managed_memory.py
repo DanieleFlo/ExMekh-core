@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from managed_hardware import cuda_device
-from qwen_flash_launcher import FLASH_CUDA_STANDARD
+from qwen_flash_launcher import FLASH_CUDA_STANDARD, QWEN4_35B_CUDA_STANDARD
 
 GIB = 2**30
 CUDA_RESERVE = 2 * GIB  # Driver, dynamic workspaces and checkpoints outside the graph.
@@ -20,7 +20,9 @@ PREFILL_ROWS = {
 }
 CUDA_MODES = frozenset({"vram", "tiered"})
 FLASH_DENSE_RESERVE = 21 * GIB // 4  # Pinned Flash Q2 has 5.14 GiB fixed CUDA weights.
-QWEN4_35B_DENSE_RESERVE = 7 * GIB // 2  # Pinned Qwen4-35B UD-Q6_K_XL has ~3.22 GiB fixed CUDA weights.
+# Qwen4-35B-A3B Q8_0: 2.42 GiB fixed CUDA dense weights + 0.30 GiB planner staging
+# + 0.025 GiB active experts + ~0.50 GiB headroom (staging is outside graph_bytes).
+QWEN4_35B_DENSE_RESERVE = 13 * GIB // 4
 
 
 def qwen27_graph_bytes(tokens, rows, mtp=False):
@@ -58,15 +60,15 @@ def flash_graph_bytes(tokens, rows, mtp=False):
 
 def qwen4_35b_graph_bytes(tokens, rows, mtp=False):
     # ds4.c:ds4_context_memory_estimate_with_prefill_mode for Qwen4-35B-A3B
-    # (10 QSA attention layers, 30 GDN linear layers, E=2048, n_hc=4,
-    # n_experts_used=8, ff_exp=768, lin_v_head=48, lin_conv_dim=12288).
+    # (10 trunk QSA attention layers, 30 GDN linear layers, E=2048, n_hc=4,
+    # n_experts_used=8, ff_exp=512, lin_v_head=32, lin_conv_dim=8192).
     blocks = tokens // 4 + 1
     raw = 10 * tokens * 2 * 2 * 256 * 2 + tokens * 16
     index = 10 * (tokens * 128 * 4 + blocks * 128 * 2)
     scratch = (
-        rows * (12 * 8192 + 24 * 2048 + 9 * (2048 + 2 * 768) + 2 * blocks) * 4
+        rows * (12 * 8192 + 24 * 2048 + 9 * (2048 + 2 * 512) + 2 * blocks) * 4
     )
-    recurrent = 3 * 30 * (48 * 128 * 128 + 3 * 12288) * 4
+    recurrent = 3 * 30 * (32 * 128 * 128 + 3 * 8192) * 4
     return raw + index + scratch + recurrent
 
 
@@ -84,16 +86,35 @@ class ModelMemory:
     tiered_dense_reserve: int = 0
     tiered_attn_layers: int = 0
     tiered_recommended_tokens: int = 65536
+    tiered_prefill_rows: int = 0
     tiered_prefill_thresholds: tuple[tuple[int, int], ...] = ()
 
     def prefill_rows(self, mode, tokens):
-        rows = PREFILL_ROWS[mode]
+        rows = (
+            self.tiered_prefill_rows or PREFILL_ROWS[mode]
+            if mode == "tiered"
+            else PREFILL_ROWS[mode]
+        )
         if mode == "tiered":
             for min_tokens, cap in self.tiered_prefill_thresholds:
                 if tokens > min_tokens:
                     rows = min(rows, cap)
                     break
         return min(tokens, rows)
+
+    def worst_case_graph_bytes(self, mode, tokens, mtp=False):
+        """Monotonic upper bound over 1..tokens so slider validation never hides an OOM step."""
+        peak = self.graph_bytes(tokens, self.prefill_rows(mode, tokens), mtp)
+        if mode == "tiered":
+            for min_tokens, _ in self.tiered_prefill_thresholds:
+                if tokens > min_tokens:
+                    peak = max(
+                        peak,
+                        self.graph_bytes(
+                            min_tokens, self.prefill_rows(mode, min_tokens), mtp
+                        ),
+                    )
+        return peak
 
 
 # GGUF metadata and tensor sizes for the exact hashes pinned in managed_catalog.
@@ -120,6 +141,7 @@ MODEL_MEMORY = {
         tiered_dense_reserve=FLASH_DENSE_RESERVE,
         tiered_attn_layers=13,
         tiered_recommended_tokens=65536,
+        tiered_prefill_rows=int(FLASH_CUDA_STANDARD["DS4_PREFILL_CHUNK"]),
     ),
     "qwen4-35b": ModelMemory(
         max_tokens=262144,
@@ -132,6 +154,7 @@ MODEL_MEMORY = {
         tiered_dense_reserve=QWEN4_35B_DENSE_RESERVE,
         tiered_attn_layers=10,
         tiered_recommended_tokens=65536,
+        tiered_prefill_rows=int(QWEN4_35B_CUDA_STANDARD["DS4_PREFILL_CHUNK"]),
         tiered_prefill_thresholds=((131072, 512), (65536, 1024)),
     ),
 }
@@ -271,7 +294,7 @@ def prefill_rows(model, mode, tokens):
     """Return the qualified prefill chunk size for a model, mode and context."""
     descriptor = MODEL_MEMORY.get(model)
     if descriptor is None:
-        return PREFILL_ROWS[mode]
+        return min(tokens, PREFILL_ROWS[mode])
     return descriptor.prefill_rows(mode, tokens)
 
 
@@ -341,7 +364,7 @@ def max_context(
             host_kv = descriptor.tiered_attn_layers * ((tokens + 3) // 4 * 4) * 2048
             return (
                 host_kv + CUDA_RESERVE <= available_ram
-                and context_bytes(model, mode, tokens, mtp) <= budget
+                and descriptor.worst_case_graph_bytes(mode, tokens, mtp) <= budget
             )
 
     elif mode in {"ssd", "unified"}:

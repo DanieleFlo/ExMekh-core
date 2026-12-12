@@ -1,5 +1,6 @@
 /* Native service boundary. Included after the server's queue primitives so all
  * operations, including file expiry and receipts, have one serialized owner. */
+#include "ds4_lifecycle_caps.h"
 #include "ds4_metal_memory.h"
 #include "ds4_qwen_image_reference.h"
 /* Catalog readers copy serialized data while holding this owner's lock; they
@@ -84,6 +85,28 @@ static bool suite_uint(sj *v, uint64_t *out) {
 static bool suite_option_uint(sj *v, const char *key, uint64_t *out) {
     sj *a = suite_get(v, key);
     return !a || suite_uint(a, out);
+}
+/* Managed Core supplies receipts from its private PinnedStore. Compare the
+ * index digest and the identity of the worker's open descriptor. */
+static bool suite_verified_file(const void *context, const ds4_bundle_file *file,
+                                const ds4_bundle_file_identity *identity) {
+    sj *receipt = suite_get(context, file->path);
+    if (!receipt || receipt->kind != SCHEMA_JSON_ARRAY || receipt->len != 2) return false;
+    const char *digest = suite_string(receipt->item[0]);
+    sj *fingerprint = receipt->item[1];
+    if (!digest || strlen(digest) != 64 || fingerprint->kind != SCHEMA_JSON_ARRAY ||
+        fingerprint->len != 5) return false;
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof(file->sha256); i++)
+        if (digest[2*i] != hex[file->sha256[i] >> 4] ||
+            digest[2*i+1] != hex[file->sha256[i] & 15]) return false;
+    const uint64_t expected[] = {identity->device, identity->inode, identity->size,
+        identity->modified_ns, identity->changed_ns};
+    for (size_t i = 0; i < 5; i++) {
+        uint64_t value;
+        if (!suite_uint(fingerprint->item[i], &value) || value != expected[i]) return false;
+    }
+    return true;
 }
 static void suite_id(char out[38], const char *prefix) {
     uint8_t raw[16];
@@ -360,15 +383,30 @@ static void suite_canonical(buf *b, sj *v) {
     } else if (v->kind == SCHEMA_JSON_NUMBER && v->string) buf_puts(b, v->string);
     else schema_json_serialize_value(b, v);
 }
-static ds4_status suite_drop_gemma(void *p) {
-    suite_model *m = p;
-    return ds4_gemma_multimodal_release_weights(m->embed);
+static ds4_status suite_model_resident_bytes(const suite_model *m, uint64_t *bytes_out) {
+    *bytes_out = 0;
+    if (!m) return DS4_STATUS_OK;
+    if (m->embed) {
+        ds4_gemma_residency r;
+        ds4_status status = ds4_gemma_multimodal_resident_weights(m->embed, &r);
+        if (status) return status;
+        *bytes_out = r.text_bytes + r.vision_bytes + r.audio_bytes;
+    } else if (m->image) {
+        uint64_t resident[3], total[3];
+        ds4_status status = ds4_qwen_image_pipeline_residency(m->image, resident, total);
+        if (status) return status;
+        *bytes_out = resident[0] + resident[1] + resident[2];
+    }
+    return DS4_STATUS_OK;
 }
-static ds4_status suite_drop_image(void *p) {
-    suite_model *m = p;
-    ds4_status s = ds4_qwen_image_pipeline_close(m->image);
-    if (!s) m->image = NULL;
-    return s;
+static ds4_status suite_release_model_weights(suite_model *m) {
+    if (!m) return DS4_STATUS_OK;
+    if (m->embed) return ds4_gemma_multimodal_release_weights(m->embed);
+    if (m->image) return ds4_qwen_image_pipeline_release_weights(m->image);
+    return DS4_STATUS_OK;
+}
+static ds4_status suite_drop_model_weights(void *p) {
+    return suite_release_model_weights((suite_model *)p);
 }
 struct suite_operation {
     server *server;
@@ -390,10 +428,11 @@ struct suite_operation {
     ds4_execution_variant variant;
     ds4_execution_request request;
     ds4_bundle_hint *hint;
+    bool weights_mapped;
     uint32_t dimensions;
     bool media_decode_error;
     double load_seconds[3], phase_seconds[4];
-    uint64_t media_tokens[3];
+    ds4_gemma_usage usage;
     uint64_t reclaimed_device_bytes, reclaimed_expert_bytes;
 };
 /* Publish a coherent snapshot when a batch item or its work changes. */
@@ -457,8 +496,10 @@ static ds4_status suite_operation_close(suite_operation *o) {
     o->execution = NULL;
     s = ds4_engine_reclaim_close(o->reclaim);
     if (s) return s;
+    s = ds4_gemma_multimodal_input_free(o->input);
+    if (s) return s;
     ds4_gemma_result_free(o->result);
-    ds4_gemma_multimodal_input_free(o->input);
+    if (o->weights_mapped) ds4_bundle_unmap_weights(o->model->bundle);
     free(o);
     return DS4_STATUS_OK;
 }
@@ -475,28 +516,63 @@ static ds4_status suite_operation_finish(suite_operation **operation) {
     *operation = NULL;
     return status ? DS4_STATUS_RESTORE : DS4_STATUS_OK;
 }
-static ds4_status suite_recover(server *s) {
+static void suite_catalog_refresh(suite_state *q);
+static ds4_status suite_recover_locked(server *s) {
     if (!s->suite || !s->suite->recovery) return DS4_STATUS_OK;
-    pthread_mutex_lock(&s->inference_mu);
     suite_operation *o = s->suite->recovery;
-    ds4_status status = DS4_STATUS_OK;
     if (o->image) (void)ds4_qwen_image_job_recover(o->image);
     else if (o->execution) (void)ds4_execution_recover(o->execution);
     /* Recover returns the original operation failure even after restoration
      * succeeded. Close is the authoritative lifetime/readiness check. */
-    status = suite_operation_close(o);
+    ds4_status status = suite_operation_close(o);
     if (!status) s->suite->recovery = NULL;
+    return status;
+}
+static ds4_status suite_recover(server *s) {
+    if (!s->suite || !s->suite->recovery) return DS4_STATUS_OK;
+    pthread_mutex_lock(&s->inference_mu);
+    ds4_status status = suite_recover_locked(s);
     pthread_mutex_unlock(&s->inference_mu);
     return status;
 }
-static ds4_status suite_prepare_chat(server *s) {
-    ds4_status status = suite_recover(s);
+static ds4_status suite_prepare_chat_locked(server *s) {
+    ds4_status status = suite_recover_locked(s);
     if (status || !s->suite) return status;
-    suite_model *gemma = &s->suite->models[SUITE_MODEL_EMBEDDING];
-    if (!gemma->embed) return DS4_STATUS_OK;
+    const bool llm_elastic = s->engine && ds4_engine_uses_elastic_cache(s->engine);
+    bool budget_known = false;
+    uint64_t free_device = 0;
+    if (s->suite->numeric && s->suite->resources) {
+        const ds4_status refresh = ds4_numeric_refresh_memory(s->suite->numeric);
+        if (refresh == DS4_STATUS_OK &&
+            ds4_resources_available(s->suite->resources, DS4_MEMORY_DEVICE, &free_device) ==
+                DS4_STATUS_OK) {
+            budget_known = true;
+        }
+    }
+    /* Symmetric headroom-aware handoff across all SUITE_MODELS (embedding,
+     * image, and future adapters). Preserves metadata/tokenizers and drops
+     * only device weights when chat or vision needs the headroom. */
+    bool released_any = false;
+    for (unsigned i = 0; i < SUITE_MODELS && !status; i++) {
+        suite_model *m = &s->suite->models[i];
+        uint64_t resident = 0;
+        status = suite_model_resident_bytes(m, &resident);
+        if (status || !resident) continue;
+        if (ds4_suite_chat_should_release_adapter(llm_elastic, budget_known, free_device, resident)) {
+            status = suite_release_model_weights(m);
+            if (!status) {
+                released_any = true;
+                if (budget_known) free_device += resident;
+            }
+        }
+    }
+    if (released_any) suite_catalog_refresh(s->suite);
+    return status;
+}
+static ds4_status suite_prepare_chat(server *s) {
+    if (!s->suite) return DS4_STATUS_OK;
     pthread_mutex_lock(&s->inference_mu);
-    /* Preserve the ordinary chat budget for its next prefill and vision work. */
-    status = suite_drop_gemma(gemma);
+    ds4_status status = suite_prepare_chat_locked(s);
     pthread_mutex_unlock(&s->inference_mu);
     return status;
 }
@@ -506,6 +582,13 @@ static void suite_unavailable(server *s, job *j) {
 static bool suite_operation_cancel(void *p) {
     suite_operation *o = p;
     return o->client && suite_cancel(o->client);
+}
+static ds4_status suite_operation_map_weights(suite_operation *o) {
+    ds4_status status = o->model_slot == SUITE_MODEL_EMBEDDING
+        ? ds4_gemma_multimodal_map_weights(o->input, suite_operation_cancel, o)
+        : ds4_bundle_map_weights(o->model->bundle, NULL, 0, suite_operation_cancel, o);
+    if (!status) o->weights_mapped = true;
+    return status;
 }
 static ds4_status suite_drain(void *p) {
     return ds4_numeric_fence(((suite_operation *)p)->state->numeric);
@@ -524,18 +607,17 @@ static ds4_status suite_embed_step(void *p, uint32_t step) {
 static ds4_status suite_collect_victims(suite_operation *o) {
     server *s = o->server;
     bool embedding = o->model_slot == SUITE_MODEL_EMBEDDING;
-    suite_model *other = &o->state->models[embedding ? SUITE_MODEL_IMAGE : SUITE_MODEL_EMBEDDING];
     /* Reconstructible LLM cache yields to the active adapter before planning;
      * its size is not a mandatory checkpoint restore requirement. */
     ds4_status status = ds4_engine_trim_cache(s->engine);
     if (status != DS4_STATUS_OK && status != DS4_STATUS_UNSUPPORTED) return status;
     bool handoff = status == DS4_STATUS_OK;
     if (handoff) {
-        /* The inactive adapter yields weights too. Preserve its metadata;
-         * the resting state must not depend on the previous Image variant. */
-        status = other->embed ? suite_drop_gemma(other)
-               : other->image ? ds4_qwen_image_pipeline_release_weights(other->image)
-                              : DS4_STATUS_OK;
+        /* Inactive adapters yield weights symmetrically while preserving metadata. */
+        for (unsigned i = 0; i < SUITE_MODELS && !status; i++) {
+            if (i == (unsigned)o->model_slot) continue;
+            status = suite_release_model_weights(&o->state->models[i]);
+        }
         if (status) return status;
     }
     status = ds4_engine_reclaim_create(&o->reclaim, s->engine,
@@ -560,24 +642,20 @@ static ds4_status suite_collect_victims(suite_operation *o) {
         }
     }
     if (handoff) return DS4_STATUS_OK;
-    uint64_t bytes = 0;
-    if (other->embed) {
-        ds4_gemma_residency r;
-        status = ds4_gemma_multimodal_resident_weights(other->embed, &r);
+    for (unsigned i = 0; i < SUITE_MODELS; i++) {
+        if (i == (unsigned)o->model_slot) continue;
+        suite_model *other = &o->state->models[i];
+        uint64_t bytes = 0;
+        status = suite_model_resident_bytes(other, &bytes);
         if (status) return status;
-        bytes = r.text_bytes + r.vision_bytes + r.audio_bytes;
-    } else if (other->image) {
-        uint64_t resident[3], total[3];
-        status = ds4_qwen_image_pipeline_residency(other->image, resident, total);
-        if (status) return status;
-        bytes = resident[0] + resident[1] + resident[2];
-    }
-    if (bytes) {
-        if (o->victim_count == DS4_EXECUTOR_MAX_VICTIMS) return DS4_STATUS_UNSUPPORTED;
-        ds4_execution_victim *cache = o->victims + o->victim_count++;
-        *cache = (ds4_execution_victim){.kind = DS4_RECLAIM_CACHE, .context = other,
-            .release = other->embed ? suite_drop_gemma : suite_drop_image, .cost = bytes};
-        cache->reclaimed.bytes[DS4_MEMORY_DEVICE] = bytes;
+        if (bytes) {
+            if (o->victim_count == DS4_EXECUTOR_MAX_VICTIMS) return DS4_STATUS_UNSUPPORTED;
+            ds4_execution_victim *cache = o->victims + o->victim_count++;
+            *cache = (ds4_execution_victim){.kind = DS4_RECLAIM_CACHE, .context = other,
+                .release = suite_drop_model_weights,
+                .cost = bytes};
+            cache->reclaimed.bytes[DS4_MEMORY_DEVICE] = bytes;
+        }
     }
     return DS4_STATUS_OK;
 }
@@ -594,8 +672,6 @@ static ds4_status suite_model_close(suite_model *m) {
     status = ds4_bundle_close(m->bundle);
     if (status) return status;
     m->bundle = NULL;
-    free(m->asset);
-    m->asset = NULL;
     return DS4_STATUS_OK;
 }
 static bool suite_close(server *s) {
@@ -612,8 +688,37 @@ static bool suite_close(server *s) {
     rmdir(q->directory); free(q); s->suite = NULL;
     return true;
 }
-static void suite_catalog_refresh(suite_state *q);
-static ds4_status suite_open(server *s, const char *path) {
+static ds4_status suite_model_open(suite_state *q, sj *entry, int managed_control) {
+    if (!SUITE_FIELDS(entry, "model", "index", "root", "text_asset", "media_asset", "verified_artifacts"))
+        return DS4_STATUS_INVALID;
+    const char *id = suite_str(entry, "model");
+    suite_model_slot slot;
+    if (id && !strcmp(id, "Qwen/Qwen-Image-2.1-Turbo")) slot = SUITE_MODEL_IMAGE;
+    else if (id && !strcmp(id, "google/embeddinggemma-2")) slot = SUITE_MODEL_EMBEDDING;
+    else return DS4_STATUS_UNSUPPORTED;
+
+    suite_model *m = q->models + slot;
+    const bool embedding = slot == SUITE_MODEL_EMBEDDING;
+    const char *index = suite_str(entry, "index"), *root = suite_str(entry, "root"),
+        *asset = suite_str(entry, "text_asset"), *media = suite_str(entry, "media_asset");
+    sj *receipts = suite_get(entry, "verified_artifacts");
+    if (!index || !root || !asset || m->bundle || embedding != (media != NULL) ||
+        (receipts && (managed_control < 0 || receipts->kind != SCHEMA_JSON_OBJECT)))
+        return DS4_STATUS_INVALID;
+    if (!managed_phase(managed_control, embedding ? "registering_embeddings\n" : "registering_image\n"))
+        return DS4_STATUS_CANCELLED;
+
+    ds4_status status = ds4_bundle_open_deferred(&m->bundle, index, root, q->resources,
+        501 + slot, receipts ? suite_verified_file : NULL, receipts);
+    if (status) return status;
+    if (strcmp(ds4_bundle_model(m->bundle), id)) return DS4_STATUS_INVALID;
+    if (!embedding)
+        return ds4_qwen_image_pipeline_open(&m->image, m->bundle, q->numeric, q->runtime, asset);
+    status = ds4_gemma_processor_open(&m->processor, m->bundle, q->resources, 503, media, 64ull << 20);
+    if (status) return status;
+    return ds4_gemma_multimodal_open(&m->embed, m->bundle, q->numeric, q->runtime, asset, m->processor);
+}
+static ds4_status suite_open(server *s, const char *path, int managed_control) {
     if (!path) return DS4_STATUS_OK;
     char *data = suite_read(path, 65536, NULL);
     schema_json_value *config = data ? schema_json_parse(data) : NULL;
@@ -666,31 +771,8 @@ static ds4_status suite_open(server *s, const char *path) {
             q->device_working_set = budget.limit - budget.margin;
         }
     }
-    for (size_t i = 0; i < models->len && !status; i++) {
-        sj *entry = models->item[i];
-        if (!SUITE_FIELDS(entry, "model", "index", "root", "text_asset", "media_asset")) { status = DS4_STATUS_INVALID; break; }
-        const char *id = suite_str(entry, "model"), *index = suite_str(entry, "index"),
-            *root = suite_str(entry, "root"), *asset = suite_str(entry, "text_asset"),
-            *media = suite_str(entry, "media_asset");
-        suite_model_slot slot;
-        if (id && !strcmp(id, "Qwen/Qwen-Image-2.1-Turbo")) slot = SUITE_MODEL_IMAGE;
-        else if (id && !strcmp(id, "google/embeddinggemma-2")) slot = SUITE_MODEL_EMBEDDING;
-        else { status = DS4_STATUS_UNSUPPORTED; break; }
-        suite_model *m = q->models + slot;
-        bool embedding = slot == SUITE_MODEL_EMBEDDING;
-        if (!index || !root || !asset || m->bundle || embedding != (media != NULL)) {
-            status = DS4_STATUS_INVALID; break;
-        }
-        m->asset = xstrdup(asset);
-        status = ds4_bundle_open(&m->bundle, index, root, q->resources, 501 + slot);
-        if (!status && strcmp(ds4_bundle_model(m->bundle), id)) status = DS4_STATUS_INVALID;
-        if (!status && !embedding) status = ds4_qwen_image_pipeline_open(&m->image,
-            m->bundle, q->numeric, q->runtime, m->asset);
-        if (!status && embedding) status = ds4_gemma_processor_open(&m->processor,
-            m->bundle, q->resources, 503, media, 64ull << 20);
-        if (!status && embedding) status = ds4_gemma_multimodal_open(&m->embed,
-            m->bundle, q->numeric, q->runtime, m->asset, m->processor);
-    }
+    for (size_t i = 0; i < models->len && !status; i++)
+        status = suite_model_open(q, models->item[i], managed_control);
     if (!status) suite_catalog_refresh(q);
 done:
     schema_json_free(config);
@@ -771,7 +853,9 @@ static void suite_append_model(buf *b, suite_state *q, suite_model_slot slot) {
             modalities = at == 1 ? "[\"text\",\"image\"]" : "[\"image\"]";
         }
         buf_printf(b, ",\"optional\":%s,\"input_modalities\":%s,\"storage_format\":\"safetensors\",\"compute_dtype\":\"bfloat16\","
-                      "\"host_loaded\":true,\"device_resident\":%s}", optional ? "true" : "false", modalities, ready ? "true" : "false");
+                      "\"host_loaded\":%s,\"device_resident\":%s}", optional ? "true" : "false", modalities,
+                   ds4_bundle_component_mapped(m->bundle, i) ? "true" : "false",
+                   ready ? "true" : "false");
     }
     buf_puts(b, "]}}");
 }

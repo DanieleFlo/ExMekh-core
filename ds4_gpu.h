@@ -3425,6 +3425,15 @@ typedef struct {
 } ds4_glm53_vision_weights;
 #endif
 
+/* Device scratch estimate matching ds4_gpu_glm53_vision_encode allocations. */
+static inline uint64_t ds4_gpu_glm53_vision_scratch_bytes(
+        uint32_t grid_w,
+        uint32_t grid_h) {
+    const uint64_t rows = (uint64_t)grid_w * (uint64_t)grid_h;
+    /* patch(1176) + a/b/q/k/v/attn(6*1024) + qkv(3072) + gate/up/mid(3*4096) = 22680 f32/row. */
+    return rows * 22680ull * sizeof(float);
+}
+
 /* Encode normalized, block-major image patches into 4096-wide language-model
  * embeddings. GPU implementations keep every intermediate on device. */
 int ds4_gpu_glm53_vision_encode(
@@ -3472,6 +3481,18 @@ typedef struct {
     uint32_t projection_dim;
 } ds4_deepseek4_vision_weights;
 #endif
+
+/* Device scratch estimate matching ds4_gpu_deepseek4_vision_encode allocations. */
+static inline uint64_t ds4_gpu_deepseek4_vision_scratch_bytes(
+        uint32_t grid_w,
+        uint32_t grid_h) {
+    const uint64_t rows = (uint64_t)grid_w * (uint64_t)grid_h;
+    const uint64_t aligned_rows =
+        (uint64_t)((grid_h + 2u) / 3u) * (uint64_t)((grid_w + 2u) / 3u);
+    /* patch(588) + a/b/q/k/v/attn(6*1024) + qkv(3072) + mlp_w1(5632) + mlp_mid(2816) = 18252 f32/row,
+     * plus align_in(9216) + align_a(4096) + align_b(4096) = 17408 f32/aligned_row. */
+    return (rows * 18252ull + aligned_rows * 17408ull) * sizeof(float);
+}
 
 /* Encode row-major normalized 14x14 RGB patches. The output is the natural
  * row-major 3x3-aligned grid; N-layout permutation and sentinels are applied

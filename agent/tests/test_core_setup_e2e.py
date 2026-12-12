@@ -152,6 +152,13 @@ def core_http():
             if self.path == "/v1/manage/checkpoints/settings":
                 cache_policy.update(payload)
                 self.reply(cache_policy)
+            elif self.path == "/v1/manage/jobs/load-1/actions" and payload == {
+                "action": "cancel"
+            }:
+                job = jobs["load-1"]
+                assert "cancel" in job["allowed_actions"]
+                job.update(state="cancelling", allowed_actions=[])
+                self.reply(job)
             elif self.path == "/v1/manage/plans":
                 assert payload == state.get("expected_profile", PROFILE)
                 missing = 0 if catalog["models"][0]["installed"] else 1000
@@ -697,6 +704,89 @@ async def test_mtp_switch_recalculates_context_and_survives_skipping_features(
                 await browser.close()
 
 
+async def test_qwen4_35b_setup_exposes_disabled_mtp_reason_and_keeps_mtp_off(
+    tmp_path, core_http
+):
+    base_url, state, _, catalog = core_http
+    reason = "Embedded MTP is disabled in production for Qwen4-35B-A3B."
+    catalog["models"] = [
+        {
+            "id": "qwen4-35b",
+            "name": "Qwen4-35B-A3B Q8_0",
+            "filename": "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+            "files": [
+                "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+                "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+            ],
+            "size_bytes": 59993231392,
+            "installed": False,
+            "importable": False,
+            "features": FEATURES,
+            "modes": [
+                {
+                    "mode_id": "tiered",
+                    "label": "CUDA streaming (VRAM, RAM and SSD)",
+                    "available": True,
+                    "reason": None,
+                    "recommended_context_tokens": 65536,
+                    "estimated_max_context_tokens": 262144,
+                    "estimated_max_context_tokens_with_vision": 262144,
+                }
+            ],
+            "mtp": {
+                "available_modes": [],
+                "embedded": True,
+                "reason": reason,
+            },
+        }
+    ]
+    state["expected_profile"] = {
+        "model_id": "qwen4-35b",
+        "mode_id": "tiered",
+        "context_tokens": 65536,
+        "features": [],
+        "mtp": False,
+    }
+    with BrowserTestServer(tmp_path, environment={"BASE_URL": base_url}) as agent_url:
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch()
+            try:
+                page = await browser.new_page()
+                await page.goto(f"{agent_url.rstrip('/')}/setup/model")
+                await expect(
+                    page.get_by_text("Qwen4-35B-A3B Q8_0", exact=True)
+                ).to_be_visible()
+                await page.get_by_role(
+                    "button", name="Configure memory and context"
+                ).click()
+                switch = page.get_by_role(
+                    "switch", name="Multi-token prediction (MTP)"
+                )
+                await expect(switch).to_have_attribute("aria-disabled", "true")
+                await expect(switch).to_have_attribute("aria-checked", "false")
+                await expect(page.get_by_text(reason, exact=True)).to_be_visible()
+                await expect(page.get_by_role("spinbutton")).to_have_value("65536")
+
+                # Even an explicit mtp=1 query parameter must keep MTP disabled and off.
+                await page.goto(
+                    f"{agent_url.rstrip('/')}/setup/runtime?model=qwen4-35b&mode=tiered&mtp=1"
+                )
+                await expect(switch).to_have_attribute("aria-disabled", "true")
+                await expect(switch).to_have_attribute("aria-checked", "false")
+                await page.get_by_role("button", name="Continue", exact=True).click()
+                await page.get_by_role(
+                    "button", name="Continue with chat only", exact=True
+                ).click()
+                await expect(
+                    page.get_by_role("button", name="Download and start")
+                ).to_be_visible()
+                await expect(
+                    page.get_by_text("Multi-token prediction (MTP)", exact=True)
+                ).to_have_count(0)
+            finally:
+                await browser.close()
+
+
 async def test_cancelled_startup_shows_its_final_download_queue(tmp_path, core_http):
     base_url, _, jobs, _ = core_http
     jobs["load-1"] = {
@@ -719,6 +809,67 @@ async def test_cancelled_startup_shows_its_final_download_queue(tmp_path, core_h
                 await expect(
                     page.get_by_text("Interrupted", exact=True)
                 ).to_be_visible()
+            finally:
+                await browser.close()
+
+
+@pytest.mark.parametrize("restore_failed", [False, True])
+async def test_activity_shows_selected_profile_and_stops_native_loading(
+    tmp_path, core_http, restore_failed
+):
+    base_url, state, jobs, _ = core_http
+    job = jobs["load-1"] = {
+        **ACTIVITY,
+        "model_name": "Qwen4 35B",
+        "profile": {**PROFILE, "mtp": True, "features": ["vision"]},
+        "allowed_actions": ["cancel"],
+    }
+    state.update(state="starting", job_id="load-1")
+    with BrowserTestServer(tmp_path, environment={"BASE_URL": base_url}) as agent_url:
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch()
+            try:
+                page = await browser.new_page(viewport={"width": 390, "height": 844})
+                await page.goto(f"{agent_url.rstrip('/')}/startup?job=load-1")
+                profile = page.locator(".core-startup-profile")
+                await expect(profile.get_by_text("Fully in VRAM")).to_be_visible()
+                await expect(profile.get_by_text("4,096 tokens")).to_be_visible()
+                await expect(profile.get_by_text("Enabled", exact=True)).to_be_visible()
+                await expect(
+                    profile.get_by_text("Analyze images in chat", exact=True)
+                ).to_be_visible()
+                steps = page.get_by_role("list", name="Startup checklist").get_by_role(
+                    "listitem"
+                )
+                await expect(steps.nth(1)).to_contain_text("Done")
+                await expect(steps.nth(4)).to_have_attribute("aria-current", "step")
+                await expect(steps.nth(5)).to_contain_text("Pending")
+                await page.get_by_role("button", name="Stop model loading").click()
+                await expect(page.get_by_text("Cancelling", exact=True)).to_be_visible()
+                assert job["state"] == "cancelling"
+                job["state"] = "cancelled"
+                if restore_failed:
+                    error = {
+                        "code": "WORKER_RESTORE_FAILED",
+                        "message": "Core could not restore the previous worker.",
+                    }
+                    job["error"] = error
+                    state.update(
+                        state="error", job_id=None, error=error, saved_profile=PROFILE
+                    )
+                    await expect(
+                        page.get_by_text(error["message"], exact=True)
+                    ).to_be_visible()
+                    await expect(
+                        page.get_by_role("button", name="Retry saved profile")
+                    ).to_be_visible()
+                else:
+                    state.update(state="empty", job_id=None)
+                await expect(page.get_by_text("Core startup cancelled")).to_be_visible()
+                await expect(steps.nth(4)).to_contain_text("Stopped")
+                assert await page.evaluate(
+                    "document.documentElement.scrollWidth <= innerWidth"
+                )
             finally:
                 await browser.close()
 
@@ -849,7 +1000,16 @@ async def test_startup_gate_remounts_and_settings_are_separate(
                         **ACTIVITY,
                         "id": "restore-2",
                         "kind": "restore",
-                        "phase": "initializing_runtime",
+                        "phase": "registering_image",
+                        "model_name": "Qwen4-35B-A3B",
+                        "profile": {**PROFILE, "mode_id": "tiered"},
+                        "startup_phases": [
+                            "opening_model",
+                            "registering_embeddings",
+                            "registering_image",
+                            "initializing_runtime",
+                            "ready",
+                        ],
                         "elapsed_seconds": 87,
                         "progress": {
                             "percent": 66.7,
@@ -859,6 +1019,24 @@ async def test_startup_gate_remounts_and_settings_are_separate(
                         },
                     },
                 )
+                checklist = browser_page.get_by_role("list", name="Startup checklist")
+                await expect(
+                    checklist.locator('[aria-current="step"]')
+                ).to_contain_text("Register Qwen Image for on-demand loading")
+                await expect(
+                    checklist.locator('[data-state="done"]').get_by_text(
+                        "Register EmbeddingGemma for on-demand loading"
+                    )
+                ).to_be_visible()
+                await expect(
+                    checklist.get_by_text("Open Qwen4-35B-A3B chat weights")
+                ).to_be_visible()
+                await expect(
+                    checklist.locator('[data-state="pending"]').get_by_text(
+                        "Allocate chat memory and prepare the expert cache"
+                    )
+                ).to_be_visible()
+                state["activation_job"]["phase"] = "initializing_runtime"
                 await expect(
                     browser_page.get_by_text("Initializing the inference session")
                 ).to_be_visible()
@@ -866,7 +1044,9 @@ async def test_startup_gate_remounts_and_settings_are_separate(
                     browser_page.get_by_text("7 s elapsed", exact=False)
                 ).to_be_visible()
                 await expect(
-                    browser_page.get_by_text("66.7% of milestones", exact=False)
+                    browser_page.get_by_text(
+                        "66.7% of native startup milestones", exact=False
+                    )
                 ).to_be_visible()
                 await expect(
                     browser_page.get_by_text(

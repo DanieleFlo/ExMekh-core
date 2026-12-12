@@ -1,6 +1,7 @@
 #ifndef DS4_QWEN4_RECLAIM_CUH
 #define DS4_QWEN4_RECLAIM_CUH
 
+#include "ds4_qwen4_reclaim_plan.h"
 #include <new>
 
 namespace qwen4_cuda {
@@ -17,6 +18,76 @@ struct reclaim_candidate {
         permanent |= slot.permanent;
     }
 };
+
+static ds4_status demote_reclaimed_arenas(const std::vector<cuda_model_arena> &arenas,
+                                          uint64_t *demoted_bytes_out) {
+    if (demoted_bytes_out) *demoted_bytes_out = 0;
+    expert_ram_ensure_configured();
+    if (!ram_budget || arenas.empty()) return DS4_STATUS_OK;
+
+    auto in_arenas = [&arenas](const void *ptr) {
+        return std::any_of(arenas.begin(), arenas.end(),
+                           [ptr](const cuda_model_arena &a) { return a.contains(ptr); });
+    };
+    struct demote_item {
+        size_t slot_idx;
+        const void *host_base;
+        uint64_t bytes;
+        uint64_t frequency;
+        uint64_t last_used;
+    };
+    std::vector<demote_item> items;
+    for (size_t i = 0; i < expert_slots.size(); i++) {
+        const auto &slot = expert_slots[i];
+        if (slot.permanent || !in_arenas(slot.device_ptr)) continue;
+        if (ram_slot_by_offset.find(slot.offset) != ram_slot_by_offset.end()) continue;
+        const auto range = g_model_range_by_offset.find(slot.offset);
+        if (range == g_model_range_by_offset.end()) continue;
+        const auto &r = g_model_ranges[range->second];
+        if (r.device_ptr != slot.device_ptr || !r.arena_allocated || !tiered_cache(r.host_base))
+            continue;
+        items.push_back({i, r.host_base, r.bytes, slot.frequency, slot.last_used});
+    }
+    if (items.empty()) return DS4_STATUS_OK;
+
+    /* Demote hottest reclaimed experts first so bounded RAM keeps the highest
+     * value working set for fast PCIe reload on chat return. */
+    std::stable_sort(items.begin(), items.end(),
+        [](const demote_item &a, const demote_item &b) {
+            if (a.frequency != b.frequency) return a.frequency > b.frequency;
+            return a.last_used > b.last_used;
+        });
+
+    if (++expert_epoch == 0) {
+        expert_epoch = 1;
+        for (auto &slot : expert_slots) slot.last_used = slot.pinned_epoch = 0;
+        for (auto &slot : ram_slots) slot.last_used = slot.pinned_epoch = 0;
+    }
+    gpu_victim_heaps.clear();
+    ram_victim_heaps.clear();
+    decode_rank_reset();
+
+    if (!expert_copy_stream &&
+        !cuda_ok(cudaStreamCreateWithFlags(&expert_copy_stream, cudaStreamNonBlocking),
+                 "Qwen reclaim demotion stream"))
+        return DS4_STATUS_INFERENCE;
+
+    uint64_t demoted = 0;
+    for (const auto &item : items) {
+        const auto &slot = expert_slots[item.slot_idx];
+        bool did_demote = false;
+        if (!expert_demote_if_valuable(item.host_base, slot, item.bytes,
+                                       expert_copy_stream, &did_demote))
+            return DS4_STATUS_INFERENCE;
+        if (did_demote) demoted += item.bytes;
+    }
+    /* Complete all D2H copies before cudaFree releases the source arenas. */
+    if (demoted && !cuda_ok(cudaStreamSynchronize(expert_copy_stream),
+                            "sync Qwen reclaim RAM demotion"))
+        return DS4_STATUS_INFERENCE;
+    if (demoted_bytes_out) *demoted_bytes_out = demoted;
+    return DS4_STATUS_OK;
+}
 
 static void forget_reclaimed_arenas(const std::vector<cuda_model_arena> &freed) {
     auto in_freed = [&freed](const void *ptr) {
@@ -84,34 +155,49 @@ public:
         route_reset();
         decode_async.invalidate_route();
 
-        std::vector<cuda_model_arena> freed;
-        freed.reserve(entries.size());
-        uint64_t freed_device = 0, freed_reload = 0;
+        /* Verify every planned arena is still live before demoting or freeing
+         * so an invalidated plan fails atomically without partial churn. */
+        std::vector<cuda_model_arena> live;
+        live.reserve(entries.size());
         for (const auto &planned : entries) {
             auto arena = std::find_if(g_model_arenas.begin(), g_model_arenas.end(),
                 [&planned](const cuda_model_arena &a) {
                     return a.device_ptr == planned.arena.device_ptr;
                 });
-            if (arena == g_model_arenas.end() || !arena->reclaimable_experts) {
-                status = DS4_STATUS_NOT_RESIDENT;
-                break;
-            }
-            const cudaError_t error = cudaFree(arena->device_ptr);
+            if (arena == g_model_arenas.end() || !arena->reclaimable_experts)
+                return DS4_STATUS_NOT_RESIDENT;
+            live.push_back(*arena);
+        }
+        uint64_t demoted_bytes = 0;
+        status = demote_reclaimed_arenas(live, &demoted_bytes);
+        if (status) return status;
+
+        std::vector<cuda_model_arena> freed;
+        freed.reserve(entries.size());
+        uint64_t freed_device = 0, freed_reload = 0;
+        for (size_t idx = 0; idx < entries.size(); idx++) {
+            const auto &planned = entries[idx];
+            const cudaError_t error = cudaFree(live[idx].device_ptr);
             if (!cuda_ok(error, "release Qwen routed expert arena")) {
                 status = error == cudaErrorIllegalAddress || error == cudaErrorLaunchFailure ||
                          error == cudaErrorAssert ? DS4_STATUS_DEVICE_LOST : DS4_STATUS_INFERENCE;
                 break;
             }
-            freed.push_back(*arena);
+            freed.push_back(live[idx]);
             freed_device += planned.arena.bytes;
             freed_reload += planned.reload_bytes;
-            g_model_arenas.erase(arena);
+            g_model_arenas.erase(std::remove_if(g_model_arenas.begin(), g_model_arenas.end(),
+                [&](const cuda_model_arena &a) { return a.device_ptr == live[idx].device_ptr; }),
+                g_model_arenas.end());
         }
         if (!freed.empty()) {
             forget_reclaimed_arenas(freed);
             entries.erase(entries.begin(), entries.begin() + freed.size());
             total_device_bytes = total_device_bytes > freed_device ? total_device_bytes - freed_device : 0;
             total_reload_bytes = total_reload_bytes > freed_reload ? total_reload_bytes - freed_reload : 0;
+            if (ds4_env_flag_enabled("DS4_CUDA_QWEN4_CACHE_STATS", 0))
+                fprintf(stderr, "ds4: Qwen expert reclaim freed_bytes=%llu demoted_to_ram_bytes=%llu\n",
+                        (unsigned long long)freed_device, (unsigned long long)demoted_bytes);
         }
         if (freed_bytes_out) *freed_bytes_out = freed_device;
         return status;
@@ -128,7 +214,9 @@ public:
     static ds4_status build(ds4_gpu_qwen4_expert_reclaim **out, size_t max_groups) {
         using namespace qwen4_cuda;
         *out = NULL;
-        if (!max_groups || !g_qwen4_reclaimable_experts || stable_requested())
+        /* EXPERT_POLICY=stable keeps stable_offsets intact across reclaim so
+         * chat return reloads the exact complete triplets (from RAM if demoted). */
+        if (!max_groups || !g_qwen4_reclaimable_experts)
             return DS4_STATUS_OK;
 
         std::vector<reclaim_candidate> candidates;
@@ -139,39 +227,31 @@ public:
                 [&slot](const reclaim_candidate &c) { return c.arena.contains(slot.device_ptr); });
             if (it != candidates.end()) it->observe(slot);
         }
-        candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
-            [](const reclaim_candidate &c) { return c.permanent; }), candidates.end());
 
-        uint64_t eligible_bytes = 0;
-        for (const auto &c : candidates) eligible_bytes += c.arena.bytes;
-        /* Keep at least half the eligible physical capacity. Near the CUDA
-         * reserve, smaller tail arenas must be budgeted in bytes, not count. */
-        uint64_t remaining = eligible_bytes / 2;
-        if (!remaining) return DS4_STATUS_OK;
-        std::stable_sort(candidates.begin(), candidates.end(),
-            [](const reclaim_candidate &a, const reclaim_candidate &b) {
-                return a.latest_use < b.latest_use;
-            });
+        std::vector<qwen4_reclaim::candidate> plan_input;
+        plan_input.reserve(candidates.size());
+        for (size_t i = 0; i < candidates.size(); i++) {
+            plan_input.push_back({i, candidates[i].arena.bytes,
+                                  candidates[i].reload_bytes,
+                                  candidates[i].latest_use,
+                                  candidates[i].permanent});
+        }
+        const qwen4_reclaim::plan_result built =
+            qwen4_reclaim::build_plan(plan_input, max_groups);
+        if (built.groups.empty()) return DS4_STATUS_OK;
 
         auto *plan = new (std::nothrow) ds4_gpu_qwen4_expert_reclaim;
         if (!plan) return DS4_STATUS_NOMEM;
-        static const uint64_t targets[] = {512ull << 20, 1ull << 30, 2ull << 30, 4ull << 30};
-        size_t i = 0;
-        for (uint64_t target : targets) {
-            if (i == candidates.size() || plan->groups.size() == max_groups) break;
+        plan->groups.reserve(built.groups.size());
+        for (const auto &bg : built.groups) {
             reclaim_group group;
-            while (i != candidates.size() && group.device_bytes() < target) {
-                const auto &c = candidates[i++];
-                if (c.arena.bytes > remaining) continue;
-                remaining -= c.arena.bytes;
-                group.add(c);
-            }
+            for (size_t idx : bg.indices) group.add(candidates[idx]);
             if (!group.empty()) plan->groups.push_back(std::move(group));
         }
         if (ds4_env_flag_enabled("DS4_CUDA_QWEN4_CACHE_STATS", 0))
-            fprintf(stderr, "ds4: Qwen expert reclaim eligible_arenas=%zu eligible_bytes=%llu offered_bytes=%llu\n",
-                    candidates.size(), (unsigned long long)eligible_bytes,
-                    (unsigned long long)(eligible_bytes / 2 - remaining));
+            fprintf(stderr, "ds4: Qwen expert reclaim eligible_arenas=%zu eligible_bytes=%llu offered_bytes=%llu groups=%zu\n",
+                    built.eligible_arenas, (unsigned long long)built.eligible_bytes,
+                    (unsigned long long)built.offered_bytes, plan->groups.size());
         *out = plan;
         return DS4_STATUS_OK;
     }

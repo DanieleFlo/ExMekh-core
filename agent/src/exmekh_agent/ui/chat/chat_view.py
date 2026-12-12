@@ -24,7 +24,6 @@ from exmekh_agent.exmekh_bridge.history.message_attachments import (
     attached_files,
     saved_images,
 )
-from exmekh_agent.exmekh_bridge.history.recorded_output import RecordedToolOutput
 from exmekh_agent.exmekh_bridge.models import (
     ChatMessage,
     ChatSession,
@@ -36,7 +35,6 @@ from exmekh_agent.exmekh_bridge.models import (
     SteeringInsertion,
     SubAgentConversation,
     ToolEvent,
-    ToolInvocationKey,
     record_tool_event,
 )
 from exmekh_agent.exmekh_bridge.models.execution import record_skill_snapshot
@@ -54,9 +52,22 @@ from exmekh_agent.ui.chat.compaction_progress import (
     render_applied_compaction,
 )
 from exmekh_agent.ui.chat.image_attachment import render_image_attachment
-from exmekh_agent.ui.chat.image_progress import ImageProgressView, image_status_text
+from exmekh_agent.ui.chat.image_progress import (
+    ImageProgressBindings,
+    ImageProgressView,
+    image_status_text,
+)
+from exmekh_agent.ui.chat.inference_timing import (
+    TIMING_LABEL_CLASSES,
+    format_inference_timing,
+)
 from exmekh_agent.ui.chat.message_editor import EditMessageCallback, MessageEditor
 from exmekh_agent.ui.chat.message_text import message_display_text
+from exmekh_agent.ui.chat.sub_agent_stream import (
+    SubAgentCardSlot,
+    SubAgentStreamRegistry,
+    SubAgentStreamSlot,
+)
 from exmekh_agent.ui.graph.graph_view import GraphViewComponent
 from exmekh_agent.ui.history.raw_history_view import RawHistoryComponent
 from exmekh_agent.ui.resources import presentation_config, render_html, ui_text
@@ -151,9 +162,11 @@ class ChatViewComponent:
         self.streaming_tools: list[ToolEvent] = []
         self.live_skill_timer_labels: list[tuple[SkillNode, ui.label]] = []
         self.live_tool_timer_labels: list[tuple[ToolEvent, ui.label]] = []
-        self.image_progress_views: dict[ToolInvocationKey, list[ImageProgressView]] = {}
-        self.image_status_labels: dict[ToolInvocationKey, list[ui.label]] = {}
-        self._inline_sub_agents_dirty = False
+        self._image_progress = ImageProgressBindings()
+        self._sub_agent_streams = SubAgentStreamRegistry()
+        self._last_rendered_activity: ChatMessage | None = None
+        self._rendering_sub_agent_slot: SubAgentStreamSlot | None = None
+        self._rendering_child_conversation: SubAgentConversation | None = None
         self._rendering_session: ChatSession | None = None
         self._rendering_live_activity = False
         self.active_tab: str = "chat"
@@ -478,20 +491,30 @@ class ChatViewComponent:
         if target is None:
             return
         if target is self.chat_container and self.current_stream_card:
-            if self._inline_sub_agents_dirty:
-                self._refresh_streaming_activity()
             return
 
         target.clear()
 
-        with target:
-            messages = child.message_history() if child else session.message_history()
-            if not messages:
-                self._render_welcome_hero()
-                return
+        previous_child = self._rendering_child_conversation
+        previous_session = self._rendering_session
+        self._rendering_child_conversation = child if scope == "child" else None
+        self._rendering_session = session
+        try:
+            with target:
+                messages = (
+                    child.message_history()
+                    if child
+                    else self.sessions.display_history(session)
+                )
+                if not messages:
+                    self._render_welcome_hero()
+                    return
 
-            for msg in messages:
-                self._render_message(msg)
+                for msg in messages:
+                    self._render_message(msg)
+        finally:
+            self._rendering_child_conversation = previous_child
+            self._rendering_session = previous_session
 
     def _set_chat_visibility(self) -> None:
         scope = self._display_scope(self.sessions.get_current_session())
@@ -522,8 +545,14 @@ class ChatViewComponent:
             return session
         return ChatSession(
             title=child.path,
-            messages=[ChatMessage(role="assistant", raw_history=child.raw_history)]
-            if child.raw_history
+            messages=[
+                ChatMessage(
+                    role="assistant",
+                    raw_history=child.raw_history,
+                    skill_history_tree=child.skill_history_tree,
+                )
+            ]
+            if child.raw_history or child.skill_history_tree
             else [],
         )
 
@@ -959,7 +988,11 @@ class ChatViewComponent:
                         )
                         self._render_copy_button(display_text, user=True)
                         if self.on_edit_message and self.selected_sub_agent_id is None:
-                            session_id = self.sessions.get_current_session().id
+                            session_id = (
+                                self._rendering_session.id
+                                if self._rendering_session is not None
+                                else self.sessions.get_current_session().id
+                            )
                             ui.button(
                                 icon=UI_PRESENTATION["render_message_body.icon.edit"],
                                 on_click=lambda: self._open_message_editor(
@@ -1005,8 +1038,24 @@ class ChatViewComponent:
                             )
                     with ui.column().classes(
                         UI_PRESENTATION["render_message_body.classes.w_full_gap_2"]
-                    ):
-                        self._render_turn_activity(msg)
+                    ) as activity_col:
+                        if (
+                            self._rendering_child_conversation is not None
+                            and msg.is_streaming
+                        ):
+                            slot = SubAgentStreamSlot(
+                                conversation_id=self._rendering_child_conversation.id,
+                                message_id=msg.id,
+                                container=activity_col,
+                            )
+                            self._sub_agent_streams.register_stream_slot(slot)
+                            session = (
+                                self._rendering_session
+                                or self.sessions.get_current_session()
+                            )
+                            self._render_sub_agent_slot(slot, session, msg)
+                        else:
+                            self._render_turn_activity(msg)
                     for index, url in enumerate(msg.unplaced_images()):
                         with ui.column().classes(
                             UI_PRESENTATION["image_generation.classes.slot"]
@@ -1015,7 +1064,10 @@ class ChatViewComponent:
                                 url, index, msg.image_gallery()
                             )
 
-                    if msg.unsegmented_content:
+                    if msg.unsegmented_content and not (
+                        self._rendering_child_conversation is not None
+                        and msg.is_streaming
+                    ):
                         self._render_response_text(msg.unsegmented_content)
 
                     # Footer actions
@@ -1044,7 +1096,11 @@ class ChatViewComponent:
                             and self.selected_sub_agent_id is None
                             and msg.can_split
                         ):
-                            session_id = self.sessions.get_current_session().id
+                            session_id = (
+                                self._rendering_session.id
+                                if self._rendering_session is not None
+                                else self.sessions.get_current_session().id
+                            )
                             ui.button(
                                 icon="call_split",
                                 on_click=partial(
@@ -1162,7 +1218,7 @@ class ChatViewComponent:
                         timer = ui.label(
                             format_duration(node.elapsed_seconds())
                         ).classes(UI_PRESENTATION["execution_row.duration"])
-                        self.live_skill_timer_labels.append((node, timer))
+                        self._register_activity_timer(node, timer)
 
                 with ui.column().classes(
                     UI_PRESENTATION["render_skill_node.classes.active_body"]
@@ -1268,14 +1324,11 @@ class ChatViewComponent:
                     body_ref = body
                     self._render_skill_activity(node)
 
-                with ui.column().classes(
-                    UI_PRESENTATION["render_skill_node.classes.output"]
-                ):
-                    self._render_scoped_text(
-                        ui_text("chat.chat_view.skill_output"),
-                        output_key,
-                        self._output_for_call(node.opening_tool_call_id),
-                    )
+                self._render_scoped_text(
+                    ui_text("chat.chat_view.skill_output"),
+                    output_key,
+                    self._output_for_call(node.opening_tool_call_id),
+                )
 
                 image_tools = [
                     tool
@@ -1314,14 +1367,26 @@ class ChatViewComponent:
                 )
 
     def _render_skill_activity(self, node: SkillNode) -> None:
-        self._render_skill_prompt(node)
+        message = self._rendering_message
+        if message and (opening := message.skill_opening_output(node)):
+            invocation, instructions = opening
+            self._render_tool_card(
+                invocation,
+                message.arguments_for_tool(invocation),
+                instructions,
+                verbatim=True,
+            )
         activities = (
             self._rendering_timeline.skill_activity(node)
             if self._rendering_timeline is not None
             else node.ordered_activity()
         )
         self._render_scope_activity(activities, node=node)
-        if self._rendering_live_activity and node.id == self._tool_preparation_skill_id:
+        if (
+            self._rendering_live_activity
+            and self._rendering_sub_agent_slot is None
+            and node.id == self._tool_preparation_skill_id
+        ):
             self._render_tool_preparation()
 
     def _render_scope_activity(
@@ -1340,7 +1405,7 @@ class ChatViewComponent:
             if isinstance(activity, ContentBlock):
                 element = self._render_response_text(activity.content)
                 if self._rendering_live_activity:
-                    self.live_content_elements[activity.id] = element
+                    self._register_live_content(activity.id, element)
                 continue
             if isinstance(activity, SteeringInsertion):
                 self._render_steering_insertion(activity)
@@ -1352,7 +1417,7 @@ class ChatViewComponent:
                     view = CompactionProgressView()
                     view.show([activity.source])
                     if self._rendering_live_activity:
-                        self.live_compaction_views[activity.id] = view
+                        self._register_live_compaction(activity.id, view)
                 continue
             if isinstance(activity, SkillNode):
                 if node is not None and node.status != "active":
@@ -1370,17 +1435,43 @@ class ChatViewComponent:
             self._render_tool_event(event)
             return
         session = self._rendering_session or self.sessions.get_current_session()
+        if event.delegation_id and self._rendering_live_activity:
+            with ui.column().classes(
+                UI_PRESENTATION["render_sub_agent.classes.wrapper"]
+            ) as wrapper:
+                self._sub_agent_streams.register_card_slot(
+                    SubAgentCardSlot(
+                        delegation_id=event.delegation_id,
+                        event=event,
+                        parent_message=self._rendering_message,
+                        container=wrapper,
+                    )
+                )
+                self._render_delegated_tool_body(session, event)
+            return
+        self._render_delegated_tool_body(session, event)
+
+    def _render_delegated_tool_body(
+        self, session: ChatSession, event: ToolEvent
+    ) -> None:
         call = session.delegated_call_for(event, self._rendering_message)
         if call is None:
             self._render_tool_event(event)
             return
         child, message = call
-        self._render_sub_agent_call(event, child.path, message)
+        self._render_sub_agent_call(event, child, message, session)
 
     def _render_sub_agent_call(
-        self, event: ToolEvent, path: str, message: ChatMessage
+        self,
+        event: ToolEvent,
+        child: SubAgentConversation,
+        message: ChatMessage,
+        session: ChatSession,
     ) -> None:
+        path = child.path
         live = message.is_streaming
+        if not live and message.skills:
+            populate_skill_closure_tokens(session, sub_agent=child)
         key = f"sub-agent:{message.id}"
         expanded = live or self._disclosures.is_expanded(key)
         title = ui_text("chat.chat_view.sub_agent_call", name=path.rsplit("/", 1)[-1])
@@ -1421,7 +1512,7 @@ class ChatViewComponent:
                         UI_PRESENTATION["execution_row.duration"]
                     )
                     if event.is_running:
-                        self.live_tool_timer_labels.append((event, timer))
+                        self._register_activity_timer(event, timer)
 
             body_style = "active_body" if live else "finished_body"
             with (
@@ -1433,24 +1524,27 @@ class ChatViewComponent:
                     parent.arguments_for_tool(event) if parent else event.arguments
                 )
                 if arguments:
-                    self._render_tool_parameters(
-                        event, json.dumps(arguments, ensure_ascii=False, indent=2)
-                    )
+                    self._render_tool_parameters(event, arguments)
                 if live:
-                    self._render_turn_activity(message)
-                    if message.unsegmented_content:
-                        self._render_response_text(message.unsegmented_content)
-                else:
-                    output = self._output_for_call(event.tool_call_id)
-                    self._render_turn_activity(message, omit_answer=True)
-                    self._render_scoped_text(
-                        ui_text("chat.chat_view.sub_agent_output"),
-                        f"sub-agent-output:{message.id}",
-                        output
-                        if output is not None
-                        else (message.error or message.content),
+                    activity_col = ui.column().classes(
+                        UI_PRESENTATION["render_message_body.classes.w_full_gap_2"]
                     )
+                    slot = SubAgentStreamSlot(
+                        conversation_id=child.id,
+                        message_id=message.id,
+                        container=activity_col,
+                    )
+                    self._sub_agent_streams.register_stream_slot(slot)
+                    self._render_sub_agent_slot(slot, session, message)
+                else:
+                    self._render_turn_activity(message, omit_answer=True)
             if not live:
+                output = self._output_for_call(event.tool_call_id)
+                self._render_scoped_text(
+                    ui_text("chat.chat_view.sub_agent_output"),
+                    f"sub-agent-output:{message.id}",
+                    output if output is not None else (message.error or message.content),
+                )
                 Disclosure(
                     header,
                     body,
@@ -1497,53 +1591,37 @@ class ChatViewComponent:
         message = self._rendering_message
         return message.output_for_call(call_id) if message else None
 
-    def _render_skill_prompt(self, node: SkillNode) -> None:
-        message = self._rendering_message
-        if message is None:
-            return
-        prompt = message.skill_prompt_for_call(node.opening_tool_call_id)
-        if prompt is None:
-            return
-        with ui.column().classes(UI_PRESENTATION["render_skill_node.classes.prompt"]):
-            self._render_scoped_text(
-                ui_text("chat.chat_view.skill_prompt"),
-                f"skill-prompt:{node.id}",
-                prompt,
-                kind="prompt",
-            )
-
     def _render_scoped_text(
         self,
         title: str,
         key: str,
         text: str | None,
-        *,
-        kind: Literal["output", "prompt"] = "output",
     ) -> None:
         with (
+            ui.column().classes(UI_PRESENTATION["render_skill_node.classes.output"]),
             ui.expansion(
                 title,
-                icon=UI_PRESENTATION[f"render_skill_node.icon.{kind}"],
+                icon=UI_PRESENTATION["render_skill_node.icon.output"],
                 value=self._disclosures.is_expanded(key),
                 on_value_change=lambda event: self._disclosures.set_expanded(
                     key, event.value
                 ),
             )
             .props(UI_PRESENTATION["render_skill_node.props.dense"])
-            .classes(UI_PRESENTATION[f"render_skill_node.classes.{kind}_expansion"])
+            .classes(UI_PRESENTATION["render_skill_node.classes.output_expansion"])
         ):
-            self._render_invocation_panel(text, f"skill-{kind}-panel", kind=kind)
+            self._render_invocation_panel(text, "skill-output-panel")
 
     @staticmethod
     def _render_invocation_panel(
         text: str | None,
         panel_class: str,
         *,
-        kind: Literal["output", "prompt"] = "output",
+        verbatim: bool = False,
     ) -> ui.column:
         body = (
             render_html("shared/raw_output.html", body=text)
-            if kind == "prompt" and text is not None
+            if verbatim and text is not None
             else format_output_html(text, show_response=True)
         )
         with ui.column().classes(f"invocation-output-panel {panel_class}") as panel:
@@ -1554,14 +1632,16 @@ class ChatViewComponent:
                     on_click=lambda: ui.clipboard.write(text),
                 ).props(
                     UI_PRESENTATION["render_output_panel.props.copy"].format(
-                        label=ui_text(f"chat.chat_view.copy_{kind}")
+                        label=ui_text("chat.chat_view.copy_output")
                     )
                 ).classes(
                     UI_PRESENTATION["render_output_panel.classes.output_copy_button"]
                 )
         return panel
 
-    def _render_tool_parameters(self, event: ToolEvent, arguments_json: str) -> None:
+    def _render_tool_parameters(
+        self, event: ToolEvent, arguments: dict[str, Any]
+    ) -> None:
         expansion_key = f"tool-parameters:{event.id}"
         with (
             ui.expansion(
@@ -1575,22 +1655,30 @@ class ChatViewComponent:
             .props(UI_PRESENTATION["tool_parameters.props"])
             .classes(UI_PRESENTATION["tool_parameters.classes"])
         ):
-            ui.html(format_output_html(arguments_json)).classes(
-                UI_PRESENTATION["tool_parameters.body_classes"]
-            )
+            ui.html(
+                render_html("shared/tool_parameters.html", arguments=arguments)
+            ).classes(UI_PRESENTATION["tool_parameters.body_classes"])
 
-    def _render_tool_event(self, ev: ToolEvent) -> None:
-        if self._rendering_message is not None:
-            ev = self._rendering_message.display_tool(ev)
+    def _render_tool_event(self, event: ToolEvent) -> None:
+        message = self._rendering_message
+        if message is not None:
+            event = message.display_tool(event)
+        arguments = message.arguments_for_tool(event) if message else event.arguments
+        output = (
+            self._output_for_call(event.tool_call_id) if not event.is_running else None
+        )
+        self._render_tool_card(event, arguments, output)
+        self._render_tool_images(event)
+
+    def _render_tool_card(
+        self,
+        ev: ToolEvent,
+        arguments: dict[str, Any],
+        output: str | None,
+        *,
+        verbatim: bool = False,
+    ) -> None:
         is_running = ev.is_running
-        arguments = (
-            self._rendering_message.arguments_for_tool(ev)
-            if self._rendering_message is not None
-            else ev.arguments
-        )
-        arguments_json = (
-            json.dumps(arguments, ensure_ascii=False, indent=2) if arguments else ""
-        )
         with ui.row().classes(
             UI_PRESENTATION[
                 "render_tool_event.classes.tool_event_card_w_full_items_center_justify_b"
@@ -1614,11 +1702,14 @@ class ChatViewComponent:
                 if arguments:
                     argument_preview = []
                     for name, value in arguments.items():
-                        text = (
-                            value
-                            if isinstance(value, str)
-                            else json.dumps(value, ensure_ascii=False)
-                        )
+                        if isinstance(value, dict):
+                            text = ui_text("chat.chat_view.tool_argument_object")
+                        elif isinstance(value, (list, tuple)):
+                            text = ui_text("chat.chat_view.tool_argument_list")
+                        elif isinstance(value, str):
+                            text = value
+                        else:
+                            text = json.dumps(value, ensure_ascii=False)
                         argument_preview.append((name, " ".join(text.split())))
                     ui.html(
                         render_html(
@@ -1628,7 +1719,7 @@ class ChatViewComponent:
                         UI_PRESENTATION[
                             "render_tool_event.classes.tool_arguments_preview_font_mono_text_xs"
                         ]
-                    ).tooltip(arguments_json)
+                    )
             with ui.row().classes(UI_PRESENTATION["execution_row.meta"]):
                 if ev.approval_state:
                     ui.icon(UI_PRESENTATION["approval.icon"], size="xs").classes(
@@ -1651,17 +1742,19 @@ class ChatViewComponent:
                     )
                 ui.label(ui_text("chat.chat_view.depth", depth=ev.depth))
                 ui.label(ui_text("chat.chat_view.path", ev_skill_path=ev.skill_path))
-                tool_timer_lbl = ui.label(
-                    format_duration(ev.elapsed_seconds())
-                ).classes(UI_PRESENTATION["execution_row.duration"])
-                if is_running:
-                    self.live_tool_timer_labels.append((ev, tool_timer_lbl))
+                if ev.has_timing:
+                    tool_timer_lbl = ui.label(
+                        format_duration(ev.elapsed_seconds())
+                    ).classes(UI_PRESENTATION["execution_row.duration"])
+                    if is_running:
+                        self._register_activity_timer(ev, tool_timer_lbl)
         if not is_running:
-            output = self._output_for_call(ev.tool_call_id)
             with ui.column().classes(UI_PRESENTATION["tool_details.classes"]) as panel:
-                if arguments_json and not RecordedToolOutput.has_arguments(output):
-                    self._render_tool_parameters(ev, arguments_json)
-                self._render_invocation_panel(output, "tool-output-panel")
+                if arguments:
+                    self._render_tool_parameters(ev, arguments)
+                self._render_invocation_panel(
+                    output, "tool-output-panel", verbatim=verbatim
+                )
             tool_row.classes(
                 UI_PRESENTATION["render_tool_event.classes.tool_output_toggle"]
             )
@@ -1676,8 +1769,6 @@ class ChatViewComponent:
                 expanded=self._disclosures.is_expanded(expansion_key),
                 on_change=partial(self._disclosures.set_expanded, expansion_key),
             )
-
-        self._render_tool_images(ev)
 
     def _render_tool_images(self, event: ToolEvent) -> None:
         message = self._rendering_message
@@ -1700,9 +1791,7 @@ class ChatViewComponent:
                 .props(UI_PRESENTATION["image_generation.props.status"])
             )
             if generating:
-                self.image_status_labels.setdefault(event.invocation_key, []).append(
-                    label
-                )
+                self._image_progress_for_render().add_label(event, label)
         with ui.row().classes(UI_PRESENTATION["image_generation.classes.gallery"]):
             for index in range(len(urls) if urls else count):
                 with ui.column().classes(
@@ -1719,9 +1808,9 @@ class ChatViewComponent:
                         )
                         if generating:
                             progress_view = ImageProgressView(event, index)
-                            self.image_progress_views.setdefault(
-                                event.invocation_key, []
-                            ).append(progress_view)
+                            self._image_progress_for_render().add_view(
+                                event, progress_view
+                            )
 
     def _render_generated_image(self, url: str, index: int, gallery: list[str]) -> None:
         render_image_thumbnail(
@@ -1811,6 +1900,7 @@ class ChatViewComponent:
         self._render_chat_session()
 
         self._streaming_history = None
+        self._last_rendered_activity = None
         session = self.sessions.get_current_session()
         self.stream_session_id = session.id
         self.stream_started_at = (
@@ -1827,8 +1917,7 @@ class ChatViewComponent:
         self._streaming_steering_messages.clear()
         self.live_skill_timer_labels.clear()
         self.live_tool_timer_labels.clear()
-        self.image_progress_views.clear()
-        self.image_status_labels.clear()
+        self._image_progress.clear()
         self.current_live_reasoning_container = None
         self.current_live_reasoning_block = None
         self.current_live_reasoning_timer_label = None
@@ -1867,9 +1956,7 @@ class ChatViewComponent:
                         UI_PRESENTATION["start_assistant_stream.classes.w_full_gap_2"]
                     )
                     self.stream_duration_label = ui.label(format_duration(0)).classes(
-                        UI_PRESENTATION[
-                            "start_assistant_stream.classes.message_time_text_10px_font_mono_self_end"
-                        ]
+                        TIMING_LABEL_CLASSES
                     )
                     self.stream_timer = ui.timer(
                         EXECUTION_DEFAULTS["stream_duration_interval_seconds"],
@@ -1937,36 +2024,26 @@ class ChatViewComponent:
             if self.current_live_reasoning_block is not None:
                 self.current_live_reasoning_block = self.streaming_reasoning_blocks[-1]
                 self._update_live_reasoning()
-            self._update_image_progress(message.iter_tool_events())
+            self._image_progress.update(message.iter_tool_events())
 
     def update_stream_history(self, message: ChatMessage) -> None:
         """Publish newly recorded output even when no tool or skill changes state."""
-        previous = self._streaming_history
+        previous = self._last_rendered_activity or self._streaming_history
         self._streaming_history = message
         steering_changed = self._update_stream_steering(message)
         if self.raw_history_view and self.stream_session_id is not None:
             owner = self.sessions.get_session(self.stream_session_id)
             if owner is not None:
                 self.raw_history_view.update_context_snapshot(owner, message)
+        rendered = self._build_streaming_message()
         if (
             steering_changed
             or previous is None
-            or not message.has_same_execution_details(previous)
+            or not rendered.has_same_execution_details(previous)
         ):
             self._refresh_streaming_activity()
         else:
-            self._update_image_progress(message.iter_tool_events())
-
-    def _update_image_progress(self, events: Iterable[ToolEvent]) -> None:
-        if not self.image_progress_views and not self.image_status_labels:
-            return
-        for event in events:
-            for label in self.image_status_labels.get(event.invocation_key, ()):
-                if not label.is_deleted:
-                    label.set_text(image_status_text(event))
-            for view in self.image_progress_views.get(event.invocation_key, ()):
-                if not view.is_deleted:
-                    view.show(event)
+            self._image_progress.update(message.iter_tool_events())
 
     def _update_stream_steering(self, message: ChatMessage) -> bool:
         insertions = message.confirmed_steering_insertions()
@@ -2004,12 +2081,7 @@ class ChatViewComponent:
                 )
 
     def _update_stream_duration(self) -> None:
-        if self._inline_sub_agents_dirty:
-            self._refresh_streaming_activity()
-        for views in self.image_progress_views.values():
-            for view in views:
-                if not view.is_deleted:
-                    view.refresh()
+        self._image_progress.tick()
         for view in self.live_compaction_views.values():
             view.refresh()
         self._update_stream_duration_label()
@@ -2022,9 +2094,12 @@ class ChatViewComponent:
                 self.current_live_reasoning_block.elapsed_seconds(now)
             )
         for skill_node, skill_lbl in list(self.live_skill_timer_labels):
-            skill_lbl.text = format_duration(skill_node.elapsed_seconds(now))
+            if not skill_lbl.is_deleted:
+                skill_lbl.text = format_duration(skill_node.elapsed_seconds(now))
         for tool_ev, tool_lbl in list(self.live_tool_timer_labels):
-            tool_lbl.text = format_duration(tool_ev.elapsed_seconds(now))
+            if not tool_lbl.is_deleted:
+                tool_lbl.text = format_duration(tool_ev.elapsed_seconds(now))
+        self._sub_agent_streams.tick_timers(now)
 
     def update_inference_timing(self, timing: InferenceTiming | None) -> None:
         if self._inference_timing == timing:
@@ -2033,44 +2108,31 @@ class ChatViewComponent:
             self._inference_timing and self._inference_timing.awaiting_tool
         )
         self._inference_timing = timing
+        has_active_sub_agent = any(
+            tool.is_running_sub_agent for tool in self.streaming_tools
+        )
+        preparing = (
+            timing is not None
+            and timing.preparing_tool
+            and not has_active_sub_agent
+        )
         if (
             self._preparing_tool_call
-            and timing
-            and timing.preparing_tool
+            and preparing
             and (was_waiting != timing.awaiting_tool)
         ):
             self._refresh_streaming_activity()
-        self._show_tool_preparation(timing is not None and timing.preparing_tool)
+        self._show_tool_preparation(preparing)
         self._update_stream_duration_label()
 
     def _update_stream_duration_label(self) -> None:
         if self.stream_duration_label is None or self.stream_started_at is None:
             return
-        duration = format_duration(time.monotonic() - self.stream_started_at)
-        timing = self._inference_timing
-        if timing is not None:
-            phase = ui_text(f"chat.chat_view.timing_{timing.phase}")
-            if timing.percent is not None:
-                phase = ui_text(
-                    "chat.chat_view.timing_percentage",
-                    phase=phase,
-                    percent=timing.percent,
-                )
-            activity = (
-                phase
-                if timing.tokens_per_second is None
-                else ui_text(
-                    "chat.chat_view.timing_rate",
-                    phase=phase,
-                    rate=timing.tokens_per_second,
-                )
+        self.stream_duration_label.set_text(
+            format_inference_timing(
+                time.monotonic() - self.stream_started_at, self._inference_timing
             )
-            duration = ui_text(
-                "chat.chat_view.timing_with_duration",
-                timing=activity,
-                duration=duration,
-            )
-        self.stream_duration_label.set_text(duration)
+        )
 
     def _close_live_reasoning_block(self) -> None:
         """Finalize end_time and duration_seconds on the currently active live thinking block."""
@@ -2134,19 +2196,49 @@ class ChatViewComponent:
                 self.current_live_reasoning_block.content
             )
 
+    def _register_activity_timer(self, activity: SkillNode | ToolEvent, label: ui.label) -> None:
+        if self._rendering_sub_agent_slot is not None:
+            self._rendering_sub_agent_slot.register_timer(activity, label)
+        elif isinstance(activity, SkillNode):
+            self.live_skill_timer_labels.append((activity, label))
+        else:
+            self.live_tool_timer_labels.append((activity, label))
+
+    def _register_live_content(self, block_id: str, element: ui.html) -> None:
+        if self._rendering_sub_agent_slot is not None:
+            self._rendering_sub_agent_slot.register_content(block_id, element)
+        else:
+            self.live_content_elements[block_id] = element
+
+    def _register_live_compaction(self, activity_id: str, view: CompactionProgressView) -> None:
+        if self._rendering_sub_agent_slot is not None:
+            self._rendering_sub_agent_slot.register_compaction(activity_id, view)
+        else:
+            self.live_compaction_views[activity_id] = view
+
+    def _image_progress_for_render(self) -> ImageProgressBindings:
+        if self._rendering_sub_agent_slot is not None:
+            return self._rendering_sub_agent_slot.image_progress
+        return self._image_progress
+
     def _render_streaming_reasoning(self, active_block: ReasoningBlock) -> None:
-        self.current_live_reasoning_block = active_block
         with ui.column().classes(
             UI_PRESENTATION[
                 "render_streaming_reasoning.classes.w_full_gap_2_live_reasoning"
             ]
         ) as live:
-            self.current_live_reasoning_timer_label = self._render_reasoning_header(
-                active_block, live=True
-            )
-            self.current_thinking_label = ui.html(
+            timer_label = self._render_reasoning_header(active_block, live=True)
+            thinking_label = ui.html(
                 parse_markdown_to_html(active_block.content)
             ).classes(UI_PRESENTATION["reasoning_text.classes"])
+        if self._rendering_sub_agent_slot is not None:
+            self._rendering_sub_agent_slot.register_reasoning(
+                active_block, thinking_label, timer_label
+            )
+            return
+        self.current_live_reasoning_block = active_block
+        self.current_live_reasoning_timer_label = timer_label
+        self.current_thinking_label = thinking_label
         self.current_live_reasoning_container = live
 
     def stream_token(self, token: str, *, block: ContentBlock | None = None) -> None:
@@ -2190,28 +2282,7 @@ class ChatViewComponent:
                 self.current_loading_placeholder.set_visibility(False)
         self._refresh_streaming_activity()
 
-    def _refresh_streaming_activity(self) -> None:
-        """Refresh the ordered activity when its blocks or execution details change."""
-        self._inline_sub_agents_dirty = False
-        if (
-            self.active_tab == "graph"
-            and self.graph_view
-            and not self.graph_view.is_generating
-        ):
-            self._render_selected_graph()
-        if not self.current_activity_container:
-            return
-        self.live_skill_timer_labels.clear()
-        self.live_tool_timer_labels.clear()
-        self.image_progress_views.clear()
-        self.image_status_labels.clear()
-        self.live_content_elements.clear()
-        self.live_compaction_views.clear()
-        self.current_live_reasoning_block = None
-        self.current_live_reasoning_container = None
-        self.current_live_reasoning_timer_label = None
-        self.current_thinking_label = None
-        recorded = self._streaming_history
+    def _build_streaming_message(self) -> ChatMessage:
         message = ChatMessage(
             role="assistant",
             content=self.current_response_text,
@@ -2223,8 +2294,30 @@ class ChatViewComponent:
             steering_messages=self._streaming_steering_messages,
             steering_insertions=self.streaming_steering_insertions,
         )
-        if recorded is not None:
-            message = message.with_recorded_execution(recorded)
+        if self._streaming_history is not None:
+            message = message.with_recorded_execution(self._streaming_history)
+        return message
+
+    def _refresh_streaming_activity(self) -> None:
+        """Refresh the ordered activity when its blocks or execution details change."""
+        if (
+            self.active_tab == "graph"
+            and self.graph_view
+            and not self.graph_view.is_generating
+        ):
+            self._render_selected_graph()
+        if not self.current_activity_container:
+            return
+        self.live_skill_timer_labels.clear()
+        self.live_tool_timer_labels.clear()
+        self._image_progress.clear()
+        self.live_content_elements.clear()
+        self.live_compaction_views.clear()
+        self.current_live_reasoning_block = None
+        self.current_live_reasoning_container = None
+        self.current_live_reasoning_timer_label = None
+        self.current_thinking_label = None
+        message = self._build_streaming_message()
         active_skill = (
             max(
                 (
@@ -2247,6 +2340,7 @@ class ChatViewComponent:
                 self._render_response_text(message.unsegmented_content)
             if self._preparing_tool_call and active_skill is None:
                 self._render_tool_preparation()
+        self._last_rendered_activity = message.model_copy(deep=True)
 
     def handle_live_skill_event(self, node: SkillNode, action: str) -> None:
         if action != "updated":
@@ -2266,7 +2360,7 @@ class ChatViewComponent:
         if updated is None or action != "updated":
             self._refresh_streaming_activity()
         else:
-            self._update_image_progress(updated.iter_tool_events())
+            self._image_progress.update(updated.iter_tool_events())
 
     def add_tool_event(self, ev: ToolEvent) -> None:
         existing = next(
@@ -2279,7 +2373,7 @@ class ChatViewComponent:
         )
         if existing is not None and ev.is_progress_update_for(existing):
             existing.merge_update(ev)
-            self._update_image_progress((existing,))
+            self._image_progress.update((existing,))
             return
         if existing is None:
             if (
@@ -2301,20 +2395,102 @@ class ChatViewComponent:
             record_tool_event(self.streaming_tools, ev)
             self._refresh_streaming_activity()
 
+    def _render_sub_agent_slot(
+        self,
+        slot: SubAgentStreamSlot,
+        session: ChatSession,
+        message: ChatMessage,
+    ) -> None:
+        if not slot.is_alive():
+            return
+        previous_slot = self._rendering_sub_agent_slot
+        previous_session = self._rendering_session
+        self._rendering_sub_agent_slot = slot
+        self._rendering_session = session
+        try:
+            with slot.rebuild(message):
+                self._render_turn_activity(message, live=True)
+                if message.unsegmented_content:
+                    self._render_response_text(message.unsegmented_content)
+        finally:
+            self._rendering_sub_agent_slot = previous_slot
+            self._rendering_session = previous_session
+
+    def _refresh_sub_agent_card_slot(
+        self, slot: SubAgentCardSlot, session: ChatSession
+    ) -> None:
+        if not slot.is_alive():
+            return
+        previous_message = self._rendering_message
+        previous_session = self._rendering_session
+        previous_live = self._rendering_live_activity
+        self._rendering_message = slot.parent_message
+        self._rendering_session = session
+        self._rendering_live_activity = slot.parent_live
+        try:
+            with slot.container:
+                slot.container.clear()
+                self._render_delegated_tool_body(session, slot.event)
+        finally:
+            self._rendering_message = previous_message
+            self._rendering_session = previous_session
+            self._rendering_live_activity = previous_live
+
     def update_sub_agent(self, session: ChatSession, event: SubAgentEvent) -> None:
-        if self.is_streaming_session(session.id):
-            self._inline_sub_agents_dirty = True
-            if event.changes_status or event.action == "tool":
+        conversation = session.find_sub_agent_conversation(event.id)
+        latest = conversation.latest_message() if conversation is not None else None
+        if event.changes_status:
+            if conversation is not None and event.action in {"completed", "error"}:
+                populate_skill_closure_tokens(session, sub_agent=conversation)
+            delegation_id = event.delegation_id or (
+                latest.delegation_id if latest is not None else None
+            )
+            refreshed_card = False
+            if delegation_id:
+                for card_slot in self._sub_agent_streams.card_slots_for(delegation_id):
+                    self._refresh_sub_agent_card_slot(card_slot, session)
+                    refreshed_card = True
+            if (
+                not refreshed_card
+                and event.action == "started"
+                and self.is_streaming_session(session.id)
+            ):
                 self._refresh_streaming_activity()
+            if not self.sessions.is_current_session(session.id):
+                return
+            child = self.selected_sub_agent(session)
+            if child and child.id == event.id:
+                self.render_current_session()
+            elif self.active_tab == "graph":
+                self._render_selected_graph()
+            return
+
+        if latest is not None:
+            if (
+                event.action == "skill"
+                and event.skill_action in {"completed", "error"}
+                and conversation is not None
+            ):
+                populate_skill_closure_tokens(session, sub_agent=conversation)
+            for slot in self._sub_agent_streams.stream_slots_for(latest.id):
+                if not slot.apply_event(event.action, latest):
+                    self._render_sub_agent_slot(slot, session, latest)
+
         if not self.sessions.is_current_session(session.id):
             return
         child = self.selected_sub_agent(session)
-        if child and (child.id == event.id or event.path.startswith(f"{child.path}/")):
-            self.render_current_session()
-        elif self.active_tab == "graph":
+        if (
+            self.active_tab == "raw_history"
+            and child
+            and child.id == event.id
+            and event.action == "history"
+        ):
+            self._render_selected_raw_history()
+        elif self.active_tab == "graph" and event.action in {"tool", "skill"}:
             self._render_selected_graph()
 
     def finalize_stream(self) -> None:
+        self._sub_agent_streams.clear()
         was_preparing_tool = self._preparing_tool_call
         self._preparing_tool_call = False
         self._inference_timing = None
@@ -2338,6 +2514,7 @@ class ChatViewComponent:
             self._refresh_streaming_activity()
 
         self._streaming_history = None
+        self._last_rendered_activity = None
         self.current_stream_card = None
         if self._pending_steering:
             self._render_pending_steering(finished=True)
@@ -2361,8 +2538,7 @@ class ChatViewComponent:
         self.streaming_tools.clear()
         self.live_skill_timer_labels.clear()
         self.live_tool_timer_labels.clear()
-        self.image_progress_views.clear()
-        self.image_status_labels.clear()
+        self._image_progress.clear()
 
     def _set_live_compactions(self, activities: list[CompactionActivity]) -> bool:
         changed = [item.id for item in activities] != [

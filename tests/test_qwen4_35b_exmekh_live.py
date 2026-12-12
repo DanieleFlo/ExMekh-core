@@ -1,4 +1,4 @@
-"""Opt-in ExMekh-Lib live compatibility suite for Qwen4-35B-A3B UD-Q6_K_XL.
+"""Opt-in ExMekh-Lib live compatibility suite for Qwen4-35B-A3B Q8_0.
 
 Set DS4_SUITE_HTTP_URL to a running Qwen4-35B ds4-server-suite /v1 endpoint
 (for example started via DS4_MODEL_PROFILE=qwen4-35b ./start-ds4-server.sh --manual).
@@ -195,8 +195,10 @@ class Qwen4ExmekhLibLiveTests(unittest.TestCase):
         response = client.call(
             ClientRequest(
                 UserMessage([
-                    "Read the report ID and name the category with the taller bar. "
-                    "Use the format ID, CATEGORY.",
+                    (
+                        "Read the report ID and name the category with the taller bar. "
+                        "Use the format ID, CATEGORY."
+                    ),
                     ImagesUserMessage([image]),
                 ]),
                 extra={"max_output_tokens": 64, "temperature": 0},
@@ -211,8 +213,9 @@ class Qwen4ExmekhLibLiveTests(unittest.TestCase):
         # Cancel an in-flight streaming response mid-generation, then verify
         # a subsequent ExMekh-Lib Client retry succeeds cleanly on the same server.
         stream_started = threading.Event()
-        with httpx.Client(timeout=TIMEOUT) as http:
-            with http.stream(
+        with (
+            httpx.Client(timeout=TIMEOUT) as http,
+            http.stream(
                 "POST",
                 f"{URL.rstrip('/')}/responses",
                 json={
@@ -222,12 +225,13 @@ class Qwen4ExmekhLibLiveTests(unittest.TestCase):
                     "max_output_tokens": 256,
                     "reasoning": {"effort": "none"},
                 },
-            ) as response:
-                self.assertEqual(response.status_code, 200)
-                for chunk in response.iter_lines():
-                    if chunk.startswith("data:") or chunk.startswith("event:"):
-                        stream_started.set()
-                        break
+            ) as response,
+        ):
+            self.assertEqual(response.status_code, 200)
+            for chunk in response.iter_lines():
+                if chunk.startswith(("data:", "event:")):
+                    stream_started.set()
+                    break
         self.assertTrue(stream_started.is_set())
 
         client = Client(

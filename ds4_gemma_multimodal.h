@@ -49,6 +49,15 @@ ds4_status ds4_gemma_multimodal_prepare(ds4_gemma_multimodal *,
 ds4_status ds4_gemma_multimodal_prepare_tokens(ds4_gemma_multimodal *,
     const uint32_t *const *, const uint32_t *, size_t,
     ds4_gemma_multimodal_input **);
+typedef struct {
+  uint64_t tokens, image_tokens, video_tokens, audio_tokens;
+} ds4_gemma_usage;
+ds4_status ds4_gemma_multimodal_input_usage(const ds4_gemma_multimodal_input *,
+                                            ds4_gemma_usage *);
+/* Map the prepared input's branches for one batch. The bundle owner releases
+ * the maps after the input and outstanding uploads are done. */
+ds4_status ds4_gemma_multimodal_map_weights(const ds4_gemma_multimodal_input *,
+                                            bool (*cancel)(void *), void *);
 ds4_status ds4_gemma_multimodal_segment(const ds4_gemma_multimodal_input *,
                                         size_t, ds4_gemma_segment *);
 /* Stable SHA-256 identity includes revision/profile/composition version,

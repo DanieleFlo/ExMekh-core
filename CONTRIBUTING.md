@@ -58,6 +58,8 @@ ExMekh\-Lib is distributed here through a versioned wheel\. Changes to its behav
 
 The native suite covers specialized media and embedding operations alongside language inference\.
 
+Changes must follow the [adaptive memory orchestration specification](docs/architecture/adaptive-memory-orchestration.md): hardware\-adaptive sizing derived from runtime free/total memory \(`VRAM/Unified → RAM → SSD`\), strictly on\-demand auxiliary weight loading \(vision projectors and suite adapters loaded on demand and released after use when headroom is needed\), exhaustive `ds4_lifecycle_caps.h` registration, and symmetric suite handoff across all `SUITE_MODELS`\.
+
 Changes should explicitly test model admission, VRAM allocation, cleanup, cancellation, and restoration of the language\-model session\. Model loading and functional HTTP responses alone do not establish output quality\.
 
 Changes involving image, audio, video, or embedding preprocessing must preserve model\-specific numerical and media\-processing conventions and cite their reference implementations\.
@@ -72,6 +74,7 @@ The technical entry points are:
 - [Agentic API contract](docs/agentic/agent-api.md)
 - [Frontend guide](agent/README.md)
 - [Native suite status](docs/architecture/native-suite-release.md)
+- [Adaptive memory orchestration](docs/architecture/adaptive-memory-orchestration.md)
 - [Performance references](performance/references.md)
 
 ## Before opening a pull request
@@ -113,6 +116,13 @@ For relevant model\-specific changes:
 
 ```bash
 make test-qwen38
+```
+
+For memory orchestration, lifecycle, vision, or suite planner changes \(CPU\-only contract matrix\):
+
+```bash
+make test-memory-policy-contracts test-memory-policy-matrix \
+  test-qwen4-reclaim-plan test-qwen-image-cache-budget
 ```
 
 For documentation:

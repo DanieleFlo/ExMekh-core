@@ -350,6 +350,9 @@ ds4_status ds4_session_trim(ds4_session *);
 /* Release optional SSD weight cache, retaining sessions and the open model.
  * The next forward admits its cache from current capacity. Metal Qwen only. */
 ds4_status ds4_engine_trim_cache(ds4_engine *);
+/* True when the loaded engine uses an elastic weight/expert cache (tiered CUDA
+ * or SSD streaming) that grows into freed device headroom. */
+bool ds4_engine_uses_elastic_cache(const ds4_engine *);
 ds4_status ds4_engine_weights_release(ds4_engine *);
 ds4_status ds4_engine_weights_load(ds4_engine *);
 /* Metadata is caller-owned sampler/RNG/request state, copied into the file.
@@ -388,6 +391,11 @@ int ds4_engine_vision_encode_memory(ds4_engine *e,
                                     ds4_vision_embedding *out,
                                     char *error,
                                     size_t error_cap);
+/* Optional batch scope around multiple vision encodes in one request: keeps
+ * the vision projector mapped across images in the turn and releases it once
+ * when the outermost scope exits. Safe to nest. */
+void ds4_engine_vision_batch_begin(ds4_engine *e);
+void ds4_engine_vision_batch_end(ds4_engine *e);
 void ds4_vision_embedding_free(ds4_vision_embedding *embedding);
 /* Standalone vision diagnostic. Owns and closes a private runtime; refuses a
  * live suite. Output is four u32 dimensions followed by float embeddings.
@@ -941,6 +949,8 @@ int ds4_session_eval_output_head_from_hc(ds4_session *s,
 #define DS4_SESSION_LAYER_PAYLOAD_U32_FIELDS 14u
 
 uint64_t ds4_session_payload_bytes(ds4_session *s);
+/* Whether the session can serialize a payload using its precomputed size. */
+bool ds4_session_supports_direct_payload(ds4_session *s);
 int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
                               char *err, size_t errlen);
 int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,
@@ -983,6 +993,8 @@ int ds4_session_load_skill_state(ds4_session *s, FILE *fp,
  * copied device-to-device so response cleanup never crosses PCIe or storage.
  * Host RAM is used only for the small CPU-side logits and metadata. */
 typedef struct ds4_session_device_frontier ds4_session_device_frontier;
+/* Capture reuses the supplied buffer when possible. A failure disposes it and
+ * clears the caller's pointer. Restore requires the original live KV prefix. */
 int ds4_session_capture_device_frontier(
         ds4_session *s, ds4_session_device_frontier **frontier,
         char *err, size_t errlen);

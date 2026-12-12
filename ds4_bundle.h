@@ -23,6 +23,22 @@ typedef struct { const char *path, *revision, *format; uint64_t bytes; uint8_t s
 
 ds4_status ds4_bundle_open(ds4_bundle **, const char *index_path, const char *artifact_root,
                           ds4_resources *, uint64_t owner);
+typedef struct {
+    uint64_t device, inode, size, modified_ns, changed_ns;
+} ds4_bundle_file_identity;
+/* The callback may attest to a prior digest check for the opened file identity.
+ * Files without a matching attestation are hashed before they are mapped. */
+typedef bool (*ds4_bundle_verified_file)(const void *, const ds4_bundle_file *,
+                                         const ds4_bundle_file_identity *);
+ds4_status ds4_bundle_open_deferred(ds4_bundle **, const char *index_path, const char *artifact_root,
+                                    ds4_resources *, uint64_t owner, ds4_bundle_verified_file, const void *);
+/* The caller serializes access and releases the mapping after its batch and
+ * outstanding uploads finish. A second map returns BUSY. NULL with count
+ * zero selects the entire bundle, including ancillary files. */
+ds4_status ds4_bundle_map_weights(ds4_bundle *, const char *const *components,
+                                  size_t count, bool (*cancel)(void *), void *);
+void ds4_bundle_unmap_weights(ds4_bundle *);
+bool ds4_bundle_component_mapped(const ds4_bundle *, size_t component);
 ds4_status ds4_bundle_close(ds4_bundle *);
 const char *ds4_bundle_model(const ds4_bundle *);
 const char *ds4_bundle_revision(const ds4_bundle *);

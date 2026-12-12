@@ -1,0 +1,20 @@
+{
+  "revision": "9bf175881f7277a5721b020e78d42b0983b07cb1",
+  "artifacts": [
+    {
+      "path": "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+      "size_bytes": 38232743776,
+      "sha256": "6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04"
+    },
+    {
+      "path": "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+      "size_bytes": 21760487616,
+      "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+    },
+    {
+      "path": "mmproj-F16.gguf",
+      "size_bytes": 899283200,
+      "sha256": "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
+    }
+  ]
+}

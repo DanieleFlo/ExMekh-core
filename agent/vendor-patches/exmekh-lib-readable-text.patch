@@ -1,0 +1,376 @@
+diff --git a/docs/19-harness-workflows.md b/docs/19-harness-workflows.md
+index 566e5d5..268f5fb 100644
+--- a/docs/19-harness-workflows.md
++++ b/docs/19-harness-workflows.md
+@@ -493,6 +493,11 @@ Evidence is frozen at the generating batch boundary and revalidated against
+ the file. Cached reports, summaries, IDs and history removed by skill exit or
+ explicit compaction do not substitute for that evidence.
+ 
++For decoded text, a syntax warning still permits reads of the physical lines.
++The inspection keeps the parser diagnostic and supplies a bounded read plan.
++A metadata-only report describes the file and its limit without authorizing a
++read of bytes that were outside the inspection budget.
++
+ ```mermaid
+ sequenceDiagram
+     participant M as Model in file-capable skill
+diff --git a/src/exmekh_lib/core/file_inspection/evidence.py b/src/exmekh_lib/core/file_inspection/evidence.py
+index c02f484..aff9829 100644
+--- a/src/exmekh_lib/core/file_inspection/evidence.py
++++ b/src/exmekh_lib/core/file_inspection/evidence.py
+@@ -1,12 +1,14 @@
+ """Private proof of the exact bytes and report produced by an inspection."""
+ 
+ from collections.abc import Sequence
+-from dataclasses import dataclass, replace
++from dataclasses import dataclass
+ from pathlib import Path
++from typing import Self
+ 
+ from exmekh_lib.utils.xml import stringify_tool_result
+ 
+ from .lines import format_numbered_lines, selected_line_text
++from .models import Analysis
+ from .workspace import FileSnapshot
+ 
+ 
+@@ -30,28 +32,75 @@ class InspectionEvidence:
+     def matches(self, path: Path, digest: bytes) -> bool:
+         return self.successful and self.path == path and self.digest == digest
+ 
+-
+-class InspectionReport(dict[str, object]):
+-    """A normal structured report; proof is never serialized to the model/cache."""
+-
+-    def __init__(self, report: dict[str, object], snapshot: FileSnapshot) -> None:
+-        super().__init__(report)
+-        assert snapshot.content is not None
+-        self._evidence = InspectionEvidence(
++    @classmethod
++    def capture(
++        cls,
++        report: dict[str, object],
++        snapshot: FileSnapshot,
++        *,
++        readable: bool,
++        successful: bool,
++        source: str,
++        format_name: str = "",
++    ) -> Self | None:
++        if snapshot.content is None:
++            return None
++        return cls(
+             snapshot.path,
+             hash_content(snapshot.content),
+             stringify_tool_result(report),
+-            report.get("family") == "text",
+-            report.get("analysis_status") in {"complete", "unsupported"},
+-            format=str(report.get("format", "")),
++            readable=readable,
++            successful=successful,
++            source=source,
++            format=format_name,
+         )
+ 
++
++class FileReport(dict[str, object]):
++    """Keep proof tied to the report without serializing it in the payload."""
++
++    def __init__(
++        self, report: dict[str, object], evidence: InspectionEvidence | None
++    ) -> None:
++        super().__init__(report)
++        self._evidence = evidence
++
+     @property
+-    def evidence(self) -> InspectionEvidence:
++    def evidence(self) -> InspectionEvidence | None:
+         return self._evidence
+ 
++    def delivered_evidence(self, reply: str) -> InspectionEvidence | None:
++        """Require the original, unmodified report in the delivered message."""
++        evidence = self._evidence
++        if (
++            evidence is not None
++            and evidence.successful
++            and stringify_tool_result(self) == evidence.report_content
++            and reply.endswith(evidence.report_content)
++        ):
++            return evidence
++        return None
++
++
++class InspectionReport(FileReport):
++    """Carry a bounded analysis, including metadata-only results."""
++
++    def __init__(
++        self, report: dict[str, object], snapshot: FileSnapshot, analysis: Analysis
++    ) -> None:
++        readable = analysis.lines is not None
++        evidence = InspectionEvidence.capture(
++            report,
++            snapshot,
++            readable=readable,
++            successful=readable or analysis.status in {"complete", "unsupported"},
++            source="inspect",
++            format_name=analysis.format,
++        )
++        super().__init__(report, evidence)
++
+ 
+-class ReadReport(InspectionReport):
++class ReadReport(FileReport):
+     """Successful text reading, with proof of the snapshot actually delivered."""
+ 
+     def __init__(
+@@ -61,11 +110,12 @@ class ReadReport(InspectionReport):
+         *,
+         selected_text: str | None = None,
+     ) -> None:
+-        super().__init__(report, snapshot)
+-        self._selected_text = selected_text
+-        self._evidence = replace(
+-            self._evidence, source="read", readable=True, successful=True
++        evidence = InspectionEvidence.capture(
++            report, snapshot, source="read", readable=True, successful=True
+         )
++        assert evidence is not None
++        super().__init__(report, evidence)
++        self._selected_text = selected_text
+ 
+     @staticmethod
+     def text_payload(
+diff --git a/src/exmekh_lib/core/file_inspection/runtime.py b/src/exmekh_lib/core/file_inspection/runtime.py
+index b05fe1b..8301fda 100644
+--- a/src/exmekh_lib/core/file_inspection/runtime.py
++++ b/src/exmekh_lib/core/file_inspection/runtime.py
+@@ -17,9 +17,8 @@ from exmekh_lib.core.models.assistant_message import (
+ from exmekh_lib.core.models.tool_message import ToolMessage
+ from exmekh_lib.core.tool_calls.execution_manager import ToolExecutionManager
+ from exmekh_lib.interfaces.message import Message
+-from exmekh_lib.utils.xml import stringify_tool_result
+ 
+-from .evidence import InspectionEvidence, InspectionReport
++from .evidence import FileReport, InspectionEvidence
+ from .reading import FileReadContext, file_read_context
+ 
+ 
+@@ -38,19 +37,18 @@ class FileInspectionHistory:
+         self._delivered: list[_DeliveredInspection] = []
+ 
+     def record(self, call: ToolCall, report: object, response: ToolMessage) -> None:
+-        if not isinstance(report, InspectionReport) or not report.evidence.successful:
++        if not isinstance(report, FileReport):
+             return
+-        if stringify_tool_result(report) != report.evidence.report_content:
+-            return
+-        # A summarized/filtered reply cannot stand in for the actual analysis.
+-        if not response.get_message().endswith(report.evidence.report_content):
++        content = response.get_message()
++        evidence = report.delivered_evidence(content)
++        if evidence is None:
+             return
+         self._delivered.append(
+             _DeliveredInspection(
+                 deepcopy(call),
+                 response.get_tool_call_id(),
+-                response.get_message(),
+-                report.evidence,
++                content,
++                evidence,
+             )
+         )
+ 
+diff --git a/src/exmekh_lib/core/file_inspection/service.py b/src/exmekh_lib/core/file_inspection/service.py
+index bbb2de0..941e1d8 100644
+--- a/src/exmekh_lib/core/file_inspection/service.py
++++ b/src/exmekh_lib/core/file_inspection/service.py
+@@ -41,7 +41,7 @@ def inspect_file(
+     read_from_line: int | None = None,
+     settings: FileInspectionSettings = FILE_INSPECTION,
+     output_settings: ToolOutputSettings | None = None,
+-) -> dict[str, object]:
++) -> InspectionReport:
+     if max_items is None:
+         max_items = settings.default_max_items
+     validate_selection(detailed, max_items, offset, query, read_from_line, settings)
+@@ -67,9 +67,7 @@ def inspect_file(
+     report = InspectionPresentation(snapshot, analysis, detailed, report_budget).fit(
+         page, read_plan
+     )
+-    if snapshot.content is not None:
+-        return InspectionReport(report, snapshot)
+-    return report
++    return InspectionReport(report, snapshot, analysis)
+ 
+ 
+ def _plan_reads(
+@@ -80,7 +78,7 @@ def _plan_reads(
+     budget: TokenTextBudget,
+ ) -> ReadPlan | None:
+     lines = analysis.lines
+-    if lines is None or analysis.status != "complete":
++    if lines is None:
+         return None
+     end_line = len(lines)
+     if start_line is not None and start_line > max(1, end_line):
+diff --git a/tests/core/file_inspection/test_reading.py b/tests/core/file_inspection/test_reading.py
+index fc92522..ca75427 100644
+--- a/tests/core/file_inspection/test_reading.py
++++ b/tests/core/file_inspection/test_reading.py
+@@ -787,9 +787,39 @@ def test_running_inspection_never_authorizes_read(tmp_path, text_file):
+     assert_paired(provider.requests[-1].get_messages())
+ 
+ 
+-def test_failed_analysis_keeps_private_hash_but_does_not_authorize_read(tmp_path):
+-    (tmp_path / "broken.json").write_text('{"x":')
+-    report = inspect_file(tmp_path, "broken.json")
++@pytest.mark.parametrize(
++    ("filename", "line"),
++    [("broken.json", '{"x":'), ("broken.yaml", "list: ["), ("broken.xml", "<root>")],
++)
++def test_structured_text_remains_readable_when_parsing_fails(tmp_path, filename, line):
++    (tmp_path / filename).write_text(line)
++    node, provider = make_node(
++        tmp_path,
++        [
++            open_files(),
++            batch(call("inspect-file", "inspect", path=filename)),
++            batch(read_call(path=filename)),
++            AssistantMessage("done"),
++        ],
++    )
++    node.run("read the malformed line")
++
++    request = provider.requests[-1]
++    report = result_for(request, "inspect")
++    assert report["analysis_status"] == "invalid_format"
++    assert "read_plan" in report
++    assert result_for(request, "read")["content"] == f"1: {line}"
++    assert [m.get_name() for m in replies(request)][-2:] == [
++        "inspect-file",
++        "read-file",
++    ]
++    assert_paired(request.get_messages())
++
++
++def test_invalid_archive_keeps_private_hash_without_authorizing_read(tmp_path):
++    filename = "broken.zip"
++    (tmp_path / filename).write_bytes(b"not a zip")
++    report = inspect_file(tmp_path, filename)
+     assert isinstance(report, InspectionReport)
+     assert report.evidence.digest
+     assert not report.evidence.successful
+@@ -797,8 +827,8 @@ def test_failed_analysis_keeps_private_hash_but_does_not_authorize_read(tmp_path
+         tmp_path,
+         [
+             open_files(),
+-            batch(call("inspect-file", "inspect", path="broken.json")),
+-            batch(read_call(path="broken.json")),
++            batch(call("inspect-file", "inspect", path=filename)),
++            batch(read_call(path=filename)),
+             AssistantMessage("done"),
+         ],
+     )
+diff --git a/tests/core/file_inspection/test_runtime.py b/tests/core/file_inspection/test_runtime.py
+index 90dd0a0..84e8bb9 100644
+--- a/tests/core/file_inspection/test_runtime.py
++++ b/tests/core/file_inspection/test_runtime.py
+@@ -6,6 +6,7 @@ from xml.etree import ElementTree as ET
+ import pytest
+ 
+ from exmekh_lib.config.file_inspection import FILE_INSPECTION
++from exmekh_lib.core.agents.capabilities.contracts import RUNTIME_CONTRACTS
+ from exmekh_lib.core.file_inspection.edit_filesystem import (
+     delete_file,
+     new_directory,
+@@ -50,6 +51,71 @@ def test_root_can_inspect_and_read_a_workspace_file_without_opening_a_skill(tmp_
+     assert "First line" in result_for(provider.requests[-1], "read")["content"]
+ 
+ 
++@pytest.mark.parametrize("automatic_inspection", [False, True])
++def test_invalid_python_can_be_read_after_inspection(tmp_path, automatic_inspection):
++    filename = "broken.py"
++    broken_line = "__all__ = []</exmekh_new_text></exmekh_edit>"
++    (tmp_path / filename).write_text(f"# Module exports\n{broken_line}\n")
++    first_call = (
++        read_call("premature", path=filename)
++        if automatic_inspection
++        else call("inspect-file", "inspect", path=filename)
++    )
++    node, provider = make_node(
++        tmp_path,
++        [
++            open_files(),
++            batch(first_call),
++            batch(read_call(path=filename, start_index=2, end_index=2)),
++            AssistantMessage("done"),
++        ],
++    )
++    node.run("read the source line with the syntax error")
++
++    request = provider.requests[-1]
++    result = result_for(request, "read")
++    assert result["ok"], result
++    assert result["content"] == f"2: {broken_line}"
++    inspections = [m for m in replies(request) if m.get_name() == "inspect-file"]
++    assert len(inspections) == 1
++    inspection = parse_tool_result(inspections[0].get_message())
++    assert inspection["analysis_status"] == "invalid_format"
++    assert inspection["analysis"]["syntax_valid"] is False
++    assert inspection["analysis"]["error_line"] == 2
++    assert [
++        (r["start_index"], r["end_index"]) for r in inspection["read_plan"]["ranges"]
++    ] == [(1, 2)]
++    if automatic_inspection:
++        assert (
++            result_for(request, "premature")["error_kind"] == "file_inspection_required"
++        )
++    assert_paired(request.get_messages())
++
++
++def test_inspection_returns_metadata_for_files_above_the_byte_limit(tmp_path):
++    filename = "large.txt"
++    with (tmp_path / filename).open("wb") as stream:
++        stream.truncate(FILE_INSPECTION.max_file_bytes + 1)
++    local_report = inspect_file(tmp_path, filename)
++    contract = RUNTIME_CONTRACTS["inspect-file"]
++    assert contract.check_result("inspect-file", local_report) is local_report
++    assert local_report.evidence is None
++    node, provider = make_node(
++        tmp_path,
++        [
++            batch(call("inspect-file", "inspect", path=filename)),
++            AssistantMessage("done"),
++        ],
++    )
++    node.run("inspect the file")
++
++    report = result_for(provider.requests[-1], "inspect")
++    assert report["ok"], report
++    assert report["analysis_status"] == "skipped_limit"
++    assert report["size_bytes"] == FILE_INSPECTION.max_file_bytes + 1
++    assert "read_plan" not in report
++
++
+ def test_read_recovery_does_not_escape_a_skill_closed_in_the_same_batch(tmp_path):
+     node, provider = make_node(
+         tmp_path,
+diff --git a/tests/core/file_inspection/test_token_limits.py b/tests/core/file_inspection/test_token_limits.py
+index 87eaa0c..2948f90 100644
+--- a/tests/core/file_inspection/test_token_limits.py
++++ b/tests/core/file_inspection/test_token_limits.py
+@@ -258,11 +258,11 @@ def test_read_plan_and_executor_enforce_rendered_xml_budget_for_multiline_reads(
+ 
+ def test_read_plan_handles_empty_and_unreadable_text(tmp_path):
+     (tmp_path / "empty.txt").touch()
+-    (tmp_path / "broken.json").write_text('{"x":')
++    (tmp_path / "binary.txt").write_bytes(b"\x00binary")
+     assert inspect_file(tmp_path, "empty.txt")["read_plan"]["ranges"] == [
+         {"start_index": 0, "end_index": 0, "tokens": 0}
+     ]
+-    assert "read_plan" not in inspect_file(tmp_path, "broken.json")
++    assert "read_plan" not in inspect_file(tmp_path, "binary.txt")
+ 
+ 
+ def test_inspection_paginates_to_fit_the_rendered_xml_budget(tmp_path):

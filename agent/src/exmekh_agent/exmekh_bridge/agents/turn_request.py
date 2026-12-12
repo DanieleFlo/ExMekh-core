@@ -16,6 +16,7 @@ from exmekh_agent.exmekh_bridge.agents.sub_agents import SubAgentEvent
 from exmekh_agent.exmekh_bridge.history.compaction import ModelContextCheckpoint
 from exmekh_agent.exmekh_bridge.history.recorded_history import RecordedHistory
 from exmekh_agent.exmekh_bridge.history.recorded_output import RecordedToolOutput
+from exmekh_agent.exmekh_bridge.history.steering_rewind import SteeringTurnResume
 from exmekh_agent.exmekh_bridge.models import (
     ChatMessage,
     ProviderContextUsage,
@@ -76,6 +77,8 @@ class AgentTurnRequest:
         Callable[[DeepAgentCompactionProgressEvent], None] | None
     ) = None
     output_archive_scope: str | None = None
+    history_excludes_current: bool = False
+    resume: SteeringTurnResume | None = None
 
     def retained_output_ids(self) -> Iterator[str]:
         """Include supplied transcripts even when replay discards their prefix."""
@@ -86,5 +89,7 @@ class AgentTurnRequest:
                 yield from RecordedHistory([message]).output_ids()
             elif isinstance(message, Message) and message.get_role_name() == "tool":
                 yield from RecordedToolOutput.output_ids(message.get_message())
+        if self.resume is not None:
+            yield from self.resume.preserved_turn.retained_output_ids()
         for child in self.sub_agent_history or ():
             yield from child.retained_output_ids()

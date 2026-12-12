@@ -26,7 +26,6 @@ from managed_memory import ReplacementMemory
 from managed_startup import StartupEstimate
 from managed_suite import SuiteAssets
 from managed_worker import (
-    STARTUP_PHASES,
     NativeLaunch,
     NativeWorker,
     Stopped,
@@ -39,6 +38,10 @@ MAX_HISTORY = 64
 PLAN_TTL_SECONDS = 300
 ARTIFACT_REMOVALS = {"remove", "discard"}
 ACTIVATIONS = ("apply", "restore")
+_WORKER_RESTORE_ERROR = {
+    "code": "WORKER_RESTORE_FAILED",
+    "message": "Core could not restore the previous worker. Retry the saved profile or change the startup configuration.",
+}
 
 
 @dataclass(frozen=True)
@@ -48,13 +51,26 @@ class ProfilePlan:
     profile: dict
     files: list[dict]
 
+    @staticmethod
+    def _file_disk_bytes(item):
+        return item.get("disk_bytes", item["missing_bytes"])
+
+    @classmethod
+    def required_disk_bytes(cls, files):
+        return sum(cls._file_disk_bytes(item) for item in files)
+
     def is_current(self, revision, now):
         return self.revision == revision and self.expires_at > now
 
     def requires_more_download(self, files):
-        reviewed = {item["name"]: item["missing_bytes"] for item in self.files}
+        reviewed_missing = {item["name"]: item["missing_bytes"] for item in self.files}
+        reviewed_disk = {
+            item["name"]: self._file_disk_bytes(item) for item in self.files
+        }
         return any(
-            item["missing_bytes"] > reviewed.get(item["name"], 0) for item in files
+            item["missing_bytes"] > reviewed_missing.get(item["name"], 0)
+            or self._file_disk_bytes(item) > reviewed_disk.get(item["name"], 0)
+            for item in files
         )
 
 
@@ -65,14 +81,40 @@ class PreparedProfile:
     feature_errors: dict[str, str]
     vision_path: Path | None = None
     mtp_path: Path | None = None
-    suite: dict[str, dict] = field(default_factory=dict)
+    _suite: dict[str, dict] = field(default_factory=dict, init=False)
+
+    @property
+    def features(self) -> tuple[str, ...]:
+        return tuple(self.profile["features"])
+
+    @property
+    def suite_models(self) -> list[dict]:
+        return list(self._suite.values())
+
+    def add_suite_feature(self, name, model):
+        self._suite[name] = model
 
     def disable_feature(self, name, reason):
         self.profile["features"].remove(name)
         self.feature_errors[name] = reason
         if name == "vision":
             self.vision_path = None
-        self.suite.pop(name, None)
+        self._suite.pop(name, None)
+
+    def disable_suite_features(self, reason):
+        for name in tuple(self._suite):
+            self.disable_feature(name, reason)
+
+    def disable_optional_features(self, reason):
+        for name in self.features:
+            self.disable_feature(name, reason)
+
+    def record_unavailable_features(self, available):
+        for feature in self.features:
+            if feature not in available:
+                self.feature_errors[feature] = (
+                    "The worker did not report this feature as ready."
+                )
 
 
 @dataclass(eq=False)
@@ -117,7 +159,6 @@ class Core:
             token,
             suite_config,
             gemma_media,
-            self._closing,
         )
         self._catalog = ModelCatalog(
             self._store,
@@ -173,6 +214,7 @@ class Core:
                     if job["state"] not in TERMINAL:
                         job["state"] = "interrupted"
                         self._finish_files(job)
+                        self._finish_rollback(job)
                     self._jobs[job["id"]] = job
         except (OSError, TypeError, ValueError, KeyError):
             LOG.debug("No usable activity history")
@@ -192,7 +234,7 @@ class Core:
                 {
                     "version": 1,
                     "jobs": [
-                        {k: v for k, v in job.items() if k != "_start"}
+                        {k: v for k, v in job.items() if not k.startswith("_")}
                         for job in self._jobs.values()
                     ],
                 },
@@ -274,7 +316,8 @@ class Core:
         self._catalog.validate(profile, host)
         files = self._catalog.inspect_profile_files(profile)
         missing = sum(item["missing_bytes"] for item in files)
-        if missing > host["disk_free_bytes"]:
+        disk_needed = ProfilePlan.required_disk_bytes(files)
+        if disk_needed > host["disk_free_bytes"]:
             raise Problem(
                 "DISK_SPACE_REQUIRED",
                 "The model drive does not have enough free space.",
@@ -382,7 +425,7 @@ class Core:
                 "activation_job": self._job_snapshot(activation)
                 if activation
                 else None,
-                "error": self._error,
+                "error": copy.deepcopy(self._error),
                 "feature_errors": self._feature_errors.copy(),
             }
 
@@ -394,10 +437,11 @@ class Core:
             actions.append("pause")
         if state == "paused":
             actions.append("resume")
-        if state in ("queued", "running", "paused") and job["phase"] in (
-            "queued",
-            "downloading",
-            "verifying",
+        phase = job["phase"]
+        activation = job["kind"] in ACTIVATIONS
+        if state in {"queued", "running", "paused"} and (
+            phase in {"queued", "downloading", "verifying"}
+            or (activation and phase not in {"rolling_back", "completed"})
         ):
             actions.append("cancel")
         return actions
@@ -410,13 +454,12 @@ class Core:
             "native_load_seconds",
             "native_phase_offsets",
             "loaded_profile",
-            "_start",
         }
         snapshot = {
             **{
                 key: copy.deepcopy(value)
                 for key, value in job.items()
-                if key not in internal
+                if key not in internal and not key.startswith("_")
             },
             "allowed_actions": cls._job_actions(job),
         }
@@ -591,6 +634,7 @@ class Core:
                 self._tasks.put(key)
             elif job["state"] == "running":
                 job["state"] = "cancelling"
+                self._lock.notify_all()
             else:
                 job["state"] = "cancelled"
                 self._finish_files(job)
@@ -624,29 +668,44 @@ class Core:
                     "message": "Core could not finish the operation. Check server logs and retry.",
                 }
             finally:
-                with self._lock:
-                    state = {"pausing": "paused", "cancelling": "cancelled"}.get(
-                        job["state"]
-                    )
-                    job["state"] = state or (
-                        "interrupted"
-                        if self._closing.is_set()
-                        else "failed"
-                        if error
-                        else "completed"
-                    )
-                    job["error"] = error
-                    self._finish_files(job)
-                    if not error and job["state"] == "completed":
-                        job["phase"] = "completed"
-                    job["elapsed_seconds"] = time.monotonic() - job.pop("_start")
-                    if self._activation == key:
-                        self._activation = None
-                        self._error = error
-                    self._write_jobs()
+                self._finish_running_job(job, error)
 
-    def _check_job(self, job):
-        if self._closing.is_set() or job["state"] in ("pausing", "cancelling"):
+    def _finish_running_job(self, job, error):
+        with self._lock:
+            action_state = {"pausing": "paused", "cancelling": "cancelled"}.get(
+                job["state"]
+            )
+            recovery_error = job.pop("_recovery_error", None)
+            job["error"] = (
+                recovery_error if action_state == "cancelled" else error or recovery_error
+            )
+            if action_state:
+                job["state"] = action_state
+            elif job["phase"] == "completed":
+                job["state"] = "completed"
+            elif self.is_closing():
+                job["state"] = "interrupted"
+            else:
+                job["state"] = "failed" if job["error"] else "completed"
+            self._finish_files(job)
+            self._finish_rollback(job)
+            if job["state"] == "completed":
+                job["phase"] = "completed"
+            job["elapsed_seconds"] = time.monotonic() - job.pop("_start")
+            if self._activation == job["id"]:
+                self._activation = None
+                self._error = job["error"]
+            self._write_jobs()
+
+    @staticmethod
+    def _finish_rollback(job):
+        if phase := job.pop("activation_phase", None):
+            job.update(phase=phase, progress=job.pop("_activation_progress", None))
+
+    def _check_job(self, job=None):
+        if self._closing.is_set() or (
+            job is not None and job["state"] in {"pausing", "cancelling"}
+        ):
             raise Stopped
 
     @staticmethod
@@ -779,7 +838,7 @@ class Core:
         if mtp_source := sources.get("mtp"):
             store, (artifact,) = mtp_source
             prepared.mtp_path = self._ensure(store, artifact, job, import_only=restore)
-        for feature in effective["features"][:]:
+        for feature in prepared.features:
             try:
                 self._catalog.validate({**profile, "features": [feature]}, host)
                 store, artifacts = sources[feature]
@@ -789,7 +848,10 @@ class Core:
                 else:
                     self._check_job(job)
                     self._progress(job, "preparing_assets")
-                    prepared.suite[feature] = self._suite.prepare(feature, store.root)
+                    model_config = self._suite.prepare(
+                        feature, store, artifacts, lambda: self._check_job(job)
+                    )
+                    prepared.add_suite_feature(feature, model_config)
             except (Problem, OSError, ValueError, subprocess.SubprocessError) as exc:
                 if isinstance(exc, Problem):
                     message = str(exc)
@@ -804,81 +866,119 @@ class Core:
         return prepared
 
     def _activate_profile(self, job, requested, prepared, backend):
-        self._check_job(job)
-        self._progress(job, "building_worker")
-        try:
-            binary = build_native_server(backend, bool(prepared.suite), self._closing)
-        except Problem:
-            if not prepared.suite:
-                raise
-            for feature in tuple(prepared.suite):
-                prepared.disable_feature(
-                    feature,
-                    "The suite build failed. Install the native suite dependencies and try again.",
-                )
-            binary = build_native_server(backend, False, self._closing)
-
-        with self._lock:
-            previous_launch = self._previous_launch if self._running_profile() else None
-            self._draining = True
-            self._progress(job, "draining")
-            self._lock.wait_for(lambda: self._inflight == 0 or self._closing.is_set())
-        try:
+        def check():
             self._check_job(job)
-            self._stop_worker()
-            self._revalidate_prepared(prepared)
-            launch = self._prepared_launch(binary, backend, prepared)
+
+        check()
+        self._progress(job, "building_worker")
+        binary = self._build_profile_worker(backend, prepared, check)
+        with self._drain_worker_for_activation(job) as previous_launch:
             try:
-                ready = self._start_worker(launch, job, prepared.profile)
-            except Problem:
-                if not prepared.profile["features"]:
-                    raise
-                for feature in prepared.profile["features"][:]:
-                    prepared.disable_feature(
-                        feature,
-                        "Core could not start with this feature enabled. Review its requirements.",
-                    )
                 self._stop_worker()
-                self._revalidate_prepared(prepared)
-                binary = build_native_server(backend, False, self._closing)
-                launch = self._prepared_launch(binary, backend, prepared)
-                ready = self._start_worker(launch, job, prepared.profile)
-            for feature in prepared.profile["features"]:
-                if feature not in ready["available_features"]:
-                    prepared.feature_errors[feature] = (
-                        "The worker did not report this feature as ready."
-                    )
-            with self._lock:
-                revision = self._revision + 1
-                atomic_json(
-                    self._directory / "profile.json",
-                    {"version": 1, "revision": revision, "profile": requested},
+                launch, ready = self._start_prepared_worker(
+                    job, prepared, binary, backend, check
                 )
-                self._revision = revision
-                self._saved = requested
-                self._active = ready
-                self._previous_launch = (launch, prepared.profile)
-                self._feature_errors = prepared.feature_errors
-        except Exception:
-            self._stop_worker()
-            if previous_launch and not self._closing.is_set():
-                try:
-                    launch, effective = previous_launch
-                    ready = self._start_worker(launch, job, effective, recovering=True)
-                    with self._lock:
-                        self._active = ready
-                except Exception:
-                    LOG.exception("Could not restore the previous worker")
-            raise
+                self._commit_activation(job, requested, prepared, launch, ready)
+            except Exception:
+                self._rollback_activation(job, previous_launch)
+                raise
+
+    @staticmethod
+    def _build_profile_worker(backend, prepared, check):
+        with_suite = bool(prepared.suite_models)
+        try:
+            return build_native_server(backend, with_suite, check)
+        except Problem:
+            if not with_suite:
+                raise
+            prepared.disable_suite_features(
+                "The suite build failed. Install the native suite dependencies and try again.",
+            )
+            return build_native_server(backend, False, check)
+
+    @contextlib.contextmanager
+    def _drain_worker_for_activation(self, job):
+        try:
+            with self._lock:
+                self._check_job(job)
+                self._draining = True
+                self._progress(job, "draining")
+                self._lock.wait_for(
+                    lambda: (
+                        self._inflight == 0
+                        or job["state"] == "cancelling"
+                        or self._closing.is_set()
+                    )
+                )
+                self._check_job(job)
+                previous_launch = (
+                    self._previous_launch if self._running_profile() else None
+                )
+            yield previous_launch
         finally:
             with self._lock:
                 self._draining = False
                 self._lock.notify_all()
 
+    def _start_prepared_worker(self, job, prepared, binary, backend, check):
+        self._revalidate_prepared(prepared)
+        check()
+        launch = self._prepared_launch(binary, backend, prepared)
+        try:
+            return launch, self._start_worker(launch, job, prepared.profile)
+        except Problem:
+            check()
+            if not prepared.features:
+                raise
+        prepared.disable_optional_features(
+            "Core could not start with this feature enabled. Review its requirements.",
+        )
+        self._stop_worker()
+        self._revalidate_prepared(prepared)
+        binary = build_native_server(backend, False, check)
+        launch = self._prepared_launch(binary, backend, prepared)
+        return launch, self._start_worker(launch, job, prepared.profile)
+
+    def _commit_activation(self, job, requested, prepared, launch, ready):
+        prepared.record_unavailable_features(ready["available_features"])
+        with self._lock:
+            self._check_job(job)
+            revision = self._revision + 1
+            atomic_json(
+                self._directory / "profile.json",
+                {"version": 1, "revision": revision, "profile": requested},
+            )
+            self._revision = revision
+            self._saved = requested
+            self._active = ready
+            self._previous_launch = (launch, prepared.profile)
+            self._feature_errors = prepared.feature_errors
+            job["phase"] = "completed"
+
+    def _rollback_activation(self, job, previous_launch):
+        if previous_launch is not None and not self.is_closing():
+            with self._lock:
+                job["activation_phase"] = job["phase"]
+                job["_activation_progress"] = job["progress"]
+                self._progress(job, "rolling_back")
+        try:
+            self._stop_worker()
+            if previous_launch is not None and not self.is_closing():
+                launch, effective = previous_launch
+                ready = self._start_worker(launch, job, effective, recovering=True)
+                with self._lock:
+                    self._active = ready
+        except Stopped:
+            pass
+        except Exception:
+            LOG.exception("Could not restore the previous worker")
+            with self._lock:
+                job["_recovery_error"] = _WORKER_RESTORE_ERROR.copy()
+
     def _revalidate_prepared(self, prepared):
         host = self.host(refresh=True)
         self._catalog.validate({**prepared.profile, "features": []}, host)
-        for feature in prepared.profile["features"][:]:
+        for feature in prepared.features:
             try:
                 self._catalog.validate(
                     {**prepared.profile, "features": [feature]}, host
@@ -887,11 +987,8 @@ class Core:
                 prepared.disable_feature(feature, str(error))
 
     def _prepared_launch(self, binary, backend, prepared):
-        suite = (
-            self._suite.config(list(prepared.suite.values()))
-            if prepared.suite
-            else None
-        )
+        models = prepared.suite_models
+        suite = self._suite.config(models) if models else None
         return NativeLaunch.for_profile(
             binary,
             backend,
@@ -905,37 +1002,46 @@ class Core:
         )
 
     def _start_worker(self, launch, job, profile, *, recovering=False):
-        milestone_count = len(STARTUP_PHASES)
-        self._progress(
-            job,
-            "rolling_back" if recovering else "opening_model",
-            0,
-            milestone_count,
-            unit="milestones",
-        )
+        steps = {phase: number for number, phase in enumerate(launch.startup_phases, 1)}
         with self._lock:
-            estimate = StartupEstimate(self._jobs.values(), profile)
+            if not recovering:
+                job["startup_phases"] = launch.startup_phases
+            self._progress(
+                job,
+                "rolling_back" if recovering else "opening_model",
+                0,
+                len(steps),
+                unit="milestones",
+            )
+            estimate = StartupEstimate(
+                self._jobs.values(), profile, required_phases=launch.suite_startup_phases
+            )
 
         def report(phase, elapsed):
             with self._lock:
-                if phase is not None:
-                    step = STARTUP_PHASES.index(phase) + 1
+                if phase in steps:
                     self._progress(
                         job,
                         "rolling_back" if recovering else phase,
-                        step,
-                        milestone_count,
+                        steps[phase],
+                        len(steps),
                         unit="milestones",
                     )
-                estimate.record(phase, elapsed)
-                eta, overdue = estimate.remaining(elapsed)
+                if phase == "ready":
+                    eta, overdue = None, False
+                else:
+                    estimate.record(phase, elapsed)
+                    eta, overdue = estimate.remaining(elapsed)
                 job["progress"].update(
                     elapsed_seconds=int(elapsed), eta_seconds=eta, overdue=overdue
                 )
 
         before = self.host(refresh=True)
         started = time.monotonic()
-        native = self._worker.start(launch, report, lambda: self._check_job(job))
+        startup_job = None if recovering else job
+        native = self._worker.start(
+            launch, report, lambda: self._check_job(startup_job)
+        )
         native_load_seconds = time.monotonic() - started
         device_bytes = self._worker.device_memory()
         after = self.host(refresh=True)

@@ -89,9 +89,10 @@ async def test_nested_sub_agent_activity_and_output_survive_reload(tmp_path):
                     for element in (parent_header, child_header, lookup)
                 ]
                 assert parent_box["x"] < child_box["x"] < tool_box["x"]
-                await body.get_by_text("Sub-agent output", exact=True).click()
+                result = body.locator("+ .skill-result")
+                await result.get_by_text("Sub-agent output", exact=True).click()
                 await expect(
-                    body.locator(".skill-output-panel .output-text")
+                    result.locator(".skill-output-panel .output-text")
                 ).to_contain_text("Checked result")
             finally:
                 await browser.close()
@@ -309,17 +310,16 @@ async def test_project_profile_chat_override_and_custom_canvas_mock_request(
                 if reload:
                     await page.reload(wait_until="networkidle")
                 await expect(header).to_be_visible()
-                await header.click()
-                output = header.locator("+ .sub-agent-activity").get_by_text(
-                    "Sub-agent output", exact=True
-                )
+                activity = header.locator("+ .sub-agent-activity")
+                result = activity.locator("+ .skill-result")
+                output = result.get_by_text("Sub-agent output", exact=True)
+                await expect(activity).to_be_hidden()
                 await expect(output).to_be_visible()
                 await output.click()
                 await expect(
-                    header.locator(
-                        "+ .sub-agent-activity .skill-output-panel .output-text"
-                    )
+                    result.locator(".skill-output-panel .output-text")
                 ).to_contain_text("Reply:")
+                await expect(activity).to_be_hidden()
         finally:
             await browser.close()
 

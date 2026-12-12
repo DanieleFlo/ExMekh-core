@@ -14,11 +14,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from managed_assets import ROOT, Problem, atomic_json
+from managed_catalog import SUITE_IDS
 from managed_checkpoints import CachePolicy
 from managed_memory import prefill_rows
 from qwen_flash_launcher import tiered_cuda_environment
 
-STARTUP_PHASES = ("opening_model", "initializing_runtime", "ready")
+SUITE_STARTUP_PHASES = {
+    SUITE_IDS["images"]: "registering_image",
+    SUITE_IDS["embeddings"]: "registering_embeddings",
+}
 
 
 class Stopped(Exception):
@@ -30,6 +34,20 @@ class NativeLaunch:
     argv: tuple[str, ...]
     suite_config: dict | None = None
     environment: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def suite_startup_phases(self) -> tuple[str, ...]:
+        suite = (self.suite_config or {}).get("models", ())
+        return tuple(SUITE_STARTUP_PHASES[model["model"]] for model in suite)
+
+    @property
+    def startup_phases(self) -> tuple[str, ...]:
+        return (
+            "opening_model",
+            *self.suite_startup_phases,
+            "initializing_runtime",
+            "ready",
+        )
 
     @classmethod
     def for_profile(
@@ -163,9 +181,15 @@ class NativeWorker:
         if self._process is not None:
             raise RuntimeError("native worker already started")
         try:
+            check()
+            started = time.monotonic()
             self._spawn(launch)
-            self._wait_for_ready(progress, check)
-            return self._discover_model()
+            self._wait_for_ready(launch.startup_phases, started, progress, check)
+            check()
+            model = self._discover_model()
+            check()
+            progress("ready", time.monotonic() - started)
+            return model
         except BaseException:
             self.stop()
             raise
@@ -197,13 +221,13 @@ class NativeWorker:
                     pass_fds=(listener.fileno(), child.fileno()),
                 )
 
-    def _wait_for_ready(self, progress, check):
-        started = time.monotonic()
+    def _wait_for_ready(self, phases, started, progress, check):
+        order = {phase: index for index, phase in enumerate(phases)}
         pending = b""
-        announced = False
+        last_step = -1
         while (elapsed := time.monotonic() - started) < 1800:
             check()
-            if not announced and elapsed > 15:
+            if last_step < 0 and elapsed > 15:
                 raise Problem(
                     "WORKER_PROTOCOL",
                     "The native worker did not announce managed startup. Rebuild Core and retry.",
@@ -223,19 +247,17 @@ class NativeWorker:
             while b"\n" in pending:
                 event, pending = pending.split(b"\n", 1)
                 phase = event.decode("ascii", "replace")
-                if phase not in STARTUP_PHASES:
+                step = order.get(phase, -1)
+                if step <= last_step:
                     continue
-                announced = True
                 if phase == "ready":
                     return
-                progress(phase, elapsed)
+                last_step = step
+                progress(phase, time.monotonic() - started)
         raise Problem(
             "WORKER_START_FAILED",
             "Core could not start the model. Check the Core terminal, then retry or change the profile.",
         )
-
-    def _get_json(self, path, *, timeout):
-        return self._request_json(path, timeout=timeout)
 
     def _request_json(self, path, *, timeout, method="GET"):
         with self.connect(timeout=timeout) as connection:
@@ -265,7 +287,7 @@ class NativeWorker:
 
     def device_memory(self):
         try:
-            data = self._get_json("/internal/memory", timeout=1)
+            data = self._request_json("/internal/memory", timeout=1)
         except (OSError, ValueError, http.client.HTTPException):
             return None
         size = data.get("device_bytes") if isinstance(data, dict) else None
@@ -273,7 +295,7 @@ class NativeWorker:
 
     def _discover_model(self):
         try:
-            models = self._get_json("/v1/models", timeout=10)["data"]
+            models = self._request_json("/v1/models", timeout=10)["data"]
             return NativeModel.from_catalog(models)
         except (
             OSError,
@@ -308,7 +330,7 @@ class NativeWorker:
             self._directory = None
 
 
-def build_native_server(backend, suite, closing):
+def build_native_server(backend, suite, check):
     configured = os.environ.get(
         "DS4_MANAGED_SUITE_BIN" if suite else "DS4_MANAGED_SERVER_BIN"
     )
@@ -321,29 +343,36 @@ def build_native_server(backend, suite, closing):
         return binary
     target = "ds4-server-suite" if suite else "ds4-server"
     if backend == "cpu":
-        run_command(["make", "-j2", "cpu"], closing)
+        run_command(["make", "-j2", "cpu"], check)
     else:
         args = ["make", "-j2", target]
         if backend == "cuda":
             args.append("CUDA_ARCH=" + os.environ.get("CUDA_ARCH", "native"))
-        run_command(args, closing)
+        run_command(args, check)
     return ROOT / target
 
 
-def run_command(argv, closing):
+def run_command(argv, check):
     """Run a native build or asset compiler, including its subprocesses."""
     try:
+        check()
         with subprocess.Popen(argv, cwd=ROOT, start_new_session=True) as process:
-            while process.poll() is None:
-                if closing.wait(0.25):
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGTERM)
+            try:
+                while process.poll() is None:
+                    check()
                     try:
-                        process.wait(timeout=5)
+                        process.wait(timeout=0.25)
                     except subprocess.TimeoutExpired:
-                        with contextlib.suppress(ProcessLookupError):
-                            os.killpg(process.pid, signal.SIGKILL)
-                    raise Stopped
+                        continue
+            except Stopped:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                raise
             if process.returncode:
                 raise Problem(
                     "WORKER_BUILD_FAILED",

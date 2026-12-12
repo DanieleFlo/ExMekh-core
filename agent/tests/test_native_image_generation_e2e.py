@@ -364,6 +364,7 @@ async def test_real_multiple_image_calls_without_model_previews_can_be_attached(
                     "Emit both calls together in one response. In each call use n=1, width=256, height=256, background=opaque, preview_scale=0.5, include_image_in_result=true. "
                     "First call: prompt 'A red square on white', seed=231. Second call: prompt 'A blue square on white', seed=232. "
                     "Do not combine them into one n=2 call. Do not retry a completed generation. After both succeed finish with IMAGE-MULTI-23.",
+                    published_text="Remember code IMAGE-MULTI-23. Generate exactly two images",
                 )
                 await wait_turn_completion(
                     page,

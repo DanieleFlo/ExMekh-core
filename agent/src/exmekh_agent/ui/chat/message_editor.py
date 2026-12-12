@@ -56,60 +56,67 @@ class MessageEditor:
         self._image_destinations: dict[str, ImageDestination] = {}
         self._storage = storage
         self._client = ui.context.client
-        with ui.dialog().classes(
-            UI_PRESENTATION["open.classes.message_edit_dialog"]
-        ) as self._dialog:
-            with ui.card().classes(
-                UI_PRESENTATION["open.classes.w_640px_max_w_94vw_bg_zinc_900_gap_4"]
-            ):
-                ui.label(ui_text("chat.message_editor.edit_message")).classes(
-                    UI_PRESENTATION["open.classes.text_lg_text_zinc_100"]
-                )
-                self._editor = (
-                    ui.textarea(
-                        label=ui_text("chat.message_editor.message"),
-                        value=message_display_text(message),
-                    )
-                    .props(UI_PRESENTATION["open.props.outlined_autogrow_autofocus"])
-                    .classes(UI_PRESENTATION["open.classes.w_full"])
-                )
-                ui.label(
-                    ui_text(
-                        "chat.message_editor.saving_restarts_the_response_and_removes_the"
-                    )
-                ).classes(UI_PRESENTATION["open.classes.text_xs_text_zinc_400"])
-                attachment_list = ui.column().classes(
-                    UI_PRESENTATION["open.classes.w_full_gap_2"]
-                )
-                self._uploader = (
-                    ui.upload(
-                        label=ui_text("chat.message_editor.add_attachments"),
-                        multiple=True,
-                        auto_upload=True,
-                        on_begin_upload=self._begin_upload,
-                        on_multi_upload=self._upload,
-                    )
-                    .classes(UI_PRESENTATION["open.classes.message_edit_upload_w_full"])
-                    .props(UI_PRESENTATION["open.props.flat_bordered_dark"])
-                )
-                with ui.row().classes(
-                    UI_PRESENTATION["open.classes.w_full_justify_end_gap_2"]
+        with self._client.layout:
+            with ui.dialog().classes(
+                UI_PRESENTATION["open.classes.message_edit_dialog"]
+            ) as self._dialog:
+                with ui.card().classes(
+                    UI_PRESENTATION[
+                        "open.classes.w_640px_max_w_94vw_bg_zinc_900_gap_4"
+                    ]
                 ):
-                    self._cancel_button = ui.button(
-                        ui_text("chat.message_editor.cancel"),
-                        on_click=self._dialog.close,
-                    ).props(UI_PRESENTATION["open.props.flat"])
-                    self._save_button = ui.button(
-                        ui_text("chat.message_editor.save_regenerate"),
-                        on_click=self._save,
-                    ).props(UI_PRESENTATION["open.props.unelevated"])
-                self._editor.on_value_change(self._update_enabled)
-                with attachment_list:
-                    self._render_attachments()
-        self._dialog.on("hide", self._discard_uploads)
-        self._client.on_delete(self._discard_uploads)
+                    ui.label(ui_text("chat.message_editor.edit_message")).classes(
+                        UI_PRESENTATION["open.classes.text_lg_text_zinc_100"]
+                    )
+                    self._editor = (
+                        ui.textarea(
+                            label=ui_text("chat.message_editor.message"),
+                            value=message_display_text(message),
+                        )
+                        .props(
+                            UI_PRESENTATION["open.props.outlined_autogrow_autofocus"]
+                        )
+                        .classes(UI_PRESENTATION["open.classes.w_full"])
+                    )
+                    ui.label(
+                        ui_text(
+                            "chat.message_editor.saving_restarts_the_response_and_removes_the"
+                        )
+                    ).classes(UI_PRESENTATION["open.classes.text_xs_text_zinc_400"])
+                    attachment_list = ui.column().classes(
+                        UI_PRESENTATION["open.classes.w_full_gap_2"]
+                    )
+                    self._uploader = (
+                        ui.upload(
+                            label=ui_text("chat.message_editor.add_attachments"),
+                            multiple=True,
+                            auto_upload=True,
+                            on_begin_upload=self._begin_upload,
+                            on_multi_upload=self._upload,
+                        )
+                        .classes(
+                            UI_PRESENTATION["open.classes.message_edit_upload_w_full"]
+                        )
+                        .props(UI_PRESENTATION["open.props.flat_bordered_dark"])
+                    )
+                    with ui.row().classes(
+                        UI_PRESENTATION["open.classes.w_full_justify_end_gap_2"]
+                    ):
+                        self._cancel_button = ui.button(
+                            ui_text("chat.message_editor.cancel"),
+                            on_click=self._dialog.close,
+                        ).props(UI_PRESENTATION["open.props.flat"])
+                        self._save_button = ui.button(
+                            ui_text("chat.message_editor.save_regenerate"),
+                            on_click=self._save,
+                        ).props(UI_PRESENTATION["open.props.unelevated"])
+                    self._editor.on_value_change(self._update_enabled)
+                    with attachment_list:
+                        self._render_attachments()
         release = self._track_draft_attachments(lambda: {session_id: list(self._added)})
-        self._dialog.on("hide", release)
+        self._release_drafts = release
+        self._dialog.on("hide", self._handle_hide)
+        self._client.on_delete(self._discard_uploads)
         self._client.on_delete(release)
         self._dialog.open()
 
@@ -252,10 +259,20 @@ class MessageEditor:
                     )
         finally:
             self._uploading = False
-            if not self._client.is_deleted:
+            if not self._client.is_deleted and not self._dialog.is_deleted:
                 with self._client:
                     self._uploader.reset()
                     self._refresh_attachments()
+
+    def _handle_hide(self) -> None:
+        self._discard_uploads()
+        self._release_drafts()
+        if (
+            not self._saving
+            and not self._client.is_deleted
+            and not self._dialog.is_deleted
+        ):
+            self._dialog.delete()
 
     def _discard_uploads(self) -> None:
         if self._saved or self._saving:

@@ -6209,6 +6209,25 @@ extern "C" int ds4_gpu_set_aux_model_map_range(
     return 1;
 }
 
+extern "C" int ds4_gpu_release_aux_model_map(const void *model_map) {
+    if (!model_map) return 1;
+    if (!cuda_ok(cudaDeviceSynchronize(), "release auxiliary model")) return 0;
+    for (size_t i = g_model_ranges.size(); i-- > 0;) {
+        const cuda_model_range &r = g_model_ranges[i];
+        if (r.host_base != model_map) continue;
+        if (r.host_registered || r.arena_allocated) return 0;
+        if (r.device_ptr) {
+            if (!cuda_ok(cudaFree(r.device_ptr), "free auxiliary model")) return 0;
+            g_model_range_bytes -= r.bytes;
+        }
+        g_model_ranges.erase(g_model_ranges.begin() + i);
+    }
+    g_model_range_by_offset.clear();
+    for (size_t i = 0; i < g_model_ranges.size(); i++)
+        g_model_range_by_offset[g_model_ranges[i].offset] = i;
+    return 1;
+}
+
 extern "C" int ds4_gpu_set_model_map_spans(
         const void *model_map,
         uint64_t model_size,

@@ -51,7 +51,7 @@ Ogni run riporta ora separatamente su `stderr`:
 
 ## 3. Placement planner e profili hardware (T17)
 
-Implementato in [ds4_qwen4_plan.h](../../ds4_qwen4_plan.h) + [ds4_linux_memory.h](../../ds4_linux_memory.h), integrato in `ds4`, `ds4-bench` e `ds4-server`:
+Implementato in [ds4_qwen4_plan.h](../../../ds4_qwen4_plan.h) + [ds4_linux_memory.h](../../../ds4_linux_memory.h), integrato in `ds4`, `ds4-bench` e `ds4-server`:
 
 | Profilo (`--memory-mode`) | Target hardware | VRAM esperti | RAM middle tier | SSD cold + Engram | Comportamento verifica RTX 3090 (24 GiB) |
 | --- | --- | --- | --- | --- | --- |

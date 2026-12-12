@@ -1,6 +1,87 @@
 # ExMekh Lib patches in the bundled wheel
 
 The current wheel is built from ExMekh Lib revision
+`36f462d4b954e3f376549a50f8f5c80f150e74f0` plus
+[`exmekh-lib-agent-overlay-36f462d.patch`](exmekh-lib-agent-overlay-36f462d.patch),
+[`exmekh-lib-readable-text.patch`](exmekh-lib-readable-text.patch),
+[`exmekh-lib-tool-examples.patch`](exmekh-lib-tool-examples.patch),
+[`exmekh-lib-active-scope-guidance.patch`](exmekh-lib-active-scope-guidance.patch),
+[`exmekh-lib-tool-scope-fallback.patch`](exmekh-lib-tool-scope-fallback.patch), and
+[`exmekh-lib-skill-opening-example.patch`](exmekh-lib-skill-opening-example.patch).
+The SDK revision provides deep-skill restoration. The overlay records the
+Agent's replay, compaction, tool-result and usage behavior. The wheel contains
+353 entries under `exmekh_lib/`.
+
+The wheel SHA-256 recorded in `agent/uv.lock` is
+`1a661107e462fb3d0d019bfc83e9791b6a4e6be34fc68ad95fd5050570529da5`.
+From the repository root, prepare a clean `exmekh_lib/` checkout at the pinned
+revision, apply the patches, and build with the pinned backend.
+
+~~~sh
+git -C exmekh_lib apply \
+  "$PWD/agent/vendor-patches/exmekh-lib-agent-overlay-36f462d.patch" \
+  "$PWD/agent/vendor-patches/exmekh-lib-readable-text.patch" \
+  "$PWD/agent/vendor-patches/exmekh-lib-tool-examples.patch" \
+  "$PWD/agent/vendor-patches/exmekh-lib-active-scope-guidance.patch" \
+  "$PWD/agent/vendor-patches/exmekh-lib-tool-scope-fallback.patch" \
+  "$PWD/agent/vendor-patches/exmekh-lib-skill-opening-example.patch"
+sed -i 's/\r$//' exmekh_lib/src/exmekh_lib/capabilities/deep-skill/file-processing.md
+sed -i 's/\r\?$/\r/' \
+  exmekh_lib/src/exmekh_lib/capabilities/deep-skill/deep-thinking.md \
+  exmekh_lib/src/exmekh_lib/capabilities/hds/main.md
+uv build exmekh_lib --force-pep517 --wheel \
+  --build-constraint <(printf '%s\n' 'uv-build==0.11.33')
+~~~
+
+The scope fallback patch adds the configurable `search_tool_name` runtime
+tool. It returns paths and navigation steps in the standard XML result format.
+It shares path filtering with `search_tool_outputs`.
+
+The scope guidance patch advertises the callable tools and skills at root and on
+skill entry. The prompt shows that opening a skill means calling a tool with
+the exact skill name. It describes lookup by skill path or output ID and the meaning
+of result headers. Deep Thinking hands workspace edits back to its caller.
+See the [incident report](../../docs/diagnostics/agent-deep-skill-tool-scope-20261211.md).
+
+The recorded `edit-file` calls supplied closing tags in the replacement string.
+The model-facing description now specifies the two self-closing markers and the
+end of the literal replacement. Generic examples show replacing and removing a
+line. The SDK tests verify one or two examples for each of the 23 native calls,
+including skill entry and exit, across the root and skill prompts. They also
+apply both edit examples to temporary files. The offline source suite passed all
+3,792 tests with `python -m pytest -q -n 4 --dist=loadgroup -m 'not live' -p no:cacheprovider`.
+The installed wheel passed all 16 example and interactive-edit tests, and the
+Agent passed its 14 tool-contract and configuration tests.
+
+The reading fix uses decoded text to produce bounded ranges and preserves parser
+diagnostics for malformed Python, JSON, YAML and XML. A file report owns the
+verification of its delivered evidence. Metadata-only inspections return the
+diagnostic and file metadata without granting read access. Regression tests
+cover explicit inspection, automatic recovery and metadata-only validation.
+
+The source change is ExMekh Lib commit
+`e909615258e9cb4d19b179070660a91e0023f40d`. In a clean source snapshot with
+this patch, `python -m pytest -q -n 4 --dist=loadgroup -m 'not live' -p no:cacheprovider`
+passed all 3,788 offline tests. All 553 file-inspection tests also passed when
+importing the installed wheel. Two SDK capability-catalog tests expect the
+upstream tool inventory and fail with the Agent overlay in both wheels.
+
+The frontend default-configuration test now clears supported environment
+overrides inside the test. The first offline suite run reached 100% branch
+coverage and passed 1,619 tests. The only failure was the assertion for the
+default reasoning effort when the local environment supplied `high`.
+The full rerun with the installed wheel passed all 1,620 offline tests and
+reported 100% branch coverage with
+`uv run --frozen --offline --no-sync pytest -q -n 8 -m 'not live' -p no:cacheprovider`.
+
+Compared with the previous locally built Python fix
+(`e873c68186cda0e0c36f85a98a3f5ab2f92246709de97cb36ee42a3cdda610db`),
+the readable-text wheel changed `file_inspection/service.py`, `file_inspection/evidence.py`,
+`file_inspection/runtime.py` and the wheel's `RECORD`.
+
+## Earlier wheels
+
+The previous wheel was built from ExMekh Lib revision
 `a7c17a2cb82db10f74db9912f542f6cade0d25ff` plus
 [`exmekh-lib-agent-overlay-a7c17a2.patch`](exmekh-lib-agent-overlay-a7c17a2.patch),
 [`exmekh-lib-immediate-output-args.patch`](exmekh-lib-immediate-output-args.patch),
@@ -34,9 +115,7 @@ uv build exmekh_lib --force-pep517 --wheel \
   --build-constraint <(printf '%s\n' 'uv-build==0.11.33')
 ~~~
 
-## Earlier wheels
-
-The previous wheel was built from ExMekh Lib revision
+The earlier wheel was built from ExMekh Lib revision
 `55522672272e6296f830acc67355ff34ed764dd9` plus the patches
 [`exmekh-lib-history-compaction-audit.patch`](exmekh-lib-history-compaction-audit.patch),
 [`exmekh-lib-compaction-decisions.patch`](exmekh-lib-compaction-decisions.patch),

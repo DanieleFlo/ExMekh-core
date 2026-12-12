@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import copy
+from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING
@@ -14,6 +15,10 @@ from exmekh_agent.config import config
 from exmekh_agent.config.catalogs import message as app_text
 from exmekh_agent.config.paths import APPLICATION_ROOT
 from exmekh_agent.config.storage import DEFAULTS as STORAGE_DEFAULTS
+from exmekh_agent.exmekh_bridge.history.steering_rewind import (
+    SteeringTurnResume,
+    build_steering_turn_rewind,
+)
 from exmekh_agent.exmekh_bridge.models import (
     ChatMessage,
     ChatSession,
@@ -37,6 +42,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 CODE_WORK_ROOT = APPLICATION_ROOT
+
+
+@dataclass(frozen=True, slots=True)
+class MessageRevision:
+    message: ChatMessage
+    resume: SteeringTurnResume | None
 
 
 class SessionManager:
@@ -562,12 +573,22 @@ class SessionManager:
     def find_user_message(
         self, session: ChatSession, message_id: str
     ) -> ChatMessage | None:
-        """Find saved input or steering accepted by an unfinished turn."""
+        """Find saved input or steering in persisted, pending, checkpointed or live turns."""
         if not self.owns_session(session):
             return None
         message = session.find_user_message(message_id)
         if message is not None:
             return message
+        pending = active_turns.pending_response(session.id)
+        if pending is not None:
+            found = pending.find_user_message(message_id)
+            if found is not None:
+                return found
+        checkpoint = session.steered_turn_checkpoint
+        if checkpoint is not None:
+            found = checkpoint.response.find_user_message(message_id)
+            if found is not None:
+                return found
         snapshot = active_turns.snapshot(session.id, after_revision=-1)
         return (
             snapshot.message.find_user_message(message_id)
@@ -575,18 +596,43 @@ class SessionManager:
             else None
         )
 
+    def display_history(self, session: ChatSession) -> list[ChatMessage]:
+        """Include the latest response awaiting recovery or a disk retry."""
+        messages = session.message_history()
+        response = active_turns.pending_response(session.id)
+        if response is None and not active_turns.is_running(session.id):
+            response = session.interrupted_steered_response()
+        if response is not None:
+            messages.append(response)
+        return messages
+
+    def revise_message(
+        self, session: ChatSession, message_id: str, replacement: ChatMessage
+    ) -> MessageRevision | None:
+        """Persist the edit once, rewinding in place when the turn can be restored."""
+        with self._session_lock:
+            if not self.owns_session(session):
+                return None
+            resume = build_steering_turn_rewind(session, message_id, replacement)
+            if resume is None:
+                updated = session.revised_user_message(message_id, replacement)
+            else:
+                updated = session.with_rewound_turn(
+                    turn_index=resume.turn_index,
+                    preserved_response=resume.preserved_turn,
+                    cutoff_timestamp=resume.cutoff_timestamp,
+                )
+            if updated is None or not self.save_session(updated):
+                return None
+            session.apply_revision(updated)
+            message = resume.edited_steering if resume else session.messages[-1]
+            return MessageRevision(message, resume)
+
     def edit_message(
         self, session: ChatSession, message_id: str, replacement: ChatMessage
     ) -> bool:
-        """Persist a revised branch atomically before exposing it to the UI."""
-        with self._session_lock:
-            if not self.owns_session(session):
-                return False
-            updated = session.revised_user_message(message_id, replacement)
-            if updated is None or not self.save_session(updated):
-                return False
-            session.apply_revision(updated)
-            return True
+        """Persist an edit without starting generation."""
+        return self.revise_message(session, message_id, replacement) is not None
 
     def update_title(self, session: ChatSession, title: str) -> bool:
         with self._session_lock:

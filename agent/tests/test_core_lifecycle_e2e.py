@@ -180,14 +180,14 @@ def core_inputs(tmp_path, monkeypatch):
             "qwen27",
             {
                 "name": MODEL,
-                "artifact": artifacts["test.gguf"],
+                "artifacts": (artifacts["test.gguf"],),
                 "vision": artifacts[ENCODER],
             },
         )
         monkeypatch.setitem(
             managed_catalog.MODELS,
             "flash",
-            {**managed_catalog.MODELS["flash"], "artifact": artifacts[FLASH_FILE]},
+            {**managed_catalog.MODELS["flash"], "artifacts": (artifacts[FLASH_FILE],)},
         )
         try:
             yield downloads, ready, ranges

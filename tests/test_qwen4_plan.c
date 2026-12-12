@@ -8,9 +8,8 @@
 #include <stdio.h>
 #include <string.h>
 
-static ds4_qwen4_model_footprint qwen4_35b_ud_q6_k_xl_footprint(void) {
-    /* Exact Qwen4-35B-A3B UD-Q6_K_XL inventory from RTX 3090 baseline. */
-    const uint64_t MiB = 1048576ull;
+static ds4_qwen4_model_footprint qwen4_35b_q8_0_footprint(void) {
+    /* Pinned Unsloth Q8_0 tensor inventory, excluding CPU token embeddings. */
     ds4_qwen4_model_footprint fp;
     memset(&fp, 0, sizeof(fp));
     fp.n_trunk_layers = 40;
@@ -25,30 +24,28 @@ static ds4_qwen4_model_footprint qwen4_35b_ud_q6_k_xl_footprint(void) {
     fp.head_dim = 256;
     fp.idx_head = 4;
     fp.idx_head_dim = 128;
-    fp.idx_top_k = 128;
-    fp.lin_v_head = 48;
+    fp.idx_top_k = 2048;
+    fp.lin_v_head = 32;
     fp.lin_head_dim = 128;
-    fp.lin_conv_dim = 12288;
+    fp.lin_conv_dim = 8192;
     fp.lin_conv_kernel = 4;
     fp.ple_conv_kernel = 4;
     fp.ple_ngram = 3;
     fp.n_experts = 256;
     fp.n_experts_used = 8;
-    fp.ff_exp = 768;
+    fp.ff_exp = 512;
     fp.vocab_size = 248320;
-    fp.dense_fixed_bytes = 3457448960ull;  /* ~3.22 GiB */
-    fp.routed_total_bytes = 27713273856ull; /* ~25.81 GiB (40 layers * 256 experts) */
-    fp.expert_min_bytes = 2640000ull;       /* ~2.52 MiB */
-    fp.expert_max_bytes = 2770000ull;       /* ~2.64 MiB */
-    fp.mtp_routed_bytes = 692831846ull;     /* ~0.65 GiB */
-    fp.engram_bytes = 22698901504ull;       /* ~21.14 GiB Q8_0 sidecar */
-    (void)MiB;
+    fp.dense_fixed_bytes = 2600234496ull;
+    fp.expert_min_bytes = fp.expert_max_bytes = 3342336ull;
+    fp.routed_total_bytes = fp.expert_max_bytes * fp.n_experts * fp.n_trunk_layers;
+    fp.mtp_routed_bytes = fp.expert_max_bytes * fp.n_experts * fp.n_mtp_layers;
+    fp.engram_bytes = 21760487424ull;
     return fp;
 }
 
 static void test_rtx3090_profiles(void) {
     const uint64_t GiB = 1073741824ull;
-    const ds4_qwen4_model_footprint fp = qwen4_35b_ud_q6_k_xl_footprint();
+    const ds4_qwen4_model_footprint fp = qwen4_35b_q8_0_footprint();
     ds4_qwen4_placement_plan plan;
 
     /* 1. RTX 3090 (22.4 GiB free VRAM, 36 GiB non-movable RAM, 8 GiB OS page cache):
@@ -96,7 +93,8 @@ static void test_rtx3090_profiles(void) {
     assert(ds4_qwen4_plan_build(&fp, &req, &plan));
     assert(plan.admitted);
     assert(plan.vram_budget == 10ull * GiB);
-    assert(plan.vram_expert_budget < 4ull * GiB);
+    assert(plan.vram_expert_budget >= fp.n_experts_used * fp.expert_max_bytes);
+    assert(plan.vram_expert_budget + plan.vram_non_evictable == plan.vram_budget);
     assert(plan.ram_budget == 8ull * GiB);
 
     /* 5. Explicit --vram-budget 24GB on 22.4 GiB free clamps cleanly to measured free VRAM. */
@@ -127,7 +125,7 @@ static void test_rtx3090_profiles(void) {
 }
 
 static void test_paged_trunk_and_resident_nextn(void) {
-    const ds4_qwen4_model_footprint fp = qwen4_35b_ud_q6_k_xl_footprint();
+    const ds4_qwen4_model_footprint fp = qwen4_35b_q8_0_footprint();
     const uint32_t ctx = 1048576u;
     const uint32_t resident = 32768u;
     const uint64_t kv_row = 2048u;
@@ -150,7 +148,7 @@ static void test_paged_trunk_and_resident_nextn(void) {
 
 static void test_48gib_full_resident_and_sessions(void) {
     const uint64_t GiB = 1073741824ull;
-    const ds4_qwen4_model_footprint fp = qwen4_35b_ud_q6_k_xl_footprint();
+    const ds4_qwen4_model_footprint fp = qwen4_35b_q8_0_footprint();
     ds4_qwen4_plan_request req;
     ds4_qwen4_placement_plan plan;
     memset(&req, 0, sizeof(req));
@@ -237,7 +235,7 @@ static void test_host_memory_and_parsers(void) {
 static void test_cli_and_env_resolution(void) {
     const uint64_t GiB = 1073741824ull;
     const uint64_t MiB = 1048576ull;
-    const ds4_qwen4_model_footprint fp = qwen4_35b_ud_q6_k_xl_footprint();
+    const ds4_qwen4_model_footprint fp = qwen4_35b_q8_0_footprint();
 
     /* Shared CLI parser: matches valid flags, ignores unknown flags, rejects invalid values. */
     char *argv_ok[] = {

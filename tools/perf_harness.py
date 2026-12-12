@@ -1763,14 +1763,19 @@ def isolated_server_environment(
 
 
 def wait_for_server(base_url: str, process: subprocess.Popen[Any],
-                    log_path: Path, timeout: float) -> dict[str, Any]:
+                    log_path: Path | None, timeout: float) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            tail = "\n".join(
-                log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
-            )
-            raise HarnessError(f"ds4-server exited during startup\n{tail}")
+            error = f"ds4-server exited during startup with status {process.returncode}"
+            if log_path is not None:
+                try:
+                    tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+                except OSError:
+                    tail = []
+                if tail:
+                    error += "\n" + "\n".join(tail)
+            raise HarnessError(error)
         try:
             with urllib.request.urlopen(
                 base_url + "/v1/models", timeout=1.0

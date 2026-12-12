@@ -7,6 +7,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from exmekh_lib.core.models.history import MessageHistory
+from exmekh_lib.core.models.structured_assistant_message import (
+    StructuredAssistantMessage,
+)
 from exmekh_lib.core.models.system_message import SystemMessage
 from exmekh_lib.core.models.user_message import UserMessage
 from exmekh_lib.interfaces.tool_hook import ToolContext, ToolResponse
@@ -51,6 +54,21 @@ def test_approval_mode_constants() -> None:
     assert normalize_tool_approval_mode("Approve via LLM") == "Approve via LLM"
     assert normalize_tool_approval_mode(None) == "Manual"
     assert normalize_tool_approval_mode("invalid") == "Manual"
+
+
+def test_approval_history_preserves_legacy_commands_before_fenced_prompts():
+    history = MessageHistory()
+    history.add(
+        [
+            SystemMessage("Evaluate commands"),
+            UserMessage("pwd"),
+            StructuredAssistantMessage(
+                CommandApprovalDecision(approved=True, reason="Read-only command")
+            ),
+        ]
+    )
+    evaluator = CommandApprovalEvaluator(history=history)
+    assert evaluator.approved_commands() == ["pwd"]
 
 
 def test_command_approval_hook_manual_approved() -> None:

@@ -15,6 +15,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <linux/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -2346,10 +2351,21 @@ static int cuda_pread_full(int fd, void *buf, uint64_t bytes, uint64_t offset) {
     return 1;
 }
 
+static bool cuda_model_stage_read_fits(uint64_t file_size, uint64_t capacity,
+                                       uint64_t offset, uint64_t bytes) {
+    return bytes <= capacity && offset <= INT64_MAX &&
+           bytes <= (uint64_t)INT64_MAX - offset &&
+           (!file_size || (offset <= file_size && bytes <= file_size - offset));
+}
+
 static int cuda_model_stage_read_from(int fd, int *direct_fd, uint64_t align,
                                      uint64_t file_size, void *stage, uint64_t stage_bytes,
                                      uint64_t offset, uint64_t bytes, const char **payload) {
-    *payload = (const char *)stage;
+    *payload = NULL;
+    if ((bytes && !stage) || !cuda_model_stage_read_fits(file_size, stage_bytes, offset, bytes)) {
+        errno = EINVAL;
+        return 0;
+    }
 #if defined(__linux__) && defined(O_DIRECT)
     if (*direct_fd >= 0 && align > 1 && file_size != 0) {
         const uint64_t aligned_off = cuda_round_down(offset, align);
@@ -2377,10 +2393,11 @@ static int cuda_model_stage_read_from(int fd, int *direct_fd, uint64_t align,
         }
     }
 #else
-    (void)stage_bytes;
-    (void)direct_fd; (void)align; (void)file_size;
+    (void)direct_fd; (void)align;
 #endif
-    return cuda_pread_full(fd, stage, bytes, offset);
+    if (!cuda_pread_full(fd, stage, bytes, offset)) return 0;
+    *payload = (const char *)stage;
+    return 1;
 }
 
 static int cuda_model_stage_read(void *stage, uint64_t stage_bytes,
@@ -3233,6 +3250,12 @@ extern "C" void ds4_gpu_cleanup(void) {
     ds4_gpu_legacy_model_release();
     ds4_gpu_tp_shutdown();
     (void)cudaDeviceSynchronize();
+    if (getenv("DS4_CUDA_DECODE_GRAPH_LOG") != NULL) {
+        fprintf(stderr, "ds4: CUDA decode graph totals captures=%llu replays=%llu\n",
+                (unsigned long long)g_decode_graph_captures,
+                (unsigned long long)g_decode_graph_replays);
+    }
+    g_decode_graph_captures = g_decode_graph_replays = 0;
     ds4_gpu_decode_graphs_invalidate();
     g_current_logical_tier = -1;
 

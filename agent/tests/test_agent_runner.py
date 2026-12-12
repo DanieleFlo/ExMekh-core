@@ -155,6 +155,38 @@ def test_execute_agent_turn_sync_quick_chat() -> None:
     )
 
 
+@pytest.mark.parametrize("mode", ["deep_agent", "quick_chat"])
+def test_system_prompt_explains_how_to_open_an_available_skill(mode: str) -> None:
+    provider = MockProvider()
+    with patch(
+        "exmekh_agent.exmekh_bridge.agents.agent_runner.LocalProvider",
+        return_value=provider,
+    ):
+        execute_agent_turn_sync(
+            user_prompt="How do you open a skill?",
+            model="test-model",
+            base_url="http://localhost:8080/v1",
+            api_key="",
+            api_type="chat_completions",
+            reasoning_effort_str="none",
+            agent_mode=mode,
+            capabilities_path_str="",
+            name_hds="main",
+            on_token=lambda _: None,
+            on_reasoning=lambda _: None,
+            on_tool_event=lambda _: None,
+        )
+
+    request = provider.last_request
+    assert request is not None
+    system_prompt = str(request.get_messages()[0].get_message())
+    harness = system_prompt.split("<harness-output-guidance>", 1)[1].split(
+        "</harness-output-guidance>", 1
+    )[0]
+    assert "the exact skill name from <allowed-skills> as the tool name" in harness
+    assert '"Open X" means call tool X, with {} if it takes no arguments.' in harness
+
+
 def test_quick_chat_forwards_provider_stream_events() -> None:
     tokens, reasoning = [], []
 

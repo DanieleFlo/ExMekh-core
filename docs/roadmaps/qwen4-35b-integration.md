@@ -1,5 +1,7 @@
 # **ExMekh-core — Roadmap di integrazione Qwen4-35B-A3B**
 
+Questa roadmap conserva l'integrazione e la qualifica storica di `UD-Q6_K_XL`. Il profilo di prodotto attuale usa Unsloth `Q8_0`. La [roadmap Q8](qwen4-35b-q8-integration-20261209.md) collega l'implementazione, le prove di migrazione e i risultati CUDA.
+
 **Target hardware:** NVIDIA RTX 3090, 24 GiB VRAM, RAM di sistema e SSD NVMe.
 
 **Obiettivo:** integrare Qwen4 come modello nativo di prima classe in ExMekh-core, mantenendo la filosofia DS4, privilegiando la qualità della quantizzazione, l'efficienza dell'inferenza e il completamento di workflow agentici multimodali.
@@ -1327,17 +1329,17 @@ I test numerici e di regressione accompagnano tutte le milestone; M8 raccoglie l
 | M5 — Visione multimodale | [Diagnostica vision](../diagnostics/qwen4-35b-vision.md) e registro M5 |
 | M6 — Native suite | [Qualificazione delle transizioni](../performance/qwen4-35b/native-suite.md) e registro M6 |
 | M7 — Integrazione prodotto | Registro M7 per T37–T40 |
-| M8 — Benchmark e release | T41 misurato. T42–T46 tracciati nel registro seguente. |
+| M8 — Benchmark e release | [Matrice memoria T41](../performance/qwen4-35b/memory-hierarchy.md), [qualificazione RTX 3090](../performance/qwen4-35b/m8-qualification.md) e registro dei gate residui. |
 
 ### Registro T42–T46 · 2026-12-07
 
 | Task | Evidenze e gate residui |
 | --- | --- |
-| T42 | Su RTX 3090, T41 misura 54,21–55,28 t/s in tiered con cache calda e circa 22 t/s in streaming con 4 GiB di cache esperti GPU. Restano il confronto prestazionale con llama.cpp e la verifica di InferSSD sullo stesso Q6. La [cattura llama.cpp CPU](../diagnostics/qwen4-35b-oracles.md) è un oracle numerico. |
-| T43 | L'audit strict su Qwen4 CUDA passa per Quick Chat, Deep Agent con tool, PDF, recupero fra turni e compattazione. Cinque test e 12 richieste, con zero violazioni e zero segnalazioni. Il run concorrente del workflow file ha segnalato due prefill a freddo imprevisti su un sottoagente. Restano BFCL, corpus comparativo sui tre modelli e confronto fra history piatta e gerarchica. [Log e riproduzione](../diagnostics/qwen4-35b-agentic.md#verifica-live-con-audit-strict) |
-| T44 | Il [registro M6](../performance/qwen4-35b/native-suite.md) copre generazione, editing, vision, retrieval e transizioni ripetute. Sul server Qwen4 CUDA a 131.072 token sono passati i nuovi gate di OCR e lettura grafico (`test_05_reads_screenshot_and_compares_chart`) e di lettura ordinata di due pagine PDF attraverso Quick Chat (`test_live_e2e_reads_two_pdf_pages`). Il gate HTTP di generazione, editing e ripresa della chat passa. Restano il corpus esteso e i gate di qualità visiva. |
-| T45 | Il registro M6 copre transizioni ripetute a 4K e 16K. Il gate CUDA per 100 cicli di park/resume è implementato in `tests/test_agentic_checkpoint.c` e compilato per `sm_86`. Il gate standalone attende una finestra con la GPU libera. Restano fault injection SSD e regressioni hardware Qwen27/Flash. Metal e ROCm rimangono senza qualifica Qwen4 per la release. |
-| T46 | Il [README](../../README.md#qwen4-35b-a3b-on-cuda) documenta il profilo CUDA, i download, i parametri, i report riproducibili e l'attribuzione. La qualifica finale resta subordinata ai gate aperti. |
+| T42 | Completate cinque coppie con llama.cpp e cinque con InferSSD sulla RTX 3090 usando gli stessi shard Q6. Nel primo confronto, ExMekh e llama.cpp impiegano 14,83 s e 9,82 s a processo nuovo, 8,15 s e 9,75 s a pesi caldi. Nel secondo, ExMekh e InferSSD impiegano 14,60 s e 4,07 s a processo nuovo, 8,27 s e 3,70 s a pesi caldi. Le continuazioni differiscono. [Configurazioni e misure](../performance/qwen4-35b/m8-qualification.md#confronti-esterni-t42) |
+| T43 | Il nuovo giro funzionale passa Quick Chat, Deep Agent con tool, lettura PDF e compattazione, con timeout residui nei workflow file. L'audit complessivo segnala quattro prefill a freddo e scritture KV lente. Restano BFCL, corpus comparativo sui tre modelli e confronto fra history piatta e gerarchica. [Giro agent live](../performance/qwen4-35b/m8-qualification.md#agent-live) |
+| T44 | Il [registro M6](../performance/qwen4-35b/native-suite.md) copre generazione, editing, vision, retrieval e transizioni ripetute. Il giro RTX 3090 a 131.072 passa OCR e lettura grafico, ordine di due immagini, PDF, retrieval multimodale e recupero dei 16 fatti oltre 31K token. La suite HTTP nativa passa 7/7. Restano tre gate Playwright per routing e generazione nell'Agent, il corpus esteso e la qualificazione della qualità visiva. [Evidenze](../performance/qwen4-35b/m8-qualification.md#contesto-lungo-e-multimodalità-t44) |
+| T45 | Su `sm_86` passati 100 cicli consecutivi di park/resume con fronte bit-exact e capacità stabili. Verificati errore `EIO`, cancellazione durante lettura Engram, retry greedy e rifiuto del budget VRAM insufficiente. Passano il gate QSA e tre regressioni live Qwen27. Restano la regressione Flash Next Q2, la gestione dei frame delle skill dopo timeout, e le qualificazioni Metal e ROCm. [Riproduzione e misure](../performance/qwen4-35b/m8-qualification.md#stress-test-e-regressioni-t45) |
+| T46 | Il [README](../../README.md#qwen4-35b-a3b-on-cuda) documenta il profilo CUDA, i download, i parametri, i report riproducibili e l'attribuzione. La [qualificazione](../performance/qwen4-35b/m8-qualification.md) registra risultati e gate residui. La release resta aperta. |
 
 Il gate T45 verifica l'uguaglianza bit per bit del fronte di inferenza e la
 capacità registrata della sessione dopo ogni ripristino. Riporta a parte il

@@ -34,12 +34,15 @@ from exmekh_agent.exmekh_bridge.models.execution import (
     TerminalStatus,
     ToolEvent,
     ordered_execution_activity,
+    record_skill_snapshot,
     record_tool_event,
 )
+from exmekh_agent.exmekh_bridge.models.inference_timing import InferenceTiming
 from exmekh_agent.exmekh_bridge.models.timeline import (
     ExecutionTimeline,
     SteeringInsertion,
 )
+from exmekh_agent.utils.execution_clock import execution_timestamp
 
 MessageRole = Literal["user", "assistant", "system"]
 ImageDestination = Literal["llm", "image", "both"]
@@ -132,6 +135,7 @@ class QueuedMessage(MessageAttachments):
 
 class ChatMessage(MessageAttachments):
     _receiving_content: bool = PrivateAttr(default=False)
+    _inference_timing: InferenceTiming | None = PrivateAttr(default=None)
 
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     role: MessageRole
@@ -197,6 +201,14 @@ class ChatMessage(MessageAttachments):
             == [tool.execution_details() for tool in other.tool_events]
             and self.steering_insertions == other.steering_insertions
         )
+
+    def has_same_activity_blocks(self, other: ChatMessage) -> bool:
+        """Compare the rendered blocks without comparing their streaming text."""
+        return [(block.id, block.end_time) for block in self.reasoning_blocks] == [
+            (block.id, block.end_time) for block in other.reasoning_blocks
+        ] and [block.id for block in self.content_blocks] == [
+            block.id for block in other.content_blocks
+        ]
 
     @property
     def unsegmented_content(self) -> str:
@@ -302,6 +314,14 @@ class ChatMessage(MessageAttachments):
         return RecordedHistory(
             self.raw_history, self.skill_history_tree
         ).skill_prompt_for_call(call_id)
+
+    def skill_opening_output(self, skill: SkillNode) -> tuple[ToolEvent, str] | None:
+        """Return the opening call with its instructions when history retained them."""
+        invocation = skill.opening_invocation()
+        if invocation is None:
+            return None
+        instructions = self.skill_prompt_for_call(invocation.tool_call_id)
+        return (invocation, instructions) if instructions is not None else None
 
     def output_for_call(self, call_id: str | None) -> str | None:
         """Resolve one invocation without exposing how its transcripts are stored."""
@@ -500,21 +520,42 @@ class ChatMessage(MessageAttachments):
             previous_history=previous_history,
         )
 
-    def append_token(self, token: str, *, timestamp: float | None = None) -> None:
+    def append_token(
+        self,
+        token: str,
+        skill_path: str = "/",
+        depth: int = 0,
+        *,
+        timestamp: float | None = None,
+    ) -> None:
         """End the active reasoning phase before adding visible answer content."""
         if not token:
             return
-        self.close_reasoning()
-        if not self._receiving_content:
+        self.close_reasoning(now=timestamp)
+        if (
+            not self._receiving_content
+            or not self.content_blocks
+            or self.content_blocks[-1].skill_path != skill_path
+            or self.content_blocks[-1].depth != depth
+        ):
             self.content_blocks.append(
-                ContentBlock(timestamp=time.time() if timestamp is None else timestamp)
+                ContentBlock(
+                    skill_path=skill_path,
+                    depth=depth,
+                    timestamp=time.time() if timestamp is None else timestamp,
+                )
             )
             self._receiving_content = True
         self.content_blocks[-1].content += token
-        self.content += token
+        if depth == 0:
+            self.content += token
 
     def complete_content(
-        self, response: str, *, continues_stream: bool = False
+        self,
+        response: str,
+        *,
+        continues_stream: bool = False,
+        timestamp: float | None = None,
     ) -> None:
         """Keep prior streamed blocks and reconcile the final assistant text."""
         if not response:
@@ -526,7 +567,10 @@ class ChatMessage(MessageAttachments):
             self.content = response
             return
         else:
-            answer = ContentBlock(content=response)
+            answer = ContentBlock(
+                content=response,
+                timestamp=execution_timestamp() if timestamp is None else timestamp,
+            )
             self.content_blocks.append(answer)
         self.final_content_block_id = answer.id
         self.content = response
@@ -550,7 +594,7 @@ class ChatMessage(MessageAttachments):
         ):
             self.reasoning_blocks[-1].content += token
             return
-        self.close_reasoning()
+        self.close_reasoning(now=timestamp)
         self.reasoning_blocks.append(
             ReasoningBlock(
                 skill_path=skill_path,
@@ -561,12 +605,60 @@ class ChatMessage(MessageAttachments):
             )
         )
 
+    @property
+    def inference_timing(self) -> InferenceTiming | None:
+        return self._inference_timing
+
+    def elapsed_seconds(self, now: float) -> float:
+        if self.duration_seconds is not None:
+            return self.duration_seconds
+        return max(0.0, now - self.timestamp)
+
+    def observe_inference_timing(
+        self, timing: InferenceTiming | None, *, now: float
+    ) -> None:
+        previous = self._inference_timing
+        self._inference_timing = timing
+        if (
+            timing
+            and timing.preparing_tool
+            and not (previous and previous.preparing_tool)
+        ):
+            self._finish_stream_block(now=now)
+
+    def _finish_stream_block(self, *, now: float | None = None) -> None:
+        self.close_reasoning(now=now)
+        self._receiving_content = False
+
     def add_tool_event(self, event: ToolEvent) -> None:
         count = len(self.tool_events)
         record_tool_event(self.tool_events, event)
         if len(self.tool_events) != count:
-            self.close_reasoning()
-            self._receiving_content = False
+            timing = self._inference_timing
+            if event.is_running and timing and timing.preparing_tool:
+                self._inference_timing = None
+            self._finish_stream_block()
+
+    def add_skill_event(self, node: SkillNode, action: str = "opened") -> None:
+        """Record or update a skill invocation through the shared snapshot API."""
+        if action != "updated":
+            self._finish_stream_block()
+        record_skill_snapshot(self.skills, node.receive_snapshot(action))
+
+    def set_recorded_history(
+        self,
+        raw_history: list[dict[str, Any]],
+        skill_history_tree: list[dict[str, Any]] | None = None,
+        *,
+        model_context: ModelContextCheckpoint | None = None,
+    ) -> None:
+        """Attach recorded transcripts so tool and skill outputs stay inspectable live."""
+        self.raw_history = deepcopy(raw_history)
+        if skill_history_tree is not None:
+            self.skill_history_tree = deepcopy(skill_history_tree)
+        if model_context is not None:
+            self.model_context = model_context.model_copy(deep=True)
+            self.raw_history_start = model_context.turn_start
 
     def set_compaction_progress(
         self, event: DeepAgentCompactionProgressEvent, *, timestamp: float
@@ -574,8 +666,7 @@ class ChatMessage(MessageAttachments):
         if update_compaction_activity(
             self.compaction_progress, event, timestamp=timestamp
         ):
-            self.close_reasoning(now=timestamp)
-            self._receiving_content = False
+            self._finish_stream_block(now=timestamp)
 
     def close_reasoning(self, *, now: float | None = None) -> None:
         for block in self.reasoning_blocks:
@@ -593,9 +684,9 @@ class ChatMessage(MessageAttachments):
     ) -> None:
         """Finalize owned reasoning, tools and skills through their lifecycle APIs."""
         current = now if now is not None else time.time()
-        self._receiving_content = False
         self.compaction_progress.clear()
-        self.close_reasoning(now=current)
+        self._inference_timing = None
+        self._finish_stream_block(now=current)
         for event in self.tool_events:
             event.finalize_timing(status, now=current)
         for skill in self.skills:
@@ -610,12 +701,18 @@ class SubAgentConversation(BaseModel):
     status: Literal["active", "completed", "error"] = "active"
     messages: list[ChatMessage] = Field(default_factory=list)
     raw_history: list[dict[str, Any]] = Field(default_factory=list)
+    skill_history_tree: list[dict[str, Any]] = Field(default_factory=list)
 
     def message_history(self) -> list[ChatMessage]:
         return list(self.messages)
 
+    def latest_message(self) -> ChatMessage | None:
+        return self.messages[-1] if self.messages else None
+
     def retained_output_ids(self) -> Iterator[str]:
-        yield from RecordedHistory(self.raw_history).output_ids()
+        yield from RecordedHistory(
+            self.raw_history, self.skill_history_tree
+        ).output_ids()
         for message in self.messages:
             yield from message.retained_output_ids()
 
@@ -651,24 +748,42 @@ class SubAgentConversation(BaseModel):
             deepcopy(self.raw_history) if self.raw_history else deepcopy(self.messages)
         )
 
-    def discard_calls_from(self, timestamp: float) -> bool:
+    def discard_calls_from(
+        self, timestamp: float, *, delegation_retention: dict[str, bool] | None = None
+    ) -> bool:
         """Retain only the completed prefix before a revised parent turn."""
         retained_count = 0
         for index, message in enumerate(self.messages):
-            if message.timestamp >= timestamp or message.is_streaming:
+            if message.is_streaming:
                 break
-            if message.role == "assistant":
-                retained_count = index + 1
+            if message.role != "assistant":
+                continue
+            keep = (delegation_retention or {}).get(message.delegation_id or "")
+            if keep is None:
+                # Legacy records lack delegation IDs. Compare the entire call interval.
+                request = self.messages[index - 1] if index else message
+                keep = max(request.timestamp, message.timestamp) < timestamp
+            if not keep:
+                break
+            retained_count = index + 1
         self.messages = self.messages[:retained_count]
         if not self.messages:
             self.raw_history = []
+            self.skill_history_tree = []
             return False
         last = self.messages[-1]
         self.raw_history = deepcopy(last.raw_history)
+        self.skill_history_tree = deepcopy(last.skill_history_tree)
         self.status = "error" if last.error else "completed"
         return True
 
-    def start_call(self, user_message: str, delegation_id: str | None = None) -> None:
+    def start_call(
+        self,
+        user_message: str,
+        delegation_id: str | None = None,
+        *,
+        timestamp: float | None = None,
+    ) -> None:
         if self.messages and self.messages[-1].is_streaming:
             raise ValueError(
                 app_text(
@@ -677,15 +792,30 @@ class SubAgentConversation(BaseModel):
                 )
             )
         self.status = "active"
-        self.messages.append(ChatMessage(role="user", content=user_message))
+        now = execution_timestamp() if timestamp is None else timestamp
+        self.messages.append(
+            ChatMessage(role="user", content=user_message, timestamp=now)
+        )
         self.messages.append(
             ChatMessage(
-                role="assistant", is_streaming=True, delegation_id=delegation_id
+                role="assistant",
+                is_streaming=True,
+                delegation_id=delegation_id,
+                timestamp=now,
             )
         )
 
-    def append_token(self, token: str, *, timestamp: float | None = None) -> None:
-        self._active_assistant().append_token(token, timestamp=timestamp)
+    def append_token(
+        self,
+        token: str,
+        skill_path: str = "/",
+        depth: int = 0,
+        *,
+        timestamp: float | None = None,
+    ) -> None:
+        self._active_assistant().append_token(
+            token, skill_path, depth, timestamp=timestamp
+        )
 
     def append_reasoning(
         self,
@@ -699,35 +829,77 @@ class SubAgentConversation(BaseModel):
             token, skill_path, depth, timestamp=timestamp
         )
 
+    def observe_inference_timing(
+        self, timing: InferenceTiming | None, *, now: float
+    ) -> None:
+        self._active_assistant().observe_inference_timing(timing, now=now)
+
     def add_tool_event(self, event: ToolEvent) -> None:
         self._active_assistant().add_tool_event(event)
+
+    def add_skill_event(self, node: SkillNode, action: str = "opened") -> None:
+        self._active_assistant().add_skill_event(node, action)
+
+    def set_raw_history(
+        self,
+        raw_history: list[dict[str, Any]],
+        skill_history_tree: list[dict[str, Any]] | None = None,
+        *,
+        model_context: ModelContextCheckpoint | None = None,
+    ) -> None:
+        self._record_history(
+            self._active_assistant(), raw_history, skill_history_tree, model_context
+        )
+
+    def set_model_context(
+        self,
+        context: ModelContextCheckpoint,
+        raw_history: list[dict[str, Any]],
+        skill_history_tree: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Attach a restored context to the latest message, even after completion."""
+        self._record_history(
+            self.messages[-1], raw_history, skill_history_tree, context
+        )
+
+    def _record_history(
+        self,
+        message: ChatMessage,
+        raw_history: list[dict[str, Any]],
+        skill_history_tree: list[dict[str, Any]] | None,
+        model_context: ModelContextCheckpoint | None,
+    ) -> None:
+        message.set_recorded_history(
+            raw_history, skill_history_tree, model_context=model_context
+        )
+        self.raw_history = deepcopy(raw_history)
+        if skill_history_tree is not None:
+            self.skill_history_tree = deepcopy(skill_history_tree)
 
     def set_compaction_progress(
         self, event: DeepAgentCompactionProgressEvent, *, timestamp: float
     ) -> None:
         self._active_assistant().set_compaction_progress(event, timestamp=timestamp)
 
-    def complete_call(self, response: str, raw_history: list[dict[str, Any]]) -> None:
+    def complete_call(
+        self,
+        response: str,
+        raw_history: list[dict[str, Any]],
+        skill_history_tree: list[dict[str, Any]] | None = None,
+        *,
+        model_context: ModelContextCheckpoint | None = None,
+        timestamp: float | None = None,
+    ) -> None:
         message = self._active_assistant()
-        message.complete_content(response)
-        message.finish("completed")
-        self.raw_history = deepcopy(raw_history)
-        message.raw_history = deepcopy(raw_history)
+        message.complete_content(response, timestamp=timestamp)
+        self.set_raw_history(raw_history, skill_history_tree, model_context=model_context)
+        message.finish("completed", now=timestamp)
         self.status = "completed"
 
-    def set_model_context(
-        self, context: ModelContextCheckpoint, raw_history: list[dict[str, Any]]
-    ) -> None:
-        message = self.messages[-1]
-        message.model_context = context.model_copy(deep=True)
-        message.raw_history = deepcopy(raw_history)
-        message.raw_history_start = context.turn_start
-        self.raw_history = deepcopy(raw_history)
-
-    def fail_call(self) -> None:
+    def fail_call(self, *, timestamp: float | None = None) -> None:
         message = self._active_assistant()
         message.error = app_text("execution.models.sub_agent_call_failed")
-        message.finish("error")
+        message.finish("error", now=timestamp)
         self.status = "error"
 
     def interrupt_call(self) -> None:

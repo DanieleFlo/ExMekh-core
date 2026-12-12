@@ -123,3 +123,22 @@ Nessuna modifica alla matematica del router, alla quantizzazione o ai kernel ari
 - **Report prestazioni**:
   - [Cache esperti adattiva (T15)](../performance/qwen4-35b/expert-cache.md)
   - [Pipeline SSD→RAM→GPU e profili hardware (T16–T17)](../performance/qwen4-35b/q6-streaming.md)
+
+## 6. Estensione 2026-12-10: reclaim cooperativo sotto `EXPERT_POLICY=stable` e demotion `VRAM → RAM`
+
+L'evoluzione del reclaim multi-modello (suite nativa e vision) è specificata in
+[Orchestrazione adattiva della memoria](adaptive-memory-orchestration.md) e
+verificata su RTX 3090 con `Qwen4-35B-A3B-Q8_0` in
+[adaptive-memory-orchestration-20261210.md](../diagnostics/adaptive-memory-orchestration-20261210.md):
+
+- [ds4_qwen4_reclaim_plan.h](../../ds4_qwen4_reclaim_plan.h) (puro C++17,
+  coperto senza GPU da `make test-qwen4-reclaim-plan`) calcola bucket
+  geometrici adattivi fino all'85% delle arene non permanenti (≤6 gruppi per
+  `ds4_executor`, granularità per-arena per gli shortfall diretti di vision).
+- [ds4_qwen4_reclaim.cuh](../../ds4_qwen4_reclaim.cuh) consente il reclaim
+  anche con `DS4_CUDA_QWEN4_EXPERT_POLICY=stable` (conservando gli
+  `stable_offsets`) ed esegue la demotion asincrona `VRAM → RAM` degli slot
+  caldi su `expert_copy_stream` prima di `cudaFree`, evitando ricariche fredde
+  da SSD al rientro in chat.
+- Il reclaim è abilitato su tutte le taglie MoE tierizzate (`Qwen4-35B`,
+  `Flash Next`, `Qwen4-Mini`), sia con `--suite-config` sia con `--vision`.

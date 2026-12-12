@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ds4_bundle.h"
 #include "ds4_sha256.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdlib.h>
@@ -19,7 +20,13 @@
 
 enum { HINT_CHUNK_BYTES = 1u << 20 };
 
-typedef struct { int fd; void *map; ds4_resource *account; struct stat identity; } mapping;
+typedef struct {
+    int fd;
+    void *map;
+    ds4_resource *account;
+    ds4_bundle_file_identity identity;
+    bool verified;
+} mapping;
 struct ds4_bundle {
     char *model, *revision, *profile;
     ds4_bundle_file *files;
@@ -27,6 +34,7 @@ struct ds4_bundle {
     ds4_weight_tensor *tensors;
     mapping *maps;
     size_t file_count, component_count, tensor_count, groups;
+    bool weights_mapped;
     ds4_resource *metadata;
     ds4_resources *resources;
     uint64_t owner;
@@ -95,34 +103,122 @@ static void reconcile_host(ds4_resources *resources) {
     (void)resources;
 #endif
 }
-static bool file_hash(int fd, uint64_t bytes, const uint8_t expected[32]) {
+static ds4_status verify_file(int fd, uint64_t bytes, const uint8_t expected[32],
+                              bool (*cancel)(void *), void *context) {
     ds4_sha256 sha; ds4_sha256_init(&sha);
     uint8_t buffer[65536], hash[32];
     uint64_t offset = 0;
     while (offset < bytes) {
         size_t n = bytes-offset < sizeof(buffer) ? (size_t)(bytes-offset) : sizeof(buffer);
-        ssize_t got = pread(fd, buffer, n, (off_t)offset);
-        if (got <= 0) return false;
+        if (cancel && cancel(context)) return DS4_STATUS_CANCELLED;
+        ssize_t got;
+        do { got = pread(fd, buffer, n, (off_t)offset); } while (got < 0 && errno == EINTR);
+        if (got <= 0) return DS4_STATUS_INVALID;
         ds4_sha256_update(&sha, buffer, (size_t)got); offset += (uint64_t)got;
     }
     ds4_sha256_final(&sha, hash);
-    return !memcmp(hash, expected, 32);
+    return memcmp(hash, expected, 32) ? DS4_STATUS_INVALID : DS4_STATUS_OK;
+}
+static bool file_identity(int fd, ds4_bundle_file_identity *out) {
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
+#ifdef __APPLE__
+    const long modified_ns = st.st_mtimespec.tv_nsec, changed_ns = st.st_ctimespec.tv_nsec;
+#else
+    const long modified_ns = st.st_mtim.tv_nsec, changed_ns = st.st_ctim.tv_nsec;
+#endif
+    *out = (ds4_bundle_file_identity){
+        .device = (uint64_t)st.st_dev, .inode = (uint64_t)st.st_ino,
+        .size = (uint64_t)st.st_size,
+        .modified_ns = (uint64_t)st.st_mtime * UINT64_C(1000000000) + modified_ns,
+        .changed_ns = (uint64_t)st.st_ctime * UINT64_C(1000000000) + changed_ns,
+    };
+    return true;
 }
 static bool mapping_unchanged(const mapping *m) {
-    struct stat now;
-    const struct stat *old = &m->identity;
-    if (fstat(m->fd, &now) || now.st_size != old->st_size ||
-        now.st_mtime != old->st_mtime || now.st_ctime != old->st_ctime) return false;
-#ifdef __APPLE__
-    return now.st_mtimespec.tv_nsec == old->st_mtimespec.tv_nsec && now.st_ctimespec.tv_nsec == old->st_ctimespec.tv_nsec;
-#else
-    return now.st_mtim.tv_nsec == old->st_mtim.tv_nsec && now.st_ctim.tv_nsec == old->st_ctim.tv_nsec;
-#endif
+    ds4_bundle_file_identity now;
+    const ds4_bundle_file_identity *old = &m->identity;
+    return file_identity(m->fd, &now) && now.device == old->device &&
+           now.inode == old->inode && now.size == old->size &&
+           now.modified_ns == old->modified_ns && now.changed_ns == old->changed_ns;
 }
 static bool bundle_unchanged(const ds4_bundle *b) {
     for (size_t i = 0; i < b->file_count; i++)
         if (!mapping_unchanged(&b->maps[i])) return false;
     return true;
+}
+void ds4_bundle_unmap_weights(ds4_bundle *b) {
+    if (!b || !b->maps) return;
+    for (size_t i = 0; i < b->file_count; i++) {
+        mapping *m = &b->maps[i];
+        if (m->map) munmap(m->map, (size_t)b->files[i].bytes);
+        if (m->account) (void)ds4_resource_release(m->account);
+        m->map = NULL;
+        m->account = NULL;
+    }
+    b->weights_mapped = false;
+}
+static bool file_selected(const ds4_bundle *b, size_t file,
+                           const char *const *components, size_t count) {
+    if (!components) return true;
+    for (size_t i = 0; i < b->tensor_count; i++) {
+        const ds4_weight_tensor *t = &b->tensors[i];
+        if (t->file != file) continue;
+        const char *id = b->components[t->component].id;
+        for (size_t c = 0; c < count; c++)
+            if (!strcmp(id, components[c])) return true;
+    }
+    return false;
+}
+static ds4_status map_file(ds4_bundle *b, size_t i, bool (*cancel)(void *), void *context) {
+    if (cancel && cancel(context)) return DS4_STATUS_CANCELLED;
+    mapping *m = &b->maps[i];
+    const ds4_bundle_file *f = &b->files[i];
+    if (!m->verified) {
+        ds4_status status = verify_file(m->fd, f->bytes, f->sha256, cancel, context);
+        if (status) return status;
+    }
+    if (!mapping_unchanged(m)) return DS4_STATUS_INVALID;
+    m->verified = true;
+    ds4_resource_spec spec = {.owner=b->owner, .location=DS4_MEMORY_MMAP,
+        .requested=f->bytes, .allocated=f->bytes, .live=f->bytes, .device=-1, .authoritative=true};
+    ds4_status status = ds4_resource_register(b->resources, &spec, &m->account);
+    if (status) return status;
+    void *map = mmap(NULL, (size_t)f->bytes, PROT_READ, MAP_PRIVATE, m->fd, 0);
+    if (map == MAP_FAILED) return DS4_STATUS_NOMEM;
+    m->map = map;
+    return DS4_STATUS_OK;
+}
+ds4_status ds4_bundle_map_weights(ds4_bundle *b, const char *const *components,
+                                  size_t count, bool (*cancel)(void *), void *context) {
+    if (!b || (components == NULL) != (count == 0)) return DS4_STATUS_INVALID;
+    if (b->weights_mapped) return DS4_STATUS_BUSY;
+    if (!bundle_unchanged(b)) return DS4_STATUS_INVALID;
+    for (size_t c = 0; c < count; c++) {
+        bool known = false;
+        for (size_t i = 0; components[c] && i < b->component_count; i++)
+            if (!strcmp(components[c], b->components[i].id)) { known = true; break; }
+        if (!known) return DS4_STATUS_INVALID;
+    }
+    ds4_status status = DS4_STATUS_OK;
+    for (size_t i = 0; i < b->file_count && !status; i++)
+        if (file_selected(b, i, components, count))
+            status = map_file(b, i, cancel, context);
+    if (!status && !bundle_unchanged(b)) status = DS4_STATUS_INVALID;
+    if (status) ds4_bundle_unmap_weights(b);
+    else b->weights_mapped = true;
+    return status;
+}
+bool ds4_bundle_component_mapped(const ds4_bundle *b, size_t component) {
+    if (!b || component >= b->component_count) return false;
+    bool found = false;
+    for (size_t i = 0; i < b->tensor_count; i++) {
+        const ds4_weight_tensor *t = &b->tensors[i];
+        if (t->component != component) continue;
+        if (!b->maps[t->file].map) return false;
+        found = true;
+    }
+    return found;
 }
 static bool tensor_layout(const ds4_weight_tensor *t) {
     /* These are GGML storage IDs, not model-level quantization labels. */
@@ -151,10 +247,9 @@ static bool tensor_layout(const ds4_weight_tensor *t) {
 ds4_status ds4_bundle_close(ds4_bundle *b) {
     if (!b) return DS4_STATUS_OK;
     if (b->groups) return DS4_STATUS_BUSY;
+    ds4_bundle_unmap_weights(b);
     for (size_t i = 0; b->files && i < b->file_count; i++) {
-        if (b->maps && b->maps[i].map) munmap(b->maps[i].map, (size_t)b->files[i].bytes);
         if (b->maps && b->maps[i].fd >= 0) close(b->maps[i].fd);
-        if (b->maps) (void)ds4_resource_release(b->maps[i].account);
         free((void *)b->files[i].path); free((void *)b->files[i].revision); free((void *)b->files[i].format);
     }
     for (size_t i = 0; b->components && i < b->component_count; i++) {
@@ -169,8 +264,9 @@ ds4_status ds4_bundle_close(ds4_bundle *b) {
     return DS4_STATUS_OK;
 }
 
-ds4_status ds4_bundle_open(ds4_bundle **out, const char *index_path, const char *root,
-                          ds4_resources *resources, uint64_t owner) {
+ds4_status ds4_bundle_open_deferred(ds4_bundle **out, const char *index_path, const char *root,
+                                   ds4_resources *resources, uint64_t owner,
+                                   ds4_bundle_verified_file verified, const void *context) {
     if (!out) return DS4_STATUS_INVALID;
     *out = NULL;
     const uint16_t endian = 1;
@@ -248,19 +344,10 @@ ds4_status ds4_bundle_open(ds4_bundle **out, const char *index_path, const char 
         char *path = malloc(length);
         if (!path) { status = DS4_STATUS_NOMEM; goto fail; }
         snprintf(path, length, "%s/%s", root, f->path);
-        b->maps[i].fd = open(path, O_RDONLY); free(path);
+        b->maps[i].fd = open(path, O_RDONLY | O_NONBLOCK); free(path);
         mapping *m = &b->maps[i];
-        if (m->fd < 0 || fstat(m->fd, &m->identity) || m->identity.st_size < 0 ||
-            (uint64_t)m->identity.st_size != f->bytes || !file_hash(m->fd, f->bytes, f->sha256) ||
-            !mapping_unchanged(m)) goto fail;
-        ds4_resource_spec spec = {.owner=owner, .location=DS4_MEMORY_MMAP, .requested=f->bytes,
-            .allocated=f->bytes, .live=f->bytes, .device=-1, .authoritative=true};
-        status = ds4_resource_register(resources, &spec, &b->maps[i].account);
-        if (status) goto fail;
-        void *map = mmap(NULL, (size_t)f->bytes, PROT_READ, MAP_PRIVATE, b->maps[i].fd, 0);
-        if (map == MAP_FAILED) { status = DS4_STATUS_NOMEM; goto fail; }
-        b->maps[i].map = map;
-        status = DS4_STATUS_INVALID;
+        if (m->fd < 0 || !file_identity(m->fd, &m->identity) || m->identity.size != f->bytes) goto fail;
+        m->verified = verified && verified(context, f, &m->identity);
     }
     uint64_t metadata_bytes = sizeof(*b) + b->file_count*(sizeof(*b->files)+sizeof(*b->maps)) +
         b->component_count*sizeof(*b->components) + b->tensor_count*sizeof(*b->tensors) +
@@ -280,6 +367,18 @@ fail:
     free(data); ds4_bundle_close(b); (void)ds4_reservation_cancel(lease); return status;
 }
 
+ds4_status ds4_bundle_open(ds4_bundle **out, const char *index_path, const char *root,
+                          ds4_resources *resources, uint64_t owner) {
+    ds4_status status = ds4_bundle_open_deferred(out, index_path, root, resources, owner, NULL, NULL);
+    if (status) return status;
+    status = ds4_bundle_map_weights(*out, NULL, 0, NULL, NULL);
+    if (status) {
+        ds4_bundle_close(*out);
+        *out = NULL;
+    }
+    return status;
+}
+
 const char *ds4_bundle_model(const ds4_bundle *b) { return b ? b->model : NULL; }
 const char *ds4_bundle_revision(const ds4_bundle *b) { return b ? b->revision : NULL; }
 const char *ds4_bundle_profile(const ds4_bundle *b) { return b ? b->profile : NULL; }
@@ -292,7 +391,7 @@ const ds4_bundle_file *ds4_bundle_file_at(const ds4_bundle *b, size_t i) { retur
 const void *ds4_bundle_file_data(const ds4_bundle *b, size_t i) { return b && i < b->file_count ? b->maps[i].map : NULL; }
 const void *ds4_bundle_tensor_data(const ds4_bundle *b, size_t i) {
     const ds4_weight_tensor *t = ds4_bundle_tensor(b, i);
-    return t ? (const uint8_t *)b->maps[t->file].map + t->offset : NULL;
+    return t && b->maps[t->file].map ? (const uint8_t *)b->maps[t->file].map + t->offset : NULL;
 }
 static void hint_range(const ds4_bundle *b, const ds4_weight_tensor *t,
                        uint64_t offset, uint32_t bytes) {
@@ -470,6 +569,9 @@ ds4_status ds4_weight_group_load(ds4_weight_group *g) {
     if (g->resident) return DS4_STATUS_OK;
     if (g->storage) return DS4_STATUS_NOT_READY; /* A failed upload needs drain/release. */
     if (!bundle_unchanged(g->bundle)) return DS4_STATUS_INVALID;
+    for (size_t i = 0; i < g->bundle->tensor_count; i++)
+        if (g->offsets[i] != UINT64_MAX && !g->bundle->maps[g->bundle->tensors[i].file].map)
+            return DS4_STATUS_NOT_READY;
     ds4_status status = g->backend.allocate(g->backend.context, g->bytes, &g->storage);
     if (status) return status;
     if (!g->storage) return DS4_STATUS_NOMEM;

@@ -281,7 +281,7 @@ int main(int argc, char **argv) {
     ds4_tokens_copy(&continuation, &prefix);
     for (int i = 0; i < tail.len; i++) ds4_tokens_push(&continuation, tail.v[i]);
     REQUIRE(ds4_session_sync_multimodal(session, &continuation, &span, image_count, err, sizeof(err)) == 0);
-    REQUIRE(skill_frame_restore(&slot, parent, NULL, err, sizeof(err)));
+    REQUIRE(skill_frame_restore(&srv, &slot, parent, NULL, err, sizeof(err)));
     REQUIRE(same_frontier(session, &prefix, expected, actual, vocab));
     REQUIRE(expert_history_hash() == parent_history);
     if (image) {
@@ -289,7 +289,7 @@ int main(int argc, char **argv) {
         REQUIRE(append_rendered_suffix_to_live_session(&srv, &slot, "{\"color\":", &appended, err, sizeof(err)));
         REQUIRE(appended > 0 && ds4_session_has_vision_state(session));
         REQUIRE(ds4_session_vision_state_matches(session, &span, 1u));
-        REQUIRE(skill_frame_restore(&slot, parent, NULL, err, sizeof(err)));
+        REQUIRE(skill_frame_restore(&srv, &slot, parent, NULL, err, sizeof(err)));
         REQUIRE(same_frontier(session, &prefix, expected, actual, vocab));
     }
     fprintf(stderr, "PASS skill restore: %d tokens, %d logits bit-exact\n", prefix.len, vocab);
@@ -299,7 +299,7 @@ int main(int argc, char **argv) {
     REQUIRE(fseek(fp, -1, SEEK_END) == 0); int byte = fgetc(fp); REQUIRE(byte != EOF);
     REQUIRE(fseek(fp, -1, SEEK_END) == 0 && fputc(byte ^ 1, fp) != EOF);
     REQUIRE(fclose(fp) == 0);
-    REQUIRE(!skill_frame_restore(&slot, parent, NULL, err, sizeof(err)));
+    REQUIRE(!skill_frame_restore(&srv, &slot, parent, NULL, err, sizeof(err)));
     REQUIRE(same_frontier(session, &prefix, expected, actual, vocab));
     fp = fopen(parent->checkpoint_path, "r+b"); REQUIRE(fp != NULL);
     REQUIRE(fseek(fp, -1, SEEK_END) == 0 && fputc(byte, fp) != EOF);
@@ -341,7 +341,7 @@ int main(int argc, char **argv) {
         REQUIRE(ds4_session_sync_multimodal(session, &continuation, &span, image_count, err, sizeof(err)) == 0);
     }
     for (int level = 2; level >= 0; level--) {
-        REQUIRE(skill_frame_restore(&slot, frames[level], NULL, err, sizeof(err)));
+        REQUIRE(skill_frame_restore(&srv, &slot, frames[level], NULL, err, sizeof(err)));
         REQUIRE(same_frontier(session, &nested_tokens[level], nested_logits[level], actual, vocab));
         REQUIRE(expert_history_hash() == nested_history[level]);
     }

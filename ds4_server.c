@@ -99,6 +99,16 @@ static void *xmalloc(size_t n) {
     return p;
 }
 
+static void *xcalloc(size_t n, size_t size) {
+    if (!n || !size) {
+        n = 1;
+        size = 1;
+    }
+    void *p = calloc(n, size);
+    if (!p) die(DS4_SERVER_TEXT_OUT_OF_MEMORY);
+    return p;
+}
+
 static void *xrealloc(void *p, size_t n) {
     p = realloc(p, n ? n : 1);
     if (!p) die(DS4_SERVER_TEXT_OUT_OF_MEMORY);
@@ -2097,6 +2107,9 @@ static bool server_encode_image(server *s, const server_image_input *input,
                                 ds4_vision_embedding *out,
                                 bool *cache_hit_out,
                                 char *err, size_t errlen);
+#ifdef DS4_NATIVE_SUITE
+static ds4_status suite_prepare_chat_locked(server *s);
+#endif
 
 typedef struct {
     char *id;
@@ -2354,6 +2367,10 @@ typedef struct {
     char *agent_context_id;
     stop_list allowed_tools;
     stop_list allowed_skills;
+    schema_json_value *on_denied_tool;
+    const char *denied_tool_fallback;
+    const char *denied_tool_query_arg;
+    stop_list denied_tool_parameters;
     char *agentic_skill_call_id;
     char agentic_registry_sha[41];
     interactive_request interactive;
@@ -2550,7 +2567,124 @@ static const tool_schema_order *tool_schema_orders_find(const tool_schema_orders
     return idx >= 0 ? &orders->v[idx] : NULL;
 }
 
-static bool agentic_validate_registry(const request *r,
+static bool agentic_name_is_allowed(const request *r, const char *name, size_t len) {
+    if (!r) return false;
+    if (!r->agentic_present) {
+        for (int i = 0; i < r->tool_orders.len; i++) {
+            const char *allowed = r->tool_orders.v[i].name;
+            if (allowed && strlen(allowed) == len &&
+                !memcmp(allowed, name, len)) return true;
+        }
+        return false;
+    }
+    const stop_list *sets[] = {&r->allowed_tools, &r->allowed_skills};
+    for (size_t s = 0; s < sizeof(sets) / sizeof(*sets); s++) {
+        for (int i = 0; i < sets[s]->len; i++) {
+            const char *allowed = sets[s]->v[i];
+            if (strlen(allowed) == len && !memcmp(allowed, name, len)) return true;
+        }
+    }
+    return false;
+}
+
+/* Build the same ordered arguments for schema validation and DSML output.
+ * Responses strict mode marks optional arguments as required and nullable. */
+static bool agentic_fallback_parameters(const tool_schema_order *order,
+                                        const char *query_arg, stop_list *parameters) {
+    const schema_json_value *required = schema_json_object_get(order->schema, "required");
+    const schema_json_value *properties = schema_json_object_get(order->schema, "properties");
+    schema_json_value null_value = {.kind = SCHEMA_JSON_NULL};
+    for (int i = 0; i < order->len; i++) {
+        const char *name = order->prop[i];
+        if (!strcmp(name, query_arg)) {
+            id_list_push_unique(parameters, name);
+            continue;
+        }
+        for (size_t j = 0; required && j < required->len; j++) {
+            if (strcmp(name, required->item[j]->string)) continue;
+            const schema_json_value *property = schema_json_object_get(properties, name);
+            if (!property || !name[0] || strpbrk(name, "<>\"\r\n") ||
+                !schema_json_validate(property, &null_value, 0)) return false;
+            id_list_push_unique(parameters, name);
+            break;
+        }
+    }
+    for (size_t i = 0; required && i < required->len; i++)
+        if (!id_list_contains(parameters, required->item[i]->string)) return false;
+    return id_list_contains(parameters, query_arg);
+}
+
+static bool agentic_fallback_accepts_denied_names(const request *r,
+                                                   const tool_schema_order *order,
+                                                   const char *query_arg,
+                                                   const stop_list *parameters,
+                                                   bool *has_denied_name) {
+    schema_json_value query = {.kind = SCHEMA_JSON_STRING};
+    schema_json_value null_value = {.kind = SCHEMA_JSON_NULL};
+    const size_t count = (size_t)parameters->len;
+    schema_json_member *members = xcalloc(count, sizeof(*members));
+    for (int i = 0; i < parameters->len; i++) {
+        char *name = parameters->v[i];
+        members[i] = (schema_json_member){name, !strcmp(name, query_arg) ? &query : &null_value};
+    }
+    schema_json_value arguments = {.kind = SCHEMA_JSON_OBJECT, .len = count, .member = members};
+    bool accepted = true;
+    *has_denied_name = false;
+    for (int i = 0; i < r->tool_orders.len; i++) {
+        char *name = r->tool_orders.v[i].name;
+        if (agentic_name_is_allowed(r, name, strlen(name))) continue;
+        *has_denied_name = true;
+        query.string = name;
+        if (!schema_json_validate(order->schema, &arguments, 0)) {
+            accepted = false;
+            break;
+        }
+    }
+    free(members);
+    return accepted;
+}
+
+static bool agentic_validate_fallback(request *r, char *err, size_t errlen) {
+    const char *tool = "search_tool_name";
+    const char *query_arg = "query";
+    stop_list parameters = {0};
+    if (r->on_denied_tool) {
+        const schema_json_value *wire = r->on_denied_tool;
+        const schema_json_value *name = schema_json_object_get(wire, "tool");
+        const schema_json_value *arg = schema_json_object_get(wire, "query_arg");
+        if (!name || name->kind != SCHEMA_JSON_STRING ||
+            !arg || arg->kind != SCHEMA_JSON_STRING || wire->len != 2) goto invalid;
+        tool = name->string;
+        query_arg = arg->string;
+    } else if (r->model_syntax == SERVER_MODEL_SYNTAX_GLM ||
+               !id_list_contains(&r->allowed_tools, tool)) {
+        return true;
+    }
+    const tool_schema_order *order = tool_schema_orders_find(&r->tool_orders, tool);
+    if (r->model_syntax == SERVER_MODEL_SYNTAX_GLM || !order || !query_arg[0] ||
+        strpbrk(tool, "<>\"\r\n") || strpbrk(query_arg, "<>\"\r\n") ||
+        !id_list_contains(&r->allowed_tools, tool)) goto invalid;
+    bool has_denied_name;
+    if (!agentic_fallback_parameters(order, query_arg, &parameters) ||
+        !agentic_fallback_accepts_denied_names(r, order, query_arg, &parameters,
+                                               &has_denied_name)) goto invalid;
+    if (has_denied_name) {
+        r->denied_tool_fallback = tool;
+        r->denied_tool_query_arg = query_arg;
+        r->denied_tool_parameters = parameters;
+    } else {
+        id_list_free(&parameters);
+    }
+    return true;
+
+invalid:
+    id_list_free(&parameters);
+    if (!r->on_denied_tool) return true;
+    snprintf(err, errlen, DS4_AGENT_TEXT_INVALID_ON_DENIED_TOOL);
+    return false;
+}
+
+static bool agentic_validate_registry(request *r,
                                       char *err, size_t errlen) {
     if (!r || !r->agentic_present) return true;
     if (!r->has_tools &&
@@ -2585,7 +2719,7 @@ static bool agentic_validate_registry(const request *r,
             }
         }
     }
-    return true;
+    return agentic_validate_fallback(r, err, errlen);
 }
 
 static void request_init(request *r, req_kind kind, int max_tokens) {
@@ -2649,8 +2783,10 @@ static void request_free(request *r) {
     free(r->anthropic_live_suffix_text);
     id_list_free(&r->allowed_tools);
     id_list_free(&r->allowed_skills);
+    id_list_free(&r->denied_tool_parameters);
     free(r->agentic_skill_call_id);
     free(r->agent_context_id);
+    schema_json_free(r->on_denied_tool);
     tool_schema_orders_free(&r->tool_orders);
     memset(r, 0, sizeof(*r));
 }
@@ -3336,6 +3472,14 @@ static bool parse_agentic_value(const char **p, request *r,
             free(r->agent_context_id);
             r->agent_context_id = id;
             got_context_id = true;
+        } else if (!strcmp(key, "on_denied_tool")) {
+            size_t nodes = 0;
+            if (r->on_denied_tool ||
+                !(r->on_denied_tool = schema_json_parse_value(p, 0, &nodes))) {
+                snprintf(err, errlen, DS4_AGENT_TEXT_INVALID_ON_DENIED_TOOL);
+                free(key);
+                return false;
+            }
         } else if (!strcmp(key, "interactive")) {
             size_t nodes = 0;
             if (got_interactive ||
@@ -5936,17 +6080,29 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
     uint64_t img_hash = 0;
     const double vision_t0 = now_sec();
     server_inference_lock(s);
-    for (size_t i = 0; i < count; i++) {
-        const server_image_input *input = inputs[matches[i].index];
-        img_hash = server_fnv1a_update(img_hash, input->encoded, input->encoded_len);
-        img_hash = server_fnv1a_update(img_hash, &input->encoded_len, sizeof(input->encoded_len));
-        bool hit = false;
-        if (!server_encode_image(s, input, &embeddings[i], &hit, err, errlen)) {
-            ok = false;
-            break;
+#ifdef DS4_NATIVE_SUITE
+    /* Reclaim idle suite adapter weights (e.g. Gemma/Qwen-Image) and verify
+     * suite recovery before mapping the vision projector on the GPU. */
+    if (suite_prepare_chat_locked(s) != DS4_STATUS_OK) {
+        snprintf(err, errlen, DS4_SUITE_RESTORE);
+        ok = false;
+    }
+#endif
+    if (ok) {
+        ds4_engine_vision_batch_begin(e);
+        for (size_t i = 0; i < count; i++) {
+            const server_image_input *input = inputs[matches[i].index];
+            img_hash = server_fnv1a_update(img_hash, input->encoded, input->encoded_len);
+            img_hash = server_fnv1a_update(img_hash, &input->encoded_len, sizeof(input->encoded_len));
+            bool hit = false;
+            if (!server_encode_image(s, input, &embeddings[i], &hit, err, errlen)) {
+                ok = false;
+                break;
+            }
+            if (hit) r->vision_cache_hits++;
+            else r->vision_cache_misses++;
         }
-        if (hit) r->vision_cache_hits++;
-        else r->vision_cache_misses++;
+        ds4_engine_vision_batch_end(e);
     }
     server_inference_unlock(s);
     r->vision_encode_ms = (now_sec() - vision_t0) * 1000.0;
@@ -9232,11 +9388,11 @@ static const char *context_length_error_param(const request *r) {
     return r->kind == REQ_COMPLETION ? "prompt" : "messages";
 }
 
-static bool request_exceeds_context(const request *r, int ctx_size) {
+static bool prompt_exceeds_context(const ds4_tokens *prompt, int ctx_size) {
     /* ds4_session_sync() rejects prompt->len >= ctx_size because generation
      * needs at least one free context slot.  Catch the same boundary here so
      * clients get a normal protocol error instead of a later backend failure. */
-    return r && r->prompt.len >= ctx_size;
+    return prompt && prompt->len >= ctx_size;
 }
 
 static bool http_error_context_length_exceeded(int fd, bool enable_cors,
@@ -9777,6 +9933,12 @@ typedef struct {
 } dsml_decode_tracker;
 
 typedef struct {
+    const dsml_syntax *syntax;
+    const char *denied_name;
+    size_t invoke_start;
+} agentic_name_probe;
+
+typedef struct {
     uint64_t parser_transition_count;
     uint64_t parser_bytes_visited;
     uint64_t checkpoint_count;
@@ -9988,6 +10150,8 @@ typedef struct {
     ds4_think_mode think_mode;
     bool use_incremental_string;
     bool incremental_free_string;
+    bool probe_names;
+    agentic_name_probe *selected_probe;
     buf scratch;
     const char *scratch_raw;
     size_t scratch_raw_len;
@@ -10310,27 +10474,6 @@ static bool agentic_prop_has_prefix(const tool_schema_order *o,
         }
     }
 
-    return false;
-}
-
-static bool agentic_name_is_allowed(const request *r,
-                                    const char *name, size_t len) {
-    if (!r) return false;
-    if (!r->agentic_present) {
-        for (int i = 0; i < r->tool_orders.len; i++) {
-            const char *allowed = r->tool_orders.v[i].name;
-            if (allowed && strlen(allowed) == len &&
-                !memcmp(allowed, name, len)) return true;
-        }
-        return false;
-    }
-    const stop_list *sets[2] = {&r->allowed_tools, &r->allowed_skills};
-    for (int s = 0; s < 2; s++) {
-        for (int i = 0; i < sets[s]->len; i++) {
-            const char *allowed = sets[s]->v[i];
-            if (strlen(allowed) == len && !memcmp(allowed, name, len)) return true;
-        }
-    }
     return false;
 }
 
@@ -10928,43 +11071,43 @@ typedef enum {
 static agentic_tag_result agentic_sim_invoke_header(
     const request *r, const char *raw, size_t raw_len, size_t pos,
     const dsml_syntax *syn, const tool_schema_order **order_out,
-    size_t *after_out)
+    size_t *after_out, bool probe_names)
 {
-    const size_t marker_len = strlen(syn->invoke_start);
-    if (syn == &qwen_tool_syntax) {
-        size_t start = pos + marker_len;
-        const char *end = memchr(raw + start, '>', raw_len - start);
-        if (!end) return agentic_name_has_prefix(r, raw + start, raw_len - start) ?
-            AGENTIC_TAG_PARTIAL : AGENTIC_TAG_INVALID;
-        size_t len = (size_t)(end - raw) - start;
-        if (!agentic_name_is_allowed(r, raw + start, len)) return AGENTIC_TAG_INVALID;
-        if (order_out) *order_out = agentic_order_for_name(r, raw + start, len);
-        if (after_out) *after_out = (size_t)(end - raw) + 1;
-        return AGENTIC_TAG_COMPLETE;
+    const bool native = syn == &qwen_tool_syntax;
+    size_t p = pos + strlen(syn->invoke_start);
+    if (!native) {
+        const char prefix[] = " name=\"";
+        const size_t prefix_len = sizeof(prefix) - 1;
+        const size_t have = raw_len - p;
+        const size_t n = have < prefix_len ? have : prefix_len;
+        if (memcmp(raw + p, prefix, n)) return AGENTIC_TAG_INVALID;
+        if (have < prefix_len) return AGENTIC_TAG_PARTIAL;
+        p += prefix_len;
     }
-    const char prefix[] = " name=\"";
-    const size_t prefix_len = sizeof(prefix) - 1;
-    size_t p = pos + marker_len;
-    size_t have = raw_len - p;
-    size_t n = have < prefix_len ? have : prefix_len;
-    if (memcmp(raw + p, prefix, n)) return AGENTIC_TAG_INVALID;
-    if (have < prefix_len) return AGENTIC_TAG_PARTIAL;
-    p += prefix_len;
-
-    const char *quote = memchr(raw + p, '"', raw_len - p);
-    if (!quote) {
-        return agentic_name_has_prefix(r, raw + p, raw_len - p) ?
+    const char *end = memchr(raw + p, native ? '>' : '"', raw_len - p);
+    if (!end) {
+        const size_t len = raw_len - p;
+        if (probe_names) {
+            for (int i = 0; i < r->tool_orders.len; i++) {
+                const char *name = r->tool_orders.v[i].name;
+                if (strlen(name) >= len && !memcmp(name, raw + p, len))
+                    return AGENTIC_TAG_PARTIAL;
+            }
+            return AGENTIC_TAG_INVALID;
+        }
+        return agentic_name_has_prefix(r, raw + p, len) ?
             AGENTIC_TAG_PARTIAL : AGENTIC_TAG_INVALID;
     }
-    size_t name_len = (size_t)(quote - (raw + p));
-    if (!agentic_name_is_allowed(r, raw + p, name_len)) {
+    const size_t len = (size_t)(end - (raw + p));
+    const tool_schema_order *order = agentic_order_for_name(r, raw + p, len);
+    if (probe_names ? !order : !agentic_name_is_allowed(r, raw + p, len))
         return AGENTIC_TAG_INVALID;
+    if (!native) {
+        if ((size_t)(end - raw) + 1 == raw_len) return AGENTIC_TAG_PARTIAL;
+        if (*++end != '>') return AGENTIC_TAG_INVALID;
     }
-    if ((size_t)(quote - raw) + 1 == raw_len) return AGENTIC_TAG_PARTIAL;
-    if (quote[1] != '>') return AGENTIC_TAG_INVALID;
-    size_t after = (size_t)(quote - raw) + 2;
-    if (order_out) *order_out = agentic_order_for_name(r, raw + p, name_len);
-    if (after_out) *after_out = after;
+    if (order_out) *order_out = order;
+    if (after_out) *after_out = (size_t)(end - raw) + 1;
     return AGENTIC_TAG_COMPLETE;
 }
 
@@ -11420,7 +11563,8 @@ static bool agentic_partial_param_header_has_available_prop(
 static bool agentic_simulate_candidate_mode(const request *r,
                                        const dsml_decode_tracker *tracker,
                                        const char *raw, size_t raw_len,
-                                       size_t new_from, bool incremental) {
+                                       size_t new_from, bool incremental,
+                                       agentic_name_probe *probe) {
     if (!r || !tracker || !raw || new_from > raw_len) return false;
     dsml_decode_tracker sim = *tracker;
     const bool native = r->model_syntax == SERVER_MODEL_SYNTAX_QWEN4;
@@ -11581,22 +11725,27 @@ static bool agentic_simulate_candidate_mode(const request *r,
                     sim.mode = DSML_TRACK_DONE;
                     break;
                 }
-                if (raw_partial_lit(raw, raw_len, sim.pos, sim.syn->tool_calls_end)) {
-                    if (sim.saw_invoke) return true;
-                    /* '<' is shared by the forbidden empty-block close and
-                     * the required first invoke.  Keep the latter branch; a
-                     * committed '</' close remains invalid. */
-                    return raw_partial_lit(
-                        raw, raw_len, sim.pos, sim.syn->invoke_start);
-                }
+                const bool partial_invoke =
+                    raw_partial_lit(raw, raw_len, sim.pos, sim.syn->invoke_start);
+                if (partial_invoke && probe)
+                    *probe = (agentic_name_probe){sim.syn, NULL, sim.pos};
+                if (raw_partial_lit(raw, raw_len, sim.pos, sim.syn->tool_calls_end))
+                    return sim.saw_invoke || partial_invoke;
                 if (raw_full_lit(raw, raw_len, sim.pos, sim.syn->invoke_start)) {
                     sim.invoke_header_start = sim.pos;
                     size_t after = 0;
                     const tool_schema_order *order = NULL;
                     agentic_tag_result result = agentic_sim_invoke_header(
-                        r, raw, raw_len, sim.pos, sim.syn, &order, &after);
-                    if (result == AGENTIC_TAG_PARTIAL) return true;
+                        r, raw, raw_len, sim.pos, sim.syn, &order, &after, probe != NULL);
                     if (result == AGENTIC_TAG_INVALID) return false;
+                    if (result == AGENTIC_TAG_PARTIAL) {
+                        if (probe) *probe = (agentic_name_probe){sim.syn, NULL, sim.pos};
+                        return true;
+                    }
+                    if (probe && !agentic_name_is_allowed(r, order->name, strlen(order->name))) {
+                        *probe = (agentic_name_probe){sim.syn, order->name, sim.pos};
+                        return true;
+                    }
                     sim.pos = after;
                     sim.inside_invoke = true;
                     sim.active_order = order;
@@ -11607,7 +11756,7 @@ static bool agentic_simulate_candidate_mode(const request *r,
                     sim.saw_invoke = true;
                     continue;
                 }
-                if (raw_partial_lit(raw, raw_len, sim.pos, sim.syn->invoke_start)) return true;
+                if (partial_invoke) return true;
                 return false;
             }
 
@@ -11680,7 +11829,7 @@ static bool agentic_simulate_candidate_mode(const request *r,
 #ifdef DS4_SERVER_TEST
 static bool agentic_simulate_candidate(const request *r, const dsml_decode_tracker *tracker,
         const char *raw, size_t raw_len, size_t new_from) {
-    return agentic_simulate_candidate_mode(r, tracker, raw, raw_len, new_from, true);
+    return agentic_simulate_candidate_mode(r, tracker, raw, raw_len, new_from, true, NULL);
 }
 #endif
 
@@ -11807,8 +11956,14 @@ static bool agentic_filter_token(void *ud, int token,
         f->metrics->parser_transition_count += combined_len;
         f->metrics->parser_bytes_visited += combined_len;
     }
+    agentic_name_probe probe = {0};
     bool valid = agentic_simulate_candidate_mode(
-        f->req, &relative, combined, combined_len, history_len, f->use_incremental_string);
+        f->req, &relative, combined, combined_len, history_len, f->use_incremental_string,
+        f->probe_names ? &probe : NULL);
+    if (valid && f->selected_probe && probe.syntax) {
+        probe.invoke_start += history_base;
+        *f->selected_probe = probe;
+    }
     if (f->metrics) f->metrics->rollback_count++;
     return valid;
 }
@@ -15565,11 +15720,11 @@ static bool skill_frame_save(server *s, server_slot *slot,
     return true;
 }
 
-static bool skill_frame_restore(server_slot *slot, skill_frame *target,
+static bool skill_frame_restore(server *s, server_slot *slot, skill_frame *target,
                                 ds4_skill_state_metrics *metrics,
                                 char *err, size_t errlen) {
     if (metrics) memset(metrics, 0, sizeof(*metrics));
-    if (!slot || !target || !target->checkpoint_path) {
+    if (!s || !slot || !target || !target->checkpoint_path) {
         snprintf(err, errlen, DS4_AGENT_TEXT_INVALID_SKILL_RESTORE_REQUEST);
         return false;
     }
@@ -15588,8 +15743,10 @@ static bool skill_frame_restore(server_slot *slot, skill_frame *target,
         return false;
     }
     const double verified = now_sec();
+    server_inference_lock(s);
     int rc = ds4_session_load_payload(slot->session, fp,
                                       target->checkpoint_bytes, err, errlen);
+    server_inference_unlock(s);
     if (metrics) {
         metrics->checkpoint_bytes = target->checkpoint_bytes;
         metrics->read_ms = (verified - t0) * 1000.0;
@@ -18162,6 +18319,7 @@ typedef struct {
     bool stream_failed;
     double last_keepalive;
     double last_timing;
+    bool timed_prefill_tokens;
     job *request_job;
 } server_prefill_progress;
 
@@ -18693,15 +18851,22 @@ static int server_session_sync_multimodal(server *s, server_slot *slot,
  * text-only sync API would discard image identities and rebuild placeholders
  * without their embeddings. Decode the new rows under the ordinary executor
  * lock instead; this also works for tool continuations with no replay pixels. */
-static bool append_vision_suffix(server *s, server_slot *slot,
+static int append_vision_suffix(server *s, server_slot *slot,
                                  const int *tokens, int count,
                                  char *err, size_t errlen) {
-    if (!server_prefill_enter(s, slot)) return false;
-    bool ok = true;
-    for (int i = 0; ok && i < count; i++)
-        ok = ds4_session_eval(slot->session, tokens[i], err, errlen) == 0;
+    if (!server_prefill_enter(s, slot)) return DS4_SESSION_SYNC_INTERRUPTED;
+    int rc = 0;
+    for (int i = 0; rc == 0 && i < count; i++) {
+        if (g_stop_requested || slot_job_cancelled(slot)) {
+            rc = DS4_SESSION_SYNC_INTERRUPTED;
+            break;
+        }
+        rc = ds4_session_eval(slot->session, tokens[i], err, errlen);
+    }
     server_prefill_leave(s);
-    return ok;
+    if (rc == 0 && (g_stop_requested || slot_job_cancelled(slot)))
+        return DS4_SESSION_SYNC_INTERRUPTED;
+    return rc;
 }
 
 static bool append_rendered_suffix_to_live_session(server *s, server_slot *slot,
@@ -18720,7 +18885,7 @@ static bool append_rendered_suffix_to_live_session(server *s, server_slot *slot,
     build_prompt_from_exact_prefix_and_text_suffix(s->engine, live, suffix, &target);
     const int before = ds4_session_pos(slot->session);
     bool ok = ds4_session_has_vision_state(slot->session) ?
-        append_vision_suffix(s, slot, target.v + live->len, target.len - live->len, err, errlen) :
+        append_vision_suffix(s, slot, target.v + live->len, target.len - live->len, err, errlen) == 0 :
         server_session_sync(s, slot, &target, err, errlen) == 0;
     if (ok && tokens_appended) {
         int delta = ds4_session_pos(slot->session) - before;
@@ -18739,12 +18904,12 @@ static bool append_exact_tokens_to_live_session(server *s, server_slot *slot,
         if (err && errlen) snprintf(err, errlen, DS4_SERVER_TEXT_LIVE_SESSION_IS_UNAVAILABLE);
         return false;
     }
+    if (ds4_session_has_vision_state(slot->session))
+        return append_vision_suffix(s, slot, tokens, count, err, errlen) == 0;
     ds4_tokens target = {0};
     ds4_tokens_copy(&target, live);
     for (int i = 0; i < count; i++) ds4_tokens_push(&target, tokens[i]);
-    bool ok = ds4_session_has_vision_state(slot->session) ?
-        append_vision_suffix(s, slot, target.v + live->len, target.len - live->len, err, errlen) :
-        server_session_sync(s, slot, &target, err, errlen) == 0;
+    bool ok = server_session_sync(s, slot, &target, err, errlen) == 0;
     ds4_tokens_free(&target);
     return ok;
 }
@@ -19429,6 +19594,171 @@ static int server_generation_rewind(server *s, server_slot *slot,
     return rc;
 }
 
+typedef struct {
+    int pos;
+    int completion;
+    size_t text_len;
+    size_t invoke_start;
+    ds4_tokens tokens;
+    ds4_session_device_frontier *device;
+} agentic_tool_frontier;
+
+static void agentic_tool_frontier_clear(server *s, agentic_tool_frontier *frontier) {
+    if (frontier->device) {
+        server_inference_lock(s);
+        ds4_session_device_frontier_free(frontier->device);
+        server_inference_unlock(s);
+    }
+    ds4_tokens_free(&frontier->tokens);
+    *frontier = (agentic_tool_frontier){.pos = -1};
+}
+
+static void agentic_tool_frontier_capture(server *s, server_slot *slot,
+                                          agentic_tool_frontier *frontier,
+                                          size_t text_len, int completion,
+                                          size_t invoke_start) {
+    agentic_tool_frontier_clear(s, frontier);
+    frontier->pos = ds4_session_pos(slot->session);
+    frontier->completion = completion;
+    frontier->text_len = text_len;
+    frontier->invoke_start = invoke_start;
+    ds4_tokens_copy(&frontier->tokens, ds4_session_tokens(slot->session));
+    server_inference_lock(s);
+    (void)ds4_session_capture_device_frontier(slot->session, &frontier->device, NULL, 0);
+    server_inference_unlock(s);
+}
+
+static int agentic_tool_frontier_restore_live(server *s, server_slot *slot,
+                                               const agentic_tool_frontier *frontier,
+                                               char *err, size_t errlen) {
+    server_inference_lock(s);
+    int rc = 1;
+    if (frontier->pos == ds4_session_pos(slot->session) &&
+        ds4_session_common_prefix(slot->session, &frontier->tokens) == frontier->pos) {
+        rc = 0;
+    } else if (frontier->device) {
+        rc = ds4_session_restore_device_frontier(
+            slot->session, frontier->device, &frontier->tokens, err, errlen);
+    }
+    server_inference_unlock(s);
+    return rc;
+}
+
+static bool agentic_tool_frontier_restore(server *s, server_slot *slot,
+                                           const request *r,
+                                           const agentic_tool_frontier *frontier,
+                                           char *err, size_t errlen) {
+    const int rc = agentic_tool_frontier_restore_live(s, slot, frontier, err, errlen);
+    if (rc == 0) return true;
+    if (rc == DS4_SESSION_SYNC_INTERRUPTED) return false;
+    return server_session_sync_multimodal(s, slot, &frontier->tokens, r->images,
+                                          r->image_count, err, errlen) == 0;
+}
+
+static void agentic_tool_frontier_discard(server *s, server_slot *slot, bool cancelled,
+                                          agentic_tool_frontier *frontier,
+                                          buf *text, int *completion) {
+    if (frontier->pos < 0) return;
+    if (text->len > frontier->text_len) {
+        text->len = frontier->text_len;
+        text->ptr[text->len] = '\0';
+    }
+    *completion = frontier->completion;
+    if (!cancelled && agentic_tool_frontier_restore_live(s, slot, frontier, NULL, 0) != 0) {
+        server_inference_lock(s);
+        ds4_session_invalidate(slot->session);
+        server_inference_unlock(s);
+    }
+    agentic_tool_frontier_clear(s, frontier);
+}
+
+static void agentic_append_fallback_parameter(buf *out, const dsml_syntax *syntax,
+                                               const char *name, const char *value) {
+    buf_puts(out, syntax->param_start);
+    if (syntax == &qwen_tool_syntax) {
+        buf_puts(out, name);
+        buf_puts(out, ">\n");
+    } else {
+        buf_puts(out, " name=\"");
+        append_dsml_attr_escaped(out, name);
+        buf_puts(out, value ? "\" string=\"true\">" : "\" string=\"false\">");
+    }
+    if (value) append_tool_body_text(out, value, syntax->param_end);
+    else buf_puts(out, "null");
+    if (syntax == &qwen_tool_syntax) buf_putc(out, '\n');
+    buf_puts(out, syntax->param_end);
+    buf_putc(out, '\n');
+}
+
+static void agentic_append_fallback_invocation(buf *out, const request *r,
+                                                const agentic_name_probe *probe) {
+    const dsml_syntax *syntax = probe->syntax;
+    buf_puts(out, syntax->invoke_start);
+    if (syntax == &qwen_tool_syntax) {
+        buf_puts(out, r->denied_tool_fallback);
+        buf_puts(out, ">\n");
+    } else {
+        buf_puts(out, " name=\"");
+        append_dsml_attr_escaped(out, r->denied_tool_fallback);
+        buf_puts(out, "\">\n");
+    }
+    for (int i = 0; i < r->denied_tool_parameters.len; i++) {
+        const char *name = r->denied_tool_parameters.v[i];
+        const char *value = !strcmp(name, r->denied_tool_query_arg) ? probe->denied_name : NULL;
+        agentic_append_fallback_parameter(out, syntax, name, value);
+    }
+    buf_puts(out, syntax->invoke_end);
+    buf_putc(out, '\n');
+    buf_puts(out, syntax->tool_calls_end);
+}
+
+static bool agentic_commit_fallback(server *s, server_slot *slot, request *r,
+                                    const agentic_tool_frontier *frontier,
+                                    const agentic_name_probe *probe,
+                                    buf *text, const char *piece,
+                                    int *completion, int max_tokens,
+                                    char *err, size_t errlen) {
+    const size_t base = frontier->pos >= 0 ? frontier->text_len : text->len;
+    const int base_tokens = frontier->pos >= 0 ? frontier->completion : *completion;
+    if (probe->invoke_start < base) {
+        snprintf(err, errlen, DS4_AGENT_TEXT_FALLBACK_FRONTIER_LOST);
+        return false;
+    }
+    buf suffix = {0};
+    const size_t old_end = probe->invoke_start < text->len ? probe->invoke_start : text->len;
+    if (old_end > base) buf_append(&suffix, text->ptr + base, old_end - base);
+    if (probe->invoke_start > old_end)
+        buf_append(&suffix, piece, probe->invoke_start - old_end);
+    agentic_append_fallback_invocation(&suffix, r, probe);
+
+    ds4_tokens replacement = {0};
+    ds4_tokenize_rendered_chat(s->engine, suffix.ptr, &replacement);
+    bool ok = replacement.len > 0 && replacement.len <= max_tokens - base_tokens;
+    if (!ok) {
+        snprintf(err, errlen, DS4_AGENT_TEXT_FALLBACK_OUTPUT_LIMIT);
+    } else if (frontier->pos >= 0) {
+        ok = agentic_tool_frontier_restore(s, slot, r, frontier, err, errlen);
+    }
+    for (int i = 0; ok && i < replacement.len; i++)
+        ok = server_eval_token(s, slot, replacement.v[i], err, errlen) == 0;
+    if (ok) {
+        text->len = base;
+        buf_append(text, suffix.ptr, suffix.len);
+        if (request_checks_qwen4_tool_markers(r)) {
+            const size_t close = text->len - strlen(probe->syntax->tool_calls_end);
+            qwen4_tool_marker_push(&r->qwen4_sampled_markers, close, false);
+        }
+        *completion = base_tokens + replacement.len;
+    } else {
+        server_inference_lock(s);
+        ds4_session_invalidate(slot->session);
+        server_inference_unlock(s);
+    }
+    ds4_tokens_free(&replacement);
+    buf_free(&suffix);
+    return ok;
+}
+
 static bool continue_after_invalid_dsml(server *s, server_slot *slot,
                                         const request *r,
                                         const thinking_state *thinking,
@@ -19535,10 +19865,9 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
         }
     }
     if (p->stream_failed) return;
-    const bool timing = p->stream && p->headers_sent && p->request_job &&
-                        p->request_job->req.stream_timing &&
-                        (p->last_timing == 0.0 || now - p->last_timing >= stream_timing_interval);
-    if (is_display && !timing) return;
+    const bool timed_stream = p->stream && p->headers_sent && p->request_job &&
+                              p->request_job->req.stream_timing;
+    if (is_display && !timed_stream) return;
     double elapsed = now - p->t0;
     int display_start = p->cached_tokens;
     if (display_start < 0 || display_start > p->prompt_tokens) display_start = 0;
@@ -19550,6 +19879,9 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
     int display_current = current - display_start;
     if (display_current < 0) display_current = 0;
     if (display_current > display_total) display_current = display_total;
+    const bool timing = timed_stream && (p->last_timing == 0.0 ||
+                         (display_current > 0 && !p->timed_prefill_tokens) ||
+                         now - p->last_timing >= stream_timing_interval);
     if (timing) {
         if (!sse_timing(p->fd, "prefill", display_current, elapsed, display_total)) {
             p->stream_failed = true;
@@ -19557,6 +19889,7 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
             return;
         }
         p->last_timing = now;
+        p->timed_prefill_tokens |= display_current > 0;
     }
     if (is_display) return;
     if (p->seen && current == p->last_current) {
@@ -19567,9 +19900,9 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
     }
     double pct = display_total > 0 ? 100.0 * (double)display_current / (double)display_total : 100.0;
     double avg_tps = elapsed > 0.0 ? (double)display_current / elapsed : 0.0;
-    int interval_tokens = p->seen ? current - p->last_current : 0;
+    int interval_tokens = p->seen ? current - p->last_current : display_current;
     if (interval_tokens < 0) interval_tokens = 0;
-    double interval_s = p->seen ? now - p->last_t : 0.0;
+    double interval_s = p->seen ? now - p->last_t : elapsed;
     double chunk_tps = interval_s > 0.0 ? (double)interval_tokens / interval_s : 0.0;
     p->last_current = current;
     p->last_t = now;
@@ -20019,7 +20352,7 @@ static bool canonicalize_tool_checkpoint(server *s, server_slot *slot,
     }
     free(live_text);
 
-    if (j->req.image_count != 0) {
+    if (j->req.image_count != 0 || ds4_session_has_vision_state(slot->session)) {
         /* Rebuilding through the text-only disk cache would either lose the
          * vision embeddings or restore rows for an unverified image. Keep the
          * correctly conditioned sampled frontier instead. */
@@ -20825,6 +21158,38 @@ static void discard_unpublished_skills(server *s, server_slot *slot,
     server_diag_reset_skill_checkpoints(diag);
 }
 
+static bool prepare_skill_return_prompt(server *s, server_slot *slot, job *j,
+                                        skill_frame *frame,
+                                        ds4_skill_state_metrics *metrics,
+                                        ds4_tokens *prompt, bool *vision_suffix) {
+    char err[160] = {0};
+    slot_deferred_canon_clear(&slot->deferred_canon);
+    if (!skill_frame_restore(s, slot, frame, metrics, err, sizeof(err))) {
+        http_error(j->fd, s->enable_cors, 409,
+                   err[0] ? err : DS4_AGENT_TEXT_AGENTIC_SKILL_CHECKPOINT_RESTORE_FAILED);
+        return false;
+    }
+
+    const rendered_prompt tail =
+        request_rendered_tool_tail(&j->req, j->req.responses_live_suffix_text);
+    if (j->req.image_count != 0) {
+        if (build_live_prompt_suffix(s, slot, &j->req, tail, prompt)) return true;
+        /* Discard bindings to the previous frontier. The skill frame remains
+         * available when the caller retries with the historical images. */
+        request_live_state_clear(s, slot);
+        http_error(j->fd, s->enable_cors, 409,
+                   DS4_SERVER_TEXT_RESPONSES_CONTINUATION_STATE_IS_NOT_AVAILABLE_RETRY_BY_REPLAYING);
+        return false;
+    }
+
+    /* A text result can extend the caller's image-conditioned frontier. */
+    *vision_suffix = ds4_session_has_vision_state(slot->session);
+    ds4_tokens_copy(prompt, &frame->frontier);
+    tokenize_rendered_range(s->engine, tail, tail.text,
+                            tail.text + strlen(tail.text), prompt);
+    return true;
+}
+
 static void generate_job_inner(server *s, server_slot *slot, job *j) {
     char err[160];
     err[0] = '\0';
@@ -21043,6 +21408,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                         &j->req.prompt, old_pos, common);
     ds4_tokens effective_prompt = {0};
     const ds4_tokens *prompt_for_sync = &j->req.prompt;
+    bool vision_suffix = false;
     const bool responses_protocol = j->req.api == API_RESPONSES;
     bool responses_live_continuation = false;
     bool anthropic_live_continuation = false;
@@ -21079,22 +21445,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                                   old_pos - return_frame->frontier.len : 0;
     }
     if (restore_skill) {
-        slot_deferred_canon_clear(&slot->deferred_canon);
-        if (!skill_frame_restore(slot, return_frame, &return_metrics,
-                                 err, sizeof(err))) {
+        if (!prepare_skill_return_prompt(s, slot, j, return_frame, &return_metrics,
+                                         &effective_prompt, &vision_suffix)) {
             ds4_tokens_free(&effective_prompt);
-            http_error(j->fd, s->enable_cors, 409,
-                       err[0] ? err : DS4_AGENT_TEXT_AGENTIC_SKILL_CHECKPOINT_RESTORE_FAILED);
             return;
-        }
-        const char *suffix = j->req.responses_live_suffix_text;
-        if (j->req.qwen4_35b) {
-            ds4_tokens_copy(&effective_prompt, &return_frame->frontier);
-            qwen4_tokenize_range(s->engine, suffix, &j->req.qwen4_tail,
-                                 0, strlen(suffix), &effective_prompt);
-        } else {
-            build_prompt_from_exact_prefix_and_text_suffix(
-                s->engine, &return_frame->frontier, suffix, &effective_prompt);
         }
         cached = return_frame->frontier.len;
         cache_source = "agentic-return";
@@ -21337,6 +21691,18 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             prompt_for_sync = &effective_prompt;
         }
     }
+    const int context_size = ds4_session_ctx(slot->session);
+    if (prompt_exceeds_context(prompt_for_sync, context_size)) {
+        /* An admission failure after restoring the caller leaves the skill
+         * frame available for retry, but invalidates the previous bindings. */
+        if (restore_skill) request_live_state_clear(s, slot);
+        http_error_context_length_exceeded(j->fd, s->enable_cors, &j->req,
+                                           prompt_for_sync->len, context_size);
+        ds4_tokens_free(&effective_prompt);
+        free(disk_cache_path);
+        return;
+    }
+    const bool prompt_uses_vision = multimodal || vision_suffix;
     const bool responses_reasoning_state_preserved =
         cached > 0 &&
         ((!strcmp(cache_source, "responses-visible") ||
@@ -21429,6 +21795,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                req_flags);
     ds4_session_set_progress(slot->session, server_progress_cb, &progress);
     ds4_session_set_display_progress(slot->session, server_progress_cb, &progress);
+    if (j->req.stream_timing && cached < sync_prompt_tokens)
+        server_progress_cb(&progress, "prefill_display", cached, sync_prompt_tokens);
 
     /* Keep the shared agent/system prefix hot in RAM before the request tail
      * overwrites the recurrent state.  Failure is non-fatal: the ordinary disk
@@ -21447,7 +21815,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
 
     bool cold_store_is_system = false;
     int cold_store_len = 0;
-    if (!multimodal && (cached == 0 || s->qwen_session_cache)) {
+    if (!prompt_uses_vision && (cached == 0 || s->qwen_session_cache)) {
         const int candidate = kv_cache_cold_store_target_request(
             s, &j->req, prompt_for_sync, &slot->active_system_prefix,
             &cold_store_is_system);
@@ -21511,11 +21879,18 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         ds4_tokens_free(&prefix);
     }
 
-    int prompt_sync_rc = multimodal ?
-        server_session_sync_multimodal(s, slot, prompt_for_sync,
-                                       j->req.images, j->req.image_count,
-                                       err, sizeof(err)) :
-        server_session_sync(s, slot, prompt_for_sync, err, sizeof(err));
+    int prompt_sync_rc;
+    if (vision_suffix) {
+        prompt_sync_rc = append_vision_suffix(s, slot, prompt_for_sync->v + cached,
+                                             prompt_for_sync->len - cached,
+                                             err, sizeof(err));
+    } else if (multimodal) {
+        prompt_sync_rc = server_session_sync_multimodal(s, slot, prompt_for_sync,
+                                                        j->req.images, j->req.image_count,
+                                                        err, sizeof(err));
+    } else {
+        prompt_sync_rc = server_session_sync(s, slot, prompt_for_sync, err, sizeof(err));
+    }
     if (prompt_sync_rc != 0) {
         ds4_tokens_free(&effective_prompt);
         ds4_session_set_progress(slot->session, NULL, NULL);
@@ -21524,11 +21899,12 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                                          cold_store_len);
         kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
         free(disk_cache_path);
-        if (job_cancelled(j)) {
+        if (prompt_sync_rc == DS4_SESSION_SYNC_INTERRUPTED || job_cancelled(j)) {
             request_live_state_clear(s, slot);
             trace_event(s, trace_id, DS4_SERVER_TEXT_CANCELLED_DURING_PREFILL);
             return;
         }
+        if (restore_skill) request_live_state_clear(s, slot);
         trace_event(s, trace_id, DS4_SERVER_TEXT_PREFILL_FAILED_S, err);
         send_prefill_failure_response(s, j, &progress, ctx_span, req_flags, err);
         return;
@@ -21613,7 +21989,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     if (!thinking_live_continuation) thinking_live_clear(s, slot);
     ds4_session_set_progress(slot->session, NULL, NULL);
     ds4_session_set_display_progress(slot->session, NULL, NULL);
-    if (!multimodal) kv_cache_maybe_store_continued(s, slot);
+    if (!prompt_uses_vision) kv_cache_maybe_store_continued(s, slot);
     const double prefill_sec = now_sec() - t0;
     server_diag_record_prefill_done(diag, prefill_sec);
     server_log(DS4_LOG_PREFILL,
@@ -21625,7 +22001,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                prefill_sec);
     if (cold_store_len == prompt_for_sync->len) {
         const char *cold_reason = kv_cache_cold_reason(cold_store_is_system);
-        if (!multimodal && kv_cache_store_live_prefix(s, slot, prompt_for_sync,
+        if (!prompt_uses_vision && kv_cache_store_live_prefix(s, slot, prompt_for_sync,
                                        cold_store_len, cold_reason)) {
             kv_cache_slot_note_store(slot, cold_store_len);
             suppressed_continued_last = -1;
@@ -21842,6 +22218,9 @@ decode_again:
     snapshot_draft_policy draft_policy = snapshot_draft_policy_init();
     int speculative_next = -1;
     dsml_tracker.model_syntax = j->req.model_syntax;
+    agentic_tool_frontier tool_frontier = {.pos = -1};
+    const bool scope_fallback = j->req.denied_tool_fallback != NULL;
+    bool native_wrapper_active = native_controls && dsml_tracker.mode == DSML_TRACK_STRUCTURAL;
 
     server_generation_enter(s);
     while (!g_stop_requested && !job_cancelled(j) && completion < max_tokens &&
@@ -21855,7 +22234,7 @@ decode_again:
             dsml_tracker.decode : DSML_DECODE_OUTSIDE;
         const bool in_tool_call = dsml_decode_state_is_tool(dsml_state);
         if (!(j->req.kind == REQ_CHAT && j->req.has_tools && (saw_tool_start || in_tool_call))) {
-            if (!multimodal) kv_cache_maybe_store_continued(s, slot);
+            if (!prompt_uses_vision) kv_cache_maybe_store_continued(s, slot);
         }
         float temperature = j->req.temperature;
         int top_k = j->req.top_k;
@@ -21893,6 +22272,8 @@ decode_again:
             .raw_len = text.len,
             .tracker = &dsml_tracker,
             .think_mode = j->req.think_mode,
+            .probe_names = scope_fallback && !thinking.inside &&
+                           (!native_controls || native_wrapper_active),
             .use_incremental_string =
                 constraint_mode != SERVER_CONSTRAINT_ORACLE_ONLY,
             .incremental_free_string =
@@ -21938,7 +22319,7 @@ decode_again:
         /* A verifier may have already sampled the next singleton JSON token.
          * Still batch the deterministic suffix: it consumes no RNG and avoids
          * turning structural prefill into one speculative row per token. */
-        const bool analyze_forced = constrained_sample &&
+        const bool analyze_forced = constrained_sample && !scope_fallback &&
             (!consume_speculative_next || j->req.response_schema != NULL);
         /* Reuse the native trie/mask analysis, but interactive frontiers only
          * analyze the current logit. Never prefill a forced multi-token suffix
@@ -22165,8 +22546,50 @@ decode_again:
             }
         }
 
+        if (token_filter.probe_names && agentic_constrained_sample) {
+            size_t piece_len = 0;
+            char *piece = ds4_token_text(s->engine, token, &piece_len);
+            agentic_name_probe probe = {0};
+            token_filter.scratch_ready = false;
+            token_filter.metrics = NULL;
+            token_filter.selected_probe = &probe;
+            const bool valid = agentic_filter_token(&token_filter, token, piece, piece_len);
+            buf_free(&token_filter.scratch);
+            if (!valid) {
+                free(piece);
+                finish = "error";
+                snprintf(err, sizeof(err), DS4_AGENT_TEXT_FALLBACK_FRONTIER_LOST);
+                break;
+            }
+            if (probe.denied_name) {
+                const bool ok = agentic_commit_fallback(s, slot, &j->req, &tool_frontier,
+                    &probe, &text, piece, &completion, max_tokens, err, sizeof(err));
+                free(piece);
+                if (ok) {
+                    saw_tool_start = saw_tool_end = true;
+                    finish = "tool_calls";
+                    trace_event(s, trace_id, DS4_AGENT_TEXT_DISPATCHED_FALLBACK_S,
+                                j->req.denied_tool_fallback);
+                    agentic_tool_frontier_clear(s, &tool_frontier);
+                } else {
+                    finish = "error";
+                }
+                break;
+            }
+            free(piece);
+            if (probe.syntax && (tool_frontier.pos < 0 ||
+                                 tool_frontier.invoke_start != probe.invoke_start)) {
+                agentic_tool_frontier_capture(s, slot, &tool_frontier,
+                                              text.len, completion, probe.invoke_start);
+            } else if (!probe.syntax && tool_frontier.pos >= 0) {
+                agentic_tool_frontier_clear(s, &tool_frontier);
+            }
+        }
+
+        /* Forced prefill and MTP may otherwise advance past the private header
+         * before the worker can take a checkpoint or inspect the sampled name. */
         const bool speculative_base_available =
-            (!j->req.interactive.count || interactive_sampling_body(&j->req, &dsml_tracker,
+            !scope_fallback && (!j->req.interactive.count || interactive_sampling_body(&j->req, &dsml_tracker,
                 text.ptr ? text.ptr : "", text.len)) && ntok == 0 && !s->batched_mode &&
             ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
             !ds4_env_flag_enabled("DS4_MTP_SPEC_DISABLE", 0);
@@ -22186,7 +22609,7 @@ decode_again:
         snapshot_draft_policy_enter(&draft_policy, draft_epoch);
         int proposal_cap = snapshot_draft_policy_capacity(&draft_policy,
             ds4_session_draft_capacity(slot->session), max_tokens - completion);
-        int proposal_count = ntok == 0 && proposal_cap && !s->batched_mode ?
+        int proposal_count = !scope_fallback && ntok == 0 && proposal_cap && !s->batched_mode ?
             interactive_draft_tokens(s->engine, &j->req, text.ptr ? text.ptr : "", text.len,
                 thinking, dsml_tracker, token, proposals, proposal_cap) : 0;
         if (proposal_count || grammar_aware_speculative) {
@@ -22276,7 +22699,7 @@ decode_again:
                 finish = "error";
                 break;
             }
-        } else if (!j->req.interactive.count && s->batched_mode && s->qwen4_batch_mtp &&
+        } else if (!scope_fallback && !j->req.interactive.count && s->batched_mode && s->qwen4_batch_mtp &&
                    max_tokens - completion >= 2 && !j->req.ignore_eos &&
                    (!ds4_engine_mtp_exact_sampling(s->engine) || temperature == 0.0f) &&
                    !ds4_env_flag_enabled("DS4_MTP_SPEC_DISABLE", 0)) {
@@ -22336,12 +22759,13 @@ decode_again:
                 stop_decode = true; break;
             }
 
-            trace_piece(s, trace_id, piece, piece_len);
+            if (tool_frontier.pos < 0) trace_piece(s, trace_id, piece, piece_len);
             if (native_controls && !thinking.inside &&
                 (token == native_open || token == native_close)) {
+                native_wrapper_active = token == native_open;
                 qwen4_tool_marker_push(&j->req.qwen4_sampled_markers, text.len,
-                                       token == native_open);
-                if (token == native_open) saw_tool_start = true;
+                                       native_wrapper_active);
+                if (native_wrapper_active) saw_tool_start = true;
                 else if (saw_tool_start) saw_tool_end = true;
             }
             buf_append(&text, piece, piece_len);
@@ -22357,15 +22781,17 @@ decode_again:
 
 
             size_t stop_pos = 0, stop_len = 0;
-            bool hit_stop = stop_list_find_from(&j->req.stops, text.ptr,
+            bool hit_stop = tool_frontier.pos < 0 && stop_list_find_from(&j->req.stops, text.ptr,
                                                 stop_scan_from,
                                                 &stop_pos, &stop_len);
             size_t stream_len = hit_stop ?
                 stop_pos : stop_list_stream_safe_len(&j->req.stops, text.len);
             if (stream_len > text.len) stream_len = text.len;
+            if (tool_frontier.pos >= 0 && stream_len > tool_frontier.text_len)
+                stream_len = tool_frontier.text_len;
             stream_len = utf8_stream_safe_len(text.ptr, plain_stream_pos,
                                               stream_len, hit_stop);
-            if (!hit_stop && j->req.stops.max_len > 1) {
+            if (!hit_stop && tool_frontier.pos < 0 && j->req.stops.max_len > 1) {
                 const size_t hold = j->req.stops.max_len - 1;
                 stop_scan_from = text.len > hold ? text.len - hold : 0;
             }
@@ -22442,7 +22868,7 @@ decode_again:
                      * protocol text. A complete block is unambiguous enough to
                      * recover without asking the model to restart it after an
                      * injected close marker. */
-                    if (!j->req.interactive.count && complete_tool_call_inside_thinking(
+                    if (!scope_fallback && !j->req.interactive.count && complete_tool_call_inside_thinking(
                             j->req.model_syntax, text.ptr, text.len, &think_recovery_scan_from)) {
                         saw_tool_start = true;
                         saw_tool_end = true;
@@ -22581,6 +23007,8 @@ decode_again:
         }
         if (stop_decode) break;
     }
+    agentic_tool_frontier_discard(s, slot, job_cancelled(j),
+                                   &tool_frontier, &text, &completion);
     server_generation_leave(s);
 
     if (interactive_pause) {
@@ -23672,6 +24100,16 @@ static job *dequeue(server *s) {
     return j;
 }
 
+#if defined(DS4_NATIVE_SUITE) || !defined(DS4_SERVER_TEST)
+static bool managed_phase(int fd, const char *phase) {
+    if (fd < 0) return true;
+    size_t length = strlen(phase);
+    ssize_t result;
+    do { result = write(fd, phase, length); } while (result < 0 && errno == EINTR);
+    return result >= 0 && (size_t)result == length;
+}
+#endif
+
 #ifdef DS4_NATIVE_SUITE
 #include "ds4_server_suite.inc"
 #endif
@@ -24265,7 +24703,7 @@ static void *client_main(void *arg) {
         free(req.model);
         req.model = xstrdup(server_model_id_from_engine(s->engine));
     }
-    if (request_exceeds_context(&req, ctx_size)) {
+    if (prompt_exceeds_context(&req.prompt, ctx_size)) {
         http_error_context_length_exceeded(fd, s->enable_cors, &req, req.prompt.len, ctx_size);
         interactive_finish_request(s, &req, false);
         request_free(&req);
@@ -24856,13 +25294,6 @@ static int managed_descriptor(const char *name) {
     return (int)fd;
 }
 
-static bool managed_phase(int fd, const char *phase) {
-    if (fd < 0) return true;
-    size_t length = strlen(phase);
-    ssize_t result;
-    do { result = write(fd, phase, length); } while (result < 0 && errno == EINTR);
-    return result >= 0 && (size_t)result == length;
-}
 static void server_request_worker_stop(server *s) {
     pthread_mutex_lock(&s->mu);
     s->stopping = true;
@@ -24911,10 +25342,13 @@ int main(int argc, char **argv) {
     cfg.engine.placement_session_count_hint =
         cfg.batched_sessions > 0 ? cfg.batched_sessions : 1;
     cfg.engine.share_session_prefill_workspace = cfg.batched_sessions > 0;
+    cfg.engine.qwen4_reclaimable_experts =
+        (
 #ifdef DS4_NATIVE_SUITE
-    cfg.engine.qwen4_reclaimable_experts = cfg.suite_config != NULL &&
-        ds4_env_flag_enabled("DS4_CUDA_QWEN4_SUITE_EXPERT_RECLAIM", 1);
+            cfg.suite_config != NULL ||
 #endif
+            (cfg.engine.vision_path && cfg.engine.vision_path[0])) &&
+        ds4_env_flag_enabled("DS4_CUDA_QWEN4_SUITE_EXPERT_RECLAIM", 1);
     ds4_engine *engine = NULL;
     if (!managed_phase(managed_control, "opening_model\n")) return 1;
     if (cfg.gpu_vram_arg || cfg.gpu_devices_arg) {
@@ -24948,11 +25382,6 @@ int main(int argc, char **argv) {
     }
     server_log(DS4_LOG_DEFAULT, DS4_SERVER_TEXT_LOADED_MODEL_S,
                ds4_engine_model_name(engine));
-    if (!managed_phase(managed_control, "initializing_runtime\n")) {
-        ds4_engine_close(engine);
-        return 1;
-    }
-
     char *automatic_kv_dir = NULL;
     const ds4_model_descriptor *loaded_model =
         ds4_engine_model_descriptor(engine);
@@ -24980,6 +25409,8 @@ int main(int argc, char **argv) {
         /* Q4_K_M checkpoints must never enter this deliberately narrow cache. */
         cfg.kv_cache_reject_different_quant = true;
     }
+    if (loaded_model && loaded_model->kind == DS4_MODEL_QWEN4_35B_A3B)
+        cfg.kv_cache_reject_different_quant = true;
 
     if (cfg.engine.distributed.role == DS4_DISTRIBUTED_WORKER) {
         ds4_dist_generation_options gen = {
@@ -25088,13 +25519,17 @@ int main(int argc, char **argv) {
         server_close_resources(&s);
         return 2;
     }
-    if (suite_open(&s, cfg.suite_config)) {
+    if (suite_open(&s, cfg.suite_config, managed_control)) {
         fprintf(stderr, "%s\n", DS4_SUITE_CONFIG);
         server_close_resources(&s);
         return 2;
     }
 #endif
 
+    if (!managed_phase(managed_control, "initializing_runtime\n")) {
+        server_close_resources(&s);
+        return 1;
+    }
     for (int i = 0; i < slot_count; i++) {
         server_slot *slot = &s.slots[i];
         slot->srv = &s;
@@ -26319,8 +26754,8 @@ static void test_context_length_error_uses_protocol_standard_shape(void) {
     request_init(&r, REQ_CHAT, 128);
     r.api = API_OPENAI;
     r.prompt.len = 16;
-    TEST_ASSERT(request_exceeds_context(&r, 16));
-    TEST_ASSERT(!request_exceeds_context(&r, 17));
+    TEST_ASSERT(prompt_exceeds_context(&r.prompt, 16));
+    TEST_ASSERT(!prompt_exceeds_context(&r.prompt, 17));
 
     int sv[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -31196,6 +31631,39 @@ static void test_cancelled_progress_callback_is_inert(void) {
     test_cancel_job_destroy(&j);
 }
 
+static void test_prefill_timing_publishes_first_processed_tokens(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        TEST_ASSERT(false);
+        return;
+    }
+    job j;
+    test_cancel_job_init(&j);
+    j.req.stream_timing = true;
+    server_prefill_progress progress = {
+        .request_job = &j,
+        .prompt_tokens = 100,
+        .cached_tokens = 90,
+        .t0 = now_sec(),
+        .fd = sv[0],
+        .stream = true,
+    };
+    server_progress_cb(&progress, "prefill_display", 90, 100);
+    TEST_ASSERT(!progress.timed_prefill_tokens);
+    server_progress_cb(&progress, "prefill_display", 93, 100);
+    TEST_ASSERT(progress.timed_prefill_tokens);
+
+    shutdown(sv[0], SHUT_WR);
+    char *out = read_socket_text(sv[1]);
+    const char *initial = strstr(out, ": ds4-timing prefill 0 ");
+    const char *first_tokens = strstr(out, ": ds4-timing prefill 3 ");
+    TEST_ASSERT(initial && first_tokens && initial < first_tokens);
+    free(out);
+    close(sv[0]);
+    close(sv[1]);
+    test_cancel_job_destroy(&j);
+}
+
 static void test_cancel_server_init(server *s) {
     memset(s, 0, sizeof(*s));
     pthread_mutex_init(&s->mu, NULL);
@@ -32968,6 +33436,80 @@ static void test_agentic_add_tool(request *r, const char *name, const char *sche
     id_list_push_unique(&r->allowed_tools, name);
     tool_schema_orders_add_json(&r->tool_orders, schema_json);
     TEST_ASSERT(tool_schema_orders_find(&r->tool_orders, name) != NULL);
+}
+
+static void test_agentic_denied_name_fallback(void) {
+    request r;
+    request_init(&r, REQ_CHAT, 64);
+    r.has_tools = true;
+    r.agentic_present = true;
+    r.model_syntax = SERVER_MODEL_SYNTAX_QWEN4;
+    test_agentic_add_tool(&r, "edit-summary",
+        "{\"name\":\"edit-summary\",\"input_schema\":{\"type\":\"object\"}}");
+    tool_schema_orders_add_json(&r.tool_orders,
+        "{\"name\":\"edit-file\",\"input_schema\":{\"type\":\"object\"}}");
+    test_agentic_add_tool(&r, "search_tool_name",
+        "{\"name\":\"search_tool_name\",\"input_schema\":"
+        "{\"type\":\"object\",\"properties\":{"
+        "\"skill_path\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]},"
+        "\"query\":{\"type\":\"string\"}},"
+        "\"required\":[\"query\",\"skill_path\"],\"additionalProperties\":false}}");
+    char err[160] = {0};
+    TEST_ASSERT(agentic_validate_registry(&r, err, sizeof(err)));
+    TEST_ASSERT(r.denied_tool_fallback && !strcmp(r.denied_tool_fallback, "search_tool_name"));
+
+    const char *prefix = "<tool_call>\n<function=edit-summary>\n</function>\n</tool_call>\n<tool_call>\n";
+    const char *header = "<function=edit-file>";
+    dsml_decode_tracker tracker;
+    dsml_decode_tracker_init(&tracker, &r);
+    dsml_decode_tracker_update(&tracker, prefix, strlen(prefix));
+    buf text = {0};
+    buf_puts(&text, prefix);
+    buf_puts(&text, header);
+    for (size_t split = 1; split < strlen(header); split++) {
+        agentic_name_probe partial = {0};
+        TEST_ASSERT(agentic_simulate_candidate_mode(&r, &tracker, text.ptr,
+            strlen(prefix) + split, strlen(prefix), true, &partial));
+        TEST_ASSERT(partial.syntax == &qwen_tool_syntax && !partial.denied_name);
+        TEST_ASSERT(partial.invoke_start == strlen(prefix));
+    }
+    TEST_ASSERT(!agentic_simulate_candidate(&r, &tracker, text.ptr, text.len, strlen(prefix)));
+    agentic_name_probe probe = {0};
+    TEST_ASSERT(agentic_simulate_candidate_mode(&r, &tracker, text.ptr,
+        text.len, strlen(prefix), true, &probe));
+    TEST_ASSERT(probe.denied_name && !strcmp(probe.denied_name, "edit-file"));
+    TEST_ASSERT(probe.invoke_start == strlen(prefix));
+    if (!probe.denied_name || !r.denied_tool_fallback) {
+        buf_free(&text);
+        request_free(&r);
+        return;
+    }
+    text.len = probe.invoke_start;
+    agentic_append_fallback_invocation(&text, &r, &probe);
+    TEST_ASSERT(strstr(text.ptr, "<function=search_tool_name>\n"
+                "<parameter=skill_path>\nnull\n</parameter>\n"
+                "<parameter=query>\nedit-file\n"));
+    tool_calls calls = {0};
+    char *content = NULL, *reasoning = NULL;
+    TEST_ASSERT(parse_generated_message_ex_for_syntax(r.model_syntax, text.ptr,
+        false, &content, &reasoning, &calls));
+    TEST_ASSERT(calls.len == 2);
+    TEST_ASSERT(!strcmp(calls.v[0].name, "edit-summary"));
+    TEST_ASSERT(!strcmp(calls.v[1].name, "search_tool_name"));
+    size_t nodes = 0;
+    const char *args = calls.v[1].arguments;
+    schema_json_value *parsed = schema_json_parse_value(&args, 0, &nodes);
+    const schema_json_value *query = schema_json_object_get(parsed, "query");
+    TEST_ASSERT(query && query->kind == SCHEMA_JSON_STRING && !strcmp(query->string, "edit-file"));
+    const schema_json_value *skill_path = schema_json_object_get(parsed, "skill_path");
+    TEST_ASSERT(skill_path && skill_path->kind == SCHEMA_JSON_NULL);
+    schema_json_free(parsed);
+    TEST_ASSERT(request_validate_generated_call(&r, &calls.v[1], err, sizeof(err)));
+    free(content);
+    free(reasoning);
+    tool_calls_free(&calls);
+    buf_free(&text);
+    request_free(&r);
 }
 
 static void test_agentic_dsml_marker_guard(void) {
@@ -35677,6 +36219,7 @@ static void test_slot_deferred_canon_and_interactive_diag(void) {
 void ds4_server_unit_tests_run(void) {
     test_qwen_request_tier_attribution();
     test_agentic_parser_and_registry_validation();
+    test_agentic_denied_name_fallback();
     test_agentic_name_filter_rejects_forbidden_capability();
     test_agentic_dsml_marker_guard();
     test_agentic_parameter_filter_uses_active_schema();
@@ -35884,6 +36427,7 @@ void ds4_server_unit_tests_run(void) {
     test_client_socket_nonblocking_flag();
     test_client_disconnect_probe();
     test_cancelled_progress_callback_is_inert();
+    test_prefill_timing_publishes_first_processed_tokens();
     test_waiting_job_cancels_on_client_close();
     test_cancel_unlinks_queued_jobs();
     test_priority_queue_bounds_background_deferral();

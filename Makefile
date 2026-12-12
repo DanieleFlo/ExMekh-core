@@ -304,6 +304,7 @@ help:
 	@echo "  make cpu                 Build CPU-only ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval"
 	@echo "  make test                Build and run tests"
 	@echo "  make test-qwen38-perf    Run the opt-in Qwen3.8 CLI/server MTP VRAM-safe context gate"
+	@echo "  make test-qwen4-35b-vision-live  Run the Qwen4 Q8 vision and skill-return gate (set QWEN4_35B_MODEL and QWEN4_35B_VISION)"
 	@echo "  make test-constrained-json-live  Run opt-in live DSML/JSON Schema adversarial API tests"
 	@echo "  make test-server-interactive  Run interactive protocol and text-constraint fixtures"
 	@echo "  make test-interactive-api-live Run interactive HTTP tests (DS4_INTERACTIVE_BASE_URL)"
@@ -511,8 +512,15 @@ test-qwen4-cuda: tests/test_qwen4_cuda
 
 .PHONY: test-qwen4-35b
 test-qwen4-35b: ds4
-	@test -n "$(QWEN4_35B_MODEL)" || { echo "Set QWEN4_35B_MODEL to the first Unsloth UD-Q6_K_XL GGUF shard."; exit 2; }
+	@test -n "$(QWEN4_35B_MODEL)" || { echo "Set QWEN4_35B_MODEL to the first Unsloth Q8_0 GGUF shard."; exit 2; }
 	python3 tests/test_qwen4_35b_live.py --model "$(QWEN4_35B_MODEL)"
+
+QWEN4_35B_VISION_CONTEXT ?= 8192
+.PHONY: test-qwen4-35b-vision-live
+test-qwen4-35b-vision-live: ds4-server
+	@test -n "$(QWEN4_35B_MODEL)" && test -n "$(QWEN4_35B_VISION)" || { echo "Set QWEN4_35B_MODEL and QWEN4_35B_VISION to the Q8_0 backbone and F16 projector."; exit 2; }
+	python3 tests/test_qwen4_35b_vision_live.py --model "$(QWEN4_35B_MODEL)" \
+		--vision "$(QWEN4_35B_VISION)" --context "$(QWEN4_35B_VISION_CONTEXT)"
 endif
 
 perf-doctor:
@@ -578,7 +586,7 @@ docs-index: research-index
 docs-check: docs-index
 	python3 -m unittest tests.test_research_corpus tests.test_docs_wiki -v
 
-ds4.o: ds4.c ds4_qwen4_mep.inc $(DS4_API_HEADERS) ds4_lifecycle.inc ds4_lifecycle_text.h ds4_checkpoint.h ds4_sha256.h ds4_resources.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_qwen.h ds4_env.h ds4_qwen4_runtime.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_linux_memory.h ds4_metal_memory.h ds4_engram.h ds4_read_queue.h
+ds4.o: ds4.c ds4_qwen4_mep.inc $(DS4_API_HEADERS) ds4_lifecycle.inc ds4_lifecycle_caps.h ds4_lifecycle_text.h ds4_checkpoint.h ds4_sha256.h ds4_resources.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_qwen.h ds4_env.h ds4_qwen4_runtime.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_linux_memory.h ds4_metal_memory.h ds4_engram.h ds4_read_queue.h
 	$(CC) $(CFLAGS) -c -o $@ ds4.c
 
 ds4_image.o: ds4_image.c ds4_image.h third_party/iris/jpeg.h third_party/iris/png.h
@@ -679,7 +687,7 @@ rax.o: rax.c rax.h rax_malloc.h
 linenoise.o: linenoise.c linenoise.h
 	$(CC) $(CFLAGS) -c -o $@ linenoise.c
 
-ds4_cpu.o: ds4.c $(DS4_API_HEADERS) ds4_lifecycle.inc ds4_lifecycle_text.h ds4_checkpoint.h ds4_sha256.h ds4_resources.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_gpu_tp.h ds4_qwen.h ds4_env.h ds4_qwen4_runtime.h
+ds4_cpu.o: ds4.c $(DS4_API_HEADERS) ds4_lifecycle.inc ds4_lifecycle_caps.h ds4_lifecycle_text.h ds4_checkpoint.h ds4_sha256.h ds4_resources.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_gpu_tp.h ds4_qwen.h ds4_env.h ds4_qwen4_runtime.h
 	$(CC) $(CFLAGS) -Wno-unused-function -DDS4_NO_GPU -c -o $@ ds4.c
 
 ds4_cli_cpu.o: ds4_cli.c $(DS4_API_HEADERS) ds4_ssd.h ds4_distributed.h ds4_help.h ds4_prompt_prefix.h linenoise.h
@@ -890,7 +898,7 @@ ds4_cuda.o: ds4_cuda.cu ds4_read_queue.h ds4_qwen4_expert_cache.h ds4_qwen4_cpu.
 	$(NVCC) $(NVCCFLAGS) -c -o $@ ds4_cuda.cu
 
 ds4_cuda.o: ds4_qwen4_ranks.cuh
-ds4_cuda.o: ds4_qwen4_ring.cuh ds4_qwen4_reclaim.cuh
+ds4_cuda.o: ds4_qwen4_ring.cuh ds4_qwen4_reclaim.cuh ds4_qwen4_reclaim_plan.h
 
 
 ds4_qwen4_cpu.o: ds4_qwen4_cpu.c ds4_qwen4_cpu.h ds4_qwen4_cpu_internal.h ds4_qwen4_cpu_sign_masks.inc ds4_iq2_tables_cuda.inc
@@ -1072,6 +1080,12 @@ tests/test_gpu_lookup_cache_strict: tests/test_gpu_lookup_cache_strict.o ds4_cud
 
 ds4_cuda_test_hooks.o: ds4.c $(DS4_API_HEADERS) ds4_gpu.h ds4_gpu_mgpu.h ds4_gpu_tp.h ds4_layer_pack.h ds4_qwen.h ds4_env.h
 	$(CC) $(CFLAGS) -Wno-unused-function -DDS4_TEST_HOOKS -I$(CUDA_HOME)/include -c -o $@ ds4.c
+
+tests/test_qwen4_verify_replay.o: tests/test_qwen4_verify_replay.c $(DS4_API_HEADERS)
+	$(CC) $(CFLAGS) -fno-finite-math-only -I. -c -o $@ $<
+
+tests/test_qwen4_verify_replay: tests/test_qwen4_verify_replay.o ds4_cuda_test_hooks.o $(filter-out ds4.o,$(CORE_OBJS))
+	$(NVCC) $(NVCCFLAGS) -o $@ $^ $(CUDA_LDLIBS)
 
 tests/test_engine_mgpu_refusal.o: tests/test_engine_mgpu_refusal.c $(DS4_API_HEADERS) ds4_gpu_mgpu.h ds4_qwen.h
 	$(CC) $(CFLAGS) -I. -I$(CUDA_HOME)/include -c -o $@ $<
@@ -1381,7 +1395,7 @@ clean:
 	rm -f tests/test_qwen4_tuning
 	rm -f tests/test_qwen4_ranks tests/test_qwen4_cpu
 	rm -f tests/test_qwen35_mrope tests/test_qwen35_metal tests/test_qwen35_metal_graph tests/test_qwen35_metal_features tests/test_qwen_test_profile tests/test_metal_memory_policy tests/test_server_agentic_payload tests/test_qwen_mtp_callback tests/test_server_resident_frontier tests/test_agentic_checkpoint tests/qwen_numerics_probe tests/test_mmq_parity tests/test_sha256 tests/test_sha256_portable
-	rm -f tests/test_qwen4_ngrams
+	rm -f tests/test_qwen4_ngrams tests/test_qwen4_reclaim_plan tests/test_memory_policy_contracts
 	rm -f tests/test_qwen4_ngram_state
 	rm -f tests/test_web_recovery
 	rm -f tests/test_metal_ssd_experts
@@ -1412,7 +1426,7 @@ clean:
 	rm -f tests/test_metal_tp_cancel
 	rm -f ds4 ds4-server ds4-bench ds4-eval ds4_cpu ds4_native ds4_server_test ds4_test gguf-tools/quality-testing/score_official gguf-tools/quality-testing/score_official.o speed-bench/metal_decode_schedule_bench speed-bench/metal_prefill_variant_bench speed-bench/*.o tests/test_q4k_dot tests/test_mxfp4_dot tests/test_mxfp4_metal tests/test_mxfp4_rocm tests/test_mxfp4_cuda tests/test_metal_session_batch tests/test_metal_moe_prefill tests/test_qwen4_moe_mm_specialize tests/test_qwen4_conv_parallel tests/test_q8_prefill_variants tests/test_metal_dense_mpp tests/test_glm53_kda tests/test_glm53_kda_rocm tests/test_glm53_vision_engine tests/test_glm53_vision_prompt tests/test_deepseek4_vision_image tests/test_prompt_prefix tests/test_gpu_xdev tests/test_gpu_model_cache tests/test_gpu_lookup_cache_strict tests/test_engine_mgpu_refusal tests/test_engine_mgpu_runtime tests/test_engine_correctness tests/test_sampling tests/test_cuda_session_batch tests/test_cuda_mixed_batch tests/*.o *.o tests/cuda_long_context_smoke tests/cuda_long_context_smoke.o
 	rm -f tests/test_image_decode
-	rm -f tests/test_read_queue tests/test_file_reader tests/test_qwen4_expert_cache tests/test_qwen4_plan tests/test_qwen4_kernels tests/test_qwen4_cuda tests/test_qwen4_vision tests/test_qwen4_prefill
+	rm -f tests/test_read_queue tests/test_file_reader tests/test_qwen4_expert_cache tests/test_qwen4_plan tests/test_qwen4_kernels tests/test_qwen4_cuda tests/test_qwen4_vision tests/test_qwen4_prefill tests/test_qwen4_verify_replay
 	rm -f speed-bench/session_concurrency_bench
 
 # The active tokenizer includes generated Unicode classes.
@@ -1433,6 +1447,15 @@ test-qwen4-cpu: tests/test_qwen4_cpu
 
 tests/test_qwen4_ranks: tests/test_qwen4_ranks.cpp ds4_qwen4_ranks.cuh ds4_qwen4_expert_cache.h
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -I. -o $@ tests/test_qwen4_ranks.cpp
+
+tests/test_qwen4_reclaim_plan: tests/test_qwen4_reclaim_plan.cpp ds4_qwen4_reclaim_plan.h
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I. -o $@ $<
+
+.PHONY: test-qwen4-reclaim-plan
+test-qwen4-reclaim-plan: tests/test_qwen4_reclaim_plan
+	./tests/test_qwen4_reclaim_plan
+
+test: test-qwen4-reclaim-plan
 
 test-qwen4-expert-cache: tests/test_qwen4_expert_cache
 	./tests/test_qwen4_expert_cache
@@ -1587,7 +1610,7 @@ libds4-suite-cuda.a: $(SUITE_OBJS) ds4_numeric_cuda.o ds4_numeric_cudnn.o
 	$(AR) rcs $@ $^
 
 # Serial native service, linked to the platform accelerator.
-SUITE_SERVER_HEADERS = $(INTERACTIVE_HEADERS) ds4_server_suite_types.h ds4_server_suite.inc ds4_server_suite_http.inc ds4_server_suite_operations.inc ds4_suite_text.h ds4_qwen_image_pipeline.h ds4_qwen_image_dit.h ds4_qwen_image_observer.h ds4_operation_progress.h ds4_metal_memory.h $(DS4_API_HEADERS)
+SUITE_SERVER_HEADERS = $(INTERACTIVE_HEADERS) ds4_server_suite_types.h ds4_server_suite.inc ds4_server_suite_http.inc ds4_server_suite_operations.inc ds4_lifecycle_caps.h ds4_suite_text.h ds4_qwen_image_pipeline.h ds4_qwen_image_dit.h ds4_qwen_image_observer.h ds4_operation_progress.h ds4_metal_memory.h $(DS4_API_HEADERS)
 ds4_server_suite.o: ds4_server.c $(SUITE_SERVER_HEADERS)
 	$(CC) $(SUITE_CFLAGS) -DDS4_NATIVE_SUITE -c -o $@ $<
 ifeq ($(UNAME_S),Darwin)
@@ -1785,6 +1808,15 @@ test-metal-memory-policy: tests/test_metal_memory_policy
 	./tests/test_metal_memory_policy
 test: test-metal-memory-policy
 
+tests/test_memory_policy_contracts: tests/test_memory_policy_contracts.c ds4_lifecycle_caps.h $(DS4_API_HEADERS)
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Werror=switch -I. -o $@ $< $(LDLIBS)
+.PHONY: test-memory-policy-contracts test-memory-policy-matrix
+test-memory-policy-contracts: tests/test_memory_policy_contracts
+	./tests/test_memory_policy_contracts
+test-memory-policy-matrix:
+	python3 -m unittest tests.test_memory_policy_matrix -v
+test: test-memory-policy-contracts test-memory-policy-matrix
+
 tests/test_lifecycle_cuda.o: tests/test_lifecycle_cuda.c $(DS4_API_HEADERS) ds4_resources.h
 	$(CC) $(CFLAGS) -I. -c -o $@ $<
 tests/test_lifecycle_cuda: tests/test_lifecycle_cuda.o $(CORE_OBJS)
@@ -1801,7 +1833,7 @@ ds4.o ds4_cpu.o ds4_test_hooks.o ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o \
  tests/test_qwen_mtp_callback.o tests/test_qwen_snapshot_drafts.o tests/test_qwen_memory_lifetime.o \
  tests/qwen_mtp_catchup_probe.o tests/test_qwen4_ngrams.o tests/test_qwen4_ngram_state.o \
  tests/test_deepseek41_gguf.o tests/test_deepseek41_graph.o tests/test_deepseek41_prefill.o: \
- ds4_lifecycle.inc ds4_lifecycle_text.h ds4_resources.h ds4_checkpoint.h ds4_sha256.h ds4_runtime.h ds4_executor.h
+ ds4_lifecycle.inc ds4_lifecycle_caps.h ds4_lifecycle_text.h ds4_resources.h ds4_checkpoint.h ds4_sha256.h ds4_runtime.h ds4_executor.h
 
 ds4_cli.o ds4_server.o ds4_bench.o ds4_eval.o \
  ds4_cli_cpu.o ds4_server_cpu.o ds4_bench_cpu.o ds4_eval_cpu.o \

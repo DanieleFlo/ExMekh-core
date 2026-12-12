@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 
 from exmekh_lib.interfaces.operation_progress import OperationProgress
 from nicegui import ui
 
-from exmekh_agent.exmekh_bridge.models import ToolEvent
+from exmekh_agent.exmekh_bridge.models import ToolEvent, ToolInvocationKey
 from exmekh_agent.ui.resources import presentation_config, ui_text
 from exmekh_agent.utils.formatting import format_duration
 
@@ -94,3 +95,38 @@ class ImageProgressView(ui.column):
             percent=percent,
             elapsed=format_duration(self._elapsed_at(time.monotonic())),
         )
+
+
+class ImageProgressBindings:
+    """Update the image widgets belonging to one rendered activity panel."""
+
+    def __init__(self) -> None:
+        self._views: dict[ToolInvocationKey, list[ImageProgressView]] = {}
+        self._labels: dict[ToolInvocationKey, list[ui.label]] = {}
+
+    def add_view(self, event: ToolEvent, view: ImageProgressView) -> None:
+        self._views.setdefault(event.invocation_key, []).append(view)
+
+    def add_label(self, event: ToolEvent, label: ui.label) -> None:
+        self._labels.setdefault(event.invocation_key, []).append(label)
+
+    def update(self, events: Iterable[ToolEvent]) -> None:
+        if not self._views and not self._labels:
+            return
+        for event in events:
+            for label in self._labels.get(event.invocation_key, ()):
+                if not label.is_deleted:
+                    label.set_text(image_status_text(event))
+            for view in self._views.get(event.invocation_key, ()):
+                if not view.is_deleted:
+                    view.show(event)
+
+    def tick(self) -> None:
+        for views in self._views.values():
+            for view in views:
+                if not view.is_deleted:
+                    view.refresh()
+
+    def clear(self) -> None:
+        self._views.clear()
+        self._labels.clear()

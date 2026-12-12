@@ -46,17 +46,6 @@ class RecordedToolOutput:
         return None if parsed is None else (parsed.header, parsed.body)
 
     @classmethod
-    def has_arguments(cls, text: object) -> bool:
-        """Tell callers whether the response already displays its arguments."""
-        parsed = cls._content(text)
-        if parsed is None:
-            return False
-        try:
-            return parsed.field("args/*") is not None
-        except ValueError:
-            return False
-
-    @classmethod
     def output_ids(cls, text: object) -> Iterator[str]:
         output = cls.parse(text)
         if output is not None:

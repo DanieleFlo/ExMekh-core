@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
 from threading import Lock
 from typing import Any
 
@@ -32,6 +33,23 @@ class TurnSteering:
         self._insertions: list[SteeringInsertion] = []
         self._closed = False
         self._image_content: dict[str, list[dict[str, Any]]] = {}
+
+    def seed(
+        self,
+        messages: Sequence[QueuedMessage],
+        insertions: Sequence[SteeringInsertion],
+        *,
+        history_start: int | None = None,
+        image_content: Mapping[str, list[dict[str, Any]]] | None = None,
+    ) -> None:
+        """Seed confirmed guidance retained from a rewound turn prefix."""
+        with self._lock:
+            self._messages = [item.model_copy(deep=True) for item in messages]
+            self._insertions = [item.model_copy(deep=True) for item in insertions]
+            if history_start is not None:
+                self._history_start = history_start
+            if image_content:
+                self._image_content.update(deepcopy(dict(image_content)))
 
     def bind(
         self, handler: Callable[[UserMessageContent], None], *, history_start: int

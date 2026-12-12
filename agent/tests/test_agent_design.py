@@ -30,7 +30,7 @@ from tests.mock_client import MockProvider
 @pytest.mark.parametrize(
     "paths", [[TEST_CAPABILITIES], [DefaultCapabilities.CAPABILITIES_PATH]]
 )
-def test_generic_coding_agent_can_open_its_workspace_file_skill(tmp_path, paths):
+def test_generic_coding_agent_exposes_workspace_tools_directly(tmp_path, paths):
     _, children = build_generic_agent(
         paths,
         SubAgentEventRouter(None),
@@ -47,8 +47,7 @@ def test_generic_coding_agent_can_open_its_workspace_file_skill(tmp_path, paths)
     assert file_skill.direct and file_skill.reachable
     for name in ("inspect-file", "read-file", "edit-file", "new-file", "delete-file"):
         tool = next(entry for entry in inventory.entries if entry.name == name)
-        assert tool.reachable
-        assert tool.direct == (name in {"inspect-file", "read-file"})
+        assert tool.direct and tool.reachable
 
 
 @pytest.mark.parametrize("profile", ["generic", "programmer", "creative", "custom"])
@@ -72,6 +71,11 @@ def test_profiles_compile_real_library_hierarchy(tmp_path: Path, profile: str):
         if children:
             assert children[0].persistent_history
             assert children[0].path == "agent-root/coding-agent"
+            child = children[0]
+            capabilities = child.load_capabilities(work_root=tmp_path)
+            assert {"edit-file", "new-file", "delete-file"} <= set(
+                capabilities.get_hds(child.name_hds).get_sub_tool_names()
+            )
 
 
 def test_chat_override_is_persistent_independent_and_new_chats_inherit(tmp_path: Path):
@@ -613,6 +617,73 @@ def test_default_board_uses_current_harness_selection(tmp_path: Path):
     assert design.capability("tool", added.name) in design.children(design.root_id)
     assert design.capability("skill", "file-processing") is not None
     assert design.capability("tool", "bash") is None
+
+
+def test_programmer_design_skips_tools_removed_from_harness(tmp_path):
+    repository = CapabilityRepository(tmp_path)
+    selected = DefaultCapabilities().selected_names - {
+        "inspect-file",
+        "read-file",
+        "new-file",
+    }
+    with patch.object(
+        DefaultCapabilities,
+        "selected_names",
+        new_callable=PropertyMock,
+        return_value=selected,
+    ):
+        design = repository.default_design("programmer")
+    child = design.capability("hds", "coding-agent")
+    assert child is not None
+    assert {node.name for node in design.children(child.id, kind="tool")} == {
+        "bash",
+        "delete-file",
+    }
+
+
+def test_copy_reports_io_failure_when_no_competing_capability_exists(tmp_path):
+    repository = CapabilityRepository(tmp_path)
+    skill = DesignNode(kind="skill", name="diagnose", content="Inspect the failure.")
+    with (
+        patch(
+            "exmekh_agent.exmekh_bridge.capabilities.capability_repository.os.link",
+            side_effect=PermissionError("read-only storage"),
+        ),
+        pytest.raises(PermissionError, match="read-only storage"),
+    ):
+        repository.copy_capability(skill, "diagnose-copy", skill.content)
+    assert list(repository.reusable_directory.rglob("*.md")) == []
+
+
+def test_compile_propagates_rename_error_when_no_published_design_exists(tmp_path):
+    repository = CapabilityRepository(tmp_path)
+    root = DesignNode(kind="hds", name="root", content="Answer clearly.")
+    design = AgentDesign(nodes=[root], root_id=root.id)
+    with (
+        patch.object(Path, "rename", side_effect=PermissionError("read-only cache")),
+        pytest.raises(PermissionError, match="read-only cache"),
+    ):
+        repository.compile(design)
+    assert not list(repository.generated_directory.iterdir())
+
+
+def test_dependency_check_treats_invalid_tool_inheritance_as_disabled(tmp_path):
+    repo = CapabilityRepository(tmp_path)
+    root = DesignNode(kind="hds", name="root")
+    skill = DesignNode(
+        kind="skill",
+        name="invalid-inheritance",
+        content="---\ninherits-parent-tools: 42\n---\nRead a file.",
+    )
+    read = DesignNode(kind="tool", name="read-file")
+    inspect = DesignNode(kind="tool", name="inspect-file")
+    design = AgentDesign(nodes=[root], root_id=root.id)
+    design.add_node(skill, root.id)
+    design.add_node(inspect, root.id)
+    design.add_node(read, skill.id)
+    warnings = repo.dependency_warnings(design)
+    assert len(warnings) == 1
+    assert "read-file requires inspect-file" in warnings[0]
 
 
 def test_refresh_source_dependencies_preserves_manual_connections(tmp_path: Path):

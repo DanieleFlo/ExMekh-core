@@ -36,6 +36,7 @@
             "input_modalities": {"$ref": "#/$defs/modalities"}, "context_tokens": {"type": "integer", "minimum": 1},
             "embedding_dimensions": {"type": "array", "uniqueItems": true, "items": {"type": "integer", "minimum": 1}},
             "configured": {"type": "boolean"}, "resident": {"type": "boolean"}, "ready": {"type": "boolean"},
+            "accepting_requests": {"type": "boolean"},
             "image_progress_version": {"const": 1},
             "qualification": {"type":"object","additionalProperties":false,"required":["status","reason"],"properties":{
               "status":{"enum":["PASS","FAIL","NOT_VERIFIED","SKIP_RESOURCE_LIMIT"]},"reason":{"type":"string","minLength":1}
@@ -50,6 +51,16 @@
               "timeout_seconds":{"type":"integer","minimum":1,"maximum":86400},
               "batch_items":{"const":32},"image_total_pixels":{"const":4194304},
               "max_inflight_requests":{"const":8},"reference_resolution":{"const":0},
+              "image_reference":{
+                "type":"object","additionalProperties":false,
+                "required":["dimension_multiple","max_dimension","min_pixels","max_pixels"],
+                "properties":{
+                  "dimension_multiple":{"type":"integer","minimum":1},
+                  "max_dimension":{"type":"integer","minimum":1},
+                  "min_pixels":{"type":"integer","minimum":1},
+                  "max_pixels":{"type":"integer","minimum":1}
+                }
+              },
               "output_formats":{"const":["png"]},"admission_required":{"type":"boolean"},"memory_reserve_bytes":{"type":"integer","minimum":0}
             }}
           },
