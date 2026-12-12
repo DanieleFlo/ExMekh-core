@@ -33,7 +33,7 @@ static const char agentic_checkpoint_unavailable[] = "agent context checkpoint i
 #define DS4_AGENT_TEXT_FALLBACK_FRONTIER_LOST "tool fallback lost the private invocation frontier"
 #define DS4_AGENT_TEXT_FALLBACK_OUTPUT_LIMIT "tool fallback exceeds the remaining output limit"
 #define DS4_AGENT_TEXT_DISPATCHED_FALLBACK_S "replaced out-of-scope invocation with %s"
-#define DS4_AGENT_TEXT_INVALID_ON_DENIED_TOOL "on_denied_tool requires a scoped ordinary tool whose schema accepts the rejected name in query_arg"
+#define DS4_AGENT_TEXT_INVALID_ON_DENIED_TOOL "on_denied_tool requires a scoped ordinary tool whose schema accepts the rejected name in query_arg and null in any other required argument"
 #define DS4_AGENT_TEXT_UNSUPPORTED_AGENTIC_FIELD_S "unsupported agentic field: %s"
 #define DS4_AGENT_TEXT_AGENTIC_REQUIRES_AGENT_CONTEXT_ID_ALLOWED_TOOLS_AND_ALLOWED_SKILLS "agentic requires agent_context_id, allowed_tools and allowed_skills"
 #define DS4_AGENT_TEXT_AGENTIC_RETURN_REQUIRES_OPERATION_AND_SKILL_CALL_ID_TOGETHER "agentic return requires operation and skill_call_id together"

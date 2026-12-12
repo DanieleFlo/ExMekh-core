@@ -99,6 +99,16 @@ static void *xmalloc(size_t n) {
     return p;
 }
 
+static void *xcalloc(size_t n, size_t size) {
+    if (!n || !size) {
+        n = 1;
+        size = 1;
+    }
+    void *p = calloc(n, size);
+    if (!p) die(DS4_SERVER_TEXT_OUT_OF_MEMORY);
+    return p;
+}
+
 static void *xrealloc(void *p, size_t n) {
     p = realloc(p, n ? n : 1);
     if (!p) die(DS4_SERVER_TEXT_OUT_OF_MEMORY);
@@ -2360,6 +2370,7 @@ typedef struct {
     schema_json_value *on_denied_tool;
     const char *denied_tool_fallback;
     const char *denied_tool_query_arg;
+    stop_list denied_tool_null_args;
     char *agentic_skill_call_id;
     char agentic_registry_sha[41];
     interactive_request interactive;
@@ -2556,17 +2567,43 @@ static const tool_schema_order *tool_schema_orders_find(const tool_schema_orders
     return idx >= 0 ? &orders->v[idx] : NULL;
 }
 
-static bool agentic_fallback_accepts(const tool_schema_order *order,
-                                     const char *query_arg, const char *denied_name) {
+/* Responses strict mode marks optional arguments as required and nullable. */
+static bool agentic_fallback_null_args(const schema_json_value *schema,
+                                       const char *query_arg, stop_list *null_args) {
+    const schema_json_value *required = schema_json_object_get(schema, "required");
+    const schema_json_value *properties = schema_json_object_get(schema, "properties");
+    schema_json_value null_value = {.kind = SCHEMA_JSON_NULL};
+    for (size_t i = 0; required && i < required->len; i++) {
+        const char *name = required->item[i]->string;
+        if (!strcmp(name, query_arg)) continue;
+        const schema_json_value *property = schema_json_object_get(properties, name);
+        if (!property || !name[0] || strpbrk(name, "<>\"\r\n") ||
+            !schema_json_validate(property, &null_value, 0)) return false;
+        id_list_push_unique(null_args, name);
+    }
+    return true;
+}
+
+static bool agentic_fallback_accepts(const tool_schema_order *order, const char *query_arg,
+                                     const stop_list *null_args, const char *denied_name) {
     schema_json_value value = {.kind = SCHEMA_JSON_STRING, .string = (char *)denied_name};
-    schema_json_member argument = {.key = (char *)query_arg, .value = &value};
-    schema_json_value arguments = {.kind = SCHEMA_JSON_OBJECT, .len = 1, .member = &argument};
-    return schema_json_validate(order->schema, &arguments, 0);
+    schema_json_value null_value = {.kind = SCHEMA_JSON_NULL};
+    const size_t count = 1u + (size_t)null_args->len;
+    schema_json_member *members = xcalloc(count, sizeof(*members));
+    members[0] = (schema_json_member){(char *)query_arg, &value};
+    for (int i = 0; i < null_args->len; i++) {
+        members[i + 1] = (schema_json_member){null_args->v[i], &null_value};
+    }
+    schema_json_value arguments = {.kind = SCHEMA_JSON_OBJECT, .len = count, .member = members};
+    const bool accepted = schema_json_validate(order->schema, &arguments, 0);
+    free(members);
+    return accepted;
 }
 
 static bool agentic_validate_fallback(request *r, char *err, size_t errlen) {
     const char *tool = "search_tool_name";
     const char *query_arg = "query";
+    stop_list null_args = {0};
     if (r->on_denied_tool) {
         const schema_json_value *wire = r->on_denied_tool;
         const schema_json_value *name = schema_json_object_get(wire, "tool");
@@ -2587,22 +2624,27 @@ static bool agentic_validate_fallback(request *r, char *err, size_t errlen) {
     for (int i = 0; i < order->len; i++) {
         if (!strcmp(order->prop[i], query_arg)) query_property = true;
     }
-    if (!query_property) goto invalid;
+    if (!query_property || !agentic_fallback_null_args(order->schema, query_arg, &null_args))
+        goto invalid;
     bool has_denied_name = false;
     for (int i = 0; i < r->tool_orders.len; i++) {
         const char *name = r->tool_orders.v[i].name;
         if (id_list_contains(&r->allowed_tools, name) ||
             id_list_contains(&r->allowed_skills, name)) continue;
-        if (!agentic_fallback_accepts(order, query_arg, name)) goto invalid;
+        if (!agentic_fallback_accepts(order, query_arg, &null_args, name)) goto invalid;
         has_denied_name = true;
     }
     if (has_denied_name) {
         r->denied_tool_fallback = tool;
         r->denied_tool_query_arg = query_arg;
+        r->denied_tool_null_args = null_args;
+    } else {
+        id_list_free(&null_args);
     }
     return true;
 
 invalid:
+    id_list_free(&null_args);
     if (!r->on_denied_tool) return true;
     snprintf(err, errlen, DS4_AGENT_TEXT_INVALID_ON_DENIED_TOOL);
     return false;
@@ -2707,6 +2749,7 @@ static void request_free(request *r) {
     free(r->anthropic_live_suffix_text);
     id_list_free(&r->allowed_tools);
     id_list_free(&r->allowed_skills);
+    id_list_free(&r->denied_tool_null_args);
     free(r->agentic_skill_call_id);
     free(r->agent_context_id);
     schema_json_free(r->on_denied_tool);
@@ -19615,6 +19658,24 @@ static void agentic_tool_frontier_discard(server *s, server_slot *slot, bool can
     agentic_tool_frontier_clear(s, frontier);
 }
 
+static void agentic_append_fallback_parameter(buf *out, const dsml_syntax *syntax,
+                                               const char *name, const char *value) {
+    buf_puts(out, syntax->param_start);
+    if (syntax == &qwen_tool_syntax) {
+        buf_puts(out, name);
+        buf_puts(out, ">\n");
+    } else {
+        buf_puts(out, " name=\"");
+        append_dsml_attr_escaped(out, name);
+        buf_puts(out, value ? "\" string=\"true\">" : "\" string=\"false\">");
+    }
+    if (value) append_tool_body_text(out, value, syntax->param_end);
+    else buf_puts(out, "null");
+    if (syntax == &qwen_tool_syntax) buf_putc(out, '\n');
+    buf_puts(out, syntax->param_end);
+    buf_putc(out, '\n');
+}
+
 static void agentic_append_fallback_invocation(buf *out, const request *r,
                                                 const agentic_name_probe *probe) {
     const dsml_syntax *syntax = probe->syntax;
@@ -19622,23 +19683,15 @@ static void agentic_append_fallback_invocation(buf *out, const request *r,
     if (syntax == &qwen_tool_syntax) {
         buf_puts(out, r->denied_tool_fallback);
         buf_puts(out, ">\n");
-        buf_puts(out, syntax->param_start);
-        buf_puts(out, r->denied_tool_query_arg);
-        buf_puts(out, ">\n");
-        append_tool_body_text(out, probe->denied_name, syntax->param_end);
-        buf_putc(out, '\n');
     } else {
         buf_puts(out, " name=\"");
         append_dsml_attr_escaped(out, r->denied_tool_fallback);
         buf_puts(out, "\">\n");
-        buf_puts(out, syntax->param_start);
-        buf_puts(out, " name=\"");
-        append_dsml_attr_escaped(out, r->denied_tool_query_arg);
-        buf_puts(out, "\" string=\"true\">");
-        append_tool_body_text(out, probe->denied_name, syntax->param_end);
     }
-    buf_puts(out, syntax->param_end);
-    buf_putc(out, '\n');
+    agentic_append_fallback_parameter(out, syntax, r->denied_tool_query_arg, probe->denied_name);
+    for (int i = 0; i < r->denied_tool_null_args.len; i++) {
+        agentic_append_fallback_parameter(out, syntax, r->denied_tool_null_args.v[i], NULL);
+    }
     buf_puts(out, syntax->invoke_end);
     buf_putc(out, '\n');
     buf_puts(out, syntax->tool_calls_end);
@@ -33344,11 +33397,14 @@ static void test_agentic_denied_name_fallback(void) {
         "{\"name\":\"edit-file\",\"input_schema\":{\"type\":\"object\"}}");
     test_agentic_add_tool(&r, "search_tool_name",
         "{\"name\":\"search_tool_name\",\"input_schema\":"
-        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},"
-        "\"required\":[\"query\"],\"additionalProperties\":false}}");
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},"
+        "\"skill_path\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}},"
+        "\"required\":[\"query\",\"skill_path\"],\"additionalProperties\":false}}");
     char err[160] = {0};
     TEST_ASSERT(agentic_validate_registry(&r, err, sizeof(err)));
     TEST_ASSERT(r.denied_tool_fallback && !strcmp(r.denied_tool_fallback, "search_tool_name"));
+    TEST_ASSERT(r.denied_tool_null_args.len == 1 &&
+                !strcmp(r.denied_tool_null_args.v[0], "skill_path"));
 
     const char *prefix = "<tool_call>\n<function=edit-summary>\n</function>\n</tool_call>\n<tool_call>\n";
     const char *header = "<function=edit-file>";
@@ -33391,6 +33447,8 @@ static void test_agentic_denied_name_fallback(void) {
     schema_json_value *parsed = schema_json_parse_value(&args, 0, &nodes);
     const schema_json_value *query = schema_json_object_get(parsed, "query");
     TEST_ASSERT(query && query->kind == SCHEMA_JSON_STRING && !strcmp(query->string, "edit-file"));
+    const schema_json_value *skill_path = schema_json_object_get(parsed, "skill_path");
+    TEST_ASSERT(skill_path && skill_path->kind == SCHEMA_JSON_NULL);
     schema_json_free(parsed);
     TEST_ASSERT(request_validate_generated_call(&r, &calls.v[1], err, sizeof(err)));
     free(content);

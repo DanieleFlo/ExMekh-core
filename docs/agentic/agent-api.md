@@ -218,12 +218,14 @@ configurare un tool ordinario ammesso come destinazione per un nome fuori scope.
 ~~~
 
 
-Il registry contiene anche le capability delle altre skill. La configurazione
-esplicita richiede uno schema che accetti una call con il solo argomento
-indicato. Quando la richiesta ammette il tool convenzionale `search_tool_name`,
-DS4 lo usa automaticamente con `query`. I client precedenti possono continuare
-a invocarlo come tool ordinario. La configurazione esplicita richiede un
-server con supporto per `on_denied_tool`.
+Il registry contiene anche le capability delle altre skill. Lo schema del
+jolly deve accettare il nome tentato in `query_arg`. DS4 imposta a `null`
+gli altri argomenti obbligatori che accettano quel valore, come `skill_path`
+nello schema Responses strict di `search_tool_name`. Quando la richiesta
+ammette il tool convenzionale `search_tool_name`, DS4 lo usa automaticamente
+con `query`. I client precedenti possono continuare a invocarlo come tool
+ordinario. La configurazione esplicita richiede un server con supporto per
+`on_denied_tool`.
 
 Il decoder valuta in privato l'intestazione di una call e riconosce i nomi del
 registry. Un nome ammesso prosegue con il proprio schema. Per un nome fuori

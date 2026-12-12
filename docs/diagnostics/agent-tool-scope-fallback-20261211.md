@@ -108,3 +108,38 @@ e71cb344d9a35963e70249970110bc595c97bd27c3a0ad1f09359836767e0976  ds4
 5a6e7ead0e816c5b9e1ae8be6cb3eed5891b68fdabe9acaffb12cd255f7cf807  ds4_server_test
 55df745323956f43d179aadd7b8025960ab9c271e41b67f10022594fad75d428  tests/test_server_resident_frontier
 ~~~
+
+## Schema Responses strict · 12 dicembre 2026
+
+La chat «Test skill con tool non disponibile» mostra due chiamate effettive a
+`calculate` nello scope `/deep-thinking`. Lo scope includeva `search_tool_name`
+e `generate-image` era disponibile alla radice. Il racconto finale del modello
+attribuiva le chiamate a un reindirizzamento. La chat salvata contiene le
+chiamate pubblicate e il server in uso non registrava una traccia del decode.
+
+Sul checkout `293021eb` il mapper Responses dell'SDK installato dichiarava
+`required: ["query", "skill_path"]`. `skill_path` aveva `anyOf` stringa o
+`null`. La validazione implicita del jolly passava soltanto `query`, quindi
+lasciava attiva la maschera ordinaria. Il server ora verifica e serializza
+`null` per gli altri argomenti obbligatori che accettano quel valore.
+`xcalloc()` gestisce l'allocazione inizializzata dei membri passati al
+validatore JSON.
+
+- `make -j5 ds4_server_test test-server-interactive ds4-server ds4-server-suite`
+  con gli stessi prefissi CUDA, cuDNN e media locali, seguito da
+  `./ds4_server_test`. Compilazione incrementale e test passati. Il test CPU
+  usa lo schema strict e verifica il valore JSON di `skill_path` dopo il parsing.
+- RTX 3090, `ds4-server --cuda --ctx 2048 --prefill-chunk 256 --no-mtp --trace`
+  su Qwen4-35B Q8_0. Due richieste Responses con lo schema prodotto dall'SDK
+  e `generate-image` fuori scope hanno ottenuto HTTP 200. La prima usa il
+  jolly esplicito senza streaming. La seconda usa il jolly automatico in SSE.
+  Entrambe restituiscono una sola call `search_tool_name` con
+  `{"query":"generate-image","skill_path":null}`. Lo stream apre un solo item
+  di funzione e il trace registra due sostituzioni. Il worker isolato è stato
+  chiuso dopo la prova.
+
+~~~text
+68b7f1666b99c8b1b520aa5db24b3ad687280f2fdb3c2988975047e54e68b492  ds4-server
+689af74b33fb520c70468f90a3315797ae3285564f3f238fd7b4db270f8fca74  ds4-server-suite
+06b2490ff5eb7f6a01559fa800be2c51d6182a2ea3ae863241b3f1111983b16d  ds4_server_test
+~~~
