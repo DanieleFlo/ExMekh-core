@@ -39,6 +39,22 @@ dall'invio del risultato del child. Il server ha registrato 1.520,201 ms di
 prefill complessivo, 1.174,187 ms di decode e 2.782,259 ms totali. Il replay
 ha concluso con `stop`. Le misure si riferiscono a una singola ripresa.
 
+In una conversazione salvata l'11 dicembre trascorrono 205,967 s tra la
+chiusura di `call_sub_agent` e l'inizio del nuovo blocco di ragionamento.
+Il profilo gestito dichiara 262.144 token. I 21.962 token del prompt e i
+21.383 token cached visibili nella chat appartengono alla richiesta finale
+del turno. Per attribuire l'intervallo precedente alle fasi di coda, cache,
+prefill e decode serve la traccia della richiesta di ripresa.
+
+Il replay più vicino al carico salvato ha usato 21.380 token cached e
+575 token nuovi. Il ripristino ha impiegato 130,480 ms, il prefill
+complessivo 3.867,742 ms e il decode 2.654,128 ms. I primi campioni
+lato client sono arrivati a 0,132 s per la preparazione, 2,932 s per il
+prefill e 4,179 s per il decode. Il server ha concluso in 6.653,029 ms
+al limite di 24 token di output. La ripetizione ha usato 3.020 interi
+nelle note del parent, 400 nelle note del child e 555 ripetizioni
+di `verified` nel risultato.
+
 ## Ammissione a 2048×1536 con contesto da 256k
 
 RTX 3090, Qwen4 Q8_0, profilo `config/qwen4-35b-cuda-standard.env`,
@@ -114,6 +130,10 @@ Le build incrementali usano i percorsi `SUITE_MEDIA_PREFIX`,
 Il gate CLI usa le sue opzioni interne. Sono passati tokenizzazione,
 greedy, parità storage e token sparso congelato. I replay hardware
 interessano CUDA RTX 3090.
+
+La suite Agent `pytest -q -n 4 -m 'not live'` ha completato 1.628 test
+con copertura del 100%. I 12 test Playwright selezionati passano anche
+in serie. Le cache delle prove isolate sono state eliminate.
 
 SHA-256 del binario `ds4` del gate
 `e71cb344d9a35963e70249970110bc595c97bd27c3a0ad1f09359836767e0976`.
