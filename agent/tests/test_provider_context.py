@@ -500,7 +500,10 @@ def test_request_observer_tracks_root_without_estimating_context_or_child_reques
 def test_live_context_deltas_reset_and_provider_totals_survive_save() -> None:
     collector = TurnStreamCollector()
     assert collector.get_provider_context() is None
-    session = ChatSession(messages=[ChatMessage(role="user", content="test")])
+    session = ChatSession(
+        model=config.default_model,
+        messages=[ChatMessage(role="user", content="test")],
+    )
     collector.append_reasoning("Old reasoning that must not be counted again")
     collector.append_token("Old response")
     collector.set_provider_context(ProviderContextUsage(prompt_tokens=4000))
@@ -722,7 +725,10 @@ def test_openai_usage_mappers_preserve_optional_prompt_details():
 
 def test_nested_closure_counts_are_exact_and_do_not_follow_final_answer() -> None:
     collector = TurnStreamCollector()
-    session = ChatSession(messages=[ChatMessage(role="user", content="test")])
+    session = ChatSession(
+        model=config.default_model,
+        messages=[ChatMessage(role="user", content="test")],
+    )
     nested = SkillNode(
         name="nested", path="/skill/nested", depth=2, opening_tool_call_id="nested-call"
     )

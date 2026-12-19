@@ -8,6 +8,7 @@ from exmekh_lib.core.models.assistant_message import (
     FunctionCall,
     ToolCall,
 )
+from exmekh_lib.core.models.message_snapshot import snapshot_message
 from exmekh_lib.core.models.system_message import SystemMessage
 from exmekh_lib.core.models.tool_message import ToolMessage
 from exmekh_lib.interfaces.message import Message
@@ -238,3 +239,25 @@ def test_reconstruction_restores_completed_and_running_legacy_tool_events() -> N
     reconstruct_execution_history_and_cache([message], history)
     assert [call.args[0] for call in history.record.call_args_list] == ["done", "start"]
     assert history.record.call_args.args[0] == "start"
+
+
+def test_replay_correlates_out_of_order_tool_outputs_by_snapshot_id() -> None:
+    first = ToolCall(id="first", function=FunctionCall(name="read", arguments={}))
+    second = ToolCall(id="second", function=FunctionCall(name="read", arguments={}))
+    original = [
+        AssistantMessage(content=None, tool_calls=[first, second]),
+        ToolMessage("second output", "second", "read"),
+        ToolMessage("first output", "first", "read"),
+    ]
+    pending = []
+    restored = [
+        raw_dict_to_exmekh_message(snapshot_message(message), pending)
+        for message in original
+    ]
+    assert [
+        (message.get_tool_call_id(), message.get_message()) for message in restored[1:]
+    ] == [
+        ("second", "second output"),
+        ("first", "first output"),
+    ]
+    assert pending == []

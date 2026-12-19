@@ -183,8 +183,11 @@ def test_system_prompt_explains_how_to_open_an_available_skill(mode: str) -> Non
     harness = system_prompt.split("<harness-output-guidance>", 1)[1].split(
         "</harness-output-guidance>", 1
     )[0]
-    assert "the exact skill name from <allowed-skills> as the tool name" in harness
-    assert '"Open X" means call tool X, with {} if it takes no arguments.' in harness
+    assert "<active-scope> block lists the callable tools and skills" in harness
+    assert (
+        "Open a listed skill by calling its exact name with {} if it has no arguments."
+        in harness
+    )
 
 
 def test_quick_chat_forwards_provider_stream_events() -> None:

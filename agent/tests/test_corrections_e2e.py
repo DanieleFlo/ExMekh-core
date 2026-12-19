@@ -30,7 +30,9 @@ async def test_tool_thinking_and_tokens_are_visible_before_final_answer(live_ser
                 "aria-expanded", "false", timeout=20000
             )
             await tool.click()
-            panel = page.locator(".tool-output-panel").filter(has_text="total_seconds")
+            panel = page.locator(".tool-output-panel:visible").filter(
+                has_text="total_seconds"
+            )
             await expect(panel).to_be_visible()
             await expect(panel.locator(".output-response-header")).to_contain_text(
                 "<thinking>THINKING SUMMARY"
