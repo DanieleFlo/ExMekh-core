@@ -1,6 +1,6 @@
 # Qwen4-35B Q8_0 · Inferenza CUDA con MTP e previsione degli esperti Mamba-2 SSD-L
 
-24 dicembre 2026 · Piano di lavoro su `codex/qwen4-mamba-ssd-inference` da `main@6f34a9257653c72442738d297c3fe343f7d28501`. La nuova inferenza e i task live sono **NOT_VERIFIED_ON_HARDWARE**. [Misura preliminare riproducibile su CPU, da +1 a +512](../performance/qwen4-35b/mamba-ssd-orizzonti-20261224.md).
+24 dicembre 2026 · Piano di lavoro su `codex/qwen4-mamba-ssd-inference` da `main@6f34a9257653c72442738d297c3fe343f7d28501`. La nuova inferenza e i task live sono **NOT_VERIFIED_ON_HARDWARE**. [Misura preliminare riproducibile su CPU, da +1 a +512](../performance/qwen4-35b/mamba-ssd-orizzonti-20261224.md). [Registro dell’implementazione e delle prove](../performance/qwen4-35b/mamba-ssd-runtime-qualification.md).
 
 ## 1. Decisione da prendere
 
@@ -237,14 +237,14 @@ La decisione si basa su task nuovi dopo aver congelato le politiche candidate.
 
 ### Registro di avanzamento e consegne
 
-| Fase | Stato iniziale | Evidenza necessaria per chiudere |
+| Fase | Stato della qualifica su RTX 3090 | Evidenza |
 | --- | --- | --- |
-| Ricognizione | Completata per il piano | Checkpoint e sorgenti identificati, analisi su 483 risposte, dati grezzi nel rapporto collegato |
-| P0 | Da eseguire | Manifest della baseline, A/A, profilo per fase, corpus dei task e stati di cache riproducibili |
-| P1 | Da eseguire | Verifier, sampling, restore e confronto A/B con identità draft |
-| P2 | Da eseguire | Porting confrontato con PyTorch, causalità e costo in ombra |
-| P3–P4 | Prima misura offline completata | Replay calibrato, curve costo/beneficio per H e W, scelta tra riuso e teste estese |
-| P5 | Da eseguire | Scheduler con contratti CPU e qualificazione hardware separati |
-| P6–P7 | Da eseguire | Task live, replay, matrici cold, terne A/B/C, decisione per profilo e test di ripristino |
+| Ricognizione | Completata | Checkpoint e sorgenti identificati, analisi oltre +120 su 483 risposte |
+| P0 | Baseline congelata | A/A, fixture indipendente Q8, replay sullo stato, profilo per fase e cold start verificato per shard Linux |
+| P1 | Embedded sperimentale verificato sui casi provati | Parità A/B dopo correzione QSA, verifier tool e replay di restore. Il confronto con il sidecar resta aperto. |
+| P2 | Port CPU qualificato contro PyTorch | Pacchetti deterministici, controllo di causalità e tutti i 126.720 ID top-32 esatti nelle nove origini dell'oracle |
+| P3–P4 | Copertura di replay e sweep di riuso su hardware | Simulazione fino a W=768 e sweep con chunk fissi. Le nuove teste oltre +120 restano un candidato successivo. |
+| P5 | Read-ahead buffered sperimentale | Abilitazione esplicita, contratti CPU verdi e parità B/C. Restano da qualificare scheduler GPU, fault e pressione concorrente. |
+| P6–P7 | Screening live e ripristino | Inventario, edit, append a contesto lungo e replay HTTP con riuso dopo restart. I dati grezzi e la decisione sono nel rapporto runtime. |
 
 Eseguire P0 e costruzione delle fixture live per primi. P2 può iniziare offline mentre si qualifica B. Usare P3 e P4 per selezionare pochi candidati prima di P5, poi ripetere la ricerca locale sui costi CUDA reali prima di P6–P7. Per ogni fase conservare revisioni e hash, comandi, dati grezzi, casi falliti e decisione nel rapporto. Rimuovere da `.test-tmp` e `performance-results` copie di checkpoint, build e dump duplicati appena raccolta l'evidenza. Verificare lo spazio recuperato e registrare i file grandi da trattenere per la riproduzione.

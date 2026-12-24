@@ -136,7 +136,7 @@ def edit_tool(project, seen, name, arguments):
     return "Invalid operation. Read both files and edit one complete line."
 
 
-def run_task(base, model, project, seed, pid, scenario, archive_lines):
+def run_task(base, model, project, seed, pid, scenario, archive_lines, max_tokens):
     if scenario == "inventory":
         prepared_project(project, archive_lines)
         user_prompt = "Close inventory across reports 1 and 2. Save the verified counts."
@@ -158,7 +158,7 @@ def run_task(base, model, project, seed, pid, scenario, archive_lines):
     started = time.monotonic()
     for step in range(1, 9):
         result = completion(base, model, f"step-{step}", "", keep_tool_ids=True, overrides={
-            "messages": history, "tools": scenario_tools, "max_tokens": 128, "seed": seed,
+            "messages": history, "tools": scenario_tools, "max_tokens": max_tokens, "seed": seed,
         })
         request_results.append(result)
         calls = result["tool_calls"]
@@ -256,7 +256,7 @@ def server_observations(path):
             )}
 
 
-def measure(engine, root, seed, cold_shards, scenario, archive_lines):
+def measure(engine, root, seed, cold_shards, scenario, archive_lines, max_tokens):
     root.mkdir()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -271,14 +271,14 @@ def measure(engine, root, seed, cold_shards, scenario, archive_lines):
         try:
             model = wait_ready(proc, base, root / "server.log")
             ready = time.monotonic() - started
-            cold = run_task(base, model, root / "cold", seed, proc.pid, scenario, archive_lines)
-            warm = run_task(base, model, root / "warm", seed, proc.pid, scenario, archive_lines)
+            cold = run_task(base, model, root / "cold", seed, proc.pid, scenario, archive_lines, max_tokens)
+            warm = run_task(base, model, root / "warm", seed, proc.pid, scenario, archive_lines, max_tokens)
             cold["startup_plus_first_output_seconds"] = ready + cold["requests"][0]["first_output_seconds"]
         finally:
             stop(proc)
     observations = server_observations(root / "server.log")
     return {"scenario": scenario, "archive_lines_per_report": archive_lines if scenario == "inventory" else None,
-            "startup_seconds": ready, "cold_pages": residency, "cold": cold, "warm": warm,
+            "max_tokens_per_step": max_tokens, "startup_seconds": ready, "cold_pages": residency, "cold": cold, "warm": warm,
             "server_observations": observations}
 
 
@@ -291,6 +291,8 @@ def main():
     parser.add_argument("--scenario", choices=("inventory", "edit"), default="inventory")
     parser.add_argument("--archive-lines-per-report", type=int, default=12,
                         help="Number of archived ledger rows in each inventory input")
+    parser.add_argument("--max-tokens-per-step", type=int, default=128,
+                        help="Generation budget for each tool or answer request")
     parser.add_argument("--cold-shard", type=Path, action="append", default=[],
                         help="Evict pages only for the named local model file before each arm")
     args = parser.parse_args()
@@ -298,6 +300,8 @@ def main():
         parser.error("--runs must be positive")
     if args.archive_lines_per_report < 0:
         parser.error("--archive-lines-per-report must be nonnegative")
+    if args.max_tokens_per_step < 1:
+        parser.error("--max-tokens-per-step must be positive")
     engines = json.loads(args.engines.read_text())
     binaries = resolve_engines(engines)
     root = args.output.resolve()
@@ -309,7 +313,7 @@ def main():
             destination = root / f"{index:02d}-{arm}"
             try:
                 record = measure(engines[arm], destination, args.seed, args.cold_shard,
-                                 args.scenario, args.archive_lines_per_report)
+                                 args.scenario, args.archive_lines_per_report, args.max_tokens_per_step)
                 failures += not (record["cold"]["success"] and record["warm"]["success"])
             except (ValueError, RuntimeError, OSError) as exc:
                 record = {"error": str(exc)}
@@ -318,8 +322,17 @@ def main():
             runs.append(record)
             print(index, arm, {k: record[k].get("success") for k in ("cold", "warm") if k in record}, flush=True)
             pending = root / "report.json.tmp"
-            pending.write_text(json.dumps(runs, indent=2) + "\n")
+            with pending.open("w", encoding="utf-8") as stream:
+                json.dump(runs, stream, indent=2)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
             pending.replace(root / "report.json")
+            directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
     return int(bool(failures))
 
 
