@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Compare two local Qwen4 servers on alternating cold/warm HTTP runs."""
+"""Compare two or three local Qwen4 servers on matched HTTP runs."""
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
+import random
 import shutil
 import socket
 import subprocess
@@ -27,8 +29,9 @@ def wait_ready(process, base, log_path=None):
 
 
 class _CompletionStream:
-    def __init__(self, phase, start):
+    def __init__(self, phase, start, *, keep_tool_ids=False):
         self._phase = phase
+        self._keep_tool_ids = keep_tool_ids
         self._start = start
         self._chunks = []
         self._content_intervals_ms = []
@@ -82,6 +85,8 @@ class _CompletionStream:
             self._chunks.append(text)
         for part in delta.get("tool_calls") or []:
             call = self._tool_calls.setdefault(part["index"], {"name": "", "arguments": ""})
+            if self._keep_tool_ids and part.get("id"):
+                call["id"] = part["id"]
             function = part.get("function") or {}
             call["name"] += function.get("name") or ""
             if arguments := function.get("arguments"):
@@ -115,7 +120,7 @@ class _CompletionStream:
         return timestamp - self._start if timestamp is not None else None
 
 
-def completion(base, model, phase, prompt, *, overrides=None, observe_line=None):
+def completion(base, model, phase, prompt, *, overrides=None, observe_line=None, keep_tool_ids=False):
     payload = {
         "model": model, "messages": [{"role": "user", "content": prompt}],
         "chat_template_kwargs": {"enable_thinking": False},
@@ -131,7 +136,7 @@ def completion(base, model, phase, prompt, *, overrides=None, observe_line=None)
         base + "/v1/chat/completions", data=json.dumps(payload).encode(),
         headers=headers,
     )
-    stream = _CompletionStream(phase, start=time.monotonic())
+    stream = _CompletionStream(phase, start=time.monotonic(), keep_tool_ids=keep_tool_ids)
     try:
         response = urllib.request.urlopen(request, timeout=300)
     except urllib.error.HTTPError as error:
@@ -309,8 +314,8 @@ def prompt_workload(path, prompt_chars):
 
 def resolve_engines(engines):
     """Validate engine definitions and pin each command to a hashed binary."""
-    if not isinstance(engines, dict) or len(engines) != 2:
-        raise ValueError("Provide two engines")
+    if not isinstance(engines, dict) or len(engines) not in (2, 3):
+        raise ValueError("Provide two or three engines")
     executables = {}
     for name, engine in engines.items():
         if not name or Path(name).name != name or name in (".", ".."):
@@ -350,25 +355,39 @@ def write_report(output, runs, workload_mismatches, output_mismatches, allow_cac
     draft_report.replace(output / "report.json")
 
 
+def matched_orders(names, count, seed):
+    names = tuple(names)
+    if len(names) == 2:
+        for i in range(count):
+            yield names if i % 2 == 0 else names[::-1]
+        return
+    rng = random.Random(seed)
+    block = list(itertools.permutations(names))
+    for start in range(0, count, len(block)):
+        rng.shuffle(block)
+        yield from block[:count - start]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--engines", type=Path, required=True,
-        help="Two engines with command and optional env. {run_dir} keeps logs and {kv_dir} is removed after each arm",
+        help="Two or three engines with command and optional env. {run_dir} keeps logs and {kv_dir} is removed after each arm",
     )
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--prompt-file", type=Path)
     inputs.add_argument("--replay-file", type=Path,
                         help="JSON steps with phase, Chat Completions payload, optional restart and min_cached_tokens")
     parser.add_argument("--prompt-chars", type=int, default=6500)
-    parser.add_argument("--pairs", type=int, default=5)
+    counts = parser.add_mutually_exclusive_group()
+    counts.add_argument("--pairs", type=int, help="Number of two-engine runs (default: 5)")
+    counts.add_argument("--triplets", type=int, help="Number of three-engine runs (default: 6)")
+    parser.add_argument("--order-seed", type=int, default=35)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--strict", action="store_true", help="Fail if paired usage or generated text differs")
     parser.add_argument("--allow-cache-differences", action="store_true",
                         help="Allow paired cached-token counts to differ in cache policy experiments")
     args = parser.parse_args()
-    if args.pairs < 1:
-        parser.error("Provide at least one pair")
     engines = json.loads(args.engines.read_text(encoding="utf-8"))
     try:
         workload = (load_replay_workload(args.replay_file) if args.replay_file
@@ -376,33 +395,44 @@ def main():
         executables = resolve_engines(engines)
     except ValueError as error:
         parser.error(str(error))
+    triplet = len(engines) == 3
+    if (triplet and args.pairs is not None) or (not triplet and args.triplets is not None):
+        parser.error("Use --pairs with two engines and --triplets with three")
+    count = args.triplets if triplet else args.pairs
+    if count is None:
+        count = 6 if triplet else 5
+    if count < 1:
+        parser.error("Provide at least one matched run")
+    orders = list(matched_orders(engines, count, args.order_seed))
     workload_json = json.dumps(workload, ensure_ascii=False, indent=2) + "\n"
     args.output = args.output.resolve()
     args.output.mkdir()
     (args.output / "workload.json").write_bytes(workload_json.encode())
+    (args.output / "orders.json").write_text(json.dumps({"seed": args.order_seed, "orders": orders}) + "\n")
     runs = {name: [] for name in engines}
     workload_mismatches = []
     output_mismatches = []
-    for pair in range(args.pairs):
-        order = list(engines)
-        if pair % 2:
-            order.reverse()
+    for number, order in enumerate(orders, start=1):
         for name in order:
-            print(f"Pair {pair + 1}, {name}", flush=True)
-            result = measure(engines[name], workload, args.output / f"{pair + 1:02d}-{name}")
+            print(f"{'Triplet' if triplet else 'Pair'} {number}, {name}", flush=True)
+            result = measure(engines[name], workload, args.output / f"{number:02d}-{name}")
             binary, digest = executables[name]
             result["binary_sha256"] = verify_binary_identity(binary, digest)
             runs[name].append(result)
-            if all(len(samples) == pair + 1 for samples in runs.values()):
-                left, right = (samples[-1] for samples in runs.values())
-                for phase in mismatched_phases(left, right, compare_cache=not args.allow_cache_differences):
-                    workload_mismatches.append({"pair": pair + 1, "phase": phase})
-                    print(f"Pair {pair + 1}, {phase}: different workload or finish reason",
-                          file=sys.stderr)
-                output_mismatches.extend({"pair": pair + 1, "phase": phase}
-                                         for phase in output_mismatched_phases(left, right))
             write_report(args.output, runs, workload_mismatches, output_mismatches,
                          args.allow_cache_differences, workload_json)
+        for left_name, right_name in itertools.combinations(engines, 2):
+            left, right = runs[left_name][-1], runs[right_name][-1]
+            identity = ({"triplet": number, "arms": [left_name, right_name]}
+                        if triplet else {"pair": number})
+            for phase in mismatched_phases(left, right, compare_cache=not args.allow_cache_differences):
+                workload_mismatches.append({**identity, "phase": phase})
+                print(f"Run {number}, {left_name}/{right_name}, {phase}: different workload or finish reason",
+                      file=sys.stderr)
+            output_mismatches.extend({**identity, "phase": phase}
+                                     for phase in output_mismatched_phases(left, right))
+        write_report(args.output, runs, workload_mismatches, output_mismatches,
+                     args.allow_cache_differences, workload_json)
     if args.strict and (workload_mismatches or output_mismatches):
         sys.exit("Paired workload or output differed. See report.json.")
 

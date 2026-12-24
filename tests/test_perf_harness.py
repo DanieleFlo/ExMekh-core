@@ -156,6 +156,16 @@ class Qwen4HttpBenchmarkTests(unittest.TestCase):
             self.assertFalse(cache_paths[0].exists())
             self.assertTrue((output / "server.log").exists())
 
+    def test_triplets_balance_all_six_orders_without_changing_pairs(self) -> None:
+        arms = ("A", "B", "C")
+        orders = list(bench_qwen4_http.matched_orders(arms, 12, 35))
+        self.assertEqual(len(orders), 12)
+        self.assertEqual(len(set(orders[:6])), 6)
+        self.assertEqual(set(orders[:6]), set(orders[6:]))
+        self.assertEqual(orders, list(bench_qwen4_http.matched_orders(arms, 12, 35)))
+        pairs = list(bench_qwen4_http.matched_orders(arms[:2], 3, 35))
+        self.assertEqual(pairs, [("A", "B"), ("B", "A"), ("A", "B")])
+
     def test_replay_and_engine_definitions_are_validated(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             replay = Path(directory) / "replay.json"
@@ -166,7 +176,7 @@ class Qwen4HttpBenchmarkTests(unittest.TestCase):
             replay.write_text(json.dumps([{**step, "min_cached_tokens": -1}]))
             with self.assertRaisesRegex(ValueError, "named phases"):
                 bench_qwen4_http.load_replay_workload(replay)
-        with self.assertRaisesRegex(ValueError, "two engines"):
+        with self.assertRaisesRegex(ValueError, "two or three engines"):
             bench_qwen4_http.resolve_engines({"only": {"command": ["true"]}})
         with self.assertRaisesRegex(ValueError, "Invalid engine name"):
             bench_qwen4_http.resolve_engines({"../a": {"command": ["true"]}, "b": {"command": ["true"]}})

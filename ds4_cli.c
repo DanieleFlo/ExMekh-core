@@ -2040,7 +2040,10 @@ static cli_config parse_options(int argc, char **argv) {
             c.engine.ple_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--vision")) {
             c.engine.vision_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--qwen4-35b-mtp-experimental")) {
+            c.engine.qwen4_35b_mtp_experimental = true;
         } else if (!strcmp(arg, "--no-mtp")) {
+            c.engine.qwen4_35b_mtp_experimental = false;
             c.engine.qwen4_mtp_auto = false;
             c.engine.mtp_auto = false;
             c.engine.mtp_path = NULL;

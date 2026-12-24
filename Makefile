@@ -62,7 +62,7 @@ MMQ_OBJS := cuda/mmq/ds4_ggml_stubs.o cuda/mmq/ds4_mmq.o cuda/mmq/ds4_mmq_d2r.o 
 # Standalone CUDA test links use this object group as well as production links.
 # Build AVX2 host arithmetic with the C compiler, not nvcc's intrinsic parser.
 MMQ_OBJS += ds4_qwen4_cpu.o ds4_resources.o
-CORE_OBJS = ds4.o ds4_runtime.o ds4_executor.o ds4_bundle.o ds4_checkpoint.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_cuda.o ds4_layer_pack.o ds4_engram.o $(MMQ_OBJS)
+CORE_OBJS = ds4.o ds4_runtime.o ds4_executor.o ds4_bundle.o ds4_checkpoint.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_cuda.o ds4_layer_pack.o ds4_engram.o $(MMQ_OBJS) ds4_qwen4_mamba.o
 CUDA_LDLIBS ?= -lm -Xcompiler -pthread -L$(CUDA_HOME)/targets/sbsa-linux/lib -L$(CUDA_HOME)/lib64 -lcudart -lcublas
 HIPCC ?= $(shell command -v hipcc 2>/dev/null || echo /opt/rocm/bin/hipcc)
 ROCM_ARCH ?= gfx1151
@@ -586,7 +586,11 @@ docs-index: research-index
 docs-check: docs-index
 	python3 -m unittest tests.test_research_corpus tests.test_docs_wiki -v
 
-ds4.o: ds4.c $(DS4_API_HEADERS) ds4_lifecycle.inc ds4_lifecycle_caps.h ds4_lifecycle_text.h ds4_checkpoint.h ds4_sha256.h ds4_resources.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_qwen.h ds4_env.h ds4_qwen4_runtime.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_linux_memory.h ds4_metal_memory.h ds4_engram.h ds4_read_queue.h
+# The native reference keeps non-finite checks while allowing SIMD reductions.
+ds4_qwen4_mamba.o: ds4_qwen4_mamba.c ds4_qwen4_mamba.h ds4_qwen4_mamba_weights.h
+	$(CC) -O3 -march=native -g -Wall -Wextra -std=c99 -funsafe-math-optimizations -fno-finite-math-only -ffp-contract=off -c -o $@ $<
+
+ds4.o: ds4.c ds4_qwen4_mamba.h ds4_qwen4_mamba_weights.h ds4_qwen4_mamba_observe.inc $(DS4_API_HEADERS) ds4_lifecycle.inc ds4_lifecycle_caps.h ds4_lifecycle_text.h ds4_checkpoint.h ds4_sha256.h ds4_resources.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_qwen.h ds4_env.h ds4_qwen4_runtime.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_linux_memory.h ds4_metal_memory.h ds4_engram.h ds4_read_queue.h
 	$(CC) $(CFLAGS) -c -o $@ ds4.c
 
 ds4_image.o: ds4_image.c ds4_image.h third_party/iris/jpeg.h third_party/iris/png.h
@@ -619,7 +623,7 @@ ds4_gpu_args.o: ds4_gpu_args.c ds4_gpu_args.h ds4_gpu_mgpu.h ds4_qwen.h
 ds4_server.o: ds4_server.c $(DS4_API_HEADERS) ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h ds4_env.h ds4_qwen4_runtime.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_server.c
 
-ds4_bench.o: ds4_bench.c $(DS4_API_HEADERS) ds4_ssd.h ds4_distributed.h ds4_help.h ds4_qwen4_runtime.h
+ds4_bench.o: ds4_bench.c ds4_sha256.h $(DS4_API_HEADERS) ds4_ssd.h ds4_distributed.h ds4_help.h ds4_qwen4_runtime.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_bench.c
 
 ds4_eval.o: ds4_eval.c ds4_eval_cases.h $(DS4_API_HEADERS) ds4_ssd.h ds4_distributed.h ds4_help.h

@@ -4,6 +4,7 @@
 #include "ds4_gpu_args.h"
 #include "ds4_help.h"
 #include "ds4_tp.h"
+#include "ds4_sha256.h"
 
 /* Purpose-built throughput benchmark.
  *
@@ -77,6 +78,7 @@ typedef struct {
     bool teacher_forced_decode;
     bool mtp;
     bool mtp_auto;
+    bool qwen4_35b_mtp_experimental;
     int mtp_draft_tokens;
     bool dspark;
     bool dspark_confidence_threshold_set;
@@ -314,6 +316,8 @@ static bench_config parse_options(int argc, char **argv) {
                 c.mtp_path = argv[++i];
                 c.mtp_auto = false;
             }
+        } else if (!strcmp(arg, "--qwen4-35b-mtp-experimental")) {
+            c.qwen4_35b_mtp_experimental = true;
         } else if (!strcmp(arg, "--mtp-draft")) {
             c.mtp_draft_tokens = parse_int(need_arg(&i, argc, argv, arg), arg);
             if (c.mtp_draft_tokens > 16) {
@@ -445,7 +449,7 @@ static bench_config parse_options(int argc, char **argv) {
         fprintf(stderr, "ds4-bench: --dspark requires --mtp-model FILE\n");
         exit(2);
     }
-    if ((c.dspark || c.mtp) && c.teacher_forced_decode) {
+    if ((c.dspark || c.mtp || c.qwen4_35b_mtp_experimental) && c.teacher_forced_decode) {
         fprintf(stderr,
                 "ds4-bench: speculative decoding cannot be combined with "
                 "--teacher-forced-decode\n");
@@ -789,6 +793,7 @@ int main(int argc, char **argv) {
         .model_path = cfg.model_path,
         .mtp_path = cfg.mtp_path,
         .mtp_auto = cfg.mtp_auto,
+        .qwen4_35b_mtp_experimental = cfg.qwen4_35b_mtp_experimental,
         .mtp_draft_tokens = cfg.mtp_draft_tokens,
         .backend = cfg.backend,
         .n_threads = cfg.threads,
@@ -936,9 +941,10 @@ int main(int argc, char **argv) {
     const bool distributed =
         cfg.dist.role == DS4_DISTRIBUTED_COORDINATOR ||
         cfg.tp.role == DS4_TP_LEADER;
-    const bool qwen_support = ds4_engine_is_qwen38_ud_q4_k_s(engine) && ds4_engine_has_mtp(engine);
+    const bool qwen_support = (ds4_engine_is_qwen38_ud_q4_k_s(engine) ||
+                               cfg.qwen4_35b_mtp_experimental) && ds4_engine_has_mtp(engine);
     const bool speculative = (cfg.dspark || cfg.mtp || qwen_support) && ds4_engine_mtp_draft_tokens(engine) > 1;
-    if ((cfg.dspark || cfg.mtp) && !speculative) {
+    if ((cfg.dspark || cfg.mtp || cfg.qwen4_35b_mtp_experimental) && !speculative) {
         fprintf(stderr, "ds4-bench: requested support model did not enable speculative decoding\n");
         if (out != stdout) fclose(out);
         ds4_session_free(session);
@@ -1046,6 +1052,14 @@ int main(int argc, char **argv) {
             break;
         }
         int gen_token_count = 0;
+        const int trace_vocab = getenv("DS4_BENCH_DECODE_LOGITS_TRACE")
+            ? ds4_engine_vocab_size(engine) : 0;
+        float *trace_logits = trace_vocab > 0 ? malloc((size_t)trace_vocab * sizeof(float)) : NULL;
+        if (trace_vocab > 0 && !trace_logits) {
+            free(gen_token_buf);
+            rc = 1;
+            break;
+        }
         int cuda_profile_start = -1;
         int cuda_profile_tokens = 0;
         const char *cuda_profile_range =
@@ -1089,7 +1103,11 @@ int main(int argc, char **argv) {
                 /* The ordinary benchmark excludes EOS. Use the same target
                  * policy for NextN so throughput and generated-token parity
                  * compare the same workload. Keep DSpark's existing policy. */
-                if (qwen_support) {
+                if (cfg.qwen4_35b_mtp_experimental) {
+                    ntok = ds4_session_eval_speculative_argmax_ignoring_eos(
+                        session, token, cfg.gen_tokens - gen_done, eos, DS4_THINK_HIGH,
+                        toks, (int)(sizeof(toks) / sizeof(toks[0])), err, sizeof(err));
+                } else if (qwen_support) {
                     uint64_t rng = 0; int next_token = -1;
                     ntok = ds4_session_eval_speculative_constrained_sample(
                         session, token, 0, 0, 1, 0, &rng, cfg.gen_tokens - gen_done, -1,
@@ -1166,7 +1184,19 @@ int main(int argc, char **argv) {
             if (getenv("DS4_BENCH_DECODE_TIMES"))
                 fprintf(stderr, "ds4-bench: decode cycle ctx=%d completed=%d rows=%d ms=%.3f\n",
                         frontier, gen_done, cycle_tokens, 1000.0 * (token_t1 - token_t0));
+            if (trace_logits && ds4_session_copy_logits(session, trace_logits, trace_vocab) == trace_vocab) {
+                ds4_sha256 sha;
+                uint8_t hash[32];
+                ds4_sha256_init(&sha);
+                ds4_sha256_update(&sha, trace_logits, (size_t)trace_vocab * sizeof(float));
+                ds4_sha256_final(&sha, hash);
+                fprintf(stderr, "ds4-bench: decode logits ctx=%d completed=%d rows=%d sha256=",
+                        frontier, gen_done, cycle_tokens);
+                for (size_t i = 0; i < sizeof(hash); ++i) fprintf(stderr, "%02x", hash[i]);
+                fputc('\n', stderr);
+            }
         }
+        free(trace_logits);
         const double gen_t1 = bench_now_sec();
 #if defined(DS4_BENCH_HAVE_CUDA_PROFILER)
         if (tier_decode) {

@@ -206,6 +206,7 @@ typedef struct {
      * after target validation (DS4_QWEN4_MTP_AUTO=1).
      * Zero-initialized library, bench and eval options remain target-only. */
     bool qwen4_mtp_auto;
+    bool qwen4_35b_mtp_experimental;
     bool glm_mtp;
     bool glm_mtp_timing;
     bool dspark;
