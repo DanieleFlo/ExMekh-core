@@ -9600,6 +9600,172 @@
           ]
         },
         {
+          "path": "docs/roadmaps/qwen4-35b-mamba-ssd-20261224.md",
+          "sections": [
+            {
+              "title": "Qwen4-35B Q8_0 · Inferenza CUDA con MTP e previsione degli esperti Mamba-2 SSD-L",
+              "level": 1,
+              "start": 1,
+              "end": 250,
+              "summary": "24 dicembre 2026 · Piano di lavoro su `codex/qwen4-mamba-ssd-inference` da `main@6f34a9257653c72442738d297c3fe343f7d28501`."
+            },
+            {
+              "title": "1. Decisione da prendere",
+              "level": 2,
+              "start": 5,
+              "end": 24,
+              "summary": "Vogliamo ridurre il tempo che intercorre fra l'inizio di un task reale e il suo completamento corretto."
+            },
+            {
+              "title": "2. Vincoli verificati e conseguenze",
+              "level": 2,
+              "start": 25,
+              "end": 35,
+              "summary": "Il primo vincolo è la disponibilità effettiva del draft nel percorso CUDA."
+            },
+            {
+              "title": "3. Fase 0 · Congelare riferimenti e strumenti",
+              "level": 2,
+              "start": 36,
+              "end": 76,
+              "summary": "Verificare per primo il draft Qwen e la sua identità."
+            },
+            {
+              "title": "Riferimenti da riaprire prima di intervenire",
+              "level": 3,
+              "start": 38,
+              "end": 50,
+              "summary": "Verificare per primo il draft Qwen e la sua identità."
+            },
+            {
+              "title": "Baseline eseguibile oggi",
+              "level": 3,
+              "start": 51,
+              "end": 76,
+              "summary": "Usare un worktree pulito, `MODEL` assoluto al primo shard Q8 accanto al secondo e spazio già verificato sia in Linux sia sul volume Windows del VHDX."
+            },
+            {
+              "title": "4. Fase 1 · Rendere affidabile B prima di usare le sue feature",
+              "level": 2,
+              "start": 77,
+              "end": 89,
+              "summary": "Il verifier deve preservare lo stato dopo sequenze di accettazioni e rifiuti."
+            },
+            {
+              "title": "5. Fase 2 · Portare Mamba SSD in modalità osservativa",
+              "level": 2,
+              "start": 90,
+              "end": 107,
+              "summary": "Congelare una copia versionata dei soli sorgenti e metadati indispensabili da `mtp_training` e `ds4_qwen4_bulk.inc`."
+            },
+            {
+              "title": "Artefatto e contratto causale",
+              "level": 3,
+              "start": 92,
+              "end": 101,
+              "summary": "Congelare una copia versionata dei soli sorgenti e metadati indispensabili da `mtp_training` e `ds4_qwen4_bulk.inc`."
+            },
+            {
+              "title": "Prove del porting",
+              "level": 3,
+              "start": 102,
+              "end": 107,
+              "summary": "Costruire fixture con ingestione del collector e output PyTorch CPU FP32."
+            },
+            {
+              "title": "6. Fase 3 · Scegliere l'algoritmo sul prefill reale",
+              "level": 2,
+              "start": 108,
+              "end": 150,
+              "summary": "Il trunk elabora un chunk per strati."
+            },
+            {
+              "title": "Separare il tempo disponibile dall'orizzonte",
+              "level": 3,
+              "start": 110,
+              "end": 122,
+              "summary": "Il trunk elabora un chunk per strati."
+            },
+            {
+              "title": "Strategie da mettere in competizione",
+              "level": 3,
+              "start": 123,
+              "end": 134,
+              "summary": "La separazione prefill/decode e i due stream derivano da DuoServe-MoE v2."
+            },
+            {
+              "title": "Dalla classifica alle copie",
+              "level": 3,
+              "start": 135,
+              "end": 150,
+              "summary": "Calibrare su dati di sviluppo distinti per prefill, decode, strato, distanza e storia."
+            },
+            {
+              "title": "7. Fase 4 · Cercare il punto di massima efficienza oltre 120 token",
+              "level": 2,
+              "start": 151,
+              "end": 160,
+              "summary": "Separare quattro variabili nel registro."
+            },
+            {
+              "title": "8. Fase 5 · Integrare lo scheduler e proteggere la memoria",
+              "level": 2,
+              "start": 161,
+              "end": 179,
+              "summary": "Applicare l'orchestrazione adattiva."
+            },
+            {
+              "title": "9. Fase 6 · Task reali multi-step e cold start",
+              "level": 2,
+              "start": 180,
+              "end": 214,
+              "summary": "**Live.** Avviare server e agente reali, strumenti reali sul workspace isolato e output libero."
+            },
+            {
+              "title": "Due modalità di esecuzione obbligatorie",
+              "level": 3,
+              "start": 182,
+              "end": 187,
+              "summary": "**Live.** Avviare server e agente reali, strumenti reali sul workspace isolato e output libero."
+            },
+            {
+              "title": "Matrice live minima",
+              "level": 3,
+              "start": 188,
+              "end": 201,
+              "summary": "Riutilizzare test_live_e2e.py, verifiche sui file, audit e conftest con `--run-live`."
+            },
+            {
+              "title": "Quattro dimensioni del freddo",
+              "level": 3,
+              "start": 202,
+              "end": 214,
+              "summary": "Non chiamare freddo un semplice processo nuovo."
+            },
+            {
+              "title": "10. Fase 7 · Misurazione, scelta e rilascio",
+              "level": 2,
+              "start": 215,
+              "end": 250,
+              "summary": "**Registro per richiesta e passo.** Un JSONL per run con `run_id, arm, task, fixture, seed, step, session, phase, branch_epoch, prefix_hash, L, H, W, S, T, K, draft_depth, feature_depth, policy, budget, cold_state, statu…"
+            },
+            {
+              "title": "Protocollo di scelta",
+              "level": 3,
+              "start": 228,
+              "end": 237,
+              "summary": "La decisione si basa su task nuovi dopo aver congelato le politiche candidate."
+            },
+            {
+              "title": "Registro di avanzamento e consegne",
+              "level": 3,
+              "start": 238,
+              "end": 250,
+              "summary": "Eseguire P0 e costruzione delle fixture live per primi."
+            }
+          ]
+        },
+        {
           "path": "docs/roadmaps/qwen4-35b-q8-integration-20261209.md",
           "sections": [
             {

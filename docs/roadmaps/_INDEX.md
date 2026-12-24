@@ -503,6 +503,33 @@ Qwen4-35B-A3B appartiene alla stessa famiglia architetturale introdotta con Qwen
 - righe 1374–1399: ****9. Documentazione interna da produrre**** — Suggerisco questa organizzazione dei nuovi documenti, mantenendo le convenzioni già presenti nel repository:
 - righe 1400–1410: ****Considerazioni progettuali finali**** — Le tre innovazioni che prioritizzerei nello sviluppo di ExMekh sono:
 
+## [Qwen4-35B Q8_0 · Inferenza CUDA con MTP e previsione degli esperti Mamba-2 SSD-L](qwen4-35b-mamba-ssd-20261224.md)
+
+Vogliamo ridurre il tempo che intercorre fra l'inizio di un task reale e il suo completamento corretto.
+
+- righe 5–24: **1. Decisione da prendere** — Vogliamo ridurre il tempo che intercorre fra l'inizio di un task reale e il suo completamento corretto.
+- righe 25–35: **2. Vincoli verificati e conseguenze** — Il primo vincolo è la disponibilità effettiva del draft nel percorso CUDA.
+- righe 36–76: **3. Fase 0 · Congelare riferimenti e strumenti** — Verificare per primo il draft Qwen e la sua identità.
+  - righe 38–50: **Riferimenti da riaprire prima di intervenire** — Verificare per primo il draft Qwen e la sua identità.
+  - righe 51–76: **Baseline eseguibile oggi** — Usare un worktree pulito, `MODEL` assoluto al primo shard Q8 accanto al secondo e spazio già verificato sia in Linux sia sul volume Windows del VHDX.
+- righe 77–89: **4. Fase 1 · Rendere affidabile B prima di usare le sue feature** — Il verifier deve preservare lo stato dopo sequenze di accettazioni e rifiuti.
+- righe 90–107: **5. Fase 2 · Portare Mamba SSD in modalità osservativa** — Congelare una copia versionata dei soli sorgenti e metadati indispensabili da `mtp_training` e `ds4_qwen4_bulk.inc`.
+  - righe 92–101: **Artefatto e contratto causale** — Congelare una copia versionata dei soli sorgenti e metadati indispensabili da `mtp_training` e `ds4_qwen4_bulk.inc`.
+  - righe 102–107: **Prove del porting** — Costruire fixture con ingestione del collector e output PyTorch CPU FP32.
+- righe 108–150: **6. Fase 3 · Scegliere l'algoritmo sul prefill reale** — Il trunk elabora un chunk per strati.
+  - righe 110–122: **Separare il tempo disponibile dall'orizzonte** — Il trunk elabora un chunk per strati.
+  - righe 123–134: **Strategie da mettere in competizione** — La separazione prefill/decode e i due stream derivano da DuoServe-MoE v2.
+  - righe 135–150: **Dalla classifica alle copie** — Calibrare su dati di sviluppo distinti per prefill, decode, strato, distanza e storia.
+- righe 151–160: **7. Fase 4 · Cercare il punto di massima efficienza oltre 120 token** — Separare quattro variabili nel registro.
+- righe 161–179: **8. Fase 5 · Integrare lo scheduler e proteggere la memoria** — Applicare l'orchestrazione adattiva.
+- righe 180–214: **9. Fase 6 · Task reali multi-step e cold start** — **Live.** Avviare server e agente reali, strumenti reali sul workspace isolato e output libero.
+  - righe 182–187: **Due modalità di esecuzione obbligatorie** — **Live.** Avviare server e agente reali, strumenti reali sul workspace isolato e output libero.
+  - righe 188–201: **Matrice live minima** — Riutilizzare test_live_e2e.py, verifiche sui file, audit e conftest con `--run-live`.
+  - righe 202–214: **Quattro dimensioni del freddo** — Non chiamare freddo un semplice processo nuovo.
+- righe 215–250: **10. Fase 7 · Misurazione, scelta e rilascio** — **Registro per richiesta e passo.** Un JSONL per run con `run_id, arm, task, fixture, seed, step, session, phase, branch_epoch, prefix_hash, L, H, W, S, T, K, draft_depth, feature_depth, policy, budget, cold_state, statu…
+  - righe 228–237: **Protocollo di scelta** — La decisione si basa su task nuovi dopo aver congelato le politiche candidate.
+  - righe 238–250: **Registro di avanzamento e consegne** — Eseguire P0 e costruzione delle fixture live per primi.
+
 ## [Roadmap ExMekh per Qwen4-35B-A3B Unsloth Q8_0 su CUDA](qwen4-35b-q8-integration-20261209.md)
 
 La scelta iniziale è **`Q8_0` standard**.
