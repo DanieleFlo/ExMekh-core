@@ -228,6 +228,8 @@ def evict_and_measure(paths):
 def server_observations(path):
     decode, prefill = [], []
     verified = accepted = observations = mtp_features = advice_bytes = 0
+    ranked_h2d = ranked_routed = ranked_ram_reads = ranked_layers_ready = 0
+    prediction_ready_layers = []
     for line in path.read_text(errors="replace").splitlines():
         span = re.search(r"chat ctx=(\d+)\.\.(\d+):(\d+)", line)
         rate = re.search(r"(prefill|decoding) (?:chunk \S+ \([^)]*\) )?chunk=([\d.]+) t/s", line)
@@ -241,6 +243,15 @@ def server_observations(path):
         if match := re.search(r"^ds4: Mamba prefill .* mtp_cycles=(\d+)", line):
             observations += 1
             mtp_features += int(match[1])
+            if ready := re.search(r"ready_layer=(\d+)", line):
+                prediction_ready_layers.append(int(ready[1]))
+        if line.startswith("ds4: Mamba tiers "):
+            fields = dict(re.findall(r"(ready|H2D|used|advice|ram_read)=(\d+)", line))
+            ranked_h2d += int(fields.get("H2D", 0))
+            ranked_routed += int(fields.get("used", 0))
+            ranked_ram_reads += int(fields.get("ram_read", 0))
+            ranked_layers_ready += int(fields.get("ready", 0))
+            advice_bytes += int(fields.get("advice", 0))
         if match := re.search(r"^ds4: Mamba buffered read-ahead advice bytes=(\d+)", line):
             advice_bytes += int(match[1])
     # The server can emit one already-verified token as a separate window.
@@ -251,6 +262,9 @@ def server_observations(path):
     return {"verify_cycles": verified, "accepted_first_drafts": accepted,
             "mamba_predictions": observations, "mamba_mtp_cycles_seen": mtp_features,
             "mamba_advised_bytes": advice_bytes, "prefill_windows": prefill, "decode_windows": decode,
+            "ranked_h2d_bytes": ranked_h2d, "ranked_routed_h2d_bytes": ranked_routed,
+            "ranked_submitted_ram_read_bytes": ranked_ram_reads, "ranked_layers_ready": ranked_layers_ready,
+            "prediction_ready_layers": prediction_ready_layers,
             "median_multi_token_decode_window_tps": (
                 statistics.median(multi_token_rates) if multi_token_rates else None
             )}

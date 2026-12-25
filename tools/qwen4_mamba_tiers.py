@@ -8,7 +8,14 @@ from pathlib import Path
 
 def summarize(path, frontier, windows):
     by_position = defaultdict(dict)
+    completed = {}
+    previous = 0
     for line in path.read_text().splitlines():
+        if line.startswith("ds4-bench: prefill progress current="):
+            current = int(line.split()[3].split("=")[1])
+            completed[previous] = current
+            previous = current
+            continue
         if not line.startswith("ds4: Mamba tiers "):
             continue
         row = {
@@ -22,11 +29,14 @@ def summarize(path, frontier, windows):
             if layer in by_position[position]:
                 raise ValueError(f"{path}: repeated origin {position} layer {layer}")
             by_position[position][layer] = row
-    complete = {pos: rows for pos, rows in by_position.items() if set(rows) == set(range(40))}
-    last = sorted(complete)[-windows:]
-    if not last or last[-1] + complete[last[-1]][0]["rows"][0] != frontier:
-        raise ValueError(f"{path}: no complete observed window ending at {frontier}")
-    rows = [row for pos in last for row in complete[pos].values()]
+    if not completed:
+        completed = {pos: pos + rows[39]["rows"][0] for pos, rows in by_position.items() if 39 in rows}
+    last = sorted(pos for pos, end in completed.items() if end <= frontier)[-windows:]
+    if not last or completed[last[-1]] != frontier:
+        raise ValueError(f"{path}: no completed prefill window ending at {frontier}")
+    rows = [row for pos in last for row in by_position[pos].values()]
+    if not rows:
+        raise ValueError(f"{path}: no predictions available before routing near {frontier}")
 
     def totals(key):
         return [sum(column) for column in zip(*(row[key] for row in rows))]
@@ -35,12 +45,18 @@ def summarize(path, frontier, windows):
         return [value / len(last) for value in totals(key)]
 
     first, all_events = totals("events")
+    routed_per_token = rows[0]["events"][1] // rows[0]["rows"][0]
+    complete_near = sum(min(120, completed[pos] - pos) for pos in last) * routed_per_token * 40
+    complete_all = sum(completed[pos] - pos for pos in last) * routed_per_token * 40
     h2d, = totals("H2D")
     used, = totals("used")
     return {
         "frontier": frontier, "origins": last, "layers_per_origin": 40,
+        "layers_with_predictions_by_origin": {pos: len(by_position[pos]) for pos in last},
         "recall_first_120": dict(zip((32, 64, 90), (n / first for n in totals("recall")))),
         "recall_whole_chunk": dict(zip((32, 64, 90), (n / all_events for n in totals("all")))),
+        "usable_recall_first_120": dict(zip((32, 64, 90), (n / complete_near for n in totals("recall")))),
+        "usable_recall_whole_chunk": dict(zip((32, 64, 90), (n / complete_all for n in totals("all")))),
         "tiers_order": ["ready_vram", "runtime_ram", "page_cache_ram", "file_miss"],
         "mean_catalogue_counts": means("catalog"),
         "mean_top_counts": {k: means(f"top{k}") for k in (32, 64, 90)},

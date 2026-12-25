@@ -10,6 +10,20 @@ typedef struct {
 } qwen4_mamba_feature;
 
 typedef struct {
+    ds4_read_task task;
+    const float *weights;
+    uint8_t routes[Q4_HINT_HISTORY][Q4_HINT_ROUTES];
+    uint8_t visible[Q4_HINT_HISTORY], depth[Q4_HINT_CYCLES];
+    float features[Q4_HINT_CYCLES * 4 * Q4_HINT_EMBED];
+    uint8_t ranks[40][DS4_QWEN4_MAMBA_TOP];
+    int picks[40];
+    unsigned start, chunk, window, route_rows, mtp_rows;
+    uint64_t hint_budget;
+    double submitted, elapsed_ms;
+    bool ranked, classic, buffered_advice, valid;
+} qwen4_mamba_work;
+
+typedef struct {
     float *weights;
     ds4_gpu_tensor *routes;
     ds4_gpu_tensor *hidden;
@@ -23,6 +37,9 @@ typedef struct {
     uint8_t ranks[40][DS4_QWEN4_MAMBA_TOP];
     uint64_t remaining_hint_bytes;
     uint64_t advised_bytes;
+    ds4_read_queue prediction_queue;
+    qwen4_mamba_work *work;
+    bool pending, current, classic;
 } qwen4_mamba_observer;
 
 static void qwen4_mamba_reset(qwen4_mamba_observer *mamba) {
@@ -30,12 +47,14 @@ static void qwen4_mamba_reset(qwen4_mamba_observer *mamba) {
     memset(mamba->route_position, 0xff, sizeof(mamba->route_position));
     for (size_t i = 0; i < Q4_HINT_CYCLES; ++i) mamba->features[i].position = UINT32_MAX;
     mamba->capture_rows = 0;
-    mamba->ranked = false;
+    mamba->ranked = mamba->current = false;
     mamba->remaining_hint_bytes = mamba->advised_bytes = 0;
 }
 
 static void qwen4_mamba_free(qwen4_mamba_observer *mamba) {
     if (!mamba) return;
+    ds4_read_queue_stop(&mamba->prediction_queue);
+    free(mamba->work);
     ds4_gpu_tensor_free(mamba->routes);
     ds4_gpu_tensor_free(mamba->hidden);
     free(mamba->weights);
@@ -46,7 +65,7 @@ static qwen4_mamba_observer *qwen4_mamba_open(const char *path) {
     const uint64_t route_bytes = (uint64_t)Q4_HINT_HISTORY * Q4_HINT_ROUTES * sizeof(int32_t);
     const uint64_t hidden_bytes = (uint64_t)Q4_HINT_EMBED * sizeof(float);
     const uint64_t weights_bytes = (uint64_t)MAMBA_FLOATS * sizeof(float);
-    const uint64_t host_scratch = Q4_HINT_CYCLES * 4ull * hidden_bytes +
+    const uint64_t host_scratch = sizeof(qwen4_mamba_work) +
         Q4_HINT_MAX_QUERIES * (uint64_t)Q4_HINT_LOGITS * sizeof(float) + route_bytes;
     uint64_t host_available = 0, device_available = 0;
     if (!ds4_linux_nonmovable_memory(&host_available) ||
@@ -89,6 +108,8 @@ static qwen4_mamba_observer *qwen4_mamba_open(const char *path) {
         return NULL;
     }
     mamba->weights = weights;
+    mamba->classic = ds4_env_flag_enabled("DS4_QWEN4_MAMBA_TIERED", 0) &&
+        ds4_env_flag_enabled("DS4_QWEN4_MAMBA_CLASSIC", 0);
     mamba->routes = ds4_gpu_tensor_alloc((size_t)Q4_HINT_HISTORY * Q4_HINT_ROUTES * sizeof(int32_t));
     mamba->hidden = ds4_gpu_tensor_alloc(Q4_HINT_EMBED * sizeof(float));
     if (!mamba->routes || !mamba->hidden) {
@@ -184,11 +205,126 @@ static int qwen4_mamba_rank_cmp(const void *left, const void *right) {
     return (int)a->id - (int)b->id;
 }
 
+static void qwen4_mamba_order(qwen4_mamba_work *work, unsigned layer, const float scores[256]) {
+    work->picks[layer] = sample_argmax(scores, 256);
+    if (!work->ranked) return;
+    qwen4_mamba_rank ordered[256];
+    for (unsigned e = 0; e < 256; ++e) ordered[e] = (qwen4_mamba_rank){scores[e], e};
+    qsort(ordered, 256, sizeof(ordered[0]), qwen4_mamba_rank_cmp);
+    for (unsigned e = 0; e < DS4_QWEN4_MAMBA_TOP; ++e) work->ranks[layer][e] = ordered[e].id;
+}
+
+static void qwen4_mamba_score_classic(qwen4_mamba_work *work) {
+    float scores[40][256];
+    for (unsigned l = 0; l < 40; ++l)
+        for (unsigned e = 0; e < 256; ++e)
+            scores[l][e] = 16.0f * work->weights[MAMBA_PRIOR + l*256u + e];
+    for (unsigned j = 0; j < Q4_HINT_HISTORY; ++j) {
+        if (!work->visible[j]) continue;
+        const float age = (float)(Q4_HINT_HISTORY - 1u - j);
+        const float weight = exp2f(-age / 64.0f) + 2.0f * exp2f(-age / 4.0f);
+        for (unsigned l = 0; l < 40; ++l)
+            for (unsigned k = 0; k < 8; ++k)
+                scores[l][work->routes[j][l*8u+k]] += weight;
+    }
+    for (unsigned l = 0; l < 40; ++l) qwen4_mamba_order(work, l, scores[l]);
+}
+
+static bool qwen4_mamba_score_network(qwen4_mamba_work *work) {
+    const unsigned far = work->window > 120 ? 120 : work->window;
+    unsigned horizons[Q4_HINT_MAX_QUERIES] = {far / 4u, far / 2u, far * 3u / 4u, far};
+    unsigned queries = 4;
+    if (work->ranked) {
+        queries = (far + 7u) / 8u;
+        for (unsigned q = 0; q < queries; ++q) {
+            const unsigned end = (q + 1u) * 8u;
+            horizons[q] = end < far ? end : far;
+        }
+    } else if (work->window > 120) {
+        horizons[0] = 81;
+        horizons[1] = 96;
+        horizons[2] = 112;
+    }
+    float *logits = malloc((size_t)queries * Q4_HINT_LOGITS * sizeof(float));
+    if (!logits) return false;
+    bool ok = ds4_qwen4_mamba_score(work->weights, MAMBA_FLOATS, &work->routes[0][0],
+        work->visible, work->features, work->depth, horizons, queries, logits);
+    for (unsigned layer = 0; layer < 40 && ok; ++layer) {
+        float scores[256] = {0};
+        for (unsigned query = 0; query < queries; ++query) {
+            float weight = 1.0f;
+            if (work->ranked) {
+                unsigned length = horizons[query] - (query ? horizons[query - 1] : 0u);
+                /* Reuse late buckets without querying an untrained horizon. */
+                if (work->window > far && query + 4 >= queries)
+                    length += (work->window - far + 3u) / 4u;
+                weight = length / (1.0f + horizons[query] / 32.0f);
+            }
+            const float *row = logits + (query * 40 + layer) * 256;
+            float max = -INFINITY, norm = 0.0f, probability[256];
+            for (unsigned e = 0; e < 256; ++e) if (row[e] > max) max = row[e];
+            for (unsigned e = 0; e < 256; ++e) {
+                probability[e] = expf(row[e] - max);
+                norm += probability[e];
+            }
+            if (!(norm > 0) || !isfinite(norm)) {
+                ok = false;
+                break;
+            }
+            for (unsigned e = 0; e < 256; ++e) scores[e] += weight * probability[e] / norm;
+        }
+        if (ok) qwen4_mamba_order(work, layer, scores);
+    }
+    free(logits);
+    return ok;
+}
+
+static void qwen4_mamba_predict(void *unused, unsigned worker, void *payload) {
+    (void)unused;
+    (void)worker;
+    qwen4_mamba_work *work = payload;
+    const double started = now_sec();
+    if (work->classic) {
+        qwen4_mamba_score_classic(work);
+        work->valid = true;
+    } else {
+        work->valid = qwen4_mamba_score_network(work);
+    }
+    work->elapsed_ms = (now_sec() - started) * 1000.0;
+}
+
+static void qwen4_mamba_use(qwen4_mamba_observer *mamba, unsigned layer, bool asynchronous) {
+    const qwen4_mamba_work *work = mamba->work;
+    if (!work->valid) return;
+    mamba->ranked = work->ranked;
+    mamba->remaining_hint_bytes = work->buffered_advice ? work->hint_budget : 0;
+    memcpy(mamba->picks, work->picks, sizeof(mamba->picks));
+    if (work->ranked) memcpy(mamba->ranks, work->ranks, sizeof(mamba->ranks));
+    fprintf(stderr, "ds4: Mamba prefill start=%u rows=%u window=%u route_history=%u mtp_cycles=%u predict_ms=%.3f hint_bytes_cap=%" PRIu64 " policy=%s async=%u ready_layer=%u elapsed_ms=%.3f\n",
+            work->start, work->chunk, work->window, work->route_rows, work->mtp_rows,
+            work->elapsed_ms, work->hint_budget, work->classic ? "classic" : "mamba", asynchronous,
+            layer, (now_sec()-work->submitted)*1000.0);
+}
+
+static void qwen4_mamba_poll(qwen4_mamba_observer *mamba, unsigned layer) {
+    if (!mamba || !mamba->capture_rows || !mamba->pending || !mamba->current) return;
+    if (!ds4_read_queue_done(&mamba->prediction_queue, &mamba->work->task)) return;
+    mamba->pending = mamba->current = false;
+    qwen4_mamba_use(mamba, layer, true);
+}
+
 static void qwen4_mamba_select(qwen4_mamba_observer *mamba, const ds4_model *model,
         const ds4_weights *weights, const ds4_tokens *prompt, uint32_t start,
         uint32_t chunk, bool buffered_advice) {
     mamba->remaining_hint_bytes = mamba->advised_bytes = 0;
-    mamba->ranked = false;
+    mamba->ranked = mamba->current = false;
+    if (mamba->pending) {
+        if (!ds4_read_queue_done(&mamba->prediction_queue, &mamba->work->task)) {
+            fprintf(stderr, "ds4: Mamba prefill start=%u rows=%u skipped=busy-worker\n", start, chunk);
+            return;
+        }
+        mamba->pending = false;
+    }
     if (!start || chunk < 9) return;
     const bool ranked = ds4_env_flag_enabled("DS4_QWEN4_MAMBA_TIERED", 0);
     if (!ranked && buffered_advice && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_COLD_ONLY", 0)) {
@@ -200,88 +336,55 @@ static void qwen4_mamba_select(qwen4_mamba_observer *mamba, const ds4_model *mod
     }
     uint64_t host_available = 0;
     if (!ds4_linux_nonmovable_memory(&host_available)) return;
-    uint8_t routes[Q4_HINT_HISTORY][Q4_HINT_ROUTES] = {{0}};
-    uint8_t visible[Q4_HINT_HISTORY] = {0}, depth[Q4_HINT_CYCLES] = {0};
-    float *features = calloc(Q4_HINT_CYCLES * 4 * Q4_HINT_EMBED, sizeof(float));
-    float *logits = malloc((ranked ? Q4_HINT_MAX_QUERIES : 4) * Q4_HINT_LOGITS * sizeof(float));
-    if (!features || !logits) goto done;
-    unsigned route_rows = 0, mtp_rows = 0;
+    if (!mamba->work) mamba->work = malloc(sizeof(*mamba->work));
+    qwen4_mamba_work *work = mamba->work;
+    if (!work) return;
+    work->weights = mamba->weights;
+    work->start = start;
+    work->chunk = work->window = chunk;
+    work->ranked = ranked;
+    work->classic = mamba->classic;
+    work->buffered_advice = buffered_advice;
+    work->hint_budget = host_available / 256u;
+    work->route_rows = work->mtp_rows = 0;
+    work->submitted = now_sec();
+    memset(work->visible, 0, sizeof(work->visible));
+    memset(work->depth, 0, sizeof(work->depth));
     for (unsigned j = 0; j < Q4_HINT_HISTORY; ++j) {
         const unsigned lag = Q4_HINT_HISTORY - j;
         if (start < lag) continue;
         const uint32_t pos = start - lag;
         const unsigned slot = pos % Q4_HINT_HISTORY;
         if (mamba->route_position[slot] == pos) {
-            memcpy(routes[j], mamba->history[slot], Q4_HINT_ROUTES);
-            visible[j] = 1;
-            ++route_rows;
+            memcpy(work->routes[j], mamba->history[slot], Q4_HINT_ROUTES);
+            work->visible[j] = 1;
+            ++work->route_rows;
         }
-        if (lag > Q4_HINT_CYCLES) continue;
+        if (work->classic || lag > Q4_HINT_CYCLES) continue;
         const qwen4_mamba_feature *entry = &mamba->features[pos % Q4_HINT_CYCLES];
         if (entry->position != pos || entry->parent != prompt->v[pos + 1]) continue;
         const unsigned index = Q4_HINT_CYCLES - lag;
-        memcpy(features + index * 4 * Q4_HINT_EMBED, entry->hidden, sizeof(entry->hidden));
-        depth[index] = 1;
-        ++mtp_rows;
+        memcpy(work->features + index * 4 * Q4_HINT_EMBED, entry->hidden, sizeof(entry->hidden));
+        work->depth[index] = 1;
+        ++work->mtp_rows;
     }
-    if (!route_rows && !mtp_rows) goto done;
-    unsigned window = chunk;
+    if (!work->route_rows && !work->mtp_rows) return;
     const char *lookahead = getenv("DS4_QWEN4_MAMBA_LOOKAHEAD");
     if (lookahead && *lookahead) {
         char *end = NULL;
         const unsigned long cap = strtoul(lookahead, &end, 10);
-        if (!*end && cap >= 8 && cap < window) window = (unsigned)cap;
+        if (!*end && cap >= 8 && cap < work->window) work->window = (unsigned)cap;
     }
-    const unsigned far = window > 120 ? 120 : window;
-    unsigned horizons[Q4_HINT_MAX_QUERIES] = {far / 4u, far / 2u, far * 3u / 4u, far};
-    unsigned queries = 4;
-    if (ranked) {
-        queries = (far + 7u) / 8u;
-        for (unsigned q = 0; q < queries; ++q) {
-            const unsigned end = (q + 1u) * 8u;
-            horizons[q] = end < far ? end : far;
+    if (ranked && !work->classic && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_ASYNC", 0)) {
+        if ((ds4_read_queue_workers(&mamba->prediction_queue) ||
+             ds4_read_queue_start(&mamba->prediction_queue, 1, qwen4_mamba_predict, NULL)) &&
+             ds4_read_queue_submit(&mamba->prediction_queue, &work->task, work)) {
+            mamba->pending = mamba->current = true;
         }
-    } else if (window > 120) {
-        horizons[0] = 81;
-        horizons[1] = 96;
-        horizons[2] = 112;
+        return;
     }
-    const double started = now_sec();
-    if (!ds4_qwen4_mamba_score(mamba->weights, MAMBA_FLOATS, &routes[0][0], visible, features,
-                              depth, horizons, queries, logits)) goto done;
-    for (unsigned layer = 0; layer < 40; ++layer) {
-        float scores[256] = {0};
-        for (unsigned query = 0; query < queries; ++query) {
-            float weight = 1.0f;
-            if (ranked) {
-                unsigned length = horizons[query] - (query ? horizons[query - 1] : 0u);
-                /* A bounded tail proxy keeps several late buckets in play.
-                 * The forecaster itself never queries an untrained horizon. */
-                if (window > far && query + 4 >= queries) length += (window - far + 3u) / 4u;
-                weight = length / (1.0f + horizons[query] / 32.0f);
-            }
-            const float *row = logits + (query * 40 + layer) * 256;
-            float max = -INFINITY, norm = 0.0f;
-            for (unsigned e = 0; e < 256; ++e) if (row[e] > max) max = row[e];
-            for (unsigned e = 0; e < 256; ++e) norm += expf(row[e] - max);
-            if (!(norm > 0) || !isfinite(norm)) goto done;
-            for (unsigned e = 0; e < 256; ++e) scores[e] += weight * expf(row[e] - max) / norm;
-        }
-        mamba->picks[layer] = sample_argmax(scores, 256);
-        if (ranked) {
-            qwen4_mamba_rank ordered[256];
-            for (unsigned e = 0; e < 256; ++e) ordered[e] = (qwen4_mamba_rank){scores[e], e};
-            qsort(ordered, 256, sizeof(ordered[0]), qwen4_mamba_rank_cmp);
-            for (unsigned e = 0; e < DS4_QWEN4_MAMBA_TOP; ++e) mamba->ranks[layer][e] = ordered[e].id;
-        }
-    }
-    mamba->ranked = ranked;
-    mamba->remaining_hint_bytes = host_available / 256u;
-    fprintf(stderr, "ds4: Mamba prefill start=%u rows=%u window=%u route_history=%u mtp_cycles=%u predict_ms=%.3f hint_bytes_cap=%" PRIu64 "\n",
-            start, chunk, window, route_rows, mtp_rows, (now_sec()-started)*1000.0, mamba->remaining_hint_bytes);
-done:
-    free(logits);
-    free(features);
+    qwen4_mamba_predict(NULL, 0, work);
+    qwen4_mamba_use(mamba, 0, false);
 }
 
 static void qwen4_mamba_advise(qwen4_mamba_observer *mamba, const ds4_model *model,

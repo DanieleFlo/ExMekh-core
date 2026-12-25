@@ -211,6 +211,13 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ranked(const void *map, uint64_t size,
         char *end = NULL; const unsigned long n = strtoul(limit, &end, 10);
         if (*limit != '-' && end != limit && !*end) slots = std::min<unsigned long>(n, width/2u);
     }
+    unsigned transfer_top = DS4_QWEN4_MAMBA_TOP;
+    const char *top = getenv("DS4_QWEN4_MAMBA_TRANSFER_TOP");
+    if (top && *top) {
+        char *end = NULL; const unsigned long k = strtoul(top, &end, 10);
+        if (*top != '-' && end != top && !*end && k && k <= DS4_QWEN4_MAMBA_TOP)
+            transfer_top = (unsigned)k;
+    }
     const bool advise = slots && g_model_direct_fd < 0 && g_model_fd >= 0 &&
                         ds4_env_flag_enabled("DS4_QWEN4_MAMBA_READAHEAD", 0);
     const uint64_t blob = 2u*gb + db;
@@ -222,7 +229,7 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ranked(const void *map, uint64_t size,
         expert_reads_start() ? std::min(slots*3u, expert_read_workers) : 0u;
     cudaStream_t copy = expert_copy_stream;
     const bool pageable = expert_ram_is_pageable() || pages.page;
-    for (unsigned i = 0; i < DS4_QWEN4_MAMBA_TOP; ++i) {
+    for (unsigned i = 0; i < transfer_top; ++i) {
         const unsigned e = ranks[i];
         unsigned vram = 0, ram = 0;
         for (unsigned w = 0; w < 3; ++w) {

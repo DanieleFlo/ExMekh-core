@@ -61550,6 +61550,7 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
         /* Attention is already queued: fill the first bounded expert groups
          * while it runs, before the router's host readback dependency. */
 #if defined(__linux__)
+        if (ok && T > 8u) qwen4_mamba_poll(g->mamba, il);
         if (ok && T > 8u && il < 40 && g->mamba && g->mamba->capture_rows && g->mamba->ranked) {
             ok = ds4_gpu_qwen4_moe_prefill_ranked(m->map, m->size,
                 l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
@@ -61923,7 +61924,7 @@ static bool qwen4_graph_mtp_steps_inner(ds4_qwen4_gpu_graph *g, const ds4_model 
         g->R = last;
         ok = last && qwen4_graph_hc_mix(g, m, l->nextn_hc_head_norm, l->nextn_hc_head_down, l->nextn_hc_head_up, NULL, 1);
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
-        observed = ok && g->mamba &&
+        observed = ok && g->mamba && !g->mamba->classic &&
             ds4_gpu_tensor_copy(g->mamba->hidden, 0, g->mixed, 0, emb_bytes);
 #endif
         ok = ok && (gathered ? ds4_gpu_qwen4_matmul_q8_0_weights_tensor(g->logits, g->draft_head, (uint32_t)w->output->dim[0],
@@ -82325,6 +82326,9 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             }
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
             if (mamba) {
+                if (mamba->pending && mamba->current)
+                    fprintf(stderr, "ds4: Mamba prefill start=%d rows=%u skipped=deadline\n", i, chunk);
+                mamba->current = false;
                 qwen4_mamba_commit(mamba, (uint32_t)i + chunk);
                 if (mamba->advised_bytes)
                     fprintf(stderr, "ds4: Mamba buffered read-ahead advice bytes=%" PRIu64 "\n",
@@ -82343,7 +82347,10 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
         s->qwen4_graph.vis_span_count = 0;
         s->qwen4_graph.dump_prompt_rows = false;
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
-        if (mamba) mamba->capture_rows = 0;
+        if (mamba) {
+            mamba->capture_rows = 0;
+            mamba->current = false;
+        }
 #endif
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
         qwen4_ple_discard(s->qwen4_graph.ple_prefetch);
