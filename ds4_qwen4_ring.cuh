@@ -12,6 +12,7 @@ struct ring_ahead_state {
     uint8_t ranks[DS4_QWEN4_MAMBA_TOP] = {};
     std::vector<const char *> pointers;
     std::vector<uint64_t> copied;
+    std::vector<unsigned> staged_slot;
 };
 static ring_ahead_state ring_ahead;
 static cudaEvent_t ring_ranked_ready;
@@ -171,8 +172,8 @@ failed:
     return 0;
 }
 
-/* Extra slots are carved out of the suffix of buffer zero. Demand never
- * touches that suffix, and both prior consumers fence its next reuse. */
+/* Extra slots start in the suffix of buffer zero. The actual route
+ * keeps used candidates live and makes unrouted slots available again. */
 extern "C" int ds4_gpu_qwen4_moe_prefill_ranked(const void *map, uint64_t size,
         uint64_t go, uint64_t uo, uint64_t down, uint32_t gu_type, uint32_t down_type,
         uint32_t NE, uint32_t T, uint32_t E, uint32_t F,
@@ -199,6 +200,7 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ranked(const void *map, uint64_t size,
     std::copy(ranks, ranks+DS4_QWEN4_MAMBA_TOP, ring_ahead.ranks);
     ring_ahead.pointers.assign((uint64_t)NE*3u, nullptr);
     ring_ahead.copied.assign(NE, 0);
+    ring_ahead.staged_slot.assign(NE, width);
     ring_ahead.active = true;
     unsigned staging = 0;
     /* The default reserves a fraction of the existing runtime staging pool.
@@ -276,6 +278,7 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ranked(const void *map, uint64_t size,
             ring_ahead.pointers[(uint64_t)w*NE+e] = dst;
             ring_ahead.copied[e] += bytes[w];
         }
+        ring_ahead.staged_slot[e] = width-1u-staging;
         ++staging;
     }
     if (staging && ((pageable && !transfer_batch_end()) ||
@@ -394,8 +397,15 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
         std::equal(offsets, offsets+3, ring_ahead.offsets) && std::equal(bytes, bytes+3, ring_ahead.bytes);
     if (ring_ahead.active && !ahead && !ring_ahead_clear()) return 0;
     const bool ranked = ahead && ring_ahead.ranked;
-    const unsigned demand_width = ranked ? width-ring_ahead.reserved : width;
+    std::vector<unsigned> ranked_buffer0_slots;
     if (ranked) {
+        std::vector<unsigned char> live(width, 0);
+        for (unsigned e = 0; e < NE; ++e) {
+            const unsigned slot = ring_ahead.staged_slot[e];
+            if (uses[e] > 0 && slot < width) live[slot] = 1;
+        }
+        for (unsigned slot = 0; slot < width; ++slot)
+            if (!live[slot]) ranked_buffer0_slots.push_back(slot);
         for (auto &read : expert_read_requests)
             if (read.active && read.speculative && ds4_read_queue_done(&expert_reads, &read.task))
                 (void)expert_read_publish(&read);
@@ -426,6 +436,8 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
                     }
                 }
             }
+            const unsigned demand_width = ranked && ranges.size()%2u == 0
+                ? (unsigned)ranked_buffer0_slots.size() : width;
             if (need_stage && misses >= demand_width) {
                 ranges.push_back({start, e});
                 start = e;
@@ -486,7 +498,8 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
                 if (!(ranked && staged) && !expert_cache_get(map, off, bytes[w], copy, &cached)) goto ring_done;
                 char *dst = NULL;
                 if (!cached && !staged) {
-                    const unsigned slot_idx = ahead && !ranked ? (e - first) : stage_slot++;
+                    unsigned slot_idx = ahead && !ranked ? (e - first) : stage_slot++;
+                    if (ranked && buffer == 0u) slot_idx = ranked_buffer0_slots[slot_idx];
                     dst = base + projection_offset + (uint64_t)slot_idx * bytes[w];
                     if (!expert_transfer(map, off, bytes[w], dst, copy)) goto ring_done;
                 }

@@ -76,6 +76,7 @@ typedef struct {
     bool cuda_tensor_parallel;
     bool show_output;
     bool teacher_forced_decode;
+    bool gen_final_only;
     bool mtp;
     bool mtp_auto;
     bool qwen4_35b_mtp_experimental;
@@ -356,6 +357,8 @@ static bench_config parse_options(int argc, char **argv) {
             c.step_mul = parse_double_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--gen-tokens") || !strcmp(arg, "--tokens") || !strcmp(arg, "-n")) {
             c.gen_tokens = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--gen-final-only")) {
+            c.gen_final_only = true;
         } else if (!strcmp(arg, "--repetitions")) {
             c.repetitions = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--csv")) {
@@ -1001,8 +1004,9 @@ int main(int argc, char **argv) {
             break;
         }
 
+        const int generation_goal = cfg.gen_final_only && frontier < cfg.ctx_max ? 0 : cfg.gen_tokens;
         const bool need_restore_after_generation =
-            cfg.gen_tokens > 0 && frontier < cfg.ctx_max;
+            generation_goal > 0 && frontier < cfg.ctx_max;
         bool have_snapshot = false;
         if (need_restore_after_generation && !distributed &&
             getenv("DS4_BENCH_DISABLE_SNAPSHOT") == NULL) {
@@ -1043,10 +1047,10 @@ int main(int argc, char **argv) {
         int gen_done = 0;
         const bool capture_generated_tokens =
             cfg.show_output || cfg.dump_frontier_logits_dir != NULL;
-        int *gen_token_buf = capture_generated_tokens && cfg.gen_tokens > 0
-            ? malloc((size_t)cfg.gen_tokens * sizeof(gen_token_buf[0]))
+        int *gen_token_buf = capture_generated_tokens && generation_goal > 0
+            ? malloc((size_t)generation_goal * sizeof(gen_token_buf[0]))
             : NULL;
-        if (capture_generated_tokens && cfg.gen_tokens > 0 && !gen_token_buf) {
+        if (capture_generated_tokens && generation_goal > 0 && !gen_token_buf) {
             fprintf(stderr, "ds4-bench: out of memory capturing generated tokens\n");
             rc = 1;
             break;
@@ -1076,7 +1080,7 @@ int main(int argc, char **argv) {
             cuda_profile_tokens = 0;
         }
         bool generation_stop = false;
-        while (gen_done < cfg.gen_tokens && !generation_stop) {
+        while (gen_done < generation_goal && !generation_stop) {
             if (ds4_session_pos(session) + 1 >= ds4_session_ctx(session)) {
                 fprintf(stderr, "ds4-bench: generation would exceed allocated context at frontier %d\n", frontier);
                 rc = 1;
@@ -1105,21 +1109,21 @@ int main(int argc, char **argv) {
                  * compare the same workload. Keep DSpark's existing policy. */
                 if (cfg.qwen4_35b_mtp_experimental) {
                     ntok = ds4_session_eval_speculative_argmax_ignoring_eos(
-                        session, token, cfg.gen_tokens - gen_done, eos, DS4_THINK_HIGH,
+                        session, token, generation_goal - gen_done, eos, DS4_THINK_HIGH,
                         toks, (int)(sizeof(toks) / sizeof(toks[0])), err, sizeof(err));
                 } else if (qwen_support) {
                     uint64_t rng = 0; int next_token = -1;
                     ntok = ds4_session_eval_speculative_constrained_sample(
-                        session, token, 0, 0, 1, 0, &rng, cfg.gen_tokens - gen_done, -1,
+                        session, token, 0, 0, 1, 0, &rng, generation_goal - gen_done, -1,
                         toks, (int)(sizeof(toks)/sizeof(toks[0])), &next_token,
                         bench_qwen_non_eos, (void *)&eos, err, sizeof(err));
                 } else if (cfg.mtp)
                     ntok = ds4_session_eval_speculative_argmax_ignoring_eos(
-                        session, token, cfg.gen_tokens - gen_done, eos, DS4_THINK_HIGH,
+                        session, token, generation_goal - gen_done, eos, DS4_THINK_HIGH,
                         toks, (int)(sizeof(toks) / sizeof(toks[0])), err, sizeof(err));
                 else
                     ntok = ds4_session_eval_speculative_argmax(
-                        session, token, cfg.gen_tokens - gen_done, eos,
+                        session, token, generation_goal - gen_done, eos,
                         toks, (int)(sizeof(toks) / sizeof(toks[0])), err, sizeof(err));
                 if (getenv("DS4_BENCH_SPEC_TRACE") && ntok > 0 && ntok < 17) {
                     static double call_ms[17];
@@ -1163,7 +1167,7 @@ int main(int argc, char **argv) {
 #endif
             const double token_t1 = bench_now_sec();
             int cycle_tokens = 0;
-            for (int j = 0; j < ntok && gen_done < cfg.gen_tokens; j++) {
+            for (int j = 0; j < ntok && gen_done < generation_goal; j++) {
                 if (toks[j] == eos) {
                     generation_stop = true;
                     break;
