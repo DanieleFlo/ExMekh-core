@@ -1,6 +1,6 @@
 # Qwen4-35B Q8_0 · Inferenza CUDA con MTP e previsione degli esperti Mamba-2 SSD-L
 
-24 dicembre 2026 · Piano di lavoro su `codex/qwen4-mamba-ssd-inference` da `main@6f34a9257653c72442738d297c3fe343f7d28501`. La nuova inferenza e i task live sono **NOT_VERIFIED_ON_HARDWARE**. [Misura preliminare riproducibile su CPU, da +1 a +512](../performance/qwen4-35b/mamba-ssd-orizzonti-20261224.md). [Registro dell’implementazione e delle prove](../performance/qwen4-35b/mamba-ssd-runtime-qualification.md).
+24 dicembre 2026 · Piano di lavoro su `codex/qwen4-mamba-ssd-inference` da `main@6f34a9257653c72442738d297c3fe343f7d28501`. La nuova inferenza e i task live sono **NOT_VERIFIED_ON_HARDWARE**. [Misura preliminare riproducibile su CPU, da +1 a +512](../performance/qwen4-35b/mamba-ssd-orizzonti-20261224.md). [Registro dell’implementazione e delle prove](../performance/qwen4-35b/mamba-ssd-runtime-qualification.md). La [qualifica gerarchica](../performance/qwen4-35b/mamba-ssd-hierarchical-prefetch.md) copre i contesti 128K e 256K, i due budget VRAM, la previsione asincrona e la misura GPU del predittore.
 
 ## 1. Decisione da prendere
 

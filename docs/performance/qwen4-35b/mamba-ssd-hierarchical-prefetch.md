@@ -98,3 +98,118 @@ Confronto con quattro bracci mirati. B è MTP senza ranking. K usa prior e recen
 Il riferimento sincrono C dopo il fix del ring raggiunge 131.072 token con 191,94 token/s contro 187,54 di B nello screening separato. Nei quattro chunk finali la recall condizionata e utilizzabile coincide, 82,58 / 93,67 / 96,82% per top-32/64/90. Il catalogo di 10.240 esperti nei punti di consumo conta in media 4.440 in VRAM, 5.663,5 nella page cache RAM e 136,5 con almeno una parte da file assente in Linux. Nei 3.600 top-90 medi, 3.141,75 sono pronti in VRAM e 458,25 sono in RAM. Per top-32 1.279,25 su 1.280 risultano già pronti in VRAM al momento della route. Questi sono conteggi per strato prima della domanda, con slot transitori pronti inclusi. Lo stesso slot fisico può servire più strati successivi. La copia speculativa degli stessi quattro chunk ammonta a 2.673.868.800 byte, dei quali 2.085.617.664 corrispondono a route effettive. Raw `.test-tmp/qwen4-mamba/L5-long-final.GNqekO/C-sync-128-tiers.json`. La prova sincrona si ferma dopo questa frontiera per dare priorità ai due budget completi con il worker.
 
 Il worker P usa la stessa aggregazione Mamba di S. Fase 0 prepara una copia privata dei route ID e delle feature già committate. Embedding, n-grammi e PLE possono partire subito. Dopo l'invio del calcolo di attenzione/GDN di ogni strato, il thread di inferenza legge lo stato della coda senza attendere la fine del job. Gli strati che arrivano prima della pubblicazione mantengono il demand path. Il risultato è valido solo nel chunk che l'ha originato. Il tempo CPU rimane misurabile anche quando è nascosto. Il modo K calcola il prior con peso 16 e la recency come due decadimenti con emivita 64 e 4 token, senza vettori NextN. Il modo P32 usa lo stesso ranking di P con ammissione limitata ai primi 32, lasciando intatte le misure top-64 e top-90. I binari e il comando del confronto sono in `.test-tmp/qwen4-mamba/L7-overlap-qualification.u7qtZM`.
+
+### Confronto di informazione, scadenze e ammissione
+
+Gate Q8 sparse a 2049 token, chunk 256 e quota esperti 6927 MiB. Tutti i bracci coincidono con A sui 248.320 logit dopo prefill e dopo 64 token, e sui 64 ID. La sorgente dei candidati è l'unica differenza fra K e S. P usa l'identico ranking di S con pubblicazione asincrona. P32 riduce l'ammissione alle copie conservando la stessa graduatoria osservata. Misure per singolo processo, initial page cache non pareggiata. La recall è condizionata alla disponibilità del ranking e P/P32 saltano i sette strati zero.
+
+| Modalità | Prefill token/s | Decode token/s | Recall@32/64/90 nei primi 120 | H2D predittivi, GB | H2D di esperti poi richiesti, GB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| B, domanda | 79,50 | 11,70 | — | — | — |
+| K, prior e recency | 78,32 | 11,94 | 82,65 / 93,20 / 96,06% | 4,68 | 3,85 |
+| S, Mamba sincrona | 78,04 | 12,44 | 81,28 / 92,90 / 96,53% | 4,68 | 3,79 |
+| P, Mamba asincrona | 77,44 | 12,11 | 81,42 / 92,99 / 96,56% | 4,56 | 3,68 |
+| P32, Mamba asincrona con ammissione top-32 | 76,66 | 11,49 | 81,42 / 92,99 / 96,56% | 3,39 | 2,82 |
+
+P pubblica allo strato 1 in ognuna delle sette origini, dopo l'avvio di embedding/PLE e dello strato zero. Il calcolo dura tipicamente circa 30 ms, il primo consumo arriva a 74–100 ms per le prime quattro origini. Il thread non aspetta la previsione. I valori mostrano il confine del beneficio: il classico anticipa più byte realmente richiesti a parità di byte consigliati rispetto a S, e la recall@90 maggiore di Mamba riguarda anche esperti già residenti. Ridurre l'ammissione abbatte del 25,7% i byte speculativi di P, senza un miglioramento del tempo del singolo giro. Una copia predittiva che rimpiazza una copia inevitabile conta solo per il servizio esposto che riesce a nascondere.
+
+Per P e P32 l'aggregatore espone anche la recall utilizzabile sull'insieme degli strati, dando zero dove il ranking non arriva in tempo. Le istantanee di VRAM e RAM riportano l'insieme dei soli strati osservati e il loro numero. Log grezzi, hash, input e `gate.txt` in `.test-tmp/qwen4-mamba/L7-overlap-qualification.u7qtZM`.
+
+Sulle quattro origini finali del gate, la recall effettivamente utilizzabile di P, contando come assenti i quattro strati zero, è 79,47 / 90,90 / 94,25%. Quella condizionata alla consegna è 81,50 / 93,23 / 96,67%. Il classico K pubblica subito e misura 82,65 / 93,39 / 96,16% sulle stesse origini. Nel confronto di sola classifica il vincitore cambia con K. Nel confronto operativo contano anche la consegna e la residenza di ciascun candidato.
+
+Coppia HTTP reale S/P sull'inventario, con shard freddi verificati e successiva esecuzione su processo caldo. Tutte e quattro le esecuzioni scrivono il file verificato. S misura 44,612 / 30,348 s e P 45,015 / 30,126 s. Con il worker la prima previsione utile diventa disponibile fra gli strati 1 e 3. In entrambi i bracci entrano 50 cicli MTP. S registra 10.489.364.480 byte H2D di cui 7.036.731.392 poi instradati. P registra 10.116.136.960 byte H2D di cui 6.838.419.456 poi instradati. Il calcolo viene sovrapposto, ma questi singoli campioni non stabiliscono un vantaggio end-to-end. Raw in `.test-tmp/qwen4-mamba/L7-overlap-qualification.u7qtZM/S-P/report.json`.
+
+Il calcolo parte dal primo snapshot disponibile delle route committate. Per farlo partire ancora prima senza cambiare ingressi, la finestra utile è fra il readback dell'ultimo router e la chiusura del chunk precedente. `ds4_qwen4_cuda.cuh:route_read` esporta già gli ID che il ring usa per preparare i miss. Il percorso corrente raccoglie la propria history dopo il MoE. Riusare il readback esistente richiederebbe una copia privata della history con pubblicazione condizionata al commit del chunk. Una previsione pubblicata prima del commit potrebbe sopravvivere a un annullamento o a un errore, quindi il worker misura l'overlap a partire da route osservate e già committate.
+
+Coppia HTTP K/P con lo stesso limite di 90 candidati e con ordine inverso rispetto a S/P. Nel live K chiude con 44,695 / 30,265 s e P con 44,910 / 30,089 s, freddo Linux e caldo. I quattro esiti e i conteggi token sono identici. Da avvio al primo argomento tool 22,463 / 22,574 s. K anticipa 9.523.429.376 byte H2D e ne usa 7.053.443.072. P anticipa 10.100.539.392 byte H2D e ne usa 6.833.963.008. Il trasferimento predittivo inutilizzato aumenta da 2,470 a 3,267 GB. Per questo caso, la rimozione dell'attesa CPU porta i tempi di P vicino al classico e non ottiene una vittoria appaiata sia a freddo sia a caldo. Dati `.test-tmp/qwen4-mamba/L8-matched-long.6HkNRe/K-P/report.json`.
+
+Nella coppia separata K/P32, 45,045 / 30,112 s per K e 44,543 / 30,237 s per P32, con H2D predittivi di 9,490 / 5,377 GB. Questa coppia varia sia il modello di previsione sia la soglia di ammissione; l'H2D dimostra la riduzione del lavoro speculativo, mentre le differenze di tempo non isolano la precisione della rete.
+
+Ablation offline sulla medesima coorte di 16 risposte. La rete viene interrogata sia a 15 blocchi sia a tutti i 120 orizzonti, su input identici con alternanza dell'ordine. Si aggregano massa e sconto corrispondenti a W=512. Il tempo mediano sale da 28,254 a 31,329 ms. Recall@32/64/90 nei primi 120 di 68,658 / 85,031 / 91,678% con 15 query e 68,650 / 85,045 / 91,673% con 120. Nel modello esplicito di 108 esperti residenti per strato e cinque trasferimenti candidati a strato, entrambe coprono il 10,953% dei miss distinti vicini. Per +121…512, 7,251% e 7,256%. Il classico copre 6,162% e 4,871%. Questi sono controfattuali con residenza da prior ed eventi effettivi dello shard, prima dei vincoli temporali hardware. L'evidenza distingue precisione di ranking dal costo del runtime. Comando e raw in `.test-tmp/qwen4-mamba/L1-kernel.80Tur6/{dense-horizon.py,dense-horizon.log}`.
+
+### Frontiera asincrona a 131.072, quota automatica
+
+Prefill 196,33 token/s. I riferimenti a blocchi uguali sono 191,94 con Mamba sincrona e 187,54 con il solo MTP disponibile. Differenze rispettivamente +2,29% e +4,69%, con un passaggio per profilo e pagine iniziali non controllate. Delle 63 origini Mamba del primo intervallo, 47 sono pronte allo strato zero. Mediana CPU 26,226 ms, mediana fra preparazione e pubblicazione 28,347 ms. Negli ultimi quattro chunk 158 strati su 160 hanno una previsione utilizzabile e le copie predisposte sono pronte al router in tutti i 158 casi. La recall utilizzabile nei primi +120 è 81,61 / 92,54 / 95,63%. Condizionata alla pubblicazione 82,65 / 93,71 / 96,84%. H2D 2.640.445.440 byte, poi instradati 2.062.221.312.
+
+Il chunk 129024–131072 ha tutti i 40 strati osservati. Conta 4.440 esperti interi pronti in VRAM, 5.677 in RAM e 123 con miss su file nel catalogo da 10.240. Fra i top-90 per strato, 3.180 su 3.600 sono in VRAM e 420 in RAM, inclusa la page cache. Nessuno richiede un file non residente. I top-32 risultano tutti pronti sul device e i top-64 contano 2.482 in VRAM e 78 in RAM su 2.560. I conteggi sommano campioni per strato alla relativa route e includono lo staging pronto. Gli slot temporanei possono essere riusati in strati diversi. Dati `.test-tmp/qwen4-mamba/L8-matched-long.6HkNRe/P-auto-128-{tiers,final-chunk}.json`.
+
+Controllo di attribuzione. Le 63 valutazioni sincrone occupano 1,567 s CPU complessivi, quelle asincrone 1,728 s CPU. I callback arrivano a 681,278 e 666,190 s, un divario di 15,088 s. La rimozione dell'attesa della rete può spiegare al massimo il suo contributo sincrono a parità di resto. I due giri differiscono anche nello stato effettivo delle pagine e nelle copie emesse prima o dopo la route. La coppia live non ha confermato una riduzione stabile del tempo. Il criterio di scelta deve premiare byte mancanti e pronti entro la scadenza, sottraendo previsione esposta, contesa e copie aggiuntive, oltre a pubblicare la recall.
+
+## Candidato GPU per il predittore
+
+Il pacchetto contiene 12.417.129 parametri FP32, circa 47,4 MiB di pesi. Aggiungere workspace e pool di CUDA Graph alla misurazione di VRAM. Il confronto GPU usa gli stessi ingressi causali, pesi e blocchi di query dell'oracle nativo. Il modello di training `routing120/models.py` (SHA-256 `bf3ee386a92dd6938bcf4a48b731b370b63dae01622caf1fbd21e558d1f666fd`) implementa 26 patch, quattro blocchi SSD e 15 passi della testa GRU. La [decomposizione SSD](https://arxiv.org/abs/2405.21060) e la [fusione Triton di PyTorch](https://pytorch.org/blog/accelerating-mamba2-with-kernel-fusion/) indicano come accorpare lavoro GPU. Per questo batch singolo e le sue matrici piccole, misurare prima PyTorch/cuBLAS FP32, eager e con CUDA Graph. Il confronto usa input pinned, stream e un buffer di output di 90 ID per strato. Eventi CUDA e wall clock hanno confini distinti. [Semantica CUDA di PyTorch](https://docs.pytorch.org/docs/2.16/notes/cuda.html) · [Guida NVIDIA ai CUDA Graph](https://docs.nvidia.com/dl-cuda-graph/latest/cuda-graph-basics/cuda-graph.html).
+
+Alle fonti del gate target si aggiunge `third_party/pytorch/NOTICE` per la catena locale e l'oracle PyTorch originale. Il CUDA Q8_0 di ExMekh `e6f8187c:ds4_qwen4_cuda.cuh:matrix_dispatch` usa il device anche per l'inferenza vera. Anche un grafo piccolo può interferire con calcolo, bandwidth e staging sulla stessa 3090. Provare uno stream a priorità bassa con pressione riproducibile. Una GEMM di pressione non è il modello Qwen e il suo risultato non viene usato come benchmark end-to-end. Prima di un port nativo in produzione occorre misurare l'overlap reale con le timeline del target e contabilizzare la VRAM nel piano. Il confronto CUDA conserva i gate numerici del predittore e separa le misure di rank dall'accuratezza dei logit.
+
+Il secondo candidato CUDA applica la stessa algebra già verificata nel port CPU. Proietta 26 patch di route dopo la normalizzazione indipendente, con bias moltiplicato per la frazione visibile. Esegue il ramo MTP solo sulle 51 posizioni che possono avere feature, poi reinserisce padding e maschera. Mantiene i quattro blocchi SSD, l'accumulo FP32 e la testa GRU originali. Verrà confrontato nello stesso harness con la forma training e il port nativo.
+
+## Contesti reali e due budget
+
+Il primo intervallo è il prefill da zero a 131.072 token. Il secondo aggiunge 131.072 token fino a 262.144 sulla stessa sessione. Le prove sono eseguite una volta per profilo, con lo stesso testo e chunk 2048. L'inventario live copre a parte latenza e stato Linux a freddo. I CSV della matrice lunga non controllano la cache iniziale Linux o Windows. I risultati con MTP abilitato e senza predizione sono rilevati nel prefill di riferimento B. A 128K quel prefill non esegue ancora MTP, come avviene in P durante un prompt interamente noto.
+
+| Modalità | Quota stable iniziale su 41 layer, esperti interi | Prefill 0→128K, token/s | Prefill 128K→256K, token/s | Decode a 256K, token/s |
+| --- | ---: | ---: | ---: | ---: |
+| A, target-only | 4.600 | 198,48 | 101,26 | 25,27 |
+| B, MTP disponibile | 4.346 | 187,54 | 102,30 | — |
+| S, Mamba sincrona | 4.346 | 191,94 | — | — |
+| P, Mamba asincrona con budget automatico | 4.346 | 196,33 | 99,70 | 16,35 |
+| P, Mamba asincrona con limite 10.390 MiB | 3.239 | 174,47 | 94,93 | 12,44 |
+
+I due limiti di P e il controllo A coincidono bit per bit sui logit alle due frontiere e sui logit dopo 64 token. Tutti gli ID generati coincidono. A 256K la variante automatica impiega il 2,61% di throughput in meno rispetto a B sul solo secondo intervallo. La quota più bassa comporta 1.271,56 GB H2D di esperti accumulati nel giro contro 900,90 GB di P automatico. La quota più bassa usa fra l'87,88% e l'88,09% dei byte anticipati, rispetto a 75,63% e 73,86%. Anche una frazione utile più alta può corrispondere a più domanda esposta se la memoria locale ospita meno pesi.
+
+### Recall osservata sui quattro chunk finali
+
+Recall utilizzabile nei primi +120 token di ciascuna finestra, sui 40 strati, contando come assenti i ranking che arrivano dopo il router. Le percentuali appartengono al testo del benchmark e non sono estrapolate ai task live. Le quote P differiscono in residenza, non nel modello di previsione.
+
+| Contesto | Quota | Recall@32 | Recall@64 | Recall@90 |
+| ---: | --- | ---: | ---: | ---: |
+| 131.072 | Auto | 81,61% | 92,54% | 95,63% |
+| 131.072 | 10.390 MiB | 81,61% | 92,54% | 95,63% |
+| 262.144 | Auto | 83,56% | 93,00% | 95,65% |
+| 262.144 | 10.390 MiB | 83,57% | 93,00% | 95,65% |
+
+### Esperti interi nel chunk finale
+
+Le celle elenco VRAM, RAM runtime, page cache Linux in RAM e miss su file nell'ordine. Si richiede la disponibilità di tutte e tre le proiezioni Q8. Le letture in volo non contano come pronte. Il conteggio somma le posizioni in cui ogni strato osservato raggiunge il router e include staging temporaneo già pronto. Un miss su file non prova una lettura fisica SSD con WSL. Alla quota bassa 256K il worker pubblica dallo strato 1, dunque sono osservati 39 strati e 9.984 esperti. Tutti gli altri campioni finali coprono 40 strati, per 10.240 esperti ciascuno.
+
+| Contesto e quota | Catalogo osservato | Top-32 | Top-64 | Top-90 |
+| --- | --- | --- | --- | --- |
+| 128K, auto | 4.440 / 3 / 5.674 / 123 | 1.280 / 0 / 0 / 0 | 2.482 / 0 / 78 / 0 | 3.180 / 1 / 419 / 0 |
+| 128K, 10.390 MiB | 3.360 / 2 / 6.358 / 520 | 1.280 / 0 / 0 / 0 | 2.327 / 0 / 233 / 0 | 2.779 / 0 / 821 / 0 |
+| 256K, auto | 4.504 / 382 / 4.649 / 705 | 1.280 / 0 / 0 / 0 | 2.482 / 22 / 56 / 0 | 3.190 / 77 / 333 / 0 |
+| 256K, 10.390 MiB | 3.368 / 5.241 / 99 / 1.276 | 1.239 / 9 / 0 / 0 | 2.152 / 342 / 2 / 0 | 2.626 / 872 / 12 / 0 |
+
+I risultati `P-auto-tiers.json` e `P-lower-tiers.json` riassumono quattro chunk. `read-results.py` riporta anche il chunk finale, il confronto dei logit separati e i CSV, in `.test-tmp/qwen4-mamba/L8-matched-long.6HkNRe`.
+
+Sulla coppia live K/P si può confrontare la classifica sui medesimi 618 strati osservati, abbinando richiesta, origine e strato. Nei primi +120 token osservabili per chunk, K misura 51,59 / 71,14 / 81,28% e P 44,62 / 64,71 / 75,62%. Si tratta dello stesso inventario e dei medesimi argomenti tool. Qui la rete addestrata sui dati del laboratorio perde anche in recall alla singola fase. Questo spiega parte del risultato prima di considerare overhead e mostra che la stima del dominio va fatta a runtime. Le metriche dei benchmark testuali lunghi non sono una valida proxy di accuratezza per gli append di tool.
+
+## Misura CUDA FP32 del predittore sulla RTX 3090
+
+Python del laboratorio, PyTorch 2.14.1+cu130, runtime CUDA 13.0 e SM 8.6. Sedici MiB circa di riduzione nella memoria riservata PyTorch passando dalla forma training al grafo compatto. Il costo upload e download è incluso nella latenza a parete. Il payload per origine è 900.309 byte pinned in ingresso e 3.600 ID compressi in un byte in uscita. Le librerie CPU usano il port per patch già qualificato. Per la CPU il cronometro misura solo i logit, che è un confronto conservativo rispetto al ritorno del ranking da GPU.
+
+| Con storico pieno, una feature MTP per ciclo | CPU port, logit | GPU eager, end-to-end | GPU Graph, calcolo | GPU Graph, end-to-end |
+| --- | ---: | ---: | ---: | ---: |
+| Forma training | 27,04 ms | 7,31 ms | 1,78 ms | 2,18 ms |
+| Input compatto | 27,56 ms | 7,62 ms | 1,71 ms | 2,13 ms |
+
+Il grafo compatto occupa 65,86 MiB di picco allocato e 114 MiB riservati in PyTorch, inclusi i 47,41 MiB di pesi. La differenza di memoria libera device misurata dopo l'inizializzazione CUDA è 188 MiB. La forma training misura 77,25 MiB allocati, 132 MiB riservati e 204 MiB di differenza device. La cattura separata costa 11,30 ms con input compatto e 7,96 ms con forma training. I sei casi, inclusi L=0 e storia piena con profondità 0/1/4, danno gli stessi insiemi top-32, top-64 e top-90 del riferimento nativo. Il massimo errore assoluto del grafo compatto è 2,861 × 10⁻⁶ e della forma training 3,815 × 10⁻⁶. Eager e CUDA Graph danno gli stessi ID ordinati.
+
+Con otto GEMM FP16 4096² in parallelo su stream ad alta priorità, la latenza mediana end-to-end del grafo compatto passa a 13,48 ms. La misura di controllo delle GEMM medie è 15,36 ms senza previsione e 15,14 ms con previsione attiva. Le due serie non stabiliscono un vantaggio per il lavoro concorrente. Il test applica pressione sintetica per osservare quanto la previsione su GPU può essere rinviata. Raw in `.test-tmp/qwen4-mamba/L9-gpu-{forecast.OywqGu,compact.C9i5I3}/metrics.json`. Questo prototipo CUDA non è collegato al dispatcher di produzione.
+
+## Comandi, memoria e limiti della qualifica
+
+Riferimento lungo primo: `ds4-bench --cuda -m "$MODEL" --prompt-file speed-bench/promessi_sposi.txt --ctx-start 131072 --ctx-max 262144 --step-incr 131072 --ctx-alloc 262208 --prefill-chunk 2048 --gen-tokens 0 --repetitions 1 --qwen4-35b-mtp-experimental`. Il profilo base proviene da `config/qwen4-35b-cuda-standard.env`. Per le prove P usare `DS4_QWEN4_MAMBA_PACK` col pack SSD-L, `DS4_QWEN4_MAMBA_TIERED=1`, `DS4_QWEN4_MAMBA_ASYNC=1`, `DS4_QWEN4_MAMBA_TIER_STATS=1`, `DS4_QWEN4_MAMBA_LOOKAHEAD=512` e `DS4_QWEN4_MAMBA_READAHEAD=1`. I comandi completi sono nei `run.sh` di L3, L5, L7, L8 e L9. Le fasi non sovrappongono benchmark CUDA differenti, eccetto il caso esplicito di contesa. Cache Linux fredda verificata per gli inventari. Tutte le prove lunghe usano i GGUF esistenti, senza copie.
+
+La revisione candidata rimane ad attivazione esplicita sul branch `codex/qwen4-mamba-ssd-inference`. Il confronto conferma funzionamento di prefetch e staging gerarchico, non una promozione generale. Il dato più utile alla politica è il vantaggio atteso sul miss marginale, non la recall sugli esperti che erano già in VRAM. A è il controllo più veloce in decode a 256K nelle prove svolte. Il monitoraggio live non dimostra un vantaggio rispetto al classico con lo stesso limite. Il lavoro sperimentale di forecast su GPU dimostra latenza, memoria e parità isolata. La qualifica del dispatcher CUDA integrato della rete, del sidecar e dei contesti lunghi su altri modelli o backend resta aperta.
+
+### Co-residenza con il prefill reale Qwen
+
+Quattro processi Qwen Q8_0 su 8.192 token, 2048 per chunk, quota esperti 10.390 MiB. Il processo PyTorch residente resta presente anche nei controlli. Nell'ordine inattivo, attivo, attivo, inattivo, Qwen misura 299,29 / 297,84 / 300,34 / 301,13 token/s. I due gruppi hanno mediane di 300,21 e 299,09 token/s. I sei replay CUDA Graph, uno dopo ciascuna frontiera intermedia degli arm attivi, riportano 2,30 ms di mediana a parete, intervallo 2,24–2,93 ms. Questi tempi sono dello stesso ordine della GPU isolata. La differenza dello 0,37% nel prefill Qwen rientra nella differenza fra giri. La prova usa due contesti CUDA e lo stesso input Mamba congelato. Gli ID GPU non governano il ring di Qwen in questa prova. Dati in `.test-tmp/qwen4-mamba/L9-gpu-with-qwen.CssewJ/metrics.json`.
+
+A 128K–256K, la previsione su CPU asincrona ha già un ritardo nascosto quando il ranking arriva allo strato zero. Il guadagno del port nativo GPU si misurerebbe soprattutto su origini che saltano il primo strato o su append brevi, con ammissione che eviti gli stessi miss superflui osservati sulla CPU. L'ingombro dei pesi permette il prototipo e l'ordine di grandezza di 188 MiB include l'allocator PyTorch rilevato. Una stima per il runtime nativo si deve misurare, mantenendo contabilità per modello, eventi di commit e priorità della domanda.
+
+## Chiusura
+
+Implementazione e misure hardware su `e6f8187c130834355b5d671dc121cb493541cf46`. I test dei contratti CPU di memoria e della coda di letture passano. Il gate indipendente CLI Q8 e sparse e il confronto dei logit dei tre profili lunghi passano. Il controllo CPU del prototipo compatto usa i sei ingressi congelati e conserva gli ID ordinati. La qualifica GPU isolata e in co-residenza riguarda il prototipo PyTorch, mentre le misure lunghe usano il worker nativo CPU.
+
+Integrità di binari, raw finali e comandi di riproduzione in `.test-tmp/qwen4-mamba/long-evidence.sha256`. Consolidati 25 dump byte-identici, recuperando 77.973.973 byte senza perdere i percorsi o l'evidenza. L'elenco con hash è in `.test-tmp/qwen4-mamba/long-deduplicated-dumps.json`. Non risultano file KV temporanei né copie di checkpoint del run. Restano circa 502 MiB di evidenza nello scratch, principalmente gli eseguibili congelati P0 e le due rappresentazioni del predictor da circa 48 MiB. Alla chiusura Linux e il volume C del VHDX avevano circa 405 GB e 20 GB liberi.
