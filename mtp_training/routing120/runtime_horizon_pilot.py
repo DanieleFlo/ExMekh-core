@@ -24,6 +24,21 @@ SPLITS = ("train", "val", "test")
 LAYERS = 40
 EXPERTS = 256
 KNOWN_BUCKETS = 4096
+PREFILL_DTYPE = np.dtype([
+    ("position", "<u4"), ("token", "<i4"), ("routes", "u1", (LAYERS, 8))
+])
+
+
+def prefill_records(path):
+    data = path.read_bytes()
+    if data[:8] != b"DS4PF01\n" or (len(data)-8) % PREFILL_DTYPE.itemsize:
+        raise ValueError(f"{path}: invalid DS4PF01 route trace")
+    rows = np.frombuffer(data, dtype=PREFILL_DTYPE, offset=8)
+    if not len(rows) or np.any(rows["position"] != np.arange(len(rows))) or np.any(rows["token"] < 0):
+        raise ValueError(f"{path}: prefill trace must be one contiguous session starting at zero")
+    if np.any(np.diff(np.sort(rows["routes"],axis=-1),axis=-1) == 0):
+        raise ValueError(f"{path}: a route contains duplicate expert IDs")
+    return rows
 
 
 def sha(path):
@@ -85,6 +100,28 @@ def select_sequences(shards, dataset, split, limit, seed, excluded):
                 yield selection[i], record
             if i == stop:
                 break
+
+
+def select_prefill_sequences(manifest_path,split,limit,seed,excluded):
+    paths = json.loads(manifest_path.read_text())[split]
+    rng = np.random.default_rng(seed)
+    selected = 0
+    for i in rng.permutation(len(paths)):
+        path = manifest_path.parent / paths[i]
+        rows = prefill_records(path)
+        if len(rows) < 201 + EDGES[-1]:
+            continue
+        token_hash = hashlib.sha256(rows["token"].tobytes()).hexdigest()
+        if token_hash in excluded:
+            continue
+        metadata = {"id":paths[i],"hash":token_hash,"answer_hash":sha(path)}
+        features = np.zeros((201,4,2048),dtype=np.float16)
+        depth = np.zeros(201,dtype=np.int32)
+        yield metadata, (rows["token"],rows["routes"],None,None,features,depth)
+        selected += 1
+        if selected == limit:
+            return
+    raise ValueError(f"{split} has only {selected} qualifying prefill trace files")
 
 
 def make_known_tokens(ids):
@@ -190,7 +227,10 @@ def train_head(bank, train, val, has_state, has_known_tokens, epochs, seed):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset",type=Path,required=True)
+    input_source = parser.add_mutually_exclusive_group(required=True)
+    input_source.add_argument("--dataset",type=Path)
+    input_source.add_argument("--prefill-manifest",type=Path,
+                              help="JSON with train, val and test lists of separate DS4PF01 documents")
     parser.add_argument("--ssd-l",type=Path,required=True)
     parser.add_argument("--inference-root",type=Path,required=True)
     parser.add_argument("--output",type=Path,required=True)
@@ -211,7 +251,7 @@ def main():
     checkpoint = torch.load(args.ssd_l,map_location="cpu",weights_only=True)
     frozen = Forecaster(checkpoint["config"]).eval()
     frozen.load_state_dict(checkpoint["model"])
-    manifest_path = args.dataset/"manifest.json"
+    manifest_path = args.prefill_manifest or args.dataset/"manifest.json"
     manifest = json.loads(manifest_path.read_text())
     identities = set()
     batches, data_notes = {}, {}
@@ -220,8 +260,11 @@ def main():
         previous = json.loads(args.exclude_test_report.read_text())
         excluded = {item["hash"] for item in previous["sample"]["test"]["sequences"]}
     for split,size in zip(SPLITS,args.sizes):
-        samples = select_sequences(manifest["shards"],args.dataset,split,size,args.seed,
-                                   excluded if split == "test" else set())
+        test_exclusions = excluded if split == "test" else set()
+        if args.prefill_manifest:
+            samples = select_prefill_sequences(manifest_path,split,size,args.seed,test_exclusions)
+        else:
+            samples = select_sequences(manifest["shards"],args.dataset,split,size,args.seed,test_exclusions)
         packed,data_notes[split] = prepare(frozen,compact_encode,samples,checkpoint_hash,identities)
         batches[split] = [t.clone() for t in packed]
         print(split,size,flush=True)
@@ -259,6 +302,7 @@ def main():
               "forecaster_sha256":sha(Path(sys.modules[Forecaster.__module__].__file__)),
               "encoder_sha256":sha(args.inference_root/"tools"/"qwen4_mamba_gpu_bench.py"),
               "pilot_source_sha256":sha(Path(__file__)),
+              "input_format":"DS4PF01" if args.prefill_manifest else "DS4BULK1",
               "excluded_test_examples":len(excluded),"sample":data_notes,"results":results}
     (args.output/"report.json").write_text(json.dumps(report,indent=2)+"\n")
 
