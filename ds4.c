@@ -61549,6 +61549,15 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
         /* Attention is already queued: fill the first bounded expert groups
          * while it runs, before the router's host readback dependency. */
+#if defined(__linux__)
+        if (ok && T > 8u && il < 40 && g->mamba && g->mamba->capture_rows && g->mamba->ranked) {
+            ok = ds4_gpu_qwen4_moe_prefill_ranked(m->map, m->size,
+                l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
+                l->ffn_down_exps->abs_offset, l->ffn_gate_exps->type,
+                l->ffn_down_exps->type, DS4_N_EXPERT, T, DS4_N_EMBD, DS4_N_FF_EXP,
+                g->mamba->ranks[il], pos0, il) != 0;
+        } else
+#endif
         if (ok && T > 8u) ok = ds4_gpu_qwen4_moe_prefill_ahead(m->map, m->size,
             l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
             l->ffn_down_exps->abs_offset, l->ffn_gate_exps->type,

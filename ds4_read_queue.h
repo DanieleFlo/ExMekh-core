@@ -119,6 +119,13 @@ static int ds4_read_queue_submit(ds4_read_queue *q, ds4_read_task *task, void *p
     return 1;
 }
 
+static inline bool ds4_read_queue_done(ds4_read_queue *q, const ds4_read_task *task) {
+    pthread_mutex_lock(&q->mutex);
+    const bool done = task->done;
+    pthread_mutex_unlock(&q->mutex);
+    return done;
+}
+
 static void ds4_read_queue_wait(ds4_read_queue *q, ds4_read_task *task) {
     pthread_mutex_lock(&q->mutex);
     while (!task->done) pthread_cond_wait(&q->complete, &q->mutex);

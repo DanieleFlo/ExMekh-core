@@ -5,15 +5,58 @@ struct ring_ahead_state {
     const void *map = NULL;
     uint64_t size = 0, offsets[3] = {}, bytes[3] = {};
     unsigned NE = 0, T = 0, width = 0, groups = 0;
-    bool active = false;
+    bool active = false, ranked = false;
+    uint32_t position = 0, layer = 0;
+    unsigned reserved = 0;
+    uint64_t file_advised = 0, ram_prefetched = 0;
+    uint8_t ranks[DS4_QWEN4_MAMBA_TOP] = {};
     std::vector<const char *> pointers;
     std::vector<uint64_t> copied;
 };
 static ring_ahead_state ring_ahead;
+static cudaEvent_t ring_ranked_ready;
 static uint64_t ring_ahead_groups, ring_ahead_bytes, ring_ahead_unused;
 /* Engine hints only: the real router always decides which slots compute.
  * A domain change merely defers an unpredicted transfer to its normal path. */
 static std::unordered_map<uint64_t, std::vector<unsigned char>> ring_last_routes;
+
+/* One Linux residency query per projection. The model mapping owns all
+ * of these pages. Page-cache pointers remain valid only for this call. */
+struct ring_model_pages {
+    struct range {
+        uint64_t base = 0;
+        std::vector<unsigned char> resident;
+    } ranges[3];
+    uint64_t page = 0;
+
+    ring_model_pages(const void *map, const uint64_t offsets[3],
+                     const uint64_t bytes[3], unsigned experts) {
+#if defined(__linux__)
+        if (!experts || g_model_direct_fd >= 0 || g_model_fd_host_base != map) return;
+        const long size = sysconf(_SC_PAGESIZE);
+        if (size <= 0) return;
+        page = (uint64_t)size;
+        for (unsigned w = 0; w < 3; ++w) {
+            auto &r = ranges[w];
+            r.base = offsets[w] - offsets[w] % page;
+            const size_t span = (size_t)(offsets[w] - r.base + bytes[w]*experts);
+            r.resident.resize((span + page - 1u)/page);
+            if (mincore((char *)map + r.base, span, r.resident.data()) != 0) r.resident.clear();
+        }
+#else
+        (void)map; (void)offsets; (void)bytes; (void)experts;
+#endif
+    }
+
+    bool contains(unsigned w, uint64_t offset, uint64_t bytes) const {
+        const auto &r = ranges[w];
+        if (!page || r.resident.empty()) return false;
+        const uint64_t first = (offset-r.base)/page;
+        const uint64_t last = (offset-r.base+bytes-1u)/page;
+        return last < r.resident.size() && std::all_of(r.resident.begin()+first,
+            r.resident.begin()+last+1u, [](unsigned char mask) { return mask & 1u; });
+    }
+};
 
 static bool ring_enabled(const void *map) {
     return tiered_cache(map) && ds4_env_flag_enabled("DS4_CUDA_QWEN4_PREFILL_RING", 1);
@@ -44,6 +87,8 @@ static void ring_ahead_reset(void) {
             (unsigned long long)ring_ahead_groups, (unsigned long long)ring_ahead_bytes,
             (unsigned long long)ring_ahead_unused);
     ring_ahead = ring_ahead_state{};
+    if (ring_ranked_ready) (void)cudaEventDestroy(ring_ranked_ready);
+    ring_ranked_ready = NULL;
     ring_last_routes.clear();
     ring_ahead_groups = ring_ahead_bytes = ring_ahead_unused = 0;
 }
@@ -84,6 +129,7 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ahead(const void *map, uint64_t size,
     const uint64_t group_bytes = width*(2u*gb+db), table = (2u*group_bytes+255u)&~255ull;
     if (!cuda_stream_selected_ensure_bytes(&cache.prefill_ptr, &cache.prefill_capacity,
             table+(uint64_t)NE*3u*sizeof(char *), "Qwen bounded ahead ring")) return 0;
+    ring_ahead.ranked = false;
     ring_ahead.map = map; ring_ahead.size = size; ring_ahead.NE = NE; ring_ahead.T = T;
     ring_ahead.width = width; ring_ahead.groups = std::min(groups, 2u);
     ring_ahead.pointers.resize((uint64_t)NE*3u);
@@ -123,6 +169,177 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ahead(const void *map, uint64_t size,
 failed:
     (void)transfer_batch_end(); (void)ring_ahead_clear();
     return 0;
+}
+
+/* Extra slots are carved out of the suffix of buffer zero. Demand never
+ * touches that suffix, and both prior consumers fence its next reuse. */
+extern "C" int ds4_gpu_qwen4_moe_prefill_ranked(const void *map, uint64_t size,
+        uint64_t go, uint64_t uo, uint64_t down, uint32_t gu_type, uint32_t down_type,
+        uint32_t NE, uint32_t T, uint32_t E, uint32_t F,
+        const uint8_t ranks[DS4_QWEN4_MAMBA_TOP], uint32_t position, uint32_t layer) {
+    using namespace qwen4_cuda;
+    if (!ring_ahead_clear()) return 0;
+    if (!ring_enabled(map) || NE != 256u || T <= 8u || !ranks ||
+        (ds4_env_flag_enabled("DS4_CUDA_QWEN4_HYBRID_MOE", 0) &&
+         ds4_env_flag_enabled("DS4_CUDA_QWEN4_HYBRID_PREFILL", 1))) return 1;
+    const uint64_t gb = expert_row_bytes(gu_type, E)*F, db = expert_row_bytes(down_type, F)*E;
+    const uint64_t offsets[] = {go, uo, down}, bytes[] = {gb, gb, db};
+    for (unsigned w = 0; w < 3; ++w)
+        if (!bytes[w] || offsets[w] > size || bytes[w] > (size-offsets[w])/NE) return 0;
+    const unsigned width = ring_width(NE, gb, db);
+    if (!width || !expert_reads_finish()) return 1;
+    transfer_workload_rows = T;
+    ring_ahead.map = map; ring_ahead.size = size; ring_ahead.NE = NE; ring_ahead.T = T;
+    ring_ahead.width = width; ring_ahead.groups = 0;
+    ring_ahead.position = position; ring_ahead.layer = layer;
+    ring_ahead.reserved = 0; ring_ahead.file_advised = 0; ring_ahead.ram_prefetched = 0;
+    ring_ahead.ranked = true;
+    std::copy(offsets, offsets+3, ring_ahead.offsets);
+    std::copy(bytes, bytes+3, ring_ahead.bytes);
+    std::copy(ranks, ranks+DS4_QWEN4_MAMBA_TOP, ring_ahead.ranks);
+    ring_ahead.pointers.assign((uint64_t)NE*3u, nullptr);
+    ring_ahead.copied.assign(NE, 0);
+    ring_ahead.active = true;
+    unsigned staging = 0;
+    /* The default reserves a fraction of the existing runtime staging pool.
+     * A value of zero records the same rankings and tiers in shadow mode. */
+    unsigned slots = width/4u;
+    const char *limit = getenv("DS4_QWEN4_MAMBA_STAGE_SLOTS");
+    if (limit && *limit) {
+        char *end = NULL; const unsigned long n = strtoul(limit, &end, 10);
+        if (*limit != '-' && end != limit && !*end) slots = std::min<unsigned long>(n, width/2u);
+    }
+    const bool advise = slots && g_model_direct_fd < 0 && g_model_fd >= 0 &&
+                        ds4_env_flag_enabled("DS4_QWEN4_MAMBA_READAHEAD", 0);
+    const uint64_t blob = 2u*gb + db;
+    uint64_t host_available = 0;
+    uint64_t file_budget = advise && ds4_linux_nonmovable_memory(&host_available)
+        ? std::min((uint64_t)slots*blob, host_available/256u) : 0;
+    const ring_model_pages pages(map, offsets, bytes, slots ? NE : 0u);
+    const unsigned ram_limit = slots && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_RAM_PREFETCH", 1) &&
+        expert_reads_start() ? std::min(slots*3u, expert_read_workers) : 0u;
+    cudaStream_t copy = expert_copy_stream;
+    const bool pageable = expert_ram_is_pageable() || pages.page;
+    for (unsigned i = 0; i < DS4_QWEN4_MAMBA_TOP; ++i) {
+        const unsigned e = ranks[i];
+        unsigned vram = 0, ram = 0;
+        for (unsigned w = 0; w < 3; ++w) {
+            const uint64_t off = offsets[w] + e*bytes[w];
+            if (expert_slot_by_offset.count(off)) ++vram;
+            else if (ram_slot_by_offset.count(off) || pages.contains(w, off, bytes[w])) ++ram;
+        }
+        if (vram == 3) continue;
+        if (vram + ram < 3) {
+            for (unsigned w = 0; w < 3; ++w) {
+                const uint64_t off = offsets[w] + e*bytes[w];
+                if (expert_slot_by_offset.count(off) || ram_slot_by_offset.count(off) ||
+                    pages.contains(w, off, bytes[w])) continue;
+                if (expert_read_offsets.size() < ram_limit) {
+                    expert_read_offsets.push_back(off);
+                    expert_read_sizes.push_back(bytes[w]);
+                    continue;
+                }
+#if defined(__linux__)
+                if (bytes[w] <= file_budget &&
+                    !posix_fadvise(g_model_fd, (off_t)off, (off_t)bytes[w], POSIX_FADV_WILLNEED)) {
+                    file_budget -= bytes[w]; ring_ahead.file_advised += bytes[w];
+                }
+#endif
+            }
+            continue;
+        }
+        if (staging >= slots) continue;
+        if (!staging) {
+            if (!expert_group_ensure(NE, 2u, 3) ||
+                (!ring_ranked_ready && !cuda_ok(cudaEventCreateWithFlags(&ring_ranked_ready,
+                    cudaEventDisableTiming), "Qwen ranked ready event"))) goto failed;
+            copy = expert_copy_stream;
+            auto &cache = g_stream_selected_cache;
+            const uint64_t table = (2u*width*blob + 255u) & ~255ull;
+            if (!cuda_stream_selected_ensure_bytes(&cache.prefill_ptr, &cache.prefill_capacity,
+                    table + (uint64_t)NE*3u*sizeof(char *), "Qwen ranked prefill ring") ||
+                !cuda_ok(cudaStreamWaitEvent(copy, expert_group_consumed[0], 0), "Qwen ranked prior consumer") ||
+                !cuda_ok(cudaStreamWaitEvent(copy, expert_group_consumed[1], 0), "Qwen ranked prior consumer") ||
+                (pageable && !transfer_batch_begin(copy))) goto failed;
+        }
+        for (unsigned w = 0; w < 3; ++w) {
+            const uint64_t off = offsets[w] + e*bytes[w];
+            if (expert_slot_by_offset.count(off)) continue;
+            char *dst = g_stream_selected_cache.prefill_ptr + w*width*gb + (width-1u-staging)*bytes[w];
+            if (ram_slot_by_offset.count(off)) {
+                if (!expert_transfer(map, off, bytes[w], dst, copy, false)) goto failed;
+            } else {
+                if (!transfer_upload(dst, (const char *)map + off, bytes[w], copy)) goto failed;
+                expert_h2d_bytes += bytes[w];
+                expert_layers.record_h2d(off, bytes[w], false);
+            }
+            ring_ahead.pointers[(uint64_t)w*NE+e] = dst;
+            ring_ahead.copied[e] += bytes[w];
+        }
+        ++staging;
+    }
+    if (staging && ((pageable && !transfer_batch_end()) ||
+        !cuda_ok(cudaEventRecord(ring_ranked_ready, copy), "Qwen ranked ready"))) goto failed;
+    ring_ahead.reserved = staging;
+    if (!expert_read_offsets.empty()) {
+        expert_reads_pump(true);
+        for (const auto &read : expert_read_requests)
+            if (read.active && read.speculative) ring_ahead.ram_prefetched += read.bytes;
+        expert_read_offsets.clear(); expert_read_sizes.clear(); expert_read_cursor = 0;
+    }
+    return 1;
+failed:
+    (void)transfer_batch_end();
+    (void)expert_reads_finish();
+    return ring_ahead_clear();
+}
+
+static void ring_ranked_report(const int *ids, const int *uses, unsigned ns) {
+    using namespace qwen4_cuda;
+    if (!ds4_env_flag_enabled("DS4_QWEN4_MAMBA_TIER_STATS", 0)) return;
+    const unsigned ne = ring_ahead.NE, rows = ring_ahead.T;
+    const bool ready = ring_ahead.reserved && cudaEventQuery(ring_ranked_ready) == cudaSuccess;
+    const ring_model_pages pages(ring_ahead.map, ring_ahead.offsets, ring_ahead.bytes, ne);
+    unsigned rank[256], residency[256], catalogue[4] = {};
+    std::fill(rank, rank+256, DS4_QWEN4_MAMBA_TOP);
+    for (unsigned i = 0; i < DS4_QWEN4_MAMBA_TOP; ++i) rank[ring_ahead.ranks[i]] = i;
+    uint64_t h2d = 0, used = 0;
+    for (unsigned e = 0; e < ne; ++e) {
+        unsigned vram = 0, ram = 0, page_cache = 0;
+        for (unsigned w = 0; w < 3; ++w) {
+            const uint64_t off = ring_ahead.offsets[w] + e*ring_ahead.bytes[w];
+            if ((ready && ring_ahead.pointers[(uint64_t)w*ne+e]) || expert_slot_by_offset.count(off)) ++vram;
+            else if (ram_slot_by_offset.count(off) &&
+                     std::none_of(expert_read_requests, expert_read_requests+DS4_READ_QUEUE_DEPTH,
+                         [off](const expert_read_request &r) { return r.active && r.offset == off; })) ++ram;
+            else if (pages.contains(w, off, ring_ahead.bytes[w])) ++page_cache;
+        }
+        residency[e] = vram == 3 ? 0u : (vram + ram == 3 ? 1u : (vram + ram + page_cache == 3 ? 2u : 3u));
+        catalogue[residency[e]]++;
+        h2d += ring_ahead.copied[e];
+        if (uses[e]) used += ring_ahead.copied[e];
+    }
+    const unsigned prefix = std::min(rows, 120u);
+    unsigned first[3] = {}, all[3] = {}, tiers[3][4] = {};
+    const unsigned k[] = {32, 64, DS4_QWEN4_MAMBA_TOP};
+    for (unsigned t = 0; t < rows*ns; ++t) {
+        const unsigned e = ids[t];
+        if (e >= ne) continue;
+        for (unsigned j = 0; j < 3; ++j) if (rank[e] < k[j]) {
+            ++all[j]; if (t < prefix*ns) ++first[j];
+        }
+    }
+    for (unsigned j = 0; j < 3; ++j)
+        for (unsigned i = 0; i < k[j]; ++i) ++tiers[j][residency[ring_ahead.ranks[i]]];
+    fprintf(stderr, "ds4: Mamba tiers pos=%u layer=%u rows=%u events=%u/%u recall=%u/%u/%u all=%u/%u/%u catalog=%u/%u/%u/%u top32=%u/%u/%u/%u top64=%u/%u/%u/%u top90=%u/%u/%u/%u stage=%u ready=%u H2D=%llu used=%llu advice=%llu ram_read=%llu\n",
+            ring_ahead.position, ring_ahead.layer, rows, prefix*ns, rows*ns,
+            first[0], first[1], first[2], all[0], all[1], all[2],
+            catalogue[0], catalogue[1], catalogue[2], catalogue[3],
+            tiers[0][0], tiers[0][1], tiers[0][2], tiers[0][3],
+            tiers[1][0], tiers[1][1], tiers[1][2], tiers[1][3],
+            tiers[2][0], tiers[2][1], tiers[2][2], tiers[2][3],
+            ring_ahead.reserved, ready, (unsigned long long)h2d, (unsigned long long)used,
+            (unsigned long long)ring_ahead.file_advised, (unsigned long long)ring_ahead.ram_prefetched);
 }
 
 extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
@@ -176,7 +393,15 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
         ring_ahead.NE == NE && ring_ahead.T == T && ring_ahead.width == width &&
         std::equal(offsets, offsets+3, ring_ahead.offsets) && std::equal(bytes, bytes+3, ring_ahead.bytes);
     if (ring_ahead.active && !ahead && !ring_ahead_clear()) return 0;
-    if (ahead) for (unsigned e = 0; e < std::min(NE, ring_ahead.groups*width); ++e)
+    const bool ranked = ahead && ring_ahead.ranked;
+    const unsigned demand_width = ranked ? width-ring_ahead.reserved : width;
+    if (ranked) {
+        for (auto &read : expert_read_requests)
+            if (read.active && read.speculative && ds4_read_queue_done(&expert_reads, &read.task))
+                (void)expert_read_publish(&read);
+        ring_ranked_report(ids, uses, NS);
+    }
+    if (ahead && !ranked) for (unsigned e = 0; e < std::min(NE, ring_ahead.groups*width); ++e)
         for (unsigned w = 0; w < 3; ++w) expert_cache_touch(offsets[w]+e*bytes[w]);
 
     /* Pack resident VRAM hits into the same dispatch group without consuming
@@ -185,7 +410,7 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
      * wave instead of splitting across NE/width tiny kernel launches. */
     struct ring_range { unsigned first, last; };
     std::vector<ring_range> ranges;
-    if (ahead) {
+    if (ahead && !ranked) {
         for (unsigned first = 0; first < NE; first += width)
             ranges.push_back({first, std::min(first + width, NE)});
     } else {
@@ -194,13 +419,14 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
             bool need_stage = false;
             if (uses[e] > 0) {
                 for (unsigned w = 0; w < 3; ++w) {
-                    if (!expert_slot_by_offset.count(offsets[w] + (uint64_t)e * bytes[w])) {
+                    if (!expert_slot_by_offset.count(offsets[w] + (uint64_t)e * bytes[w]) &&
+                        !(ranked && ring_ahead.pointers[(uint64_t)w*NE+e])) {
                         need_stage = true;
                         break;
                     }
                 }
             }
-            if (need_stage && misses >= width) {
+            if (need_stage && misses >= demand_width) {
                 ranges.push_back({start, e});
                 start = e;
                 misses = 0;
@@ -227,7 +453,8 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
         expert_read_offsets.clear(); expert_read_sizes.clear();
         for (const auto &rg : ranges)
             for (unsigned w = 0; w < 3; ++w)
-                for (unsigned e = rg.first; e < rg.last; ++e) if (uses[e] > 0) {
+                for (unsigned e = rg.first; e < rg.last; ++e) if (uses[e] > 0 &&
+                    !(ranked && ring_ahead.pointers[(uint64_t)w*NE+e])) {
                     expert_read_offsets.push_back(offsets[w]+e*bytes[w]);
                     expert_read_sizes.push_back(bytes[w]);
                 }
@@ -254,11 +481,12 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
             for (unsigned e = first; e < last; ++e) if (uses[e] > 0) {
                 const uint64_t off = offsets[w]+e*bytes[w];
                 const char *cached = NULL;
-                if (!expert_cache_get(map, off, bytes[w], copy, &cached)) goto ring_done;
-                const char *staged = ahead && group < ring_ahead.groups ? ring_ahead.pointers[(uint64_t)w*NE+e] : NULL;
+                const char *staged = ranked || (ahead && group < ring_ahead.groups)
+                    ? ring_ahead.pointers[(uint64_t)w*NE+e] : NULL;
+                if (!(ranked && staged) && !expert_cache_get(map, off, bytes[w], copy, &cached)) goto ring_done;
                 char *dst = NULL;
                 if (!cached && !staged) {
-                    const unsigned slot_idx = ahead ? (e - first) : stage_slot++;
+                    const unsigned slot_idx = ahead && !ranked ? (e - first) : stage_slot++;
                     dst = base + projection_offset + (uint64_t)slot_idx * bytes[w];
                     if (!expert_transfer(map, off, bytes[w], dst, copy)) goto ring_done;
                 }

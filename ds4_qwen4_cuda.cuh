@@ -1259,6 +1259,7 @@ struct expert_read_request {
     double elapsed;
     bool active;
     bool uses_stage;
+    bool speculative;
     unsigned stage_idx;
 };
 static ds4_read_queue expert_reads;
@@ -1685,7 +1686,8 @@ static int expert_read_publish(expert_read_request *r) {
 
 static int expert_reads_finish(void) {
     int ok = 1;
-    for (auto &r : expert_read_requests) if (r.active && !expert_read_publish(&r)) ok = 0;
+    for (auto &r : expert_read_requests)
+        if (r.active && !expert_read_publish(&r) && !r.speculative) ok = 0;
     expert_read_offsets.clear(); expert_read_sizes.clear(); expert_read_cursor = 0;
     return ok;
 }
@@ -2215,7 +2217,7 @@ static bool expert_ram_can_admit(uint64_t bytes, uint64_t frequency) {
 
 /* RAM contains unchanged quantized bytes. GPU copies are cheap RAM victims:
  * prefer retaining the middle tier for experts currently absent from VRAM. */
-static size_t expert_ram_slot(uint64_t off, uint64_t bytes) {
+static size_t expert_ram_slot(uint64_t off, uint64_t bytes, bool allow_victim = true) {
     auto hit = ram_slot_by_offset.find(off);
     if (hit != ram_slot_by_offset.end()) return hit->second;
     const uint64_t align = std::max<uint64_t>(g_model_direct_align, 1);
@@ -2246,6 +2248,7 @@ static size_t expert_ram_slot(uint64_t off, uint64_t bytes) {
         ram_fences.on_slot_added();
         ram_reserved += capacity;
     } else {
+        if (!allow_victim) return SIZE_MAX;
         index = expert_ram_victim(capacity);
         if (index == SIZE_MAX) return index;
         if (!ram_fences.sync_host(index)) return SIZE_MAX;
@@ -2278,7 +2281,7 @@ static bool expert_direct_vram_fill_active(uint64_t bytes) {
  * order as copies. When VRAM still has free capacity (direct VRAM fill) or
  * RAM=0 / RAM full, stage through bounded pinned buffers to avoid synchronous
  * cudaMallocHost stalls and duplicate RAM mirroring of VRAM residents. */
-static void expert_reads_pump(void) {
+static void expert_reads_pump(bool speculative_ram = false) {
     for (unsigned idx = 0; idx < DS4_READ_QUEUE_DEPTH; idx++) {
         auto &r = expert_read_requests[idx];
         if (r.active) continue;
@@ -2292,10 +2295,11 @@ static void expert_reads_pump(void) {
                     if (other.active && other.offset == off) { dup_stage = true; break; }
             }
             if (dup_stage) continue;
-            const size_t slot = expert_direct_vram_fill_active(bytes) ? SIZE_MAX : expert_ram_slot(off, bytes);
+            const size_t slot = speculative_ram ? expert_ram_slot(off, bytes, false) :
+                expert_direct_vram_fill_active(bytes) ? SIZE_MAX : expert_ram_slot(off, bytes);
             if (slot != SIZE_MAX) {
                 r.offset = off; r.bytes = bytes; r.slot = slot;
-                r.uses_stage = false; r.stage_idx = idx;
+                r.uses_stage = false; r.speculative = speculative_ram; r.stage_idx = idx;
                 r.destination = ram_slots[slot].device_ptr;
                 r.capacity = ram_slots[slot].capacity - g_model_direct_align;
                 r.result = {}; r.elapsed = 0;
@@ -2305,10 +2309,11 @@ static void expert_reads_pump(void) {
                 r.active = true; expert_read_active++;
                 break;
             }
+            if (speculative_ram) return; /* No eviction or pinned fallback for a prediction. */
             /* Bounded pinned staging fallback for RAM=0 / SSD-streamed mode. */
             if (!ssd_stage_ring.prepare_slot(idx, bytes, &r.destination, &r.capacity)) break;
             r.offset = off; r.bytes = bytes; r.slot = SIZE_MAX;
-            r.uses_stage = true; r.stage_idx = idx;
+            r.uses_stage = true; r.speculative = false; r.stage_idx = idx;
             r.result = {}; r.elapsed = 0;
             if (!ds4_read_queue_submit(&expert_reads, &r.task, &r)) break;
             r.active = true; expert_read_active++;
@@ -2337,7 +2342,11 @@ static int expert_ram_source(uint64_t off, uint64_t bytes, const char **ptr,
     if (hit != ram_slot_by_offset.end()) {
         if (expert_read_active) for (auto &r : expert_read_requests) if (r.active && !r.uses_stage && r.offset == off) {
             ram_misses++;
-            if (!expert_read_publish(&r)) return 0;
+            if (!expert_read_publish(&r)) {
+                if (!r.speculative) return 0;
+                /* Optional read failed. Its slot has been invalidated. */
+                return expert_ram_source(off, bytes, ptr, out_index, allow_ram_alloc);
+            }
             *ptr = ram_slots[r.slot].device_ptr;
             if (out_index) *out_index = r.slot;
             expert_reads_pump();

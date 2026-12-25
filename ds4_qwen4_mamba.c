@@ -67,8 +67,10 @@ static bool encode_patches(const float *weights, const uint8_t *routes, const ui
         float base[LOGITS], float recent[LOGITS]) {
     uint8_t latest[LOGITS] = {0};
     unsigned counts[LOGITS] = {0};
+    float route_patch[LAYER_RANKS] = {0};
+    unsigned visible_rows = 0;
     for (unsigned pos = 0; pos < WINDOW; ++pos) {
-        float route[WIDTH] = {0}, mtp[WIDTH] = {0};
+        float mtp[WIDTH] = {0};
         if (visible[pos]) {
             float pooled[LAYER_RANKS] = {0};
             for (unsigned l = 0; l < LAYERS; ++l) {
@@ -83,7 +85,11 @@ static bool encode_patches(const float *weights, const uint8_t *routes, const ui
                         pooled[l * RANK + k] += embedding[k];
                 }
             }
-            project_experts(weights, pooled, route);
+            float normalized[LAYER_RANKS];
+            norm(pooled, LAYER_RANKS, W(EXPERT_0_WEIGHT), W(EXPERT_0_BIAS), normalized);
+            const float scale = pos == WINDOW - 1 ? 1.0f : 0.125f;
+            for (unsigned i = 0; i < LAYER_RANKS; ++i) route_patch[i] += scale * normalized[i];
+            ++visible_rows;
         }
         const unsigned n = pos < WINDOW - CYCLES ? 0 : depth[pos - (WINDOW - CYCLES)];
         if (n > DEPTH) return false;
@@ -105,9 +111,21 @@ static bool encode_patches(const float *weights, const uint8_t *routes, const ui
         for (unsigned i = 0; i < WIDTH; ++i) {
             const float signal = (visible[pos] ? W(SIGNALS_WEIGHT)[i * 2] : 0.0f)
                 + (n ? W(SIGNALS_WEIGHT)[i * 2 + 1] : 0.0f);
-            const float value = route[i] + mtp[i] + signal;
+            const float value = mtp[i] + signal;
             if (pos == WINDOW - 1) patches[PATCHES - 1][i] = value + W(EMPTY)[i];
             else patches[pos / 8][i] += value / 8.0f;
+        }
+        const bool singleton = pos == WINDOW - 1;
+        if ((pos % 8 == 7 || singleton) && visible_rows) {
+            /* The affine projection commutes with the masked patch mean
+             * after each row's independent LayerNorm. */
+            float route[WIDTH];
+            const float missing = singleton ? 0.0f : 1.0f - 0.125f * visible_rows;
+            linear(route_patch, LAYER_RANKS, W(EXPERT_1_WEIGHT), W(EXPERT_1_BIAS), WIDTH, route);
+            for (unsigned i = 0; i < WIDTH; ++i)
+                patches[pos / 8][i] += route[i] - missing * W(EXPERT_1_BIAS)[i];
+            memset(route_patch, 0, sizeof(route_patch));
+            visible_rows = 0;
         }
     }
     for (unsigned i = 0; i < LOGITS; ++i) {

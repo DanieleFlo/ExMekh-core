@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #if defined(__linux__)
 #include <linux/mman.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #endif
