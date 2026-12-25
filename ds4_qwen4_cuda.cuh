@@ -1126,6 +1126,25 @@ static const int *route_selected, *route_lists, *route_counts;
 static unsigned route_T, route_NS, route_NE, route_cap;
 static int *route_host;
 static uint64_t route_host_capacity, route_readback_bytes, route_readbacks;
+
+/* Borrowed only for one target layer. The source must be the exact ordered
+ * IDs from that layer's already-synchronized route readback. */
+struct expert_routes_tap {
+    const int *selected;
+    unsigned rows, kept;
+    int32_t *ids;
+    bool *done;
+};
+static expert_routes_tap routes_tap;
+
+static void expert_routes_capture(const int *selected, unsigned rows, unsigned used,
+                                  const int *ids) {
+    if (!routes_tap.done || *routes_tap.done || selected != routes_tap.selected ||
+        rows != routes_tap.rows || used != 8u || routes_tap.kept > rows) return;
+    memcpy(routes_tap.ids, ids + (size_t)(rows - routes_tap.kept) * used,
+           (size_t)routes_tap.kept * used * sizeof(*ids));
+    *routes_tap.done = true;
+}
 static bool route_ready;
 static cudaStream_t expert_copy_stream;
 static cudaEvent_t expert_copy_ready;
@@ -1946,6 +1965,9 @@ struct expert_usage_window {
     std::vector<unsigned> counts;
 };
 static std::unordered_map<uint64_t, expert_usage_window> expert_windows;
+static std::unordered_map<uint64_t, bool> expert_upload_observed;
+static uint64_t reuse_h2d[DS4_QWEN4_WORKLOAD_COUNT], reuse_reload[DS4_QWEN4_WORKLOAD_COUNT];
+static bool reuse_measure_h2d;
 
 
 static void expert_cache_reset(void) {
@@ -1956,6 +1978,19 @@ static void expert_cache_reset(void) {
     hybrid_reset();
     profile_reset();
     kv_total_hits = kv_total_misses = kv_total_uploaded = 0;
+    if (!expert_upload_observed.empty()) {
+        fprintf(stderr, "ds4: Qwen reuse traffic prefill=%llu/%llu decode=%llu/%llu mtp=%llu/%llu\n",
+            (unsigned long long)reuse_h2d[DS4_QWEN4_WORKLOAD_PREFILL],
+            (unsigned long long)reuse_reload[DS4_QWEN4_WORKLOAD_PREFILL],
+            (unsigned long long)reuse_h2d[DS4_QWEN4_WORKLOAD_DECODE],
+            (unsigned long long)reuse_reload[DS4_QWEN4_WORKLOAD_DECODE],
+            (unsigned long long)reuse_h2d[DS4_QWEN4_WORKLOAD_MTP],
+            (unsigned long long)reuse_reload[DS4_QWEN4_WORKLOAD_MTP]);
+    }
+    expert_upload_observed.clear();
+    memset(reuse_h2d, 0, sizeof(reuse_h2d));
+    memset(reuse_reload, 0, sizeof(reuse_reload));
+    reuse_measure_h2d = ds4_env_flag_enabled("DS4_QWEN4_MAMBA_REUSE_STATS", 0);
     expert_reads_reset();
     if (!ram_slots.empty() || route_host || expert_copy_stream || decode_async.has_live_resources())
         (void)cudaDeviceSynchronize();
@@ -2382,6 +2417,13 @@ static int expert_ram_source(uint64_t off, uint64_t bytes, const char **ptr,
 static int expert_transfer(const void *map, uint64_t off, uint64_t bytes,
                            char *dst, cudaStream_t stream, bool allow_ram_alloc = true) {
     expert_h2d_bytes += bytes;
+    if (reuse_measure_h2d) {
+        const ds4_qwen4_workload phase = tuning_phase(transfer_workload_rows);
+        if (phase >= 0 && phase < DS4_QWEN4_WORKLOAD_COUNT) {
+            reuse_h2d[phase] += bytes;
+            if (!expert_upload_observed.emplace(off, true).second) reuse_reload[phase] += bytes;
+        }
+    }
     const bool is_decode = expert_workload_is_decode();
     if (is_decode) decode_h2d_bytes += bytes;
     expert_layers.record_h2d(off, bytes, is_decode);
@@ -2465,7 +2507,7 @@ static int expert_demote_if_valuable(const void *map, const ds4_qwen4_expert_slo
 }
 
 static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,
-                            cudaStream_t stream, const char **ptr) {
+                            cudaStream_t stream, const char **ptr, size_t reuse_victim = SIZE_MAX) {
     *ptr = NULL;
     const bool is_decode = expert_workload_is_decode();
     const bool in_prefill = expert_workload_is_prefill();
@@ -2484,10 +2526,10 @@ static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,
     /* Stable residents own their complete triplets for the engine lifetime.
      * Misses stream through bounded staging without changing the RAM/VRAM
      * complement. An allocation failure also preserves this ownership. */
-    if (stable_prefill && !stable_layers.empty() && !stable_offsets.count(off)) return 1;
+    if (reuse_victim == SIZE_MAX && stable_prefill && !stable_layers.empty() && !stable_offsets.count(off)) return 1;
     const expert_prefill_admit_policy prefill_mode =
         in_prefill ? expert_prefill_admit_current() : EXPERT_PREFILL_ADMIT_ALWAYS;
-    if (prefill_mode == EXPERT_PREFILL_ADMIT_NEVER) return 1;
+    if (reuse_victim == SIZE_MAX && prefill_mode == EXPERT_PREFILL_ADMIT_NEVER) return 1;
     const uint64_t limit = cuda_model_cache_limit_bytes(), reserve = dense_required;
     const uint64_t budget = expert_vram_budget_bytes(false);
     if (!cache_budget_logged && cache_ctx) {
@@ -2511,7 +2553,7 @@ static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,
     /* expert_reserved excludes dense tensors. Reserve them once in the
      * expert quota; charging the reserve again against total resident bytes
      * would strand several GiB even after all dense weights are loaded. */
-    if (bytes <= budget && expert_reserved <= budget - bytes &&
+    if (reuse_victim == SIZE_MAX && bytes <= budget && expert_reserved <= budget - bytes &&
         g_model_range_bytes <= limit && bytes <= limit - g_model_range_bytes) {
         /* Dense projections of later layers and MTP have not necessarily
          * been touched yet. Reserve their outstanding physical bytes as well
@@ -2522,13 +2564,14 @@ static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,
                                     g_qwen4_reclaimable_experts);
     }
     if (!dst) {
-        if ((stable_prefill && !stable_layers.empty()) || prefill_mode == EXPERT_PREFILL_ADMIT_FILL) return 1;
-        slot_index = expert_gpu_victim(bytes);
+        if (reuse_victim == SIZE_MAX &&
+            ((stable_prefill && !stable_layers.empty()) || prefill_mode == EXPERT_PREFILL_ADMIT_FILL)) return 1;
+        slot_index = reuse_victim != SIZE_MAX ? reuse_victim : expert_gpu_victim(bytes);
         if (slot_index == SIZE_MAX) return 1; /* all eligible slots active: stage the miss */
         const auto &slot = expert_slots[slot_index];
         /* A single cold request is still executed from transient VRAM, but
          * cannot evict a more valuable recent working set. */
-        if (expert_frequency[off] < slot.frequency) return 1;
+        if (reuse_victim == SIZE_MAX && expert_frequency[off] < slot.frequency) return 1;
         auto range = g_model_range_by_offset.find(slot.offset);
         if (range == g_model_range_by_offset.end()) return 0;
         range_index = range->second;
@@ -2579,6 +2622,21 @@ static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,
     return 1;
 }
 
+#include "ds4_qwen4_reuse.cuh"
+} // namespace qwen4_cuda
+
+extern "C" void ds4_gpu_qwen4_reuse_set(const float *scores, const void *owner, uint32_t origin) {
+    qwen4_cuda::reuse_scores = scores;
+    qwen4_cuda::reuse_owner = owner;
+    qwen4_cuda::reuse_origin = origin;
+}
+
+extern "C" void ds4_gpu_qwen4_routes_tap(const ds4_gpu_tensor *selected, uint32_t rows,
+                             uint32_t kept, int32_t *ids, bool *done) {
+    qwen4_cuda::routes_tap = {selected ? (const int *)selected->ptr : NULL, rows, kept, ids, done};
+}
+
+namespace qwen4_cuda {
 /* A preloaded draft can be dormant at a checkpoint taken after prefill.
  * Its physical weights are engine-owned, not fake routing history. Keep
  * the legacy logical format and include its residency hints only once the
@@ -2744,7 +2802,10 @@ static int stage_experts_tiered(const void *map, uint64_t o0, uint64_t o1,
     bool reuse_route = false;
     if (!decode_async.acquire_route(selected, n, T, NS, NE, pair, stream, &reuse_route)) return 0;
     const int *ids = decode_async.route_ids();
-    if (pair) profile_observe(o0, T, NS, ids);
+    if (pair) {
+        expert_routes_capture(selected, T, NS, ids);
+        profile_observe(o0, T, NS, ids);
+    }
 
     const expert_layer_desc *layer_desc = pair ? expert_layers.find_by_gate(o0, NE) : NULL;
     if (cache_enabled) {
@@ -2770,7 +2831,7 @@ static int stage_experts_tiered(const void *map, uint64_t o0, uint64_t o1,
     memset(ptrs, 0, n * 2u * sizeof(char *));
     const bool pageable_batch = expert_ram_is_pageable();
     if (pageable_batch && !transfer_batch_begin(copy)) { (void)expert_reads_finish(); return 0; }
-    int ok = 1;
+    int ok = !pair || !cache_enabled || expert_reuse_apply(map, o0, ids, n, NE, copy);
     for (uint64_t i = 0; i < n && ok; i++) {
         if (ids[i] < 0 || (unsigned)ids[i] >= NE) continue;
         for (unsigned w = 0; w < (pair ? 2u : 1u) && ok; w++) {
@@ -4523,6 +4584,7 @@ static int qwen4_moe_mm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
             if (!route_ready && !route_read(route_selected, T, NS, NE, stream)) return 0;
             route_ready = true;
             ids = route_host; uses = route_host + (uint64_t)T * NS;
+            if (!down) expert_routes_capture(route_selected, T, NS, ids);
         } else {
             /* External callers may supply prebuilt lists. Preserve that API;
              * only the engine/list-builder path can reuse compact routing. */

@@ -11,6 +11,13 @@ static std::vector<stable_expert_layer> stable_layers;
 static std::unordered_map<uint64_t, size_t> stable_layer_by_gate;
 static std::unordered_map<uint64_t, bool> stable_offsets;
 static bool stable_prefill = true;
+/* The active scores are borrowed only during one layer of a graph forward. */
+static const float *reuse_scores;
+static const void *reuse_owner, *reuse_last_owner;
+static uint32_t reuse_origin, reuse_last_origin;
+static bool reuse_evaluated[DS4_QWEN4_REUSE_LAYERS];
+static uint64_t reuse_evaluations, reuse_promotions, reuse_bypasses;
+
 static unsigned mtp_resident_layers;
 static bool mtp_resident_loaded;
 
@@ -20,6 +27,15 @@ static bool stable_requested(void) {
 
 static void stable_reset(void) {
     stable_layers.clear(); stable_layer_by_gate.clear(); stable_offsets.clear(); stable_prefill = true;
+    if (reuse_evaluations)
+        fprintf(stderr, "ds4: Qwen reuse evaluated=%llu promotions=%llu bypasses=%llu\n",
+            (unsigned long long)reuse_evaluations, (unsigned long long)reuse_promotions,
+            (unsigned long long)reuse_bypasses);
+    reuse_scores = NULL;
+    reuse_owner = reuse_last_owner = NULL;
+    reuse_origin = reuse_last_origin = 0;
+    reuse_evaluations = reuse_promotions = reuse_bypasses = 0;
+    std::fill(reuse_evaluated, reuse_evaluated+DS4_QWEN4_REUSE_LAYERS, false);
     mtp_resident_layers = 0; mtp_resident_loaded = false;
 }
 

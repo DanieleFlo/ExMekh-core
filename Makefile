@@ -902,7 +902,7 @@ ds4_cuda.o: ds4_cuda.cu ds4_read_queue.h ds4_qwen4_expert_cache.h ds4_qwen4_cpu.
 	$(NVCC) $(NVCCFLAGS) -c -o $@ ds4_cuda.cu
 
 ds4_cuda.o: ds4_qwen4_ranks.cuh
-ds4_cuda.o: ds4_qwen4_ring.cuh ds4_qwen4_reclaim.cuh ds4_qwen4_reclaim_plan.h
+ds4_cuda.o: ds4_qwen4_ring.cuh ds4_qwen4_reclaim.cuh ds4_qwen4_reclaim_plan.h ds4_qwen4_reuse.cuh
 
 
 ds4_qwen4_cpu.o: ds4_qwen4_cpu.c ds4_qwen4_cpu.h ds4_qwen4_cpu_internal.h ds4_qwen4_cpu_sign_masks.inc ds4_iq2_tables_cuda.inc
@@ -1459,7 +1459,14 @@ tests/test_qwen4_reclaim_plan: tests/test_qwen4_reclaim_plan.cpp ds4_qwen4_recla
 test-qwen4-reclaim-plan: tests/test_qwen4_reclaim_plan
 	./tests/test_qwen4_reclaim_plan
 
-test: test-qwen4-reclaim-plan
+tests/test_qwen4_reuse_gap: tests/test_qwen4_reuse_gap.cpp ds4_qwen4_reuse.cuh
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -I. -o $@ $<
+
+.PHONY: test-qwen4-reuse-gap
+test-qwen4-reuse-gap: tests/test_qwen4_reuse_gap
+	./tests/test_qwen4_reuse_gap
+
+test: test-qwen4-reclaim-plan test-qwen4-reuse-gap
 
 test-qwen4-expert-cache: tests/test_qwen4_expert_cache
 	./tests/test_qwen4_expert_cache

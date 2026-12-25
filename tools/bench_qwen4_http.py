@@ -103,7 +103,10 @@ class _CompletionStream:
         first_output = min(visible)
         generated = self._usage["completion_tokens"]
         decode_time = end - first_output
-        decode_rate = (generated - 1) / decode_time if generated > 1 and decode_time > 0 else None
+        # A buffered tool delta can contain the entire argument payload.
+        # Its arrival does not timestamp the first generated token.
+        decode_rate = ((generated - 1) / decode_time
+                       if not self._tool_calls and generated > 1 and decode_time > 0 else None)
         return {
             "phase": self._phase, "ttft_seconds": self._since_start(self._first_content),
             "first_arguments_seconds": self._since_start(self._first_arguments),

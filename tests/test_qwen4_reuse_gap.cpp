@@ -1,0 +1,95 @@
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <unordered_map>
+#include <vector>
+
+using cudaStream_t = void *;
+constexpr unsigned DS4_QWEN4_REUSE_EXPERTS = 256, DS4_QWEN4_REUSE_LAYERS = 40;
+constexpr uint64_t gate = 0, up = 256, down = 512;
+
+struct Layout {
+    uint64_t gate = 0, up = 256, down = 512;
+    unsigned gu_type = 0, down_type = 0, embd = 1, ff = 1;
+};
+struct Layer {
+    Layout layout;
+    bool selected = true;
+    unsigned quota = 4;
+    std::vector<unsigned> order = {0, 1, 2, 3};
+};
+struct Slot {
+    bool permanent = false;
+    unsigned pinned_epoch = 0;
+    uint64_t capacity = 1, offset;
+};
+static Layer stable_layers[] = {{}};
+static std::unordered_map<uint64_t, unsigned> stable_layer_by_gate = {{gate, 0}};
+static std::unordered_map<uint64_t, size_t> expert_slot_by_offset;
+static std::unordered_map<uint64_t, bool> ram_slot_by_offset, stable_offsets;
+static std::vector<Slot> expert_slots;
+static unsigned expert_epoch = 1, reuse_origin, reuse_last_origin;
+static uint64_t reuse_evaluations, reuse_bypasses, reuse_promotions;
+static const void *reuse_owner, *reuse_last_owner;
+static bool reuse_evaluated[40];
+static float values[256];
+static float *reuse_scores = values;
+
+static bool tiered_cache(const void *) { return true; }
+static uint64_t expert_row_bytes(unsigned, unsigned) { return 1; }
+static bool ds4_env_flag_enabled(const char *, int) { return false; }
+static bool expert_cache_get(const void *, uint64_t offset, uint64_t bytes, cudaStream_t,
+                             const char **ptr, size_t victim) {
+    auto &slot = expert_slots.at(victim);
+    assert(bytes == slot.capacity && ram_slot_by_offset.count(offset));
+    ram_slot_by_offset[slot.offset] = true;
+    expert_slot_by_offset.erase(slot.offset);
+    expert_slot_by_offset[offset] = victim;
+    slot.offset = offset;
+    *ptr = "x";
+    return true;
+}
+
+#include "ds4_qwen4_reuse.cuh"
+
+static void demand(unsigned position, int expert) {
+    reuse_origin = position;
+    assert(expert_reuse_apply(NULL, gate, &expert, 1, 256, NULL));
+}
+static bool resident(unsigned expert) {
+    for (uint64_t base : {gate, up, down})
+        if (!expert_slot_by_offset.count(base + expert)) return false;
+    return true;
+}
+
+int main() {
+    for (uint64_t base : {gate, up, down}) {
+        for (unsigned e = 0; e < 4; ++e) {
+            expert_slot_by_offset[base + e] = expert_slots.size();
+            expert_slots.push_back({false, 0, 1, base + e});
+            stable_offsets[base + e] = true;
+        }
+        ram_slot_by_offset[base + 250] = true;
+        ram_slot_by_offset[base + 251] = true;
+    }
+    for (unsigned e = 10; e < 110; ++e) values[e] = 0.99f;
+    values[250] = 0.73f;
+    values[251] = 0.55f;
+    values[2] = 0.62f;
+    values[3] = 0.05f;
+    demand(1, 250);
+    assert(resident(250) && !resident(3));
+    demand(2, 251);
+    assert(resident(250) && !resident(251));
+    demand(3, 250);
+    assert(resident(250) && resident(0) && resident(1) && reuse_promotions == 1);
+    // With a different forecast the same candidate can replace that slot.
+    values[250] = 0.05f;
+    demand(4, 251);
+    assert(resident(251) && !resident(250) && reuse_promotions == 2);
+    for (uint64_t base : {gate, up, down})
+        assert(ram_slot_by_offset.count(base + 250));
+    puts("Qwen4 reuse: a below-rank-90 triplet survives a gap, then demotes on a weaker forecast.");
+}

@@ -35,6 +35,11 @@
 #include <strings.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#endif
 #include <sys/stat.h>
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
@@ -61464,6 +61469,11 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
         }
     }
     const double t0 = timing ? now_sec() : 0.0;
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+    if (g->mamba && g->mamba->reuse_enabled && !g->dump_prompt_rows &&
+        !g->mamba->reuse_after_embedding)
+        qwen4_mamba_decode_begin(g->mamba, m, w, pos0, tokens, T);
+#endif
     bool overlap_ple = false;
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     const char *expert_policy = getenv("DS4_CUDA_QWEN4_EXPERT_POLICY");
@@ -61472,6 +61482,13 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
 #endif
     if (!qwen4_graph_stage_embeddings(g, m, w, tokens, T) ||
         (!overlap_ple && !qwen4_graph_stage_ngrams(g, m, tokens, T))) return false;
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+    if (g->mamba && g->mamba->reuse_enabled && g->mamba->reuse_after_embedding) {
+        if (!g->dump_prompt_rows) qwen4_mamba_decode_begin(g->mamba, m, w, pos0, tokens, T);
+        else if (g->mamba->deferred_prompt)
+            qwen4_mamba_select(g->mamba, m, w, g->mamba->deferred_prompt, pos0, T, false, tokens[0]);
+    }
+#endif
     const double t1 = timing ? now_sec() : 0.0;
     if (!glm_graph_begin_commands_if_needed()) return false;
     bool ok = true;
@@ -61550,7 +61567,7 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
         /* Attention is already queued: fill the first bounded expert groups
          * while it runs, before the router's host readback dependency. */
 #if defined(__linux__)
-        if (ok && T > 8u) qwen4_mamba_poll(g->mamba, il);
+        if (ok) qwen4_mamba_poll(g->mamba, il);
         if (ok && T > 8u && il < 40 && g->mamba && g->mamba->capture_rows && g->mamba->ranked) {
             ok = ds4_gpu_qwen4_moe_prefill_ranked(m->map, m->size,
                 l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
@@ -61567,8 +61584,18 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
         if (ok) ok = decode_islands ? qwen4_graph_decode_island(g, m, l, il, T, 1u, true) :
                                       qwen4_graph_ffn_front(g, m, l, T);
         QWEN4_PROF(4);
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+        if (ok && g->mamba && g->mamba->reuse_enabled && g->mamba->capture_rows) {
+            qwen4_mamba_reuse_scope(g->mamba, pos0, T);
+            qwen4_mamba_tap(g->mamba, g->selected, il, T);
+        }
+#endif
         if (ok) ok = qwen4_graph_moe_routed(g, m, l, T, decode_islands); /* reduce folds combine in */
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+        if (g->mamba && g->mamba->reuse_enabled) {
+            ds4_gpu_qwen4_reuse_set(NULL, NULL, 0);
+            if (g->mamba->route_tap) ds4_gpu_qwen4_routes_tap(NULL, 0, 0, NULL, NULL);
+        }
         if (ok) qwen4_mamba_layer(g->mamba, g->selected, il, T);
 #endif
         if (ok && g->dump_prompt_rows)
@@ -61654,7 +61681,11 @@ static bool qwen4_graph_forward_prefill_tokens(ds4_qwen4_gpu_graph *g, const ds4
 
 static bool qwen4_graph_forward_token(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                                       int token, float *logits_out) {
-    return qwen4_graph_forward_tokens(g, m, w, &token, 1, logits_out, false);
+    const bool ok = qwen4_graph_forward_tokens(g, m, w, &token, 1, logits_out, false);
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+    if (ok && g->mamba && g->mamba->reuse_enabled) qwen4_mamba_commit(g->mamba, g->pos-1, &token, 1, 1);
+#endif
+    return ok;
 }
 
 /* Copy the recurrent state (GDN states and conv histories, PLE history and
@@ -81025,6 +81056,9 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
     if (accept && (!deep || accept2)) {
         token_vec_push(&s->checkpoint, d);
         if (deep) token_vec_push(&s->checkpoint, d2);
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+        if (g->mamba && g->mamba->reuse_enabled) qwen4_mamba_commit(g->mamba, pos, toks, T, T);
+#endif
         memcpy(s->logits, rows + (T - 1u) * V, (size_t)V * sizeof(float));
         const int parent = qwen4_spec_argmax(s->logits, V, excluded_id);
         bool have_next = false;
@@ -81069,6 +81103,9 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
         }
         s->checkpoint.len = pos + 1;
         token_vec_push(&s->checkpoint, d);
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+        if (g->mamba && g->mamba->reuse_enabled) qwen4_mamba_commit(g->mamba, pos, toks, T, 2);
+#endif
         memcpy(s->logits, rows + V, (size_t)V * sizeof(float));
         const int parent = qwen4_spec_argmax(s->logits, V, excluded_id);
         const int next_tokens[2] = {d, parent};
@@ -81095,9 +81132,12 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
         s->checkpoint_valid = false;
         return -1;
     }
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+    if (g->mamba && g->mamba->reuse_enabled) qwen4_mamba_commit(g->mamba, pos, toks, T, 1);
+#endif
     if (replacement >= 0) {
         /* the residual sample stands in for the draft: run it from the restored state */
-        if (!qwen4_graph_forward_tokens(g, m, w, &replacement, 1, s->logits, false)) {
+        if (!qwen4_graph_forward_token(g, m, w, replacement, s->logits)) {
             if (errlen) snprintf(err, errlen, "Qwen3.8 mtp: replacement replay failed");
             s->checkpoint_valid = false;
             return -1;
@@ -82310,8 +82350,11 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             s->checkpoint_valid = false;
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
             if (mamba) {
-                qwen4_mamba_select(mamba, &e->model, &e->weights, prompt, (uint32_t)i,
-                                   chunk, mamba_prefetch);
+                mamba->deferred_prompt = NULL;
+                if (mamba->reuse_enabled && mamba->reuse_after_embedding)
+                    mamba->deferred_prompt = prompt;
+                else qwen4_mamba_select(mamba, &e->model, &e->weights, prompt, (uint32_t)i,
+                                       chunk, mamba_prefetch, prompt->v[i]);
                 if (!mamba_prefetch) mamba->remaining_hint_bytes = 0;
                 mamba->capture_rows = chunk < Q4_HINT_HISTORY ? chunk : Q4_HINT_HISTORY;
                 mamba->capture_failed = false;
@@ -82326,10 +82369,13 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             }
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
             if (mamba) {
-                if (mamba->pending && mamba->current)
-                    fprintf(stderr, "ds4: Mamba prefill start=%d rows=%u skipped=deadline\n", i, chunk);
-                mamba->current = false;
-                qwen4_mamba_commit(mamba, (uint32_t)i + chunk);
+                if (!mamba->reuse_enabled) {
+                    if (mamba->pending && mamba->current)
+                        fprintf(stderr, "ds4: Mamba prefill start=%d rows=%u skipped=deadline\n", i, chunk);
+                    mamba->current = false;
+                }
+                mamba->deferred_prompt = NULL;
+                qwen4_mamba_commit(mamba, (uint32_t)i, prompt->v + i, chunk, chunk);
                 if (mamba->advised_bytes)
                     fprintf(stderr, "ds4: Mamba buffered read-ahead advice bytes=%" PRIu64 "\n",
                             mamba->advised_bytes);
@@ -82349,7 +82395,8 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
         if (mamba) {
             mamba->capture_rows = 0;
-            mamba->current = false;
+            mamba->deferred_prompt = NULL;
+            if (prefill_rc || !mamba->reuse_enabled) mamba->current = false;
         }
 #endif
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)

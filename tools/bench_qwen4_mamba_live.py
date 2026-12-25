@@ -230,8 +230,26 @@ def server_observations(path):
     verified = accepted = observations = mtp_features = advice_bytes = 0
     ranked_h2d = ranked_routed = ranked_ram_reads = ranked_layers_ready = 0
     prediction_ready_layers = []
+    request_phases = []
+    prompt_done = None
     for line in path.read_text(errors="replace").splitlines():
         span = re.search(r"chat ctx=(\d+)\.\.(\d+):(\d+)", line)
+        if span and "prompt start" in line:
+            prompt_done = None
+        if span and (done := re.search(r"prompt done ([\d.]+)s$", line)):
+            prompt_done = (int(span[3]), float(done[1]))
+        if span and (finish := re.search(r"gen=(\d+).* finish=(\S+) ([\d.]+)s$", line)):
+            if prompt_done is not None:
+                rows, prefill_seconds = prompt_done
+                generated = int(finish[1])
+                decode_seconds = max(0.0, float(finish[3]) - prefill_seconds)
+                request_phases.append({
+                    "prefill_tokens": rows, "prefill_seconds": prefill_seconds,
+                    "decode_tokens": generated, "decode_seconds": decode_seconds,
+                    "decode_tokens_per_second": generated / decode_seconds if decode_seconds else None,
+                    "finish_reason": finish[2],
+                })
+            prompt_done = None
         rate = re.search(r"(prefill|decoding) (?:chunk \S+ \([^)]*\) )?chunk=([\d.]+) t/s", line)
         if span and rate:
             row = {"context_position": int(span[2]), "input_delta_or_decode_rows": int(span[3]),
@@ -264,7 +282,7 @@ def server_observations(path):
             "mamba_advised_bytes": advice_bytes, "prefill_windows": prefill, "decode_windows": decode,
             "ranked_h2d_bytes": ranked_h2d, "ranked_routed_h2d_bytes": ranked_routed,
             "ranked_submitted_ram_read_bytes": ranked_ram_reads, "ranked_layers_ready": ranked_layers_ready,
-            "prediction_ready_layers": prediction_ready_layers,
+            "prediction_ready_layers": prediction_ready_layers, "request_phases": request_phases,
             "median_multi_token_decode_window_tps": (
                 statistics.median(multi_token_rates) if multi_token_rates else None
             )}

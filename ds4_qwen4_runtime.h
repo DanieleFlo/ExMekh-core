@@ -1,7 +1,8 @@
 #ifndef DS4_QWEN4_RUNTIME_H
 #define DS4_QWEN4_RUNTIME_H
 #include <stdint.h>
-enum { DS4_QWEN4_MAMBA_TOP = 90 };
+enum { DS4_QWEN4_MAMBA_TOP = 90, DS4_QWEN4_REUSE_BLOCKS = 15,
+       DS4_QWEN4_REUSE_LAYERS = 40, DS4_QWEN4_REUSE_EXPERTS = 256 };
 
 /* Placement work belongs to the complete forward, including short prefill
  * tails and single-row drafts. AUTO is only for tensor-only callers. */

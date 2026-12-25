@@ -383,6 +383,7 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
     }
     route_ready = true;
     const int *ids = route_host;
+    expert_routes_capture(route_selected, T, NS, ids);
     const int *uses = ids + (uint64_t)T * NS;
     expert_cache_next_epoch();
     expert_cache_observe(go, gb, NE, T, NS, ids);
@@ -393,6 +394,18 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
         expert_cache_touch(go + e*gb);
         expert_cache_touch(uo + e*gb);
         expert_cache_touch(doff + e*db);
+    }
+
+    /* Prior consumers have drained at the route read. Give a confirmed
+     * reuse promotion the same stream and pinned-source lifetime as demand. */
+    if (reuse_scores) {
+        if (!expert_group_ensure(NE, 1, 3)) return 0;
+        const cudaStream_t stream = expert_copy_stream;
+        const bool batch = expert_ram_is_pageable();
+        if (batch && !transfer_batch_begin(stream)) return 0;
+        const bool admitted = expert_reuse_apply(map, go, ids, T * NS, NE, stream);
+        const bool flushed = !batch || transfer_batch_end();
+        if (!admitted || !flushed) return 0;
     }
 
     /* Two whole-expert buffers share a byte budget, independent of GGUF
