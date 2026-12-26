@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import mmap
 from pathlib import Path
 import sys
 
@@ -40,8 +41,11 @@ class FrozenQwenEmbedding:
             if self.width <= 0 or self.width % 32 or self.tokens <= 0:
                 raise ValueError("Invalid Q8_0 token embedding dimensions")
             self.offset = reader.data_start + offset
-            self.rows = np.memmap(path, mode="r", offset=self.offset, dtype="u1",
-                                  shape=(self.tokens, self.width // 32, 34))
+            shape = (self.tokens, self.width // 32, 34)
+            offset_in_mapping = self.offset % mmap.ALLOCATIONGRANULARITY
+            self.mapping = mmap.mmap(reader.f.fileno(), math.prod(shape) + offset_in_mapping,
+                                     access=mmap.ACCESS_READ, offset=self.offset - offset_in_mapping)
+            self.rows = np.ndarray(shape, dtype="u1", buffer=self.mapping, offset=offset_in_mapping)
             self.tokenizer = {}
             for key, value in reader.kv.items():
                 if key.startswith("tokenizer."):
@@ -57,10 +61,13 @@ class FrozenQwenEmbedding:
         values = blocks[..., 2:].view("i1").astype(np.float32)
         return (scale * values).reshape(len(ids), self.width)
 
-    def metadata(self):
+    def metadata(self, *, release_pages=False):
+        tensor_sha256 = hashlib.sha256(memoryview(self.rows).cast("B")).hexdigest()
+        if release_pages and sys.platform == "linux":
+            self.mapping.madvise(mmap.MADV_DONTNEED)
         return {
             "tensor": "token_embd.weight", "format": "Q8_0", "shape": [self.tokens, self.width],
-            "tensor_sha256": hashlib.sha256(memoryview(self.rows).cast("B")).hexdigest(),
+            "tensor_sha256": tensor_sha256,
             "tokenizer_metadata_sha256": hashlib.sha256(
                 json.dumps(self.tokenizer, ensure_ascii=False, sort_keys=True).encode()
             ).hexdigest(),
