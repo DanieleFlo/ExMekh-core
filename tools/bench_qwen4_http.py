@@ -43,6 +43,7 @@ class _CompletionStream:
         self._first_content = None
         self._first_delta = None
         self._first_arguments = None
+        self._first_complete_arguments = None
 
     def read(self, response, observe_line):
         for line in response:
@@ -93,6 +94,13 @@ class _CompletionStream:
                 if self._first_arguments is None:
                     self._first_arguments = now
                 call["arguments"] += arguments
+            if self._first_complete_arguments is None and call["name"] and call["arguments"]:
+                try:
+                    decoded = json.loads(call["arguments"])
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(decoded, dict):
+                    self._first_complete_arguments = now
 
     def result(self, end):
         visible = [t for t in (self._first_content, self._first_arguments) if t is not None]
@@ -110,6 +118,7 @@ class _CompletionStream:
         return {
             "phase": self._phase, "ttft_seconds": self._since_start(self._first_content),
             "first_arguments_seconds": self._since_start(self._first_arguments),
+            "first_complete_arguments_seconds": self._since_start(self._first_complete_arguments),
             "first_output_seconds": first_output - self._start, "request_seconds": end - self._start,
             "first_delta_seconds": self._since_start(self._first_delta),
             "tokens_after_first_per_second": decode_rate,

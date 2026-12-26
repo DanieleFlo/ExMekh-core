@@ -65,6 +65,14 @@ La variazione offline mantiene route Transformer, geometria e sorgente invariate
 
 
 
+
+### Limite offline per evitare ricariche
+
+Un esperto richiesto alle posizioni `i` e `j` produce un intervallo di riuso `[i,j)`. Tenerlo residente per tutto l’intervallo elimina una futura ricarica. Se due intervalli si sovrappongono, ognuno consuma uno slot. Si preallocano le ancore, si crea un nodo per frontiera e si invia una unità di flusso per slot disponibile. Un arco di bypass fra frontiere successive costa zero. Ogni arco di riuso ha capacità uno e costo pari al negativo della ricarica evitata. Il flusso di costo minimo dà il limite offline dei benefici in questa geometria con triplette di taglia uguale. Tratta la fine del gruppo come il punto di rilascio degli slot. I costi nel confronto pesato sono unità simulate, classificate dallo storico iniziale. PCIe condiviso, latenza esposta, pin fisici e deadline di copia introducono vincoli aggiuntivi nel runtime. Il limite offline quantifica margine di miglioramento, senza prevedere token/s. [Scheduling di cache e prefetch con flusso](https://www.sciencedirect.com/science/article/abs/pii/S0166531620300699).
+
+
+Il replay su quattro record e quattro layer campionati (0, 13, 26 e 39) ha 256 celle sperimentali. Con costo uniforme, il flusso coincide sempre con il criterio di scartare l’esperto usato più lontano nel futuro. Con miss in RAM pari a 1 e miss file pari a 5, il flusso riduce il costo simulato del 10,6–15,7% rispetto allo stesso criterio, pur usando identica capacità, ancore e lista completa di usi futuri. Per esempio, a quota 53 e gruppo 4 si passa da 10.664 a 9.207 unità. A quota 82 e gruppo 4 si passa da 7.261 a 6.123. I costi distinti favoriscono la conservazione di un esperto costoso da ricaricare anche se un altro esperto verrà usato leggermente prima. Il passo per un candidato online è stimare il costo esposto del tier raggiungibile dopo l’espulsione, poi applicarlo alla distribuzione del prossimo uso. La recency e i residenti fissati proteggono contro errore di previsione e pressione di RAM. Questi risultati sono un limite offline relativo al modello simulato, senza implicazioni dirette sui tempi del task. [Risultati a costi uniformi e pesati](../../../.test-tmp/M-long-sgz5tp6z/replay-reuse-flow.csv).
+
 ### Risultato del replay del prossimo uso
 
 Quattro record tenuti fuori dal controllo iniziale. La geometria 2/4 approssima i piccoli gruppi del verifier. Le unità sono triplette mancanti / sostituzioni. La stessa funzione esegue domanda, pin e soglie in tutti i bracci. La variante usa una posizione dopo il gruppo, mentre il controllo legge la posizione prima del gruppo. Il confronto include l’effetto congiunto di granularità e ancoraggio.
@@ -81,6 +89,23 @@ Quattro record tenuti fuori dal controllo iniziale. La geometria 2/4 approssima 
 Con una sostituzione per finestra il vantaggio rispetto alla politica Mamba esistente è al massimo circa 0,54% sui miss per gruppi 2 e 4. Ammettere quattro candidati aumenta le sostituzioni di circa 2,6 volte. La variante senza limite paga meno espulsioni del controllo corrispondente e incrementa leggermente i miss nel verifier. Per gruppi lunghi, un costo di sostituzione equivalente a un miss rende la modalità aggressiva peggiore del criterio conservativo. Mantenere lo scheduler attuale e limitare le ammissioni finché il replay per tier non può attribuire costo direttamente alla coda. Misure dei gruppi 1/8/128/256 in `replay-next-use.csv` e 2/4 in `replay-next-use-verifier.csv`. Il documento non attribuisce a queste stime vantaggi misurati sulla GPU.
 
 Con chunk di 2.048, la testa +512 o +1024 vede solo la prima parte dei token del blocco, e non può valutare la ritenzione dopo il blocco corrente. La misura CLI precedente mostra 77–78 token/s per chunk 256 contro circa 201 per chunk 2.048. Suddividere il prefill per farlo coincidere con il training sacrificherebbe il riuso batched già disponibile. Per un intervento efficace sul percorso lungo, conviene separare il calcolo dei pesi di un blocco dal momento in cui si inviano e valutare prefetch di layer futuri con tempo di arrivo misurabile. Il confronto necessario è staging di copie con scadenze contro un controllo con gli stessi slot e la stessa banda, distinguendo la ritenzione dopo il router. Le code devono dare precedenza ai pesi richiesti. Le due teste live hanno benefici troppo piccoli per stabilire una scelta su tale percorso.
+
+
+
+### Ammissione pesata e costo della gerarchia
+
+Quattro record dell’analisi online separati dai primi quattro. In base allo storico iniziale, i 128 esperti più frequenti di ogni layer sono attribuiti alla RAM (costo 1), gli altri al file (costo 5). Per rappresentare una stima attenuata, il valore di ritenzione usa la radice quadrata del costo. Il prezzo delle ricariche è simulato e la RAM è statica. Queste condizioni permettono di misurare la direzione dell’effetto, senza stimare tempi assoluti.
+
+| Gruppo / quota | Prossimo uso, max 4: miss / costo | Con costo, ammissione dopo ogni miss | Con costo, candidati già in RAM |
+| --- | ---: | ---: | ---: |
+| 2 / 53 | 107.235 / 258.391 | 115.848 / 231.388 | 115.729 / 333.245 |
+| 2 / 82 | 60.901 / 184.233 | 64.770 / 166.314 | 75.156 / 292.672 |
+| 4 / 53 | 96.756 / 232.220 | 105.465 / 202.893 | 103.173 / 290.609 |
+| 4 / 82 | 55.256 / 166.236 | 59.091 / 146.531 | 66.398 / 253.834 |
+
+Il criterio pesato può accettare più miss a basso costo per evitare ricariche da file. Con la RAM statica la regola di ammettere solo pesi in RAM rimuove proprio i candidati costosi, e il vantaggio si perde. Con quattro ammissioni il costo pesato del primo candidato scende del 9,7–12,6% e aumenta il numero grezzo di miss. La prova non include il costo della sostituzione. [Replay pesato](../../../.test-tmp/M-long-sgz5tp6z/replay-weighted-next-use.csv).
+
+Il percorso attuale `f5cf7f7a:ds4_qwen4_reuse.cuh:expert_reuse_apply` accetta solo triplette confermate e interamente in RAM e protegge dai miss da file che bloccherebbero la coda critica. `ds4_qwen4_ring.cuh:ds4_gpu_qwen4_moe_prefill_ring_tensor` trasferisce invece in staging una mancanza su domanda, con eventi prima di riutilizzare i buffer. Una variante per il prefill potrebbe promuovere una copia già in staging, mediante D2D in uno slot residente scelto all’arrivo del router. La copia D2D deve attendere la disponibilità dello slot, preservare la demozione asincrona, mantenere la sorgente fino al completamento e pubblicare la tripletta intera. La seconda variante prenota lo slot vuoto prima della copia demand e scrive direttamente lì, usando la stessa istanza di trasferimento. Per decidere servono trace di vittime, costi e attese per tier misurati sul percorso critico, più un gate di streaming, reclaim e parità. Restano valide le proprietà di priorità e durata di Strata e antirez/ds4 discusse nell’audit precedente. La prova offline non autorizza lo scheduling aggressivo né una modifica ai pesi o alla matematica dei kernel.
 
 
 ### Ripetizione con cold start verificato
@@ -131,7 +156,7 @@ Esiti e transcript dell’inventario identici. C impiega il 7,11% / 7,30% in men
 
 ### Collegamento PCIe locale sotto carico
 
-Con la RTX 3090 al 72–98% di utilizzo durante il prefill 256K con quota 10.390 MiB, otto interrogazioni NVML in WSL indicano PCIe Gen4 ×2 corrente e Gen4 ×16 massimo. Una lettura nativa Windows conferma Gen4 ×2 con utilizzo 97%. Anche le proprietà PnP del dispositivo riportano 2 corsie correnti e 16 massime, sotto la porta CPU Intel A70D. Il manuale MSI della MAG Z790 TOMAHAWK MAX WIFI documenta la porta grafica primaria fino a ×16 e la riduzione a ×8 con l’SSD in M2_1. La ripartizione riportata dal manuale lascia aperta la causa delle due corsie osservate. [Manuale MSI](https://download.msi.com/archive/mnu_exe/mb/MAGZ790TOMAHAWKMAXWIFI_EN.pdf#page=29). `nvidia-smi dmon -s t` osserva più campioni RX fra 3.474 e 3.582 MB/s. Il tetto teorico Gen4 ×2 con codifica 128b/130b e senza overhead dei pacchetti è circa 3,94 GB/s per direzione. La larghezza corrente e i burst di RX documentano quanta pressione possono esercitare i trasferimenti aggiuntivi su questa macchina. La causa della negoziazione e le prestazioni con una configurazione fisica diversa restano da accertare. Questo dato non attribuisce da solo la differenza di throughput decode, che dipende anche da KV, MTP e fase. [Specifiche dei contatori NVIDIA](https://docs.nvidia.com/deploy/nvidia-smi/index.html) · [Campione NVML](../../../.test-tmp/M-long-sgz5tp6z/pcie-link-under-load.csv) · [RX/TX osservati](../../../.test-tmp/M-long-sgz5tp6z/pcie-dmon-under-load.log).
+Con la RTX 3090 al 72–98% di utilizzo durante il prefill 256K con quota 10.390 MiB, otto interrogazioni NVML in WSL indicano PCIe Gen4 ×2 corrente e Gen4 ×16 massimo. Una lettura nativa Windows conferma Gen4 ×2 con utilizzo 97%. Anche le proprietà PnP del dispositivo riportano 2 corsie correnti e 16 massime, sotto la porta CPU Intel A70D. Il manuale MSI della MAG Z790 TOMAHAWK MAX WIFI documenta la porta grafica primaria fino a ×16 e la riduzione a ×8 con l’SSD in M2_1. La ripartizione riportata dal manuale lascia aperta la causa delle due corsie osservate. [Manuale MSI](https://download.msi.com/archive/mnu_exe/mb/MAGZ790TOMAHAWKMAXWIFI_EN.pdf#page=29). `nvidia-smi dmon -s t` osserva più campioni RX fra 3.474 e 3.582 MB/s. Il tetto teorico Gen4 ×2 con codifica 128b/130b e senza overhead dei pacchetti è circa 3,94 GB/s per direzione. La larghezza corrente e i burst di RX documentano quanta pressione possono esercitare i trasferimenti aggiuntivi su questa macchina. La causa della negoziazione e le prestazioni con una configurazione fisica diversa restano da accertare. Questo dato non attribuisce da solo la differenza di throughput decode, che dipende anche da KV, MTP e fase. [Limite per direzione PCI-SIG](https://pcisig.com/sites/default/files/files/PCI-SIG-Seamless_Transition_to_PCIe_5.0_in_System_Implementations_FINAL.pdf#page=6) · [Specifiche dei contatori NVIDIA](https://docs.nvidia.com/deploy/nvidia-smi/index.html) · [Campione NVML](../../../.test-tmp/M-long-sgz5tp6z/pcie-link-under-load.csv) · [RX/TX osservati](../../../.test-tmp/M-long-sgz5tp6z/pcie-dmon-under-load.log).
 
 
 
@@ -148,6 +173,15 @@ Nel turno di append con C, il traffico KV su PCIe passa da 82,62 GB a 128K a 463
 
 Le quote derivano dal riepilogo `Qwen reuse traffic` in `ds4_qwen4_cuda.cuh:expert_transfer`. La seconda colonna somma i byte delle fasi decode e verifica. Le ricariche contano offset già visti dopo l’avvio del server, incluso il prefill. Per la tabella si dividono i byte per i token completati, includendo il follow-up di prosa dove presente. A e C includono 128 token del follow-up, mentre B copre solo i 208 token dei due inventari. Perciò è una diagnosi del limite di trasferimento per il carico osservato, con un tetto che assume link sempre occupato ed esclude il costo di KV, calcolo e attese. Nei carichi effettivamente misurati servono meno copie ripetute per avvicinarsi a 40 t/s. Un dato di 40 t/s ottenuto con più residenza, su testo breve o con una connessione differente non è la stessa misura.
 
+
+
+### Riesame del drafter ufficiale
+
+Qwen `e45bb9529f2e6c3f4c2c91984926a3e1619f296d` sostituisce le parti 31–33 del checkpoint BF16. Il GGUF locale deriva dal manifest Unsloth `9bf175881f7277a5721b020e78d42b0983b07cb1`, che include l’MTP del 7 dicembre. Il sidecar Q8_0 fisso a `3260a77d6f04ad2a5b227b1915b6a1d148140fad` contiene 32 tensori, 30 in `blk.40` più head e embedding condivisi. L’header del sidecar e il GGUF locale hanno nomi, forme e tipi uguali per tutti. Il confronto integrale è serializzato con i benchmark e calcola l’hash di ciascun tensore e dell’intero sidecar in streaming. I file GGUF locali restano in sola lettura. I risultati dell’issue Strata includono hardware e versioni diverse del verifier, quindi non sono evidenza di throughput per il carico locale. [Aggiornamento ufficiale](https://huggingface.co/Qwen/Qwen4-35B-A3B/commit/e45bb9529f2e6c3f4c2c91984926a3e1619f296d) · [Drafter Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/MTP) · [Check Strata](https://github.com/Niko1221/Strata/issues/8644).
+
+
+
+Le celle iniziali riportano il tempo al primo frammento di argomenti, come registrato dal client SSE. Il percorso `ds4_server.c:openai_tool_emit_args_fragment` può spedire JSON parziale. Le celle avviate dopo la modifica del client registrano in più il primo oggetto JSON completo. I due tempi sono campi distinti nello snapshot e nei dati di richiesta.
 
 ### Evidenza riproducibile
 
