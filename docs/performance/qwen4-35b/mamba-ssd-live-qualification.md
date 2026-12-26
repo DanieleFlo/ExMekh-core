@@ -48,6 +48,20 @@ Tutte le modalità completano letture, scrittura sul filesystem e conferma con g
 Un solo confronto a pressioni RAM automatiche e stato iniziale `cold_unknown`. Le variazioni nel prefill tool sono inferiori a 0,25 s e non replicano il rallentamento misurato nel prefill CLI. Il beneficio osservato nel task non basta per adottare un nuovo default. Dati in `heads/inventory/report.json`.
 
 
+
+### Recall appaiata nel vero append tool
+
+Sui 117 record comuni posizione × layer del giro tool con orizzonte integro per entrambe le teste, la quota RAM è 8.500 MiB e il ring anticipa 1,564 GB in ciascun braccio. Il campione riguarda il payload di inventario a 2.232 token complessivi, con un append di 1.752. Lo stesso confronto cold e warm produce le stesse classifiche e route, mentre cambia la disponibilità delle copie agli eventi.
+
+| Braccio | Recall@32/64/90, primi 120 | Recall@32/64/90 su tutto il blocco | H2D anticipato poi usato |
+| --- | --- | --- | ---: |
+| Controllo SSD-L | 49,65 / 70,83 / 81,64% | 49,99 / 70,87 / 81,57% | 1,487 GB |
+| +512 | 43,60 / 63,87 / 75,09% | 42,61 / 62,67 / 73,74% | 1,467 GB |
+| +1024 | 40,75 / 60,57 / 72,20% | 39,62 / 59,04 / 70,60% | 1,451 GB |
+
+Le teste sono state addestrate su un corpus pilota di documenti. Le righe di inventario, i delimitatori dei tool e il criterio di costo cumulato possono cambiare la distribuzione osservata rispetto al controllo. Il confronto non separa queste cause. Le regressioni sul ranking nel tool rafforzano la scelta di non attivare le teste di default. Una testa successiva va qualificata con intere sessioni tool tenute fuori dal training e supervisione sul costo dei miss per tier, oltre alla presenza. [Log delle tre modalità](../../../.test-tmp/M-long-sgz5tp6z/heads-cold/).
+
+
 ### Diagnosi dello stato cold del worker
 
 Nel benchmark delle teste `mincore` riporta 131.944 pagine del primo shard residenti e zero nel secondo anche dopo `POSIX_FADV_DONTNEED`. Sono circa 515 MiB, coerenti con il mapping della tabella Q8_0 che `2fc2bd1b:mtp_training/routing120/runtime_prefill_heads.py:FrozenQwenEmbedding.metadata` percorre per verificarne lo SHA-256. Il campione è `cold_unknown`. La pagina del manuale Linux separa `MADV_DONTNEED` sul mapping da `POSIX_FADV_DONTNEED` sul file. Il primo rimuove il riferimento del processo per una mappa a sola lettura. Il secondo permette al benchmark di controllare l’effettiva residenza Linux con `mincore`. L’audit di llama.cpp `bca9165ac0b4f0d2fba6f3dc5cf487e1c276cbec:src/llama-mmap.cpp` separa mapping e prefetch attraverso range lazy, con un obiettivo di gestione della residenza simile. Strata `3f72fa282604d2405e00a73c928c5076bc0c0df0:engine/include/strata/prefill/routed_stream.hpp` separa la lettura dall’uso in GPU. Non si trasferiscono modifiche al router di Transformers `a190db5d34ade1d6c52fbd6dbfa975f5e461b67e:src/transformers/models/qwen4_moe/modeling_qwen4_moe.py` o ai kernel di ExMekh. Si mantiene il mapping esatto e si rilasciano solo i riferimenti locali alle pagine dell’embedding dopo la verifica. Si qualificano l’hash, il lookup identico nel GGUF e il nuovo campione `mincore` prima di interpretare i tempi cold. [madvise](https://man7.org/linux/man-pages/man2/madvise.2.html) · [posix_fadvise](https://man7.org/linux/man-pages/man2/posix_fadvise.2.html) · [Mapping di llama.cpp](https://github.com/ggml-org/llama.cpp/blob/bca9165ac0b4f0d2fba6f3dc5cf487e1c276cbec/src/llama-mmap.cpp).
@@ -233,6 +247,12 @@ Il confronto integrale è terminato con 32 tensori identici al byte, inclusi emb
 
 A 256K con quota 10.390 MiB, il braccio B completa entrambi gli inventari (1.673,79 / 1.661,25 s cold/warm) e il follow-up di sola prosa a 262.615 token (8,94 t/s). Il turno tool lungo misura 6,30 / 7,03 t/s e il suo prefill 1.641,98 / 1.638,74 s. Gli esperti occupano un picco di 10,15 GiB in VRAM e 29,06 / 29,75 GiB in RAM. La RAM più ampia riduce la dipendenza dal file in questa cella. Restano da confrontare A e C alla stessa quota. [Cella 256K B, quota fissa](../../../.test-tmp/M-long-sgz5tp6z/live-256-10390-B/inventory/report.json).
 
+
+
+Il primo campione live per C a 128K con quota 10.390 MiB arriva alla frontiera 131.480, negli ultimi 2.048 token dell’append. Prima del consumo, su tutti i 40 layer, Recall@32/64/90 è 58,97 / 79,66 / 88,69% sui primi 120 token e 55,92 / 76,91 / 86,27% sull’intero chunk. Il catalogo è 3.202 VRAM, 6.302 RAM runtime, 16 page cache Linux e 720 miss file. Per il top-90 le attribuzioni sono 1.766 / 1.797 / 1 / 36. Il campione assegna ogni tripletta al più lento dei suoi tier disponibili e non misura letture fisiche. I risultati CLI sulla prosa della tabella precedente sono un altro input. [Campione tool](../../../.test-tmp/M-long-sgz5tp6z/128-10390-first-tiers.log).
+
+
+A caldo, C 128K con quota stretta mantiene la stessa Recall@32/64/90. Il catalogo diventa 3.184 VRAM, 6.612 RAM runtime, 6 page cache e 438 miss file. L’inventario impiega 449,85 / 437,84 s cold/warm e il decode del turno lungo 6,57 / 7,12 token/s. I primi oggetti JSON completi dell’append arrivano a 426,15 / 422,79 s. Il follow-up di prosa a 131.615 token misura 10,13 token/s. Alla quota automatica C misurava 14,31 token/s sulla stessa prosa. Questa è la differenza osservata fra i due budget della stessa modalità nel singolo inventario. A e B a quota fissa sono in coda. [Dati 128K C, quota stretta](../../../.test-tmp/M-long-sgz5tp6z/live-128-10390-C/inventory/report.json).
 
 ### Evidenza riproducibile
 
