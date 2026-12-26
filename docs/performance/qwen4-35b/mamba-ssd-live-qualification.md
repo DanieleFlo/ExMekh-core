@@ -177,16 +177,18 @@ Il gate indipendente e quattro confronti CLI da 2.049 + 64 token sono passati co
 
 La ripetizione HTTP per braccio passa con zero pagine dei due shard Linux residenti all’avvio, stessi argomenti ed esiti a 2.232 token complessivi. La combinazione effettua 185 promozioni nelle frontiere in cui lo staging risulta attivo. Il braccio di sola ritenzione ne effettua 188 nelle frontiere della testa. Il test di gap verifica che le promozioni non usino i pesi già copiati per il gruppo.
 
-| Braccio | Task cold / warm | Prefill append cold / warm | H2D esperti cold / warm |
+| Braccio | Task cold / warm | Prefill append cold / warm | H2D esclusivo per richiesta, cold / warm |
 | --- | ---: | ---: | ---: |
 | Controllo dell’ablation | 73,82 / 68,45 s | 34,70 / 34,70 s | 145,57 / 140,72 GB |
 | Solo staging | 73,68 / 68,12 s | 34,70 / 34,54 s | 145,57 / 140,72 GB |
 | Solo ritenzione | 72,27 / 67,57 s | 34,08 / 33,93 s | 143,96 / 139,20 GB |
 | Combinato | 73,98 / 68,16 s | 34,72 / 34,34 s | 144,54 / 139,75 GB |
 
-L’effetto più favorevole nel singolo inventario viene dalla ritenzione, con circa 1,5 GB di H2D in meno rispetto allo staging e un append caldo più rapido di 0,61 s. La combinazione riduce il traffico di circa 1 GB mantenendo la latenza quasi uguale. Questi risultati, il rallentamento CLI della +512 contro SSD-L e la recall inferiore nel tool lasciano le teste e il percorso combinato sperimentali. [Dati e gate del task HTTP](../../../.test-tmp/M-long-sgz5tp6z/combined-heads/http-ablation/).
+L’effetto più favorevole nel singolo inventario viene dalla ritenzione, con circa 1,5 GB di H2D in meno negli intervalli contabilizzati rispetto allo staging e un append caldo più rapido di 0,61 s. La combinazione riduce il traffico di circa 1 GB mantenendo la latenza quasi uguale. Questi risultati, il rallentamento CLI della +512 contro SSD-L e la recall inferiore nel tool lasciano le teste e il percorso combinato sperimentali. [Dati e gate del task HTTP](../../../.test-tmp/M-long-sgz5tp6z/combined-heads/http-ablation/).
 
 ## Matrice tool a contesto lungo
+
+> **Correzione del 26 dicembre.** Le colonne H2D per richiesta misurano i soli intervalli contabilizzati dal server. Nelle sette celle con MTP escludono l’intera fase MTP. A include il decode ordinario. Per confrontare i byte totali tra configurazioni usare il [riepilogo per fase a fine processo](mamba-ssd-traffic-review.md#confronti-corretti). Tempi e token/s restano validi. I log storici non permettono di ripartire i byte MTP tra freddo, caldo e prosa.
 
 La fixture inventario effettiva usa due file letti tramite tool prima della scrittura del totale. 2.660 o 5.280 righe archivio per file mirano a un massimo del prompt interamente elaborato vicino a 128K o 256K. Il runner registra la lunghezza effettiva. I bracci A target, B MTP e C MTP + Mamba SSD usano il medesimo binario di controllo, la frontiera tool opt-in, chunk 2.048, due quote esperti, warm-up uguale del worker e le stesse fixture. Ogni sessione misura un processo appena avviato con Linux file cache campionata, seguito dal secondo task sequenziale sullo stesso processo. Il timeout di lettura esteso riguarda il client dei benchmark. [Risultati precedenti](mamba-ssd-followup.md).
 
@@ -209,13 +211,13 @@ C a 256K con quota automatica completa entrambi gli inventari a prompt massimo 2
 
 ### Primo confronto completo, 128K con quota automatica
 
-| Braccio | Inventario cold / warm | Prefill append cold / warm | Decode tool append cold / warm | H2D esperti cold / warm | Picco esperti VRAM |
+| Braccio | Inventario cold / warm | Prefill append cold / warm | Decode tool append cold / warm | H2D esclusivo per richiesta, cold / warm | Picco esperti VRAM |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | A · target | 421,22 / 396,18 s | 392,59 / 379,62 s | 8,71 / 12,09 t/s | 805,87 / 795,29 GB | 14,47 GiB |
 | B · MTP | 440,25 / 415,49 s | 410,98 / 397,33 s | 7,57 / 9,85 t/s | 824,40 / 817,99 GB | 14,08 GiB |
 | C · MTP + SSD-L | 408,94 / 385,14 s | 379,36 / 367,56 s | 8,13 / 10,08 t/s | 757,56 / 740,12 GB | 14,08 GiB |
 
-Esiti e transcript dell’inventario identici. Nei due inventari 128K, B e C verificano gli stessi 106 primi draft e ne accettano 96. Nel turno lungo sono 25 su 29 in tutte le combinazioni. Il vantaggio di C nel task si osserva con le medesime accettazioni MTP. C impiega il 7,11% / 7,30% in meno di B e riduce l’H2D dell’8,11% / 9,52%. Anche rispetto ad A termina prima in questa coppia (circa 2,9% / 2,8%). A conserva il vantaggio sul decode tool e sul follow-up di sola prosa a caldo, 16,13 contro 14,31 token/s. Nei due bracci MTP con stessa capacità nominale automatica il picco di VRAM esperti coincide. Il braccio A dispone di circa 0,39 GiB di esperti in più. La quota bloccata è necessaria per isolare questa differenza. Le conclusioni riguardano il singolo inventario su una RTX 3090. [Matrice aggiornata](../../../.test-tmp/M-long-sgz5tp6z/matrix-summary.md) · [Dati 128K C](../../../.test-tmp/M-long-sgz5tp6z/live-128-auto-C/inventory/report.json).
+Esiti e transcript dell’inventario identici. Nei due inventari 128K, B e C verificano gli stessi 106 primi draft e ne accettano 96. Nel turno lungo sono 25 su 29 in tutte le combinazioni. Il vantaggio di C nel task si osserva con le medesime accettazioni MTP. C impiega il 7,11% / 7,30% in meno di B e riduce l’H2D osservato negli intervalli contabilizzati dell’8,11% / 9,52%. Anche rispetto ad A termina prima in questa coppia (circa 2,9% / 2,8%). A conserva il vantaggio sul decode tool e sul follow-up di sola prosa a caldo, 16,13 contro 14,31 token/s. Nei due bracci MTP con stessa capacità nominale automatica il picco di VRAM esperti coincide. Il braccio A dispone di circa 0,39 GiB di esperti in più. La quota bloccata è necessaria per isolare questa differenza. Le conclusioni riguardano il singolo inventario su una RTX 3090. [Matrice aggiornata](../../../.test-tmp/M-long-sgz5tp6z/matrix-summary.md) · [Dati 128K C](../../../.test-tmp/M-long-sgz5tp6z/live-128-auto-C/inventory/report.json).
 
 
 
@@ -273,7 +275,7 @@ A 128K con quota fissata, il target (A) passa in 460,44 / 448,57 s cold/warm, co
 
 Il 26 dicembre 2026 la coda è stata chiusa dopo 9 delle 12 configurazioni, ciascuna con un inventario a freddo e uno a caldo. L’ultima misura B 256K automatica è terminata regolarmente. Tutte le 18 esecuzioni hanno verificato il file e la risposta finale. Nelle coppie di seguito coincidono i turni, i nomi e gli argomenti dei tool, il testo di risposta del task e i conteggi dei token. La prosa è misurata separatamente.
 
-| Contesto e quota | Braccio | Task s freddo / caldo | Prefill append s | Decode tool token/s | Prosa calda token/s | H2D esperti GB |
+| Contesto e quota | Braccio | Task s freddo / caldo | Prefill append s | Decode tool token/s | Prosa calda token/s | H2D esclusivo per richiesta, GB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | 128K, 10.390 MiB | A | 460,44 / 448,57 | 429,76 / 425,98 | 7,08 / 7,43 | 10,45 | 1.027,49 / 1.020,50 |
 | 128K, 10.390 MiB | B | 463,53 / 452,00 | 431,02 / 429,09 | 6,50 / 7,20 | 9,96 | 1.011,75 / 1.007,79 |
@@ -281,7 +283,7 @@ Il 26 dicembre 2026 la coda è stata chiusa dopo 9 delle 12 configurazioni, cias
 | 256K, auto | B | 1.647,31 / 1.592,91 | 1.616,49 / 1.574,01 | 7,59 / 8,65 | 12,96 | 1.651,45 / 1.655,30 |
 | 256K, auto | C | 1.584,25 / 1.556,93 | 1.553,46 / 1.538,33 | 7,76 / 9,30 | 13,31 | 1.504,46 / 1.477,27 |
 
-Con quota fissa a 128K, C riduce il tempo totale rispetto a B del 2,95% / 3,13% e rispetto ad A del 2,30% / 2,39%. Il vantaggio è nel prefill. A resta più rapido in generazione. A 256K con quota automatica C impiega il 3,83% / 2,26% in meno di B e riduce i byte H2D degli esperti dell’8,90% / 10,76%. Il picco di VRAM esperti è 13,01 GiB per B e 13,04 GiB per C. Manca A per questa coppia. Una misura per condizione non consente di stimare la variabilità.
+Con quota fissa a 128K, C riduce il tempo totale rispetto a B del 2,95% / 3,13% e rispetto ad A del 2,30% / 2,39%. Il vantaggio è nel prefill. A resta più rapido in generazione. A 256K con quota automatica C impiega il 3,83% / 2,26% in meno di B e riduce i byte H2D negli intervalli contabilizzati dell’8,90% / 10,76%. Il picco di VRAM esperti è 13,01 GiB per B e 13,04 GiB per C. Manca A per questa coppia. Una misura per condizione non consente di stimare la variabilità.
 
 Restano fuori dalla coda A 256K automatico, A e C 256K a quota fissa e la ripetizione per aggiungere la prosa a B 128K automatico. I dati CLI di recall e residenza rimangono separati dalle misure HTTP. [Matrice archiviata](../../../.test-tmp/M-long-sgz5tp6z/matrix-summary.md) · [Dati 128K B](../../../.test-tmp/M-long-sgz5tp6z/live-128-10390-B/inventory/report.json) · [Dati 256K B](../../../.test-tmp/M-long-sgz5tp6z/live-256-auto-B/inventory/report.json).
 

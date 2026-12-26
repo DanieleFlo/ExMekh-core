@@ -4,37 +4,60 @@ Branch `codex/qwen4-mamba-ssd-inference`. Revisione di partenza `e74a36a608498cd
 
 ## Confronto operativo da 30 minuti
 
-**Una sola terna a 128K, con la stessa quota di VRAM.** A usa Qwen4 senza MTP, B aggiunge MTP, C aggiunge a B la previsione Mamba SSD-L su GPU. Il tempo totale dell’inventario è la misura principale. C/B isola l’effetto della predizione, B/A quello di MTP e C/A il guadagno complessivo.
+**Prima ridurre le ricariche degli esperti già richiesti.** A 128K, con 10.390 MiB di VRAM per gli esperti, MTP porta il traffico di generazione da 219,05 a 242,34 MB/token. Mamba lo riduce a 240,26. Sul processo completo MTP con Mamba risparmia il 4,72% rispetto a MTP da solo. Il 99,3% del risparmio viene dal prefill. [Contatori corretti, replay e fonti](mamba-ssd-traffic-review.md).
 
-| Minuti | Operazione |
-| --- | --- |
-| 0–1 | Verificare il binario e i due GGUF. Avviare il worker una volta, inattivo per A e B. |
-| 1–25 | Eseguire A, B e C in serie, circa 8 minuti ciascuno. Per ciascuno avviare un server nuovo, leggere due report con i tool, scrivere il totale e chiedere fino a 128 token di prosa nella stessa conversazione. |
-| 25–27 | Margine per I/O e avvii. Al minuto 27 interrompere il gruppo di prova, con 30 secondi di tolleranza per la chiusura. |
-| 27–30 | Verificare gli esiti e presentare i dati salvati. Segnare come incompleti i bracci interrotti. Nessun recupero automatico. |
+| ID | Configurazione | Cosa misura |
+| --- | --- | --- |
+| A | Qwen4 senza MTP | Riferimento |
+| B | Qwen4 con MTP | B/A misura il costo della speculazione |
+| C | MTP e Mamba SSD-L su GPU | C/B misura l’effetto dell’intero percorso predittivo |
+| R | Mamba GPU sulle sole route, senza MTP | R/A verifica se la previsione da sola accelera il decode |
+| K | MTP e storico sullo stesso percorso di riuso di C | C/K confronta i punteggi a pari limite di sostituzioni |
 
-- [x] Verificare il budget sui tempi storici. I tre inventari a freddo richiedono 22 min 54 s in totale. Con avvii server e prosa si stimano **23 min 52 s** più worker e gestione. Il replay del client e il controllo della configurazione sono passati.
-- [ ] Al prossimo confronto usare il [comando con limite di durata](mamba-ssd-live-qualification.md#confronto-da-30-minuti). Tenere fissi 2.660 record per file, 131.072 token nuovi, chunk 2.048 e 10.390 MiB di esperti sulla macchina di prova. La quota di produzione rimane adattiva.
-- [ ] Verificare la cache Linux a freddo, gli stessi argomenti e il file finale con ALDER 50, BIRCH 42 e totale 92. Separare avvio, TTFT, prefill, decode tool, primo JSON completo, tempo del task e prosa a caldo. Leggere H2D e residenza dai log. Per C riportare Recall@32/64/90 alla frontiera 131.480 usando tutti i 256 punteggi per le decisioni.
-- [ ] Confrontare solo esiti validi e appaiati. Indicare il numero di prove. Un campione per braccio serve per orientare la scelta e non basta per cambiare il default.
+### Ordine delle prove
 
-Il secondo inventario a caldo, la quota alternativa, i 256K e le repliche restano nella [matrice storica](../../../.test-tmp/M-long-sgz5tp6z/matrix-summary.md). I punti M0–M10 sotto descrivono la ricerca estesa e i controlli per modifiche al codice. Il confronto ordinario termina qui.
+- [x] **Contabilità.** Riconciliate nove configurazioni. Nelle sette con MTP la somma per richiesta omette i byte della fase MTP. Usare il totale di processo per i confronti storici. Confermate le stesse risposte nella terna a quota fissa e nella coppia 256K automatica.
+- [ ] **Prima di cambiare la cache.** Attribuire i byte delle chiamate speculative a draft, target, verifica, rifiuto e ripristino senza doppio conteggio. Separare prefill, tool e testo. Verificare anche la contabilità KV. Bloccare le conclusioni per fase se i totali non tornano.
+- [ ] **Decode.** Provare R contro A con la stessa quota e gli stessi tool. Sul testo breve R ha già ridotto i byte del 2,78%. Controllare anche B e C. Confrontare tempi per token confermato, latenza del task e prosa. Tenere separata la scelta di attivare MTP da quella di usare Mamba.
+- [x] **Replay.** A parità di massimo quattro sostituzioni per layer ogni 32 token, Mamba riduce le mancanze del 5,59% / 8,40% rispetto allo storico con 53 / 82 posti simulati. Vince in 30 sequenze su 32 per quota. [Risultati e limiti](mamba-ssd-traffic-review.md#replay-a-pari-capacità).
+- [ ] **Residenza.** Confrontare prima una e due sostituzioni, poi quattro se il costo reale è favorevole. Una per gruppo al massimo, solo su domanda. Applicare gli stessi limiti a K. Conservare il percorso ordinario dei miss. Verificare i rientri delle vittime, le copie duplicate e il caso X → Y → X. [Regole M1](#m1--residenza-guidata-dal-prossimo-uso-in-vram-ram-e-ssd).
+- [ ] **Prefill.** Misurare su blocchi contigui da 2.048 quante ricariche si eviterebbero riutilizzando gli stessi pesi per due blocchi. Dare priorità a questa verifica rispetto ad altre teste. [Esperimento M7](#m7--prefill-per-layer-e-riutilizzo-tra-blocchi).
+- [ ] **Decisione.** Accettare una modifica solo dopo parità numerica e funzionale, riduzione dei tempi della fase interessata e nessun peggioramento ripetibile del task. Un singolo giro orienta la scelta. Conservare il default finché il vantaggio resta entro la variabilità.
+
+### Un solo profilo per confronto
+
+| Profilo | Minuti 0–1 | Minuti 1–25 | Minuti 25–30 |
+| --- | --- | --- | --- |
+| Diagnosi breve, prossimo passo | Controllare hash, quota e worker | Inventario con due letture e una scrittura, poi prosa fino a 128 token. Un solo task per A, R, B, C a 8K. In alternativa, per isolare lo score, prova appaiata C/K allo stesso tetto. | Margine, arresto al minuto 27 e controllo dei risultati |
+| Qualifica 128K | Stesso controllo | Una terna A/B/C, server nuovo per ciascuno, 2.660 righe per file, 131.072 token nuovi, chunk 2.048, stessa quota di laboratorio di 10.390 MiB. Circa 8 minuti per braccio. | Stesso limite |
+
+- [x] Il [comando di qualifica 128K](mamba-ssd-live-qualification.md#confronto-da-30-minuti) è stato controllato con replay e avvio simulato. Dai tempi storici si stimano 23 min 52 s più worker e gestione. Il comando usa il binario congelato. Per nuovi candidati aggiornare esplicitamente profili, hash e percorso del binario.
+- [ ] Nel profilo breve usare una sola scadenza esterna per i gruppi A/R e B/C. Il client accetta al massimo tre motori per chiamata. Usare `--runs 1 --single-pass --text-followup` e la fixture breve da 12 righe per file. Confrontare C/K in un giro dedicato alle sostituzioni. Evitare di accodare i due profili. Al minuto 27 interrompere il gruppo con 30 s di tolleranza. Conservare gli esiti completi, segnalare quelli mancanti, nessun riavvio automatico.
+- [ ] Verificare cache Linux a freddo, worker inattivo nei controlli, stessi argomenti e file finale con ALDER 50, BIRCH 42 e totale 92. Annotare avvio, TTFT, prefill, tempo al JSON completo, decode tool, prosa calda, byte H2D e tempo totale. In C a 128K campionare VRAM, RAM, page cache e miss file alla frontiera 131.480. Recall@32/64/90 resta diagnostica. Per le decisioni usare tutti i 256 punteggi.
+
+### Strade da sospendere
+
+- **Ammissioni illimitate e prefetch generalizzato.** Nel primo caso il decode è passato da 55,25 a 86,06 GB. Nel secondo si rischiano copie inutilizzate e contesa con la domanda. Riaprire l’anticipo solo misurando la finestra PCIe libera, i byte aggiuntivi e le attese evitate.
+- **Media fissa tra rete e storico.** Sul primo campione lo scarto è −0,04% / +0,42% sui miss. Confrontare i due criteri e ridurre l’intervento quando peggiora il saldo.
+- **Altri sweep di stride, fusione Mamba e teste più lunghe.** Le +512/+1024 restano sperimentali. Tornarci se le tracce mostrano attesa del worker o un vantaggio sul blocco successivo. Preservare i checkpoint e il lavoro di training.
+- **MTP più profondo come rimedio generico.** La verifica vincolata forza due righe. Lasciare intatto il router. Scartare metodi che saltano esperti richiesti per rispettare un budget.
+- **Matrice completa a ogni modifica.** Secondo inventario a caldo, seconda quota e 256K restano nella [matrice storica](../../../.test-tmp/M-long-sgz5tp6z/matrix-summary.md). Le attività sotto sono la ricerca estesa. Le priorità sopra governano il prossimo confronto.
 
 ## Registro della ricerca
 
 | ID | Intervento | Dipendenze | Stato | Note, revisione ed evidenza |
 | --- | --- | --- | --- | --- |
-| M0 | Congelare fixture, metriche e baseline | | Baseline disponibile | Terne 128K su due quote, confronto B/C 256K auto e B 256K a quota fissa. Stato cold Linux verificato. |
-| M1 | Usare la previsione in tutte le decisioni di residenza | M0 | Iterazione | Ammissione senza limite respinta. Dedup riduce H2D del 2,3% nel testo. Ablation staging e ritenzione passa. Costo per tier esplorato in replay. |
-| M2 | Misurare Mamba GPU con e senza MTP | M0 | Screening eseguito | A/C e B/D passati su testo, inventario ed edit. |
+| M0 | Congelare fixture, metriche e baseline | | Contatori da completare | Totali di processo verificati su nove celle. Mancano i delta MTP per richiesta. |
+| M1 | Usare la previsione in tutte le decisioni di residenza | M0 | Prossima prova | Limite 1/2/4, score storico a parità di limite e controllo dei rientri. Escludere REUSE_ALL. |
+| M2 | Misurare Mamba GPU con e senza MTP | M0 | Screening eseguito | A/R e B/C passati su testo, inventario ed edit. Replicare il decode senza MTP. |
 | M3 | Recuperare il prefisso dopo le tool call | M0 | Qualifica breve passata | 1.056 token recuperati nel task breve. Recupero usato anche negli inventari lunghi, con 128K auto verificato su A/B/C. |
-| M4 | Adattare la profondità di verifica MTP al costo degli esperti | M1, M2 | In qualifica | Stima dell’unione calibrata in replay. Politica online 2/3 righe sperimentale. |
+| M4 | Adattare la profondità di verifica MTP al costo degli esperti | M1, M2 | Condizionato | Misurare prima il costo per token confermato e lo stato NextN. Il callback dei tool vincola la profondità. |
 | M5 | Preservare la risoluzione temporale della previsione | M0 | Replay eseguito | Finestre fini, prossimo uso e costo pesato confrontati in replay. Calibrazione della presenza migliora la stima assoluta, recall quasi invariata. |
 | M6 | Condizionare Mamba sui token noti del prefill | M0, M5 | Pilot su prefill reale | Lookup Q8_0 verificato. Protocollo dei token noti in GPU e gate su append tool passati. Misura della recall mostra regressione sul tool. |
 | M7 | Riutilizzare gli esperti tra blocchi di prefill | M0 | Screening eseguito | Misurati 256, 512, 1024 e 2048. Raggruppamento layer-major resta un replay. |
 | M8 | Addestrare e verificare le teste prefill fino a +512 e +1024 | M5, M6 | Addestrate e misurate | Due teste con embedding congelati e proiezioni apprese. Qualifica CLI e HTTP passata. Controllo SSD-L preferito per il default. |
 | M9 | Misurare il momento di esecuzione e il costo dei kernel Mamba | M0, M2 | Screening eseguito | Misurati stride 2–32, invio prima o dopo gli embedding e pubblicazione al layer 0–1. Invio differito entro la variabilità del pilot. |
-| M10 | Confrontare i candidati nel limite di 30 minuti | Interventi candidati | Protocollo pronto | Tre configurazioni, una quota, un inventario ciascuna. Coda estesa chiusa dopo 9 celle su 12. |
+| M10 | Confrontare i candidati nel limite di 30 minuti | Interventi candidati | Protocollo pronto | Un solo profilo per giro. Qualifica A/B/C a 128K. Diagnosi breve separata. |
 
 [Registro di esecuzione e coordinamento dei branch](mamba-ssd-followup.md) · [Qualifica live, dati cold e decisioni](mamba-ssd-live-qualification.md) · [Matrice dei benchmark lunghi](../../../.test-tmp/M-long-sgz5tp6z/matrix-summary.md).
 
@@ -63,6 +86,13 @@ La terna usa 320 token generati per braccio, contesto allocato di 8.192 posizion
 
 ## M1 — Residenza guidata dal prossimo uso in VRAM, RAM e SSD
 
+**Esperimento prioritario per il decode.** Sostituire in prova il booleano per layer di `expert_reuse_apply` con un conteggio per origine, sessione e layer. Tenere invariati stride 32, quota, protezioni e gestione dei miss. La sola variabile iniziale è il massimo di 1, 2 o 4 promozioni riuscite. Le promozioni possono usare solo il trasferimento già richiesto. Evitare una seconda copia di un peso presente nello staging o in volo. Il limite è un massimo, senza obbligo di riempirlo. Nessuna copia speculativa aggiuntiva in questa prova.
+
+- [ ] Confrontare sulla medesima sequenza le decisioni della politica candidata e della cache di controllo, simulando in parallelo i soli metadati. Per richiesta calcolare `saldo = byte risparmiati sulle mancanze del controllo − byte aggiunti sulle mancanze del candidato`. Conteggiare una volta ogni copia fisica. Separare le copie per offset, livello di memoria, motivo e gruppo. Attribuire al prefetch anche le copie inutilizzate a fine sessione.
+- [ ] Preservare l’esperto X se, dopo la domanda corrente, il suo prossimo riuso ha più valore di quello del candidato Y. Servire Y nello staging quando il beneficio non supera il costo previsto della vittima. Considerare la probabilità di accettazione per la persistenza dei pesi del draft. Il verifier deve comunque eseguire tutti gli esperti selezionati.
+- [ ] Aggiungere i casi automatici `X,Y,X`, stessa proiezione richiesta da più righe, rifiuto del draft, copia in volo, RAM incompleta, nuova sessione, rollback alla stessa posizione e reclaim. Azzerare i contatori di sostituzione quando cambia la sessione o si ripristina una frontiera. Se in una finestra chiusa le nuove ricariche superano quelle evitate, ridurre il tetto nel layer interessato. Confrontare col tetto fisso per verificare il costo del controllo. Ripristinare gli slot progressivamente su domanda.
+- [ ] Registrare il tempo di selezione e gli eventi di attesa sui flussi CUDA. Passare da due a quattro solo se il saldo rimane favorevole rispetto al tetto precedente e il tempo per token migliora. Se i miss reali non seguono il replay, ricostruire prima le cause di esclusione, le righe speculative e le copie extra.
+
 | Task esistente | Promozioni Mamba | Sostituzioni di proiezioni in VRAM | Quota direttamente controllata |
 | --- | ---: | ---: | ---: |
 | Generazione testo | 387 | 25.244 | 4,60% |
@@ -85,19 +115,12 @@ Riferimenti per prossimo uso probabilistico, scadenze e priorità di trasferimen
 
 ## M2 — Separazione fra previsione Mamba e verifica MTP
 
-| Braccio | Verifica MTP | Predizione di residenza | Stato e condizioni specifiche |
-| --- | --- | --- | --- |
-| A | Disattivata | Classica | Baseline da replicare |
-| B | Attiva, profondità fissa | Classica | Baseline da replicare |
-| C | Disattivata | Mamba GPU, sole route | Da provare |
-| D | Attiva, profondità fissa | Mamba GPU | Baseline sperimentale da replicare |
-| E | Adattiva | Mamba GPU | Dopo M4 |
-| F | Adattiva | Mamba GPU e draft aggiuntivi usati per prevedere | Dopo M4 |
+Nelle [prime prove](mamba-ssd-followup.md#matrice-live-di-partenza-e-decisioni-sui-pilot) le lettere C e D indicavano rispettivamente R e C della tabella operativa. I file grezzi conservano i nomi originali. Nel piano corrente C include sempre MTP.
 
-- [ ] Eseguire C tramite `DS4_QWEN4_MAMBA_ROUTE_ONLY=1`. Verificare nel log che il worker GPU serva prefill e decode e che MTP sia disattivato. Annotare quali feature la rete riceve senza MTP.
-- [ ] Eseguire A/B/C/D con stesso budget esperti, stessi input e controllo dell'occupazione del worker. Aggiungere un confronto di avvio con le configurazioni effettive per incorporare il costo reale del worker.
-- [ ] Confrontare C−A e D−B per l'effetto della predizione. Confrontare B−A e D−C per il costo e il beneficio della verifica. Valutare un passaggio con le feature MTP mascherate a verifica invariata per misurarne il contributo al predittore.
-- [ ] Misurare separatamente decode testuale, decode di tool call e prefill. Registrare tasso di accettazione e unione di esperti distinti mancanti per token confermato. Usare questi valori come input di M4.
+- [x] Eseguire R con `--no-mtp` sul server e `DS4_QWEN4_MAMBA_ROUTE_ONLY=1`. Il primo test testuale registra dieci previsioni e zero cicli MTP.
+- [ ] Ripetere A/R e B/C sulla stessa versione con identico budget esperti, stessi input e worker caricato. Verificare le feature realmente disponibili. Distinguere il costo di avvio del worker nelle configurazioni di produzione.
+- [ ] Misurare C/K con `DS4_QWEN4_MAMBA_CLASSIC=1` per K. Applicare la stessa capienza, gli stessi candidati, lo stesso staging e lo stesso tetto alle due politiche. Riferire anche le sostituzioni effettive.
+- [ ] Valutare a parte le feature MTP mascherate a verifica invariata. Considerare la politica adattiva E solo dopo M4. Rinviare F, che aggiunge draft per la sola previsione.
 
 ## M3 — Prefisso e stato ricorrente dopo le tool call
 
@@ -111,11 +134,13 @@ Dopo `write_summary`, la sessione ha 1.111 token, il nuovo prompt 1.128 e il pre
 
 ## M4 — Profondità MTP in base a token confermati e lavoro di verifica
 
+**Prerequisito.** Distinguere le righe del target dagli esperti del layer MTP. Per ogni ciclo confrontare gli offset distinti mancanti dell’unione con quelli della sola prima riga. Registrare accettazioni, proposte scartate, ricariche effettive e costo di ripristino. La speculazione conviene se i millisecondi attesi per token confermato scendono rispetto al target. La coppia A/R serve come controllo esterno. Il profilo `DS4_QWEN4_MTP_DEPTH=2` blocca la scelta. Il callback dei tool mantiene profondità 2 anche con la politica 2/3 abilitata. Prima di disattivare e riattivare MTP nella stessa sessione dimostrare la coerenza di NextN e del campionamento. Fino ad allora scegliere la modalità all’avvio.
+
 - [ ] Profilare la verifica di zero, una e due proposte aggiuntive per ciclo nei task reali. Pesare sul denominatore tempo del draft, verifica, attesa di trasferimento esposta e rollback.
 - [ ] Scegliere la profondità che massimizza `E[token confermati] / E[tempo del ciclo]`. Stimare il numeratore con il tasso di accettazione condizionato al prefisso. Contare gli esperti mancanti nell'unione delle route da verificare, tenendo conto di slot residenti, RAM e copie già avviate.
 - [ ] Calibrare un limite di affidabilità. Misurare quando l'algoritmo mantiene, estende o riduce la verifica e come reagisce al passaggio da testo a tool call. Conservare output e correttezza secondo il gate congelato.
 - [ ] Provare separatamente i draft aggiuntivi per la sola previsione. Registrare il loro costo GPU e il contributo nel ridurre sostituzioni e attese. Confrontare con E a parità di lavoro di verifica.
-- [ ] Confrontare E e F con A–D su latenza per token confermato, latenza del task e stabilità del cold start. Registrare per quali carichi conviene `d=0`. [SpecFit](https://arxiv.org/abs/2610.15417) · [H-OPT](https://arxiv.org/abs/2612.35846).
+- [ ] Confrontare E e F con A, R, B e C su latenza per token confermato, latenza del task e stabilità del cold start. Registrare per quali carichi conviene `d=0`. [SpecFit](https://arxiv.org/abs/2610.15417) · [H-OPT](https://arxiv.org/abs/2612.35846).
 
 ## M5 — Risoluzione temporale della previsione
 
@@ -156,7 +181,9 @@ Il worker valuta tutti i 120 passi e tutti i 256 esperti per layer, poi usa fine
 Lo screening precedente usa 2.049 token di input e 64 generati con la stessa quota per le due righe. Il numero di repliche e le condizioni iniziali della page cache limitano il confronto temporale. [Sweep CUDA con Mamba](mamba-ssd-reuse.md#riutilizzo-della-lettura-del-router-e-sweep-finale-cuda) · [Sweep dei chunk nativi](checkpoint-cuda-20261210.md).
 
 - [ ] Confrontare i chunk nativi 256, 512, 1024 e 2048 a parità di prompt e budget misurato. Registrare differenze di workspace, quota esperti effettiva, traffico e occupazione dei copy engine.
-- [ ] Provare quattro gruppi da 256 token sullo stesso layer prima di passare al successivo. Separare la dimensione elaborata dai kernel dalla finestra di riutilizzo. Conservare lo stato necessario a rispettare le dipendenze causali di attenzione e GDN.
+- [ ] Prima di riordinare i kernel registrare, per due blocchi da 2.048 token, gli insiemi di proiezioni mancanti per layer. Pesare con i byte l’intersezione, escludendo copie già condivise e pesi residenti. Sottrarre il nuovo traffico di attivazioni, KV e i miss provocati dal workspace aggiuntivo. Il replay storico a gruppi da 32–128 token non stima questo saldo.
+- [ ] Solo se il saldo è positivo, eseguire i due blocchi in ordine causale nello stesso layer. Raggruppare le righe per esperto confermato e condividere i pesi fino all’ultimo consumatore. Misurare il costo di trattenere le attivazioni. Preservare ordine di riduzione, GDN, PLE, maschere, KV e checkpoint. Ridurre la finestra se il margine di memoria misurato lo richiede.
+- [ ] Per la residenza dopo il blocco confrontare uno storico delle ultime unioni con la previsione della prima parte del blocco successivo. Il punteggio +120 all’inizio di 2.048 token copre meno del 6% del blocco. Non usarlo come probabilità calibrata di riuso dopo il blocco. Se serve un nuovo obiettivo di training, predire la presenza degli esperti mancanti nella finestra successiva e il costo delle ricariche evitate. Usare solo i token noti e la storia disponibile a quella frontiera. Nessuna nuova testa prima di misurare il vantaggio massimo con route future note in replay.
 - [ ] Usare Mamba per stimare l'unione degli esperti, la prima scadenza e il riuso fra gruppi. Caricare una volta i pesi con riuso utile verificando che workspace, staging e reclaim lascino spazio a KV e stato ricorrente.
 - [ ] Provare la conservazione dei pesi del prefill finale utili ai primi token di decode e misurare le seconde copie evitate al confine. Controllare se il vantaggio si mantiene dopo un append del tool.
 - [ ] Confrontare byte ripetuti, picco di VRAM, attesa PCIe e latenza di prefill a 128K e 256K, compreso cold start. Verificare la parità numerica del cambio di ordinamento sugli stessi input e nel gate full-model.
@@ -220,6 +247,7 @@ Nel benchmark testuale il worker riporta dieci esecuzioni per 43,7 ms complessiv
 | 26 dicembre 2026 | M0, M3, M10 | Matrice 128K auto e verifica del bus | Q8_0, RTX 3090 PCIe Gen4 ×2 sotto carico | Inventario C −7,11% / −7,30% rispetto a B. Con A il decode tool resta più rapido. Larghezza corrente verificata anche su Windows, RX fino a 3.582 MB/s nel campione. | [Confronto 128K](mamba-ssd-live-qualification.md#primo-confronto-completo-128k-con-quota-automatica) |
 | 26 dicembre 2026 | M0, M3, M6, M8, M9 | Drafter e ablation verificati | Inferenza 07f3c810, training b21009b4, RTX 3090 | Sidecar e embedded coincidono su 32 tensori. La combinazione evita doppie copie e conserva la parità. Nel tool breve i guadagni di latenza sono piccoli. Le teste restano sperimentali. | [Ablation](mamba-ssd-live-qualification.md#audit-dellablation-staging-e-ritenzione) |
 | 26 dicembre 2026 | M0, M10 | Confronto ridotto a 30 minuti | Medesimo binario, A/B/C a 128K, 10.390 MiB | Matrice archiviata dopo 9 celle. Opzione `--single-pass`, 5 replay del client e verifica del comando senza avvio GPU. Durata stimata dai dati precedenti. | [Protocollo](mamba-ssd-live-qualification.md#confronto-da-30-minuti) |
+| 26 dicembre 2026 | M0, M1, M2, M4, M7 | Riviste le priorità | Base 2e4d6c44, 9 sessioni GPU archiviate, 56 ingressi CPU distinti | Riconciliati i byte MTP. A 128K quasi tutto il risparmio è nel prefill. Per il decode verificare R, poi sostituzioni limitate contro K. | [Diagnosi](mamba-ssd-traffic-review.md) |
 
 Copiare la scheda sotto il registro e compilare i campi per ogni confronto appaiato.
 
