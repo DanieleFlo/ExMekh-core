@@ -3792,13 +3792,13 @@ int ds4_gpu_qwen4_moe_mm_down_tensor(
 int ds4_gpu_qwen4_ple_upload_tensor(ds4_gpu_tensor *out, const float *rows, uint64_t bytes);
 /* Optional bounded prefill upload before routing; disabled paths are no-ops. */
 /* Active only while forwarding this session. Scores are in expert-ID order. */
-void ds4_gpu_qwen4_reuse_set(const float *scores, const void *owner, uint32_t origin);
+void ds4_gpu_qwen4_reuse_set(const float *scores, const void *owner, uint32_t origin, uint32_t position);
 void ds4_gpu_qwen4_routes_tap(const ds4_gpu_tensor *selected, uint32_t rows,
                              uint32_t kept, int32_t *ids, bool *done);
 int ds4_gpu_qwen4_moe_prefill_ranked(const void *model_map, uint64_t model_size,
         uint64_t gate, uint64_t up, uint64_t down, uint32_t gate_type, uint32_t down_type,
         uint32_t experts, uint32_t rows, uint32_t embedding, uint32_t hidden,
-        const uint8_t ranks[DS4_QWEN4_MAMBA_TOP], uint32_t position, uint32_t layer);
+        const uint8_t *ranks, uint32_t rank_count, uint32_t position, uint32_t layer);
 int ds4_gpu_qwen4_moe_prefill_ahead(const void *model_map, uint64_t model_size,
         uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset,
         uint32_t gu_type, uint32_t down_type, uint32_t n_expert,

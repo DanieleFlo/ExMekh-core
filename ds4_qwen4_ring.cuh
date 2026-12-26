@@ -9,7 +9,8 @@ struct ring_ahead_state {
     uint32_t position = 0, layer = 0;
     unsigned reserved = 0;
     uint64_t file_advised = 0, ram_prefetched = 0;
-    uint8_t ranks[DS4_QWEN4_MAMBA_TOP] = {};
+    unsigned rank_count = 0;
+    uint8_t ranks[DS4_QWEN4_REUSE_EXPERTS] = {};
     std::vector<const char *> pointers;
     std::vector<uint64_t> copied;
     std::vector<unsigned> staged_slot;
@@ -177,10 +178,11 @@ failed:
 extern "C" int ds4_gpu_qwen4_moe_prefill_ranked(const void *map, uint64_t size,
         uint64_t go, uint64_t uo, uint64_t down, uint32_t gu_type, uint32_t down_type,
         uint32_t NE, uint32_t T, uint32_t E, uint32_t F,
-        const uint8_t ranks[DS4_QWEN4_MAMBA_TOP], uint32_t position, uint32_t layer) {
+        const uint8_t *ranks, uint32_t rank_count, uint32_t position, uint32_t layer) {
     using namespace qwen4_cuda;
     if (!ring_ahead_clear()) return 0;
-    if (!ring_enabled(map) || NE != 256u || T <= 8u || !ranks ||
+    if (!ring_enabled(map) || NE != DS4_QWEN4_REUSE_EXPERTS || T <= 8u || !ranks ||
+        rank_count < DS4_QWEN4_MAMBA_TOP || rank_count > NE ||
         (ds4_env_flag_enabled("DS4_CUDA_QWEN4_HYBRID_MOE", 0) &&
          ds4_env_flag_enabled("DS4_CUDA_QWEN4_HYBRID_PREFILL", 1))) return 1;
     const uint64_t gb = expert_row_bytes(gu_type, E)*F, db = expert_row_bytes(down_type, F)*E;
@@ -197,7 +199,8 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ranked(const void *map, uint64_t size,
     ring_ahead.ranked = true;
     std::copy(offsets, offsets+3, ring_ahead.offsets);
     std::copy(bytes, bytes+3, ring_ahead.bytes);
-    std::copy(ranks, ranks+DS4_QWEN4_MAMBA_TOP, ring_ahead.ranks);
+    ring_ahead.rank_count = rank_count;
+    std::copy(ranks, ranks+rank_count, ring_ahead.ranks);
     ring_ahead.pointers.assign((uint64_t)NE*3u, nullptr);
     ring_ahead.copied.assign(NE, 0);
     ring_ahead.staged_slot.assign(NE, width);
@@ -211,11 +214,11 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ranked(const void *map, uint64_t size,
         char *end = NULL; const unsigned long n = strtoul(limit, &end, 10);
         if (*limit != '-' && end != limit && !*end) slots = std::min<unsigned long>(n, width/2u);
     }
-    unsigned transfer_top = DS4_QWEN4_MAMBA_TOP;
+    unsigned transfer_top = rank_count;
     const char *top = getenv("DS4_QWEN4_MAMBA_TRANSFER_TOP");
     if (top && *top) {
         char *end = NULL; const unsigned long k = strtoul(top, &end, 10);
-        if (*top != '-' && end != top && !*end && k && k <= DS4_QWEN4_MAMBA_TOP)
+        if (*top != '-' && end != top && !*end && k && k <= rank_count)
             transfer_top = (unsigned)k;
     }
     const bool advise = slots && g_model_direct_fd < 0 && g_model_fd >= 0 &&
@@ -230,6 +233,8 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ranked(const void *map, uint64_t size,
     cudaStream_t copy = expert_copy_stream;
     const bool pageable = expert_ram_is_pageable() || pages.page;
     for (unsigned i = 0; i < transfer_top; ++i) {
+        if (staging >= slots && file_budget < std::min(gb, db) &&
+            expert_read_offsets.size() >= ram_limit) break;
         const unsigned e = ranks[i];
         unsigned vram = 0, ram = 0;
         for (unsigned w = 0; w < 3; ++w) {
@@ -304,30 +309,31 @@ failed:
     return ring_ahead_clear();
 }
 
-static void ring_ranked_report(const int *ids, const int *uses, unsigned ns) {
+static void ring_tier_report(const qwen4_cuda::ring_ahead_state &plan, bool ready,
+                             const int *ids, const int *uses, unsigned ns) {
     using namespace qwen4_cuda;
-    if (!ds4_env_flag_enabled("DS4_QWEN4_MAMBA_TIER_STATS", 0)) return;
-    const unsigned ne = ring_ahead.NE, rows = ring_ahead.T;
-    const bool ready = ring_ahead.reserved && cudaEventQuery(ring_ranked_ready) == cudaSuccess;
-    const ring_model_pages pages(ring_ahead.map, ring_ahead.offsets, ring_ahead.bytes, ne);
+    const unsigned ne = plan.NE, rows = plan.T;
+    const ring_model_pages pages(plan.map, plan.offsets, plan.bytes, ne);
     unsigned rank[256], residency[256], catalogue[4] = {};
-    std::fill(rank, rank+256, DS4_QWEN4_MAMBA_TOP);
-    for (unsigned i = 0; i < DS4_QWEN4_MAMBA_TOP; ++i) rank[ring_ahead.ranks[i]] = i;
+    std::fill(rank, rank+256, DS4_QWEN4_REUSE_EXPERTS);
+    for (unsigned i = 0; i < plan.rank_count; ++i) rank[plan.ranks[i]] = i;
     uint64_t h2d = 0, used = 0;
     for (unsigned e = 0; e < ne; ++e) {
         unsigned vram = 0, ram = 0, page_cache = 0;
         for (unsigned w = 0; w < 3; ++w) {
-            const uint64_t off = ring_ahead.offsets[w] + e*ring_ahead.bytes[w];
-            if ((ready && ring_ahead.pointers[(uint64_t)w*ne+e]) || expert_slot_by_offset.count(off)) ++vram;
+            const uint64_t off = plan.offsets[w] + e*plan.bytes[w];
+            if ((ready && plan.pointers[(uint64_t)w*ne+e]) || expert_slot_by_offset.count(off)) ++vram;
             else if (ram_slot_by_offset.count(off) &&
                      std::none_of(expert_read_requests, expert_read_requests+DS4_READ_QUEUE_DEPTH,
                          [off](const expert_read_request &r) { return r.active && r.offset == off; })) ++ram;
-            else if (pages.contains(w, off, ring_ahead.bytes[w])) ++page_cache;
+            else if (pages.contains(w, off, plan.bytes[w])) ++page_cache;
         }
         residency[e] = vram == 3 ? 0u : (vram + ram == 3 ? 1u : (vram + ram + page_cache == 3 ? 2u : 3u));
         catalogue[residency[e]]++;
-        h2d += ring_ahead.copied[e];
-        if (uses[e]) used += ring_ahead.copied[e];
+        if (!plan.copied.empty()) {
+            h2d += plan.copied[e];
+            if (uses[e]) used += plan.copied[e];
+        }
     }
     const unsigned prefix = std::min(rows, 120u);
     unsigned first[3] = {}, all[3] = {}, tiers[3][4] = {};
@@ -340,17 +346,55 @@ static void ring_ranked_report(const int *ids, const int *uses, unsigned ns) {
         }
     }
     for (unsigned j = 0; j < 3; ++j)
-        for (unsigned i = 0; i < k[j]; ++i) ++tiers[j][residency[ring_ahead.ranks[i]]];
+        for (unsigned i = 0; i < k[j]; ++i) ++tiers[j][residency[plan.ranks[i]]];
     fprintf(stderr, "ds4: Mamba tiers pos=%u layer=%u rows=%u events=%u/%u recall=%u/%u/%u all=%u/%u/%u catalog=%u/%u/%u/%u top32=%u/%u/%u/%u top64=%u/%u/%u/%u top90=%u/%u/%u/%u stage=%u ready=%u H2D=%llu used=%llu advice=%llu ram_read=%llu\n",
-            ring_ahead.position, ring_ahead.layer, rows, prefix*ns, rows*ns,
+            plan.position, plan.layer, rows, prefix*ns, rows*ns,
             first[0], first[1], first[2], all[0], all[1], all[2],
             catalogue[0], catalogue[1], catalogue[2], catalogue[3],
             tiers[0][0], tiers[0][1], tiers[0][2], tiers[0][3],
             tiers[1][0], tiers[1][1], tiers[1][2], tiers[1][3],
             tiers[2][0], tiers[2][1], tiers[2][2], tiers[2][3],
-            ring_ahead.reserved, ready, (unsigned long long)h2d, (unsigned long long)used,
-            (unsigned long long)ring_ahead.file_advised, (unsigned long long)ring_ahead.ram_prefetched);
+            plan.reserved, ready, (unsigned long long)h2d, (unsigned long long)used,
+            (unsigned long long)plan.file_advised, (unsigned long long)plan.ram_prefetched);
 }
+
+static void ring_ranked_report(const int *ids, const int *uses, unsigned ns) {
+    using namespace qwen4_cuda;
+    if (!ds4_env_flag_enabled("DS4_QWEN4_MAMBA_TIER_STATS", 0)) return;
+    const bool ready = ring_ahead.reserved && cudaEventQuery(ring_ranked_ready) == cudaSuccess;
+    ring_tier_report(ring_ahead, ready, ids, uses, ns);
+}
+
+static void ring_reuse_report(const void *map, uint64_t gate, uint64_t up, uint64_t down,
+                             uint64_t gu_bytes, uint64_t down_bytes, unsigned experts,
+                             unsigned rows, unsigned kept, const int *ids, const int *uses) {
+    using namespace qwen4_cuda;
+    const char *interval = getenv("DS4_QWEN4_MAMBA_REUSE_TIER_INTERVAL");
+    if (!interval || experts != DS4_QWEN4_REUSE_EXPERTS) return;
+    char *end = NULL;
+    const unsigned long every = strtoul(interval, &end, 10);
+    if (*interval == '-' || *end || !every || (uint64_t(reuse_position) + rows) % every) return;
+    const auto found = stable_layer_by_gate.find(gate);
+    if (found == stable_layer_by_gate.end() || found->second >= DS4_QWEN4_REUSE_LAYERS) return;
+    const float *score = reuse_scores + found->second * experts;
+    unsigned order[DS4_QWEN4_REUSE_EXPERTS];
+    for (unsigned e = 0; e < experts; ++e) order[e] = e;
+    std::partial_sort(order, order + DS4_QWEN4_MAMBA_TOP, order + experts,
+                      [score](unsigned a, unsigned b) {
+                          return score[a] != score[b] ? score[a] > score[b] : a < b;
+                      });
+
+    ring_ahead_state sample;
+    sample.map = map;
+    sample.offsets[0] = gate; sample.offsets[1] = up; sample.offsets[2] = down;
+    sample.bytes[0] = sample.bytes[1] = gu_bytes; sample.bytes[2] = down_bytes;
+    sample.NE = experts; sample.T = rows;
+    sample.position = reuse_position; sample.layer = found->second;
+    sample.rank_count = DS4_QWEN4_MAMBA_TOP;
+    for (unsigned k = 0; k < DS4_QWEN4_MAMBA_TOP; ++k) sample.ranks[k] = (uint8_t)order[k];
+    ring_tier_report(sample, false, ids, uses, kept);
+}
+
 
 extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
         ds4_gpu_tensor *part, const ds4_gpu_tensor *x, const ds4_gpu_tensor *lists,
@@ -398,7 +442,10 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
 
     /* Prior consumers have drained at the route read. Give a confirmed
      * reuse promotion the same stream and pinned-source lifetime as demand. */
-    if (reuse_scores) {
+    const bool ranked_plan = ring_ahead.active && ring_ahead.ranked;
+    if (reuse_scores && !ranked_plan)
+        ring_reuse_report(map, go, uo, doff, gb, db, NE, T, NS, ids, uses);
+    if (reuse_scores && !(ranked_plan && ring_ahead.reserved)) {
         if (!expert_group_ensure(NE, 1, 3)) return 0;
         const cudaStream_t stream = expert_copy_stream;
         const bool batch = expert_ram_is_pageable();

@@ -61568,12 +61568,20 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
          * while it runs, before the router's host readback dependency. */
 #if defined(__linux__)
         if (ok) qwen4_mamba_poll(g->mamba, il);
-        if (ok && T > 8u && il < 40 && g->mamba && g->mamba->capture_rows && g->mamba->ranked) {
+        const bool gpu_ranked = ok && T > 8u && il < 40 && g->mamba &&
+            g->mamba->capture_rows && g->mamba->reuse_valid && g->mamba->reuse_origin == pos0 &&
+            ds4_env_flag_enabled("DS4_QWEN4_MAMBA_GPU_PREFILL", 0);
+        if (ok && T > 8u && il < 40 && g->mamba && g->mamba->capture_rows &&
+            (gpu_ranked || g->mamba->ranked)) {
+            uint8_t gpu_order[DS4_QWEN4_REUSE_EXPERTS];
+            if (gpu_ranked)
+                qwen4_mamba_rank_experts(g->mamba->reuse + il * 256u, gpu_order, sizeof(gpu_order));
             ok = ds4_gpu_qwen4_moe_prefill_ranked(m->map, m->size,
                 l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
                 l->ffn_down_exps->abs_offset, l->ffn_gate_exps->type,
                 l->ffn_down_exps->type, DS4_N_EXPERT, T, DS4_N_EMBD, DS4_N_FF_EXP,
-                g->mamba->ranks[il], pos0, il) != 0;
+                gpu_ranked ? gpu_order : g->mamba->ranks[il],
+                gpu_ranked ? (unsigned)sizeof(gpu_order) : DS4_QWEN4_MAMBA_TOP, pos0, il) != 0;
         } else
 #endif
         if (ok && T > 8u) ok = ds4_gpu_qwen4_moe_prefill_ahead(m->map, m->size,
@@ -61593,7 +61601,7 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
         if (ok) ok = qwen4_graph_moe_routed(g, m, l, T, decode_islands); /* reduce folds combine in */
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
         if (g->mamba && g->mamba->reuse_enabled) {
-            ds4_gpu_qwen4_reuse_set(NULL, NULL, 0);
+            ds4_gpu_qwen4_reuse_set(NULL, NULL, 0, 0);
             if (g->mamba->route_tap) ds4_gpu_qwen4_routes_tap(NULL, 0, 0, NULL, NULL);
         }
         if (ok) qwen4_mamba_layer(g->mamba, g->selected, il, T);
@@ -61683,7 +61691,7 @@ static bool qwen4_graph_forward_token(ds4_qwen4_gpu_graph *g, const ds4_model *m
                                       int token, float *logits_out) {
     const bool ok = qwen4_graph_forward_tokens(g, m, w, &token, 1, logits_out, false);
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
-    if (ok && g->mamba && g->mamba->reuse_enabled) qwen4_mamba_commit(g->mamba, g->pos-1, &token, 1, 1);
+    if (ok && g->mamba && g->mamba->reuse_enabled) qwen4_mamba_commit(g->mamba, g->pos-1, &token, 1, 1, false);
 #endif
     return ok;
 }
@@ -63586,6 +63594,8 @@ struct ds4_session {
     uint32_t qwen4_depth_cycles;
     uint32_t qwen4_reject2_streak;   /* consecutive 3-row cycles whose second draft rejected */
     bool qwen4_depth3_engaged;
+    double qwen4_cost_ms[2], qwen4_cost_commits[2];
+    unsigned qwen4_cost_samples[2], qwen4_cost_probe_end;
     bool glm_mtp_rollback_valid;
     uint32_t glm_mtp_rollback_pos;
     uint32_t glm_mtp_rollback_dense_len;
@@ -69294,6 +69304,7 @@ static int qwen4_restore_device_frontier(ds4_session *s,
         return 1;
     }
     ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    const bool rewinding = g->pos > f->qwen4_pos;
     g->mtp_pos = f->mtp_cache_len;
     /* The copy helper writes metadata only for capture. */
     ds4_session_device_frontier saved = *f;
@@ -69302,6 +69313,21 @@ static int qwen4_restore_device_frontier(ds4_session *s,
         ds4_session_invalidate(s);
         payload_set_err(err, errlen, "failed to restore the Qwen4 recurrent device frontier");
         return 1;
+    }
+    if (rewinding) {
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+        qwen4_mamba_reset(g->mamba);
+#endif
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+        qwen4_ple_discard(g->ple_prefetch);
+        g->ple_future = NULL;
+        g->ple_future_tokens = 0;
+#endif
+        if (!qwen4_graph_truncate_kv(g)) {
+            ds4_session_invalidate(s);
+            payload_set_err(err, errlen, "failed to truncate Qwen4 KV after frontier restore");
+            return 1;
+        }
     }
     ds4_tokens_copy(&s->checkpoint, tokens);
     memcpy(s->logits, f->logits, (size_t)DS4_N_VOCAB * sizeof(float));
@@ -80893,6 +80919,34 @@ static int qwen4_spec_depth(ds4_session *s) {
     return s->qwen4_depth3_engaged ? 3 : 2;
 }
 
+static bool qwen4_spec_use_measured_cost(void) {
+    if (!ds4_env_flag_enabled("DS4_QWEN4_MTP_AUTO_COST", 0)) return false;
+    const char *fixed = getenv("DS4_QWEN4_MTP_DEPTH");
+    const int depth = fixed ? atoi(fixed) : 0;
+    return depth != 2 && depth != 3;
+}
+
+static int qwen4_spec_cost_depth(ds4_session *s, int depth) {
+    if (depth != 3 || s->qwen4_cost_samples[0] < 4 || s->qwen4_cost_samples[1] < 4)
+        return depth;
+    if (s->qwen4_depth_cycles < s->qwen4_cost_probe_end) return 3;
+    if (s->qwen4_depth_cycles % 32u == 0) {
+        s->qwen4_cost_probe_end = s->qwen4_depth_cycles + 4u;
+        return 3;
+    }
+    const double two = s->qwen4_cost_ms[0] / s->qwen4_cost_commits[0];
+    const double three = s->qwen4_cost_ms[1] / s->qwen4_cost_commits[1];
+    return three < two * 0.99 ? 3 : 2;
+}
+
+static void qwen4_spec_record_cost(ds4_session *s, int depth, int confirmed, double ms) {
+    const unsigned i = (unsigned)(depth - 2);
+    const double keep = s->qwen4_cost_samples[i] ? 0.875 : 0.0;
+    s->qwen4_cost_ms[i] = keep * s->qwen4_cost_ms[i] + (1.0 - keep) * ms;
+    s->qwen4_cost_commits[i] = keep * s->qwen4_cost_commits[i] + (1.0 - keep) * confirmed;
+    if (s->qwen4_cost_samples[i] < 4) ++s->qwen4_cost_samples[i];
+}
+
 static void qwen4_spec_note_first_draft(ds4_session *s, bool accepted_first) {
     s->qwen4_depth_window = (s->qwen4_depth_window << 1u) | (accepted_first ? 1u : 0u);
     s->qwen4_depth_cycles++;
@@ -80919,7 +80973,7 @@ typedef struct {
 static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, float temperature, int top_k,
                                         float top_p, float min_p, uint64_t *rng, bool exact_sampling,
                                         int excluded_id, const qwen4_target_sampler *sampler,
-                                        int *accepted, int accepted_cap,
+                                        int *accepted, int accepted_cap, int *cost_depth,
                                         char *err, size_t errlen) {
     ds4_engine *e = s->engine;
     ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
@@ -80928,8 +80982,14 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
     if (qwen4_session_replay_if_stale(s, err, errlen) != 0) return -1;
     const uint32_t pos = g->pos;
     const uint32_t V = DS4_N_VOCAB;
-    const int depth = sampler || (exact_sampling && temperature > 0.0f) || getenv("DS4_QWEN4_NO_MTP_BATCH") != NULL
-        ? 2 : qwen4_spec_depth(s);
+    const bool depth_two = sampler || (exact_sampling && temperature > 0.0f) ||
+        getenv("DS4_QWEN4_NO_MTP_BATCH") != NULL;
+    int depth = depth_two ? 2 : qwen4_spec_depth(s);
+    if (cost_depth && !depth_two && accepted_cap >= 3 && pos + 3u <= g->ctx_cap &&
+        g->cap_tokens >= 3u && g->mtp_R) {
+        depth = qwen4_spec_cost_depth(s, depth);
+        *cost_depth = depth;
+    }
     if (s->glm_mtp_have && first_token != s->glm_mtp_parent) s->glm_mtp_have = 0;
     if (depth == 3 && s->glm_mtp_have && s->glm_mtp_have2 && !g->snap2_ple_hist &&
         accepted_cap >= 3 && pos + 3u <= g->ctx_cap && g->cap_tokens >= 3u) {
@@ -81057,7 +81117,7 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
         token_vec_push(&s->checkpoint, d);
         if (deep) token_vec_push(&s->checkpoint, d2);
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
-        if (g->mamba && g->mamba->reuse_enabled) qwen4_mamba_commit(g->mamba, pos, toks, T, T);
+        if (g->mamba && g->mamba->reuse_enabled) qwen4_mamba_commit(g->mamba, pos, toks, T, T, false);
 #endif
         memcpy(s->logits, rows + (T - 1u) * V, (size_t)V * sizeof(float));
         const int parent = qwen4_spec_argmax(s->logits, V, excluded_id);
@@ -81104,7 +81164,7 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
         s->checkpoint.len = pos + 1;
         token_vec_push(&s->checkpoint, d);
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
-        if (g->mamba && g->mamba->reuse_enabled) qwen4_mamba_commit(g->mamba, pos, toks, T, 2);
+        if (g->mamba && g->mamba->reuse_enabled) qwen4_mamba_commit(g->mamba, pos, toks, T, 2, false);
 #endif
         memcpy(s->logits, rows + V, (size_t)V * sizeof(float));
         const int parent = qwen4_spec_argmax(s->logits, V, excluded_id);
@@ -81133,7 +81193,7 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
         return -1;
     }
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
-    if (g->mamba && g->mamba->reuse_enabled) qwen4_mamba_commit(g->mamba, pos, toks, T, 1);
+    if (g->mamba && g->mamba->reuse_enabled) qwen4_mamba_commit(g->mamba, pos, toks, T, 1, false);
 #endif
     if (replacement >= 0) {
         /* the residual sample stands in for the draft: run it from the restored state */
@@ -81175,8 +81235,13 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     const ds4_qwen4_workload previous = ds4_gpu_qwen4_workload_scope(DS4_QWEN4_WORKLOAD_MTP);
 #endif
+    const bool measure_cost = qwen4_spec_use_measured_cost();
+    const double started = measure_cost ? now_sec() : 0.0;
+    int depth = 0;
     const int result = ds4_session_qwen4_spec_cycle_inner(s, first_token, temperature, top_k,
-        top_p, min_p, rng, exact_sampling, excluded_id, sampler, accepted, accepted_cap, err, errlen);
+        top_p, min_p, rng, exact_sampling, excluded_id, sampler, accepted, accepted_cap,
+        measure_cost ? &depth : NULL, err, errlen);
+    if (depth && result > 0) qwen4_spec_record_cost(s, depth, result, (now_sec() - started) * 1000.0);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     ds4_gpu_qwen4_workload_scope(previous);
 #endif
@@ -82300,6 +82365,10 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             s->checkpoint.len = 0;
             s->checkpoint_valid = false;
         }
+        if (start < prompt->len) {
+            memset(s->qwen4_cost_samples, 0, sizeof(s->qwen4_cost_samples));
+            s->qwen4_cost_probe_end = 0;
+        }
         for (int i = start; i < prompt->len; i++) {
             if (prompt->v[i] < 0 || prompt->v[i] >= (int)DS4_N_VOCAB) {
                 snprintf(err, errlen, "token id %d at position %d is outside the vocabulary", prompt->v[i], i);
@@ -82375,7 +82444,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                     mamba->current = false;
                 }
                 mamba->deferred_prompt = NULL;
-                qwen4_mamba_commit(mamba, (uint32_t)i, prompt->v + i, chunk, chunk);
+                qwen4_mamba_commit(mamba, (uint32_t)i, prompt->v + i, chunk, chunk, true);
                 if (mamba->advised_bytes)
                     fprintf(stderr, "ds4: Mamba buffered read-ahead advice bytes=%" PRIu64 "\n",
                             mamba->advised_bytes);

@@ -14970,6 +14970,7 @@ typedef struct {
 typedef struct {
     bool valid;
     resident_kv_frontier frontier;
+    /* NULL for a Qwen4 checkpoint that requires an exact incoming token prefix. */
     char *suffix_text;
     int expected_live_tokens;
 } slot_deferred_canon;
@@ -19796,6 +19797,12 @@ static bool should_remember_thinking_checkpoint(const request *r,
     return true;
 }
 
+static bool request_uses_qwen4_tool_frontier(const request *r) {
+    return r && r->qwen4_35b && r->kind == REQ_CHAT && r->api == API_OPENAI &&
+           !r->image_count && !r->interactive.count && !r->agentic_present &&
+           ds4_env_flag_enabled("DS4_QWEN4_TOOL_FRONTIER", 0);
+}
+
 static bool request_uses_prethinking_frontier(const request *r) {
     if (!r || r->kind != REQ_CHAT) return false;
     if (r->qwen4_35b && !r->interactive.count) return false;
@@ -21053,13 +21060,22 @@ static void slot_deferred_canon_stage(server_slot *slot,
                                       resident_kv_frontier *frontier,
                                       const char *suffix_text,
                                       int expected_live_tokens) {
-    if (!slot || !frontier || !frontier->valid || !suffix_text || !suffix_text[0]) return;
+    if (!slot || !frontier || !frontier->valid || (suffix_text && !suffix_text[0])) return;
     slot_deferred_canon_clear(&slot->deferred_canon);
     slot->deferred_canon.frontier = *frontier;
     memset(frontier, 0, sizeof(*frontier));
-    slot->deferred_canon.suffix_text = xstrdup(suffix_text);
+    slot->deferred_canon.suffix_text = suffix_text ? xstrdup(suffix_text) : NULL;
     slot->deferred_canon.expected_live_tokens = expected_live_tokens;
     slot->deferred_canon.valid = true;
+}
+
+static int qwen4_tool_frontier_prefix(const slot_deferred_canon *dc,
+                                      const ds4_tokens *prompt, int live_pos, int common) {
+    const ds4_tokens *prefix = &dc->frontier.tokens;
+    if (!dc->valid || dc->suffix_text || !dc->frontier.valid ||
+        live_pos != dc->expected_live_tokens || prefix->len <= 0 ||
+        prefix->len > common || !tokens_start_with(prompt, prefix)) return 0;
+    return prefix->len;
 }
 
 /* Materialize a deferred Responses canonicalization in-place before an
@@ -21262,7 +21278,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         slot->active_agent_context_id = NULL;
         slot->agentic_registry_bound = false;
         slot->agentic_registry_sha[0] = '\0';
-        slot_deferred_canon_clear(&slot->deferred_canon);
+        if (!request_uses_qwen4_tool_frontier(&j->req) || slot->deferred_canon.suffix_text)
+            slot_deferred_canon_clear(&slot->deferred_canon);
     } else {
         pthread_mutex_lock(&s->tool_mu);
         agent_context_checkpoint *saved =
@@ -21606,6 +21623,26 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     case REUSE_NONE:
     default:
         cached = 0;
+        if (request_uses_qwen4_tool_frontier(&j->req) && live_vision_match) {
+            const int pos = qwen4_tool_frontier_prefix(
+                &slot->deferred_canon, &j->req.prompt, old_pos, common);
+            if (pos > 0) {
+                char frontier_err[160] = {0};
+                const double frontier_t0 = now_sec();
+                if (server_resident_frontier_restore(s, slot, &slot->deferred_canon.frontier,
+                                                     frontier_err, sizeof(frontier_err))) {
+                    cached = pos;
+                    cache_source = "qwen4-tool-frontier";
+                    cache_diag.rewind_to = pos;
+                    live_materialized = true;
+                    server_log(DS4_LOG_KVCACHE,
+                               "qwen4 tool frontier restored live=%d prefix=%d prompt=%d ms=%.3f",
+                               old_pos, pos, j->req.prompt.len, (now_sec() - frontier_t0) * 1000.0);
+                } else if (!job_cancelled(j)) {
+                    server_log(DS4_LOG_WARNING, "qwen4 tool frontier restore failed: %s", frontier_err);
+                }
+            }
+        }
         break;
     }
     slot_deferred_canon_clear(&slot->deferred_canon);
@@ -22019,7 +22056,23 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     const bool needs_post_response_frontier =
         server_model_uses_resident_frontiers(j->req.model_syntax) &&
         request_uses_prethinking_frontier(&j->req);
-    if (needs_post_response_frontier && j->req.interactive.resumed) {
+    const bool capture_qwen4_tool_frontier =
+        j->req.has_tools && request_uses_qwen4_tool_frontier(&j->req);
+    if (capture_qwen4_tool_frontier && server_prefill_enter(s, slot)) {
+        const double capture_t0 = now_sec();
+        resident_kv_frontier *f = &j->response_frontier;
+        char frontier_err[160] = {0};
+        if (ds4_session_capture_device_frontier(slot->session, &f->device_state,
+                                               frontier_err, sizeof(frontier_err)) == 0) {
+            ds4_tokens_copy(&f->tokens, ds4_session_tokens(slot->session));
+            f->valid = true;
+            server_log(DS4_LOG_KVCACHE,
+                       "qwen4 tool frontier captured tokens=%d MiB=%.2f ms=%.3f",
+                       f->tokens.len, (double)resident_kv_frontier_bytes(f) / (1024.0 * 1024.0),
+                       (now_sec() - capture_t0) * 1000.0);
+        }
+        server_prefill_leave(s);
+    } else if (needs_post_response_frontier && j->req.interactive.resumed) {
         (void)interactive_take_response_frontier(
             s, j->req.interactive.entry, &j->response_frontier);
     } else if (needs_post_response_frontier) {
@@ -23688,6 +23741,15 @@ decode_again:
                            ctx_span);
             }
         }
+    }
+    if (response_ok && capture_qwen4_tool_frontier && j->response_frontier.valid &&
+        parsed_calls.len && parsed_calls.raw_tool_text && saw_tool_end && !thinking.inside &&
+        !strcmp(final_finish, "tool_calls") &&
+        (!strcmp(finish, "stop") || !strcmp(finish, "tool_calls"))) {
+        const int prefix = j->response_frontier.tokens.len;
+        const int live = ds4_session_pos(slot->session);
+        slot_deferred_canon_stage(slot, &j->response_frontier, NULL, live);
+        server_log(DS4_LOG_KVCACHE, "qwen4 tool frontier staged live=%d prefix=%d", live, prefix);
     }
     if (response_ok && post_canonicalize_chat_tools) {
         /* Chat/completions lacks a call-id-to-session protocol binding.  The
@@ -36205,6 +36267,22 @@ static void test_slot_deferred_canon_and_interactive_diag(void) {
                 !strcmp(slot.deferred_canon.suffix_text, "\n</think>\n\nDone<|im_end|>"));
     slot_deferred_canon_clear(&slot.deferred_canon);
     TEST_ASSERT(!slot.deferred_canon.valid && !slot.deferred_canon.suffix_text);
+
+    frontier.valid = true;
+    ds4_tokens_push(&frontier.tokens, 101);
+    ds4_tokens_push(&frontier.tokens, 202);
+    slot_deferred_canon_stage(&slot, &frontier, NULL, 4);
+    ds4_tokens prompt = {0};
+    ds4_tokens_push(&prompt, 101);
+    ds4_tokens_push(&prompt, 202);
+    ds4_tokens_push(&prompt, 303);
+    TEST_ASSERT(qwen4_tool_frontier_prefix(&slot.deferred_canon, &prompt, 4, 2) == 2);
+    TEST_ASSERT(qwen4_tool_frontier_prefix(&slot.deferred_canon, &prompt, 4, 1) == 0);
+    TEST_ASSERT(qwen4_tool_frontier_prefix(&slot.deferred_canon, &prompt, 5, 2) == 0);
+    prompt.v[1] = 404;
+    TEST_ASSERT(qwen4_tool_frontier_prefix(&slot.deferred_canon, &prompt, 4, 2) == 0);
+    ds4_tokens_free(&prompt);
+    slot_deferred_canon_clear(&slot.deferred_canon);
 
     server_diag_request d = {0};
     server_diag_record_interactive_resumed(&d, true);

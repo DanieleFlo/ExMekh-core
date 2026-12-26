@@ -14,7 +14,8 @@ static bool stable_prefill = true;
 /* The active scores are borrowed only during one layer of a graph forward. */
 static const float *reuse_scores;
 static const void *reuse_owner, *reuse_last_owner;
-static uint32_t reuse_origin, reuse_last_origin;
+static uint32_t reuse_origin, reuse_last_origin, reuse_position;
+static unsigned reuse_managed_layer = UINT_MAX;
 static bool reuse_evaluated[DS4_QWEN4_REUSE_LAYERS];
 static uint64_t reuse_evaluations, reuse_promotions, reuse_bypasses;
 
@@ -33,7 +34,8 @@ static void stable_reset(void) {
             (unsigned long long)reuse_bypasses);
     reuse_scores = NULL;
     reuse_owner = reuse_last_owner = NULL;
-    reuse_origin = reuse_last_origin = 0;
+    reuse_origin = reuse_last_origin = reuse_position = 0;
+    reuse_managed_layer = UINT_MAX;
     reuse_evaluations = reuse_promotions = reuse_bypasses = 0;
     std::fill(reuse_evaluated, reuse_evaluated+DS4_QWEN4_REUSE_LAYERS, false);
     mtp_resident_layers = 0; mtp_resident_loaded = false;

@@ -29,6 +29,7 @@ typedef struct {
 
 typedef struct {
     float *weights;
+    FILE *prefill_trace;
     ds4_gpu_tensor *routes;
     ds4_gpu_tensor *hidden;
     uint32_t route_position[Q4_HINT_HISTORY];
@@ -70,6 +71,7 @@ static void qwen4_mamba_reset(qwen4_mamba_observer *mamba) {
 static void qwen4_mamba_free(qwen4_mamba_observer *mamba) {
     if (!mamba) return;
     ds4_read_queue_stop(&mamba->prediction_queue);
+    if (mamba->prefill_trace) fclose(mamba->prefill_trace);
     free(mamba->work);
     free(mamba->reuse);
     if (mamba->route_tap_layers || mamba->route_fallback_layers)
@@ -172,6 +174,20 @@ static qwen4_mamba_observer *qwen4_mamba_open(const char *path) {
         qwen4_mamba_free(mamba);
         return NULL;
     }
+    const char *trace = getenv("DS4_QWEN4_MAMBA_PREFILL_TRACE");
+    if (trace && trace[0]) {
+        const int fd = open(trace, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            mamba->prefill_trace = fdopen(fd, "wb");
+            if (!mamba->prefill_trace) close(fd);
+            else if (fwrite("DS4PF01\n", 1, 8, mamba->prefill_trace) != 8) {
+                fclose(mamba->prefill_trace);
+                mamba->prefill_trace = NULL;
+            }
+        }
+        if (!mamba->prefill_trace)
+            fprintf(stderr, "ds4: cannot create new Mamba prefill route trace\n");
+    }
     qwen4_mamba_reset(mamba);
     return mamba;
 }
@@ -203,7 +219,7 @@ static void qwen4_mamba_layer(qwen4_mamba_observer *mamba, const ds4_gpu_tensor 
 }
 
 static void qwen4_mamba_commit(qwen4_mamba_observer *mamba, uint32_t start,
-        const int *tokens, unsigned total_rows, unsigned accepted_rows) {
+        const int *tokens, unsigned total_rows, unsigned accepted_rows, bool prefill) {
     if (!mamba) return;
     const uint32_t rows = mamba->capture_rows;
     mamba->capture_rows = 0;
@@ -246,6 +262,16 @@ static void qwen4_mamba_commit(qwen4_mamba_observer *mamba, uint32_t start,
         }
         mamba->route_position[slot] = valid ? pos : UINT32_MAX;
         mamba->route_token[slot] = tokens[index];
+        if (prefill && valid && mamba->prefill_trace) {
+            const uint32_t header[] = {pos, (uint32_t)tokens[index]};
+            FILE *trace = mamba->prefill_trace;
+            if (fwrite(header, sizeof(header), 1, trace) != 1 ||
+                fwrite(mamba->history[slot], Q4_HINT_ROUTES, 1, trace) != 1) {
+                fclose(trace);
+                mamba->prefill_trace = NULL;
+                fprintf(stderr, "ds4: Mamba prefill route trace write failed\n");
+            }
+        }
     }
     free(fallback);
 }
@@ -300,13 +326,16 @@ static int qwen4_mamba_rank_cmp(const void *left, const void *right) {
     return (int)a->id - (int)b->id;
 }
 
-static void qwen4_mamba_order(qwen4_mamba_work *work, unsigned layer, const float scores[256]) {
-    work->picks[layer] = sample_argmax(scores, 256);
-    if (!work->ranked) return;
+static void qwen4_mamba_rank_experts(const float scores[256], uint8_t *ranks, unsigned count) {
     qwen4_mamba_rank ordered[256];
     for (unsigned e = 0; e < 256; ++e) ordered[e] = (qwen4_mamba_rank){scores[e], e};
     qsort(ordered, 256, sizeof(ordered[0]), qwen4_mamba_rank_cmp);
-    for (unsigned e = 0; e < DS4_QWEN4_MAMBA_TOP; ++e) work->ranks[layer][e] = ordered[e].id;
+    for (unsigned e = 0; e < count; ++e) ranks[e] = ordered[e].id;
+}
+
+static void qwen4_mamba_order(qwen4_mamba_work *work, unsigned layer, const float scores[256]) {
+    work->picks[layer] = sample_argmax(scores, 256);
+    if (work->ranked) qwen4_mamba_rank_experts(scores, work->ranks[layer], DS4_QWEN4_MAMBA_TOP);
 }
 
 static void qwen4_mamba_score_classic(qwen4_mamba_work *work) {
@@ -487,7 +516,8 @@ static void qwen4_mamba_select(qwen4_mamba_observer *mamba, const ds4_model *mod
     }
     if (!start || (chunk < 9 && !mamba->reuse_enabled)) return;
     const bool ranked = !mamba->reuse_enabled && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_TIERED", 0);
-    if (!ranked && buffered_advice && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_COLD_ONLY", 0)) {
+    if (!mamba->reuse_enabled && !ranked && buffered_advice &&
+        ds4_env_flag_enabled("DS4_QWEN4_MAMBA_COLD_ONLY", 0)) {
         const long page = sysconf(_SC_PAGESIZE);
         if (page > 0 && qwen4_mamba_page_sample_warm(model, weights, start, (unsigned long)page)) {
             fprintf(stderr, "ds4: Mamba prefill start=%u rows=%u skipped=warm-page-sample\n", start, chunk);
@@ -506,7 +536,7 @@ static void qwen4_mamba_select(qwen4_mamba_observer *mamba, const ds4_model *mod
     work->chunk = work->window = chunk;
     work->ranked = ranked;
     work->classic = mamba->classic;
-    work->buffered_advice = buffered_advice;
+    work->buffered_advice = buffered_advice && !mamba->reuse_enabled;
     work->hint_budget = host_available / 256u;
     work->route_rows = work->mtp_rows = 0;
     work->submitted = now_sec();
@@ -583,7 +613,7 @@ static void qwen4_mamba_reuse_scope(qwen4_mamba_observer *mamba, uint32_t pos,
             scores = mamba->reuse + (DS4_QWEN4_REUSE_BLOCKS - 5u) * Q4_HINT_LOGITS;
         }
     }
-    ds4_gpu_qwen4_reuse_set(scores, scores ? mamba : NULL, scores ? mamba->reuse_origin : 0);
+    ds4_gpu_qwen4_reuse_set(scores, scores ? mamba : NULL, scores ? mamba->reuse_origin : 0, pos);
 }
 
 static void qwen4_mamba_advise(qwen4_mamba_observer *mamba, const ds4_model *model,

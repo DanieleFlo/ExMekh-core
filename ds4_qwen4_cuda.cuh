@@ -2565,7 +2565,8 @@ static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,
     }
     if (!dst) {
         if (reuse_victim == SIZE_MAX &&
-            ((stable_prefill && !stable_layers.empty()) || prefill_mode == EXPERT_PREFILL_ADMIT_FILL)) return 1;
+            ((stable_prefill && !stable_layers.empty()) || prefill_mode == EXPERT_PREFILL_ADMIT_FILL ||
+             (reuse_managed_layer != UINT_MAX && layer == reuse_managed_layer))) return 1;
         slot_index = reuse_victim != SIZE_MAX ? reuse_victim : expert_gpu_victim(bytes);
         if (slot_index == SIZE_MAX) return 1; /* all eligible slots active: stage the miss */
         const auto &slot = expert_slots[slot_index];
@@ -2625,10 +2626,12 @@ static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,
 #include "ds4_qwen4_reuse.cuh"
 } // namespace qwen4_cuda
 
-extern "C" void ds4_gpu_qwen4_reuse_set(const float *scores, const void *owner, uint32_t origin) {
+extern "C" void ds4_gpu_qwen4_reuse_set(const float *scores, const void *owner, uint32_t origin, uint32_t position) {
     qwen4_cuda::reuse_scores = scores;
     qwen4_cuda::reuse_owner = owner;
     qwen4_cuda::reuse_origin = origin;
+    qwen4_cuda::reuse_position = position;
+    qwen4_cuda::reuse_managed_layer = UINT_MAX;
 }
 
 extern "C" void ds4_gpu_qwen4_routes_tap(const ds4_gpu_tensor *selected, uint32_t rows,
@@ -2831,9 +2834,28 @@ static int stage_experts_tiered(const void *map, uint64_t o0, uint64_t o1,
     memset(ptrs, 0, n * 2u * sizeof(char *));
     const bool pageable_batch = expert_ram_is_pageable();
     if (pageable_batch && !transfer_batch_begin(copy)) { (void)expert_reads_finish(); return 0; }
-    int ok = !pair || !cache_enabled || expert_reuse_apply(map, o0, ids, n, NE, copy);
+    const bool manage_reuse = pair && cache_enabled && reuse_scores &&
+        tuning_phase(T) != DS4_QWEN4_WORKLOAD_PREFILL &&
+        ds4_env_flag_enabled("DS4_QWEN4_MAMBA_REUSE_ALL", 0);
+    int ok = !pair || !cache_enabled || expert_reuse_apply(map, o0, ids, n, NE, copy,
+        manage_reuse ? &reuse_managed_layer : NULL);
+    const bool share_staging = T > 1u && NE == DS4_QWEN4_REUSE_EXPERTS &&
+        ds4_env_flag_enabled("DS4_QWEN4_STAGE_DEDUP", 0);
+    uint64_t first_slot[DS4_QWEN4_REUSE_EXPERTS];
+    if (share_staging) std::fill_n(first_slot, NE, n);
     for (uint64_t i = 0; i < n && ok; i++) {
-        if (ids[i] < 0 || (unsigned)ids[i] >= NE) continue;
+        const int e = ids[i];
+        if (e < 0 || (unsigned)e >= NE) continue;
+        if (share_staging) {
+            /* The pointer table and expert bytes belong to this staging
+             * buffer until its existing decode consumer event completes. */
+            if (first_slot[e] != n) {
+                ptrs[i] = ptrs[first_slot[e]];
+                if (pair) ptrs[n + i] = ptrs[n + first_slot[e]];
+                continue;
+            }
+            first_slot[e] = i;
+        }
         for (unsigned w = 0; w < (pair ? 2u : 1u) && ok; w++) {
             const uint64_t off = (w ? o1 : o0) + (uint64_t)ids[i] * bytes;
             const char *cached = NULL;

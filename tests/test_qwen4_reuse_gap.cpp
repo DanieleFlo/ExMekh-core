@@ -91,5 +91,19 @@ int main() {
     assert(resident(251) && !resident(250) && reuse_promotions == 2);
     for (uint64_t base : {gate, up, down})
         assert(ram_slot_by_offset.count(base + 250));
-    puts("Qwen4 reuse: a below-rank-90 triplet survives a gap, then demotes on a weaker forecast.");
+    // One origin can admit two confirmed, RAM-backed triplets on a later
+    // demand, preserving both protected experts.
+    ++expert_epoch;
+    for (uint64_t base : {gate, up, down})
+        ram_slot_by_offset[base + 249] = true;
+    // The second victim has no RAM copy, so both candidates beat its higher cost.
+    values[249] = .95f;
+    values[250] = .98f;
+    values[251] = .05f;
+    const int pair[] = {249, 250};
+    unsigned managed_layer = 999;
+    assert(expert_reuse_apply(NULL, gate, pair, 2, 256, NULL, &managed_layer));
+    assert(managed_layer == 0 && resident(249) && resident(250));
+    assert(resident(0) && resident(1) && reuse_promotions == 4);
+    puts("Qwen4 reuse: a below-rank-90 triplet survives a gap; one origin can manage multiple admissions.");
 }
