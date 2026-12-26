@@ -176,6 +176,11 @@ Nel benchmark testuale il worker riporta dieci esecuzioni per 43,7 ms complessiv
 
 ## M10 — Qualifica e chiusura
 
+- [x] Qualificare checkpoint +512 e +1024 nel prefill CLI e nel workflow inventario. Verificati output, side effect e pubblicazione in tempo per gli append. La prova cold con worker fresco verifica anche l’identità dell’embedding e l’assenza di pagine GGUF residenti prima del server.
+- [x] Eseguire i quattro contratti memoria CPU, test reuse-gap e gate CUDA indipendente Qwen4 Q8_0. Le frontiere CLI dei tre bracci e dell’invio dopo embedding sono bit per bit uguali.
+- [x] Completare il primo appaiamento A/B/C 128K alla quota automatica e confrontare H2D, decode tool e task cold/warm.
+- [ ] Completare gli appaiamenti ancora in coda, analizzare ciascun log e chiudere la qualifica dei contesti lunghi. [Matrice delle celle](../../../.test-tmp/M-long-sgz5tp6z/matrix-summary.md).
+
 - [ ] Eseguire la matrice finale su entrambe le quote VRAM a 128K e 256K con modalità cold e warm, decode testuale e tool call reali multistep. Riempire la scheda per ogni coppia confrontabile. Registrare i casi di capacità insufficiente con budget e causa osservata.
 - [ ] Presentare per cella i conteggi VRAM, RAM e SSD con rispettivi byte, Recall@32/64/90 per fascia, TTFT, token/s per fase, latenza del task e attesa effettiva evitata.
 - [ ] Eseguire il gate isolato e il gate indipendente full-model. Per modifiche a policy, planner, lifecycle o memoria, eseguire `make test-memory-policy-contracts test-memory-policy-matrix test-qwen4-reclaim-plan test-qwen-image-cache-budget` e distinguere i test CPU dalla qualifica hardware con `NOT_VERIFIED_ON_HARDWARE` dove applicabile.
@@ -192,6 +197,8 @@ Nel benchmark testuale il worker riporta dieci esecuzioni per 43,7 ms complessiv
 
 
 | 26 dicembre 2026 | M1, M5, M8, M9, M10 | Replay prossimo uso e cold start verificato | RTX 3090, quote di replay 53 e 82, RAM controllata 8.500 MiB sui test brevi | Il replay premia ammissione limitata quando le sostituzioni pesano. Prefill CLI +512 e +1024 più lento, scarto tool inferiore a 0,5 s. Parità mantenuta e flag sperimentali. Inventario 256K con C verificato sulla quota auto, confronti ancora in corso. | [Rapporto live](mamba-ssd-live-qualification.md) |
+
+| 26 dicembre 2026 | M0, M3, M10 | Matrice 128K auto e verifica del bus | Q8_0, RTX 3090 PCIe Gen4 ×2 sotto carico | Inventario C −7,11% / −7,30% rispetto a B. Con A il decode tool resta più rapido. Larghezza corrente verificata anche su Windows, RX fino a 3.582 MB/s nel campione. | [Confronto 128K](mamba-ssd-live-qualification.md#primo-confronto-completo-128k-con-quota-automatica) |
 
 Copiare la scheda sotto il registro e compilare i campi per ogni confronto appaiato.
 

@@ -116,6 +116,39 @@ Le misure nuove in attesa degli altri bracci usano lo stesso modello, profilo e 
 
 C a 256K con quota automatica completa entrambi gli inventari a prompt massimo 262.552 token. Il prefill di 262.072 token misura 1.553,46 / 1.538,33 s cold/warm e il decode del turno 7,76 / 9,30 token/s. Task 1.584,25 / 1.556,93 s. Il follow-up di prosa a 262.615 token misura 13,31 token/s a caldo. Le due celle lunghe iniziali con C campionano a multipli di 2.048. Il prefisso 408 sposta le frontiere e impedisce il campione della residenza. Le celle C rimanenti campionano la frontiera effettiva 131.480 o 262.480. Il benchmark CLI precedente conserva Recall@32/64/90 e conteggio dei tier su tutte le quattro coppie contesto-quota. [Cella 128K target](../../../.test-tmp/M-long-sgz5tp6z/live-128-auto-A/inventory/report.json) · [Cella 256K Mamba](../../../.test-tmp/M-long-sgz5tp6z/live-256-auto-C/inventory/report.json).
 
+
+### Primo confronto completo, 128K con quota automatica
+
+| Braccio | Inventario cold / warm | Prefill append cold / warm | Decode tool append cold / warm | H2D esperti cold / warm | Picco esperti VRAM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A · target | 421,22 / 396,18 s | 392,59 / 379,62 s | 8,71 / 12,09 t/s | 805,87 / 795,29 GB | 14,47 GiB |
+| B · MTP | 440,25 / 415,49 s | 410,98 / 397,33 s | 7,57 / 9,85 t/s | 824,40 / 817,99 GB | 14,08 GiB |
+| C · MTP + SSD-L | 408,94 / 385,14 s | 379,36 / 367,56 s | 8,13 / 10,08 t/s | 757,56 / 740,12 GB | 14,08 GiB |
+
+Esiti e transcript dell’inventario identici. C impiega il 7,11% / 7,30% in meno di B e riduce l’H2D dell’8,11% / 9,52%. Anche rispetto ad A termina prima in questa coppia (circa 2,9% / 2,8%). A conserva il vantaggio sul decode tool e sul follow-up di sola prosa a caldo, 16,13 contro 14,31 token/s. Nei due bracci MTP con stessa capacità nominale automatica il picco di VRAM esperti coincide. Il braccio A dispone di circa 0,39 GiB di esperti in più. La quota bloccata è necessaria per isolare questa differenza. Le conclusioni riguardano il singolo inventario su una RTX 3090. [Matrice aggiornata](../../../.test-tmp/M-long-sgz5tp6z/matrix-summary.md) · [Dati 128K C](../../../.test-tmp/M-long-sgz5tp6z/live-128-auto-C/inventory/report.json).
+
+
+
+### Collegamento PCIe locale sotto carico
+
+Con la RTX 3090 al 72–98% di utilizzo durante il prefill 256K con quota 10.390 MiB, otto interrogazioni NVML in WSL indicano PCIe Gen4 ×2 corrente e Gen4 ×16 massimo. Una lettura nativa Windows conferma Gen4 ×2 con utilizzo 97%. Anche le proprietà PnP del dispositivo riportano 2 corsie correnti e 16 massime, sotto la porta CPU Intel A70D. Il manuale MSI della MAG Z790 TOMAHAWK MAX WIFI documenta la porta grafica primaria fino a ×16 e la riduzione a ×8 con l’SSD in M2_1. La ripartizione riportata dal manuale lascia aperta la causa delle due corsie osservate. [Manuale MSI](https://download.msi.com/archive/mnu_exe/mb/MAGZ790TOMAHAWKMAXWIFI_EN.pdf#page=29). `nvidia-smi dmon -s t` osserva più campioni RX fra 3.474 e 3.582 MB/s. Il tetto teorico Gen4 ×2 con codifica 128b/130b e senza overhead dei pacchetti è circa 3,94 GB/s per direzione. La larghezza corrente e i burst di RX documentano quanta pressione possono esercitare i trasferimenti aggiuntivi su questa macchina. La causa della negoziazione e le prestazioni con una configurazione fisica diversa restano da accertare. Questo dato non attribuisce da solo la differenza di throughput decode, che dipende anche da KV, MTP e fase. [Specifiche dei contatori NVIDIA](https://docs.nvidia.com/deploy/nvidia-smi/index.html) · [Campione NVML](../../../.test-tmp/M-long-sgz5tp6z/pcie-link-under-load.csv) · [RX/TX osservati](../../../.test-tmp/M-long-sgz5tp6z/pcie-dmon-under-load.log).
+
+
+
+### Interpretazione del throughput a contesto lungo
+
+Nel turno di append con C, il traffico KV su PCIe passa da 82,62 GB a 128K a 463,11 GB a 256K con quota automatica e finestra KV residente di 32.768. L’H2D degli esperti passa da 722,24 / 715,22 GB cold/warm a 1.468,46 / 1.450,72 GB. Nel prefill 256K di C, la mediana dei chunk passa da 349,40 a 117,44 t/s tra la prima e l’ultima fascia da 32K token a freddo. La configurazione del KV e la lunghezza effettiva del contesto vanno quindi registrate anche quando l’esperimento cambia solo la residenza degli esperti.
+
+| Braccio e contesto | H2D esperti decode e verifica per token | Ricariche incluse | Tetto aritmetico del solo link ×2 |
+| --- | ---: | ---: | ---: |
+| 128K auto A | 104,88 MB | 102,40 MB | 37,55 t/s |
+| 128K auto B | 148,59 MB | 142,84 MB | 26,50 t/s |
+| 128K auto C | 129,47 MB | 124,88 MB | 30,42 t/s |
+| 256K auto C | 143,49 MB | 139,02 MB | 27,45 t/s |
+
+Le quote derivano dal riepilogo `Qwen reuse traffic` in `ds4_qwen4_cuda.cuh:expert_transfer`. La seconda colonna somma i byte delle fasi decode e verifica. Le ricariche contano offset già visti dopo l’avvio del server, incluso il prefill. Per la tabella si dividono i byte per i token completati, includendo il follow-up di prosa dove presente. A e C includono 128 token del follow-up, mentre B copre solo i 208 token dei due inventari. Perciò è una diagnosi del limite di trasferimento per il carico osservato, con un tetto che assume link sempre occupato ed esclude il costo di KV, calcolo e attese. Nei carichi effettivamente misurati servono meno copie ripetute per avvicinarsi a 40 t/s. Un dato di 40 t/s ottenuto con più residenza, su testo breve o con una connessione differente non è la stessa misura.
+
+
 ### Evidenza riproducibile
 
 Scratch `.test-tmp/M-long-sgz5tp6z`. `run_inventory.py` riproduce la prima cella. `run_matrix.py`, `run_matrix_cell.py` e `matrix-progress.jsonl` registrano gli altri bracci in serie, includendo codici di uscita. Ogni cella conserva comando, profilo, risultato JSON e log CUDA. `qualify_heads.py` registra revisioni dei binari e comandi di qualifica dei due checkpoint. `token-calibration.json` conserva la misura del tokenizer. Nelle celle in coda, una richiesta di sola prosa segue il task caldo con la stessa conversazione e ha metriche separate. I conteggi per livello e Recall@32/64/90 delle quattro combinazioni già completate in CLI sono nel [rapporto precedente](mamba-ssd-followup.md#sweep-e-contesti-lunghi). La prova tool aggiunge il comportamento della richiesta e del task a quei conteggi. Un valore di file read non equivale a I/O fisico SSD.
