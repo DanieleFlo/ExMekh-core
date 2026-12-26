@@ -327,7 +327,7 @@ def server_observations(path):
 
 
 def measure(engine, root, seed, cold_shards, scenario, archive_lines, max_tokens,
-            request_timeout=300, text_followup=False):
+            request_timeout=300, text_followup=False, single_pass=False):
     root.mkdir()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -342,15 +342,19 @@ def measure(engine, root, seed, cold_shards, scenario, archive_lines, max_tokens
         try:
             model = wait_ready(proc, base, root / "server.log")
             ready = time.monotonic() - started
-            cold = run_task(base, model, root / "cold", seed, proc.pid, scenario, archive_lines, max_tokens, request_timeout)
-            warm = run_task(base, model, root / "warm", seed, proc.pid, scenario, archive_lines,
-                            max_tokens, request_timeout, text_followup)
+            phases = ("cold",) if single_pass else ("cold", "warm")
+            tasks = {}
+            for phase in phases:
+                tasks[phase] = run_task(base, model, root / phase, seed, proc.pid, scenario,
+                                        archive_lines, max_tokens, request_timeout,
+                                        text_followup and phase == phases[-1])
+            cold = tasks["cold"]
             cold["startup_plus_first_output_seconds"] = ready + cold["requests"][0]["first_output_seconds"]
         finally:
             stop(proc)
     observations = server_observations(root / "server.log")
     return {"scenario": scenario, "archive_lines_per_report": archive_lines if scenario == "inventory" else None,
-            "max_tokens_per_step": max_tokens, "startup_seconds": ready, "cold_pages": residency, "cold": cold, "warm": warm,
+            "max_tokens_per_step": max_tokens, "startup_seconds": ready, "cold_pages": residency, **tasks,
             "server_observations": observations}
 
 
@@ -358,20 +362,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engines", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--runs", type=int, default=6)
+    parser.add_argument("--runs", type=int, help="Repetitions per arm (default 6, or 1 with --single-pass)")
     parser.add_argument("--seed", type=int, default=35)
     parser.add_argument("--scenario", choices=("inventory", "edit"), default="inventory")
     parser.add_argument("--archive-lines-per-report", type=int, default=12,
                         help="Number of archived ledger rows in each inventory input")
     parser.add_argument("--request-timeout", type=int, default=300,
                         help="Seconds allowed between HTTP reads, including the first token")
+    parser.add_argument("--single-pass", action="store_true",
+                        help="Run the fresh-server task once per arm per run, skipping the warm repeat")
     parser.add_argument("--text-followup", action="store_true",
-                        help="Measure plain-text generation after the warm inventory task")
+                        help="Measure plain-text generation after the last inventory on the same server")
     parser.add_argument("--max-tokens-per-step", type=int, default=128,
                         help="Generation budget for each tool or answer request")
     parser.add_argument("--cold-shard", type=Path, action="append", default=[],
                         help="Evict pages only for the named local model file before each arm")
     args = parser.parse_args()
+    if args.runs is None:
+        args.runs = 1 if args.single_pass else 6
     if args.runs < 1:
         parser.error("--runs must be positive")
     if args.archive_lines_per_report < 0:
@@ -394,8 +402,12 @@ def main():
             try:
                 record = measure(engines[arm], destination, args.seed, args.cold_shard,
                                  args.scenario, args.archive_lines_per_report, args.max_tokens_per_step,
-                                 args.request_timeout, args.text_followup)
-                failures += not (record["cold"]["success"] and record["warm"]["success"])
+                                 args.request_timeout, args.text_followup, args.single_pass)
+                phases = ("cold",) if args.single_pass else ("cold", "warm")
+                ok = all(record[phase]["success"] for phase in phases)
+                if args.text_followup:
+                    ok = ok and record[phases[-1]].get("text_followup", {}).get("success", False)
+                failures += not ok
             except (ValueError, RuntimeError, OSError) as exc:
                 record = {"error": str(exc)}
                 failures += 1

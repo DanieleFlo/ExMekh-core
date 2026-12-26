@@ -2,21 +2,41 @@
 
 Branch `codex/qwen4-mamba-ssd-inference`. Revisione di partenza `e74a36a608498cd81d6133905215a6be0c029ae4`. Il modello predittivo di riferimento è Mamba-2 SSD-L. I risultati storici qui riportati sono punti di confronto. Spuntare una voce dopo aver registrato revisione, comando, evidenza e risultato. Se un'ipotesi viene scartata, chiudere la voce registrando il criterio fallito e il relativo dato.
 
+## Confronto operativo da 30 minuti
+
+**Una sola terna a 128K, con la stessa quota di VRAM.** A usa Qwen4 senza MTP, B aggiunge MTP, C aggiunge a B la previsione Mamba SSD-L su GPU. Il tempo totale dell’inventario è la misura principale. C/B isola l’effetto della predizione, B/A quello di MTP e C/A il guadagno complessivo.
+
+| Minuti | Operazione |
+| --- | --- |
+| 0–1 | Verificare il binario e i due GGUF. Avviare il worker una volta, inattivo per A e B. |
+| 1–25 | Eseguire A, B e C in serie, circa 8 minuti ciascuno. Per ciascuno avviare un server nuovo, leggere due report con i tool, scrivere il totale e chiedere fino a 128 token di prosa nella stessa conversazione. |
+| 25–27 | Margine per I/O e avvii. Al minuto 27 interrompere il gruppo di prova, con 30 secondi di tolleranza per la chiusura. |
+| 27–30 | Verificare gli esiti e presentare i dati salvati. Segnare come incompleti i bracci interrotti. Nessun recupero automatico. |
+
+- [x] Verificare il budget sui tempi storici. I tre inventari a freddo richiedono 22 min 54 s in totale. Con avvii server e prosa si stimano **23 min 52 s** più worker e gestione. Il replay del client e il controllo della configurazione sono passati.
+- [ ] Al prossimo confronto usare il [comando con limite di durata](mamba-ssd-live-qualification.md#confronto-da-30-minuti). Tenere fissi 2.660 record per file, 131.072 token nuovi, chunk 2.048 e 10.390 MiB di esperti sulla macchina di prova. La quota di produzione rimane adattiva.
+- [ ] Verificare la cache Linux a freddo, gli stessi argomenti e il file finale con ALDER 50, BIRCH 42 e totale 92. Separare avvio, TTFT, prefill, decode tool, primo JSON completo, tempo del task e prosa a caldo. Leggere H2D e residenza dai log. Per C riportare Recall@32/64/90 alla frontiera 131.480 usando tutti i 256 punteggi per le decisioni.
+- [ ] Confrontare solo esiti validi e appaiati. Indicare il numero di prove. Un campione per braccio serve per orientare la scelta e non basta per cambiare il default.
+
+Il secondo inventario a caldo, la quota alternativa, i 256K e le repliche restano nella [matrice storica](../../../.test-tmp/M-long-sgz5tp6z/matrix-summary.md). I punti M0–M10 sotto descrivono la ricerca estesa e i controlli per modifiche al codice. Il confronto ordinario termina qui.
+
+## Registro della ricerca
+
 | ID | Intervento | Dipendenze | Stato | Note, revisione ed evidenza |
 | --- | --- | --- | --- | --- |
-| M0 | Congelare fixture, metriche e baseline | | In corso | Manifest e fixture fissati per le prove a 8.192. |
-| M1 | Usare la previsione in tutte le decisioni di residenza | M0 | Iterazione | Ammissione senza limite respinta. Dedup verifica passa e riduce H2D del 2,3% nel testo, latenza mista. |
+| M0 | Congelare fixture, metriche e baseline | | Baseline disponibile | Terne 128K su due quote, confronto B/C 256K auto e B 256K a quota fissa. Stato cold Linux verificato. |
+| M1 | Usare la previsione in tutte le decisioni di residenza | M0 | Iterazione | Ammissione senza limite respinta. Dedup riduce H2D del 2,3% nel testo. Ablation staging e ritenzione passa. Costo per tier esplorato in replay. |
 | M2 | Misurare Mamba GPU con e senza MTP | M0 | Screening eseguito | A/C e B/D passati su testo, inventario ed edit. |
-| M3 | Recuperare il prefisso dopo le tool call | M0 | Qualifica breve passata | 1.056 token recuperati dopo write_summary. Qualifica in contesto lungo aperta. |
+| M3 | Recuperare il prefisso dopo le tool call | M0 | Qualifica breve passata | 1.056 token recuperati nel task breve. Recupero usato anche negli inventari lunghi, con 128K auto verificato su A/B/C. |
 | M4 | Adattare la profondità di verifica MTP al costo degli esperti | M1, M2 | In qualifica | Stima dell’unione calibrata in replay. Politica online 2/3 righe sperimentale. |
-| M5 | Preservare la risoluzione temporale della previsione | M0 | Replay eseguito | Finestre fini e allineamento isolati. Nessun cambio al protocollo GPU. |
-| M6 | Condizionare Mamba sui token noti del prefill | M0, M5 | Pilot su prefill reale | Lookup Q8_0 verificato. Guadagno con RMS su quattro documenti tenuti fuori. Da qualificare su append tool. |
+| M5 | Preservare la risoluzione temporale della previsione | M0 | Replay eseguito | Finestre fini, prossimo uso e costo pesato confrontati in replay. Calibrazione della presenza migliora la stima assoluta, recall quasi invariata. |
+| M6 | Condizionare Mamba sui token noti del prefill | M0, M5 | Pilot su prefill reale | Lookup Q8_0 verificato. Protocollo dei token noti in GPU e gate su append tool passati. Misura della recall mostra regressione sul tool. |
 | M7 | Riutilizzare gli esperti tra blocchi di prefill | M0 | Screening eseguito | Misurati 256, 512, 1024 e 2048. Raggruppamento layer-major resta un replay. |
-| M8 | Addestrare e verificare le teste prefill fino a +512 e +1024 | M5, M6 | Addestrate e misurate | Due teste e controlli appaiati. La +1024 prevale su +513…768, la coda +512 su +769…1024. Profilo CUDA completato. Qualifica runtime aperta. |
-| M9 | Misurare il momento di esecuzione e il costo dei kernel Mamba | M0, M2 | Screening eseguito | Misurati stride 2–32 e invio dopo embedding. Variabilità da qualificare. |
-| M10 | Qualificare i candidati su tutti i task e chiudere gli esperimenti | Interventi candidati | In corso | 128K/256K misurati su due quote. Restano la copertura cold/warm dei task lunghi e i nuovi candidati. |
+| M8 | Addestrare e verificare le teste prefill fino a +512 e +1024 | M5, M6 | Addestrate e misurate | Due teste con embedding congelati e proiezioni apprese. Qualifica CLI e HTTP passata. Controllo SSD-L preferito per il default. |
+| M9 | Misurare il momento di esecuzione e il costo dei kernel Mamba | M0, M2 | Screening eseguito | Misurati stride 2–32, invio prima o dopo gli embedding e pubblicazione al layer 0–1. Invio differito entro la variabilità del pilot. |
+| M10 | Confrontare i candidati nel limite di 30 minuti | Interventi candidati | Protocollo pronto | Tre configurazioni, una quota, un inventario ciascuna. Coda estesa chiusa dopo 9 celle su 12. |
 
-[Registro di esecuzione e coordinamento dei branch](mamba-ssd-followup.md).
+[Registro di esecuzione e coordinamento dei branch](mamba-ssd-followup.md) · [Qualifica live, dati cold e decisioni](mamba-ssd-live-qualification.md) · [Matrice dei benchmark lunghi](../../../.test-tmp/M-long-sgz5tp6z/matrix-summary.md).
 
 ## M0 — Baseline, condizioni e metriche comuni
 
@@ -30,7 +50,7 @@ La terna usa 320 token generati per braccio, contesto allocato di 8.192 posizion
 
 - [ ] Congelare revisioni di ExMekh, modello GGUF, drafter, pack Mamba, tokenizer, template e harness. Registrare hash, build, driver, runtime CUDA, sistema e configurazione I/O.
 - [ ] Riutilizzare fixture di generazione testuale, inventario con scrittura di un riepilogo ed edit multistep con verifica. Congelare input, sequenza attesa di tool call, argomenti, side effect e criterio di completamento.
-- [ ] Preparare prompt che esercitino effettivamente 128K e 256K con spazio per output e append dei tool. Annotare token elaborati, token recuperati e capacità allocata. Usare le due quote di VRAM anche per i confronti lunghi, annotando la quantità effettiva di memoria e di esperti ammessa dopo KV e workspace.
+- [x] Preparare prompt che esercitino effettivamente 128K e 256K con spazio per output e append dei tool. Annotare token elaborati, token recuperati e capacità allocata. Usare le due quote di VRAM anche per i confronti lunghi, annotando la quantità effettiva di memoria e di esperti ammessa dopo KV e workspace.
 - [ ] Derivare le quote di produzione da memoria disponibile, pressione di KV, workspace, carichi concorrenti e rischio di reclaim. Trattare le quote fissate in laboratorio come condizioni di confronto. [Orchestrazione adattiva della memoria](../../architecture/adaptive-memory-orchestration.md).
 - [ ] Misurare separatamente avvio del server, avvio del worker Mamba, caricamento e warm-up del pack, prima richiesta con file freddi, richiesta calda senza prefisso e richiesta con checkpoint. Registrare la verifica della page cache Linux e il limite della misura per la cache del sistema Windows sottostante.
 - [ ] Ruotare l'ordine dei bracci tra le repliche. Usare gli stessi prompt, quote e condizioni iniziali in ciascun confronto appaiato. Registrare repliche, mediana, dispersione e intervallo dell'effetto. Riportare p95 solo con un campione adeguato.
@@ -179,10 +199,12 @@ Nel benchmark testuale il worker riporta dieci esecuzioni per 43,7 ms complessiv
 - [x] Qualificare checkpoint +512 e +1024 nel prefill CLI e nel workflow inventario. Verificati output, side effect e pubblicazione in tempo per gli append. La prova cold con worker fresco verifica anche l’identità dell’embedding e l’assenza di pagine GGUF residenti prima del server.
 - [x] Eseguire i quattro contratti memoria CPU, test reuse-gap e gate CUDA indipendente Qwen4 Q8_0. Le frontiere CLI dei tre bracci e dell’invio dopo embedding sono bit per bit uguali.
 - [x] Completare il primo appaiamento A/B/C 128K alla quota automatica e confrontare H2D, decode tool e task cold/warm.
-- [ ] Completare gli appaiamenti ancora in coda, analizzare ciascun log e chiudere la qualifica dei contesti lunghi. [Matrice delle celle](../../../.test-tmp/M-long-sgz5tp6z/matrix-summary.md).
+- [x] Completare A/B/C a 128K con 10.390 MiB e B/C a 256K in automatico. Verificare gli stessi esiti nel task a freddo e a caldo. [Risultati e limiti](mamba-ssd-live-qualification.md#chiusura-della-matrice-estesa).
+- [x] Fermare la coda estesa. Rimandati a una prova separata A 256K automatico, A e C 256K a quota fissa e la sola replica per la prosa B 128K automatica. Conservare i risultati esistenti.
+- [ ] Per i prossimi confronti seguire la [terna da 30 minuti](#confronto-operativo-da-30-minuti). Un test esteso richiede un obiettivo specifico e un budget separato.
 
-- [ ] Eseguire la matrice finale su entrambe le quote VRAM a 128K e 256K con modalità cold e warm, decode testuale e tool call reali multistep. Riempire la scheda per ogni coppia confrontabile. Registrare i casi di capacità insufficiente con budget e causa osservata.
-- [ ] Presentare per cella i conteggi VRAM, RAM e SSD con rispettivi byte, Recall@32/64/90 per fascia, TTFT, token/s per fase, latenza del task e attesa effettiva evitata.
+### Controlli per la promozione di modifiche al motore
+
 - [ ] Eseguire il gate isolato e il gate indipendente full-model. Per modifiche a policy, planner, lifecycle o memoria, eseguire `make test-memory-policy-contracts test-memory-policy-matrix test-qwen4-reclaim-plan test-qwen-image-cache-budget` e distinguere i test CPU dalla qualifica hardware con `NOT_VERIFIED_ON_HARDWARE` dove applicabile.
 - [ ] Scegliere il dispatch per fase e disponibilità di memoria sulla base delle repliche. Registrare guadagni, regressioni, intervalli di effetto, condizioni operative e motivi per tenere o scartare il candidato.
 - [ ] Registrare revisioni, fixture, comandi, hash, dati grezzi, decisione e artefatti da conservare. Usare scratch dedicato per prova, controllare lo spazio su WSL e sul volume Windows prima di scritture grandi e rimuovere i duplicati e i checkpoint effimeri quando l'evidenza è stata acquisita. Verificare la pulizia.
@@ -194,13 +216,10 @@ Nel benchmark testuale il worker riporta dieci esecuzioni per 43,7 ms complessiv
 | 26 dicembre 2026 | M1, M3, M6, M8, M10 | Matrice breve e pilot completati | RTX 3090, branch di training 2fc2bd1b | Frontiera tool valida, nuove teste ancora offline, matrice lunga multistep aperta. | [Rapporto](mamba-ssd-followup.md) |
 | 26 dicembre 2026 | M6, M8, M9, M10 | Prototipo live e prima cella lunga | RTX 3090, base inferenza f5cf7f7a, checkpoint training 2fc2bd1b | Due code per staging e residenza, protocollo CPU verificato. Inventario B a 128K auto passato a freddo e a caldo. Matrice rimanente serializzata. | [Qualifica live](mamba-ssd-live-qualification.md) |
 | 26 dicembre 2026 | M6, M8, M9 | Parità CLI e inventario HTTP completati | RTX 3090, head +512 e +1024, runtime training b21009b4 | I due checkpoint producono gli stessi logits e risultati del controllo. Guadagno tool piccolo, regressione CLI. Verifica delle pagine su fixture passata, ripetizione cold con worker fresco in coda. | [Misure delle teste](mamba-ssd-live-qualification.md#prime-prove-cuda-delle-due-teste) |
-
-
 | 26 dicembre 2026 | M1, M5, M8, M9, M10 | Replay prossimo uso e cold start verificato | RTX 3090, quote di replay 53 e 82, RAM controllata 8.500 MiB sui test brevi | Il replay premia ammissione limitata quando le sostituzioni pesano. Prefill CLI +512 e +1024 più lento, scarto tool inferiore a 0,5 s. Parità mantenuta e flag sperimentali. Inventario 256K con C verificato sulla quota auto, confronti ancora in corso. | [Rapporto live](mamba-ssd-live-qualification.md) |
-
 | 26 dicembre 2026 | M0, M3, M10 | Matrice 128K auto e verifica del bus | Q8_0, RTX 3090 PCIe Gen4 ×2 sotto carico | Inventario C −7,11% / −7,30% rispetto a B. Con A il decode tool resta più rapido. Larghezza corrente verificata anche su Windows, RX fino a 3.582 MB/s nel campione. | [Confronto 128K](mamba-ssd-live-qualification.md#primo-confronto-completo-128k-con-quota-automatica) |
-
 | 26 dicembre 2026 | M0, M3, M6, M8, M9 | Drafter e ablation verificati | Inferenza 07f3c810, training b21009b4, RTX 3090 | Sidecar e embedded coincidono su 32 tensori. La combinazione evita doppie copie e conserva la parità. Nel tool breve i guadagni di latenza sono piccoli. Le teste restano sperimentali. | [Ablation](mamba-ssd-live-qualification.md#audit-dellablation-staging-e-ritenzione) |
+| 26 dicembre 2026 | M0, M10 | Confronto ridotto a 30 minuti | Medesimo binario, A/B/C a 128K, 10.390 MiB | Matrice archiviata dopo 9 celle. Opzione `--single-pass`, 5 replay del client e verifica del comando senza avvio GPU. Durata stimata dai dati precedenti. | [Protocollo](mamba-ssd-live-qualification.md#confronto-da-30-minuti) |
 
 Copiare la scheda sotto il registro e compilare i campi per ogni confronto appaiato.
 
