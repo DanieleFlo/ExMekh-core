@@ -105,5 +105,18 @@ int main() {
     assert(expert_reuse_apply(NULL, gate, pair, 2, 256, NULL, &managed_layer));
     assert(managed_layer == 0 && resident(249) && resident(250));
     assert(resident(0) && resident(1) && reuse_promotions == 4);
-    puts("Qwen4 reuse: a below-rank-90 triplet survives a gap; one origin can manage multiple admissions.");
+    // A speculative staging slot already satisfies demand for expert 251.
+    // Keep that transfer and admit the next eligible confirmed triplet.
+    ++expert_epoch;
+    ++reuse_origin;
+    const int staged_and_demanded[] = {251, 3};
+    uint64_t staged[DS4_QWEN4_REUSE_EXPERTS] = {};
+    staged[251] = 3;
+    values[251] = .99f;
+    values[3] = .75f;
+    values[249] = .05f;
+    assert(expert_reuse_apply(NULL, gate, staged_and_demanded, 2, 256, NULL, NULL, staged));
+    assert(!resident(251) && resident(3) && reuse_promotions == 5);
+    assert(resident(0) && resident(1));
+    puts("Qwen4 reuse: protected triplets survive gaps and staged experts avoid duplicate admission.");
 }

@@ -445,12 +445,14 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
     const bool ranked_plan = ring_ahead.active && ring_ahead.ranked;
     if (reuse_scores && !ranked_plan)
         ring_reuse_report(map, go, uo, doff, gb, db, NE, T, NS, ids, uses);
-    if (reuse_scores && !(ranked_plan && ring_ahead.reserved)) {
+    const bool ranked_staged = ranked_plan && ring_ahead.reserved;
+    if (reuse_scores && (!ranked_staged || reuse_retain_ranked)) {
         if (!expert_group_ensure(NE, 1, 3)) return 0;
         const cudaStream_t stream = expert_copy_stream;
         const bool batch = expert_ram_is_pageable();
         if (batch && !transfer_batch_begin(stream)) return 0;
-        const bool admitted = expert_reuse_apply(map, go, ids, T * NS, NE, stream);
+        const uint64_t *staged_bytes = ranked_staged ? ring_ahead.copied.data() : NULL;
+        const bool admitted = expert_reuse_apply(map, go, ids, T * NS, NE, stream, NULL, staged_bytes);
         const bool flushed = !batch || transfer_batch_end();
         if (!admitted || !flushed) return 0;
     }

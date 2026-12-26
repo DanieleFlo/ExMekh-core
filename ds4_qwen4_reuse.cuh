@@ -2,7 +2,8 @@
  * on a complete triplet and uses the same streams and budget as demand. */
 static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
                                unsigned count, unsigned experts, cudaStream_t copy,
-                               unsigned *managed_layer = NULL) {
+                               unsigned *managed_layer = NULL,
+                               const uint64_t *staged_bytes = NULL) {
     if (!reuse_scores || !tiered_cache(map) || experts != DS4_QWEN4_REUSE_EXPERTS)
         return true;
     const auto found = stable_layer_by_gate.find(gate);
@@ -30,7 +31,8 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
         if ((unsigned)ids[i] < experts) demanded[ids[i]] = true;
     unsigned incoming[DS4_QWEN4_REUSE_EXPERTS], incoming_count = 0;
     for (unsigned e = 0; e < experts; ++e) {
-        if (!demanded[e]) continue;
+        // The staging copy serves this demand without another H2D transfer.
+        if (!demanded[e] || (staged_bytes && staged_bytes[e])) continue;
         bool available = true;
         for (unsigned w = 0; w < 3; ++w) {
             const uint64_t off = base[w] + e*sizes[w];

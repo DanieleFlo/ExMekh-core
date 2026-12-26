@@ -137,6 +137,29 @@ Prima di ogni server entrambe le shard risultano a zero pagine Linux, anche dopo
 Nel benchmark CLI ripetuto a quota identica il controllo misura 78,20 token/s di prefill. La +512 misura 74,83 prima degli embedding e 74,94 dopo. I due invii conservano sette pubblicazioni su sette, con layer mediano 1 e logits identici. La +1024 misura 74,32 token/s. Spostare l’invio influisce poco su questo carico. Il prefill tool breve mostra un vantaggio di 0,08–0,17 s per la +512 nella seconda prova. Il prefill testuale mostra invece una regressione in entrambe le prove. Manteniamo il controllo SSD-L e i due flag sperimentali. [Dati e log](../../../.test-tmp/M-long-sgz5tp6z/heads-cold/).
 
 
+
+### Audit dell’ablation staging e ritenzione
+
+Nella build `353483e8`, `ds4_qwen4_ring.cuh:ds4_gpu_qwen4_moe_prefill_ring_tensor` salta tutta la ritenzione di un layer quando il piano ranked ha occupato almeno uno slot. Questo impedisce di usare il punteggio dopo il chunk anche per gli esperti che non sono stati anticipati. Gli offset con copie anticipate sono memorizzati per esperto in `ring_ahead.copied`. Il ring può ammettere una sola tripletta confermata fra le altre, escludendo interamente i candidati già anticipati per non richiedere un secondo H2D. La ritenzione conserva i pin del gruppo corrente, il nucleo stabile per layer, i controlli sulla presenza in RAM e gli eventi del copy stream. La variante separata permette di distinguere l’effetto delle due classifiche. Rimane possibile confrontare il dispatch con stato precedente, con solo staging, con sola ritenzione e con entrambi.
+
+Nel replay di Strata `3f72fa282604d2405e00a73c928c5076bc0c0df0:engine/include/strata/prefill/routed_stream.hpp:42–57`, issuer e consumer devono concordare su quali eventi attendere prima di riusare i buffer. Il percorso `antirez/ds4@68112aaa8e8edefd8657d7f7a648c8f98666ed12:ds4_cuda.cu:cuda_model_stage_read_from` distingue offset allineati e letture buffered. In ExMekh si riutilizza la stessa copia prestabilita, con o senza promozione, e si mantiene la sorgente corrente di ogni proiezione. In Transformers `a190db5d34ade1d6c52fbd6dbfa975f5e461b67e:src/transformers/models/qwen4_moe/modeling_qwen4_moe.py:Qwen4MoeTextTopKRouter` top-k e routing assumono esattamente il valore del router. In llama.cpp `bca9165ac0b4f0d2fba6f3dc5cf487e1c276cbec:src/models/qwen4exp.cpp:1244` `build_moe_ffn` riceve `n_expert_used` dal modello. Qui si cambia il possesso dei pesi immutabili dopo il router, conservando il loro ordine di lettura, il calcolo Q8_0, le somme e l’ordine di pubblicazione degli eventi del ring. [Strata](https://github.com/Niko1221/Strata/tree/3f72fa282604d2405e00a73c928c5076bc0c0df0) · [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/bca9165ac0b4f0d2fba6f3dc5cf487e1c276cbec/src/models/qwen4exp.cpp).
+
+
+Configurazioni del confronto con `DS4_QWEN4_MAMBA_PREFILL_HORIZON=512` e worker avviato con entrambe le teste. `auto` conserva la politica preesistente: se lo staging ha successo si usa la lista per il blocco corrente. In assenza di staging il runtime può applicare la ritenzione al blocco successivo. `off` esclude il punteggio di ritenzione della testa quando è disponibile. `combined` consente alla ritenzione di considerare anche i layer che stanno usando il ring, escludendo i candidati con byte già anticipati. L’opzione `DS4_QWEN4_MAMBA_GPU_PREFILL=0` permette di isolare la ritenzione. Se l’orizzonte completo non è noto, il percorso precedente continua a gestire la frontiera.
+
+| Braccio | Staging ranked | Modalità ritenzione |
+| --- | --- | --- |
+| Controllo dell’ablation | 1 | `auto` |
+| Solo staging | 1 | `off` |
+| Solo ritenzione | 0 | `combined` |
+| Entrambi | 1 | `combined` |
+
+La build CUDA e i quattro contratti memoria CPU passano. Il test di gap verifica che il candidato con valore maggiore, già anticipato, non sia ricaricato, mentre un esperto confermato senza copia anticipata può occupare lo slot. La matrice lunga usa il binario congelato precedente e non include questa ablation. La build sul branch sperimentale ha usato CPU a priorità bassa mentre era attivo il giro caldo B a 256K con quota stretta. Il controllo GPU per la variante combinata viene eseguito separatamente. [Log build](../../../.test-tmp/M-long-sgz5tp6z/combined-build.log).
+
+
+
+Il gate indipendente e quattro confronti CLI da 2.049 + 64 token sono passati con hash dei logits e token identici. Ogni braccio pubblica sette previsioni della +512. Il prefill misura 77,13 / 78,03 / 81,74 / 78,47 token/s in ordine controllo, staging, ritenzione, combinato. Le promozioni effettive sono 79 in ogni braccio e avvengono tutte al decode. Le valutazioni con score disponibile passano da 341 nel controllo a 615 con la combinazione. In questi input nessuna ammissione della nuova coda prefill supera i vincoli di quota, vecchiaia e domanda. I risultati misurano il costo dei percorsi e dello staging, senza stabilire un vantaggio della ritenzione. Il nuovo test isolato esercita la combinazione a politica efficace con una tripletta già anticipata, e verifica che resti esclusa dalla promozione. L’inventario HTTP viene rilanciato in quattro processi separati dopo che il primo avvio ha rifiutato il gruppo di quattro bracci. La replica usa lo stesso inventario e riavvia il worker per ogni cold start. [Log dell’ablation](../../../.test-tmp/M-long-sgz5tp6z/combined-heads/).
+
 ## Matrice tool a contesto lungo
 
 La fixture inventario effettiva usa due file letti tramite tool prima della scrittura del totale. 2.660 o 5.280 righe archivio per file mirano a un massimo del prompt interamente elaborato vicino a 128K o 256K. Il runner registra la lunghezza effettiva. I bracci A target, B MTP e C MTP + Mamba SSD usano il medesimo binario di controllo, la frontiera tool opt-in, chunk 2.048, due quote esperti, warm-up uguale del worker e le stesse fixture. Ogni sessione misura un processo appena avviato con Linux file cache campionata, seguito dal secondo task sequenziale sullo stesso processo. Il timeout di lettura esteso riguarda il client dei benchmark. [Risultati precedenti](mamba-ssd-followup.md).
@@ -170,6 +193,12 @@ Esiti e transcript dell’inventario identici. Nei due inventari 128K, B e C ver
 
 
 
+
+### Capacità fisica e significato dei cutoff
+
+Una tripletta gate/up/down Q8_0 della geometria locale occupa 3.342.336 byte. Le 10.240 triplette richiederebbero circa 31,88 GiB per i soli esperti, già oltre i 24 GiB fisici della RTX 3090. La memoria disponibile dopo pesi fissi, PLE, KV e spazi di lavoro determina le quote effettive. Il percorso ranked con SSD-L passa 256 punteggi per layer. Può copiare in VRAM le triplette ammissibili entro il pool di staging e inoltrare letture limitate a RAM runtime o page cache per il resto. Per ogni layer termina quando ha esaurito budget di staging, richieste di lettura e advice. La versione stabile ammette in residenza solo candidati confermati dalla domanda, sotto le sue condizioni di protezione. Le recall a 32/64/90 usano i cutoff solo a fini diagnostici. Un miss file indica una proiezione non disponibile interamente nelle altre copie campionate. La lettura fisica si valuta con i contatori separati del processo.
+
+
 ### Collegamento PCIe locale sotto carico
 
 Con la RTX 3090 al 72–98% di utilizzo durante il prefill 256K con quota 10.390 MiB, otto interrogazioni NVML in WSL indicano PCIe Gen4 ×2 corrente e Gen4 ×16 massimo. Una lettura nativa Windows conferma Gen4 ×2 con utilizzo 97%. Anche le proprietà PnP del dispositivo riportano 2 corsie correnti e 16 massime, sotto la porta CPU Intel A70D. Il manuale MSI della MAG Z790 TOMAHAWK MAX WIFI documenta la porta grafica primaria fino a ×16 e la riduzione a ×8 con l’SSD in M2_1. La ripartizione riportata dal manuale lascia aperta la causa delle due corsie osservate. [Manuale MSI](https://download.msi.com/archive/mnu_exe/mb/MAGZ790TOMAHAWKMAXWIFI_EN.pdf#page=29). `nvidia-smi dmon -s t` osserva più campioni RX fra 3.474 e 3.582 MB/s. Il tetto teorico Gen4 ×2 con codifica 128b/130b e senza overhead dei pacchetti è circa 3,94 GB/s per direzione. La larghezza corrente e i burst di RX documentano quanta pressione possono esercitare i trasferimenti aggiuntivi su questa macchina. La causa della negoziazione e le prestazioni con una configurazione fisica diversa restano da accertare. Questo dato non attribuisce da solo la differenza di throughput decode, che dipende anche da KV, MTP e fase. [Limite per direzione PCI-SIG](https://pcisig.com/sites/default/files/files/PCI-SIG-Seamless_Transition_to_PCIe_5.0_in_System_Implementations_FINAL.pdf#page=6) · [Specifiche dei contatori NVIDIA](https://docs.nvidia.com/deploy/nvidia-smi/index.html) · [Campione NVML](../../../.test-tmp/M-long-sgz5tp6z/pcie-link-under-load.csv) · [RX/TX osservati](../../../.test-tmp/M-long-sgz5tp6z/pcie-dmon-under-load.log).
@@ -198,6 +227,12 @@ Qwen `e45bb9529f2e6c3f4c2c91984926a3e1619f296d` sostituisce le parti 31–33 del
 
 
 Le celle iniziali riportano il tempo al primo frammento di argomenti, come registrato dal client SSE. Il percorso `ds4_server.c:openai_tool_emit_args_fragment` può spedire JSON parziale. Le celle avviate dopo la modifica del client registrano in più il primo oggetto JSON completo. I due tempi sono campi distinti nello snapshot e nei dati di richiesta.
+
+
+Il confronto integrale è terminato con 32 tensori identici al byte, inclusi embedding e head condivisi. SHA-256 del sidecar `09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6`. Vale per questi due artefatti Q8_0. Conferma che la matrice usa i pesi aggiornati già incorporati. Un confronto con il sidecar separato misurerebbe le differenze di caricamento e residenza a parità di pesi. Verifica senza copia del sidecar su disco. [Hash per tensore e comandi](../../../.test-tmp/M-long-sgz5tp6z/mtp-sidecar-payload.json).
+
+A 256K con quota 10.390 MiB, il braccio B completa entrambi gli inventari (1.673,79 / 1.661,25 s cold/warm) e il follow-up di sola prosa a 262.615 token (8,94 t/s). Il turno tool lungo misura 6,30 / 7,03 t/s e il suo prefill 1.641,98 / 1.638,74 s. Gli esperti occupano un picco di 10,15 GiB in VRAM e 29,06 / 29,75 GiB in RAM. La RAM più ampia riduce la dipendenza dal file in questa cella. Restano da confrontare A e C alla stessa quota. [Cella 256K B, quota fissa](../../../.test-tmp/M-long-sgz5tp6z/live-256-10390-B/inventory/report.json).
+
 
 ### Evidenza riproducibile
 

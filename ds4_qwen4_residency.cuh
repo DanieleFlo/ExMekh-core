@@ -13,6 +13,7 @@ static std::unordered_map<uint64_t, bool> stable_offsets;
 static bool stable_prefill = true;
 /* The active scores are borrowed only during one layer of a graph forward. */
 static const float *reuse_scores;
+static bool reuse_retain_ranked;
 static const void *reuse_owner, *reuse_last_owner;
 static uint32_t reuse_origin, reuse_last_origin, reuse_position;
 static unsigned reuse_managed_layer = UINT_MAX;

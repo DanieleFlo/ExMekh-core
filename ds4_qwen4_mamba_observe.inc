@@ -4,6 +4,12 @@ enum { Q4_HINT_HISTORY = 201, Q4_HINT_CYCLES = 51, Q4_HINT_ROUTES = 40 * 8,
        Q4_HINT_EMBED = 2048, Q4_HINT_LOGITS = 40 * 256, Q4_HINT_MAX_QUERIES = 15,
        Q4_PREFILL_TOKENS = 1024, Q4_PREFILL_FLOATS = 2 * Q4_HINT_LOGITS };
 
+typedef enum {
+    Q4_PREFILL_RETAIN_AUTO,
+    Q4_PREFILL_RETAIN_OFF,
+    Q4_PREFILL_RETAIN_COMBINED,
+} qwen4_prefill_retention;
+
 typedef struct {
     uint32_t position;
     int parent;
@@ -58,6 +64,7 @@ typedef struct {
     float *reuse;
     float *prefill_scores;
     unsigned prefill_horizon, prefill_origin;
+    qwen4_prefill_retention prefill_retention;
     const ds4_tokens *deferred_prompt;
     char gpu_socket[sizeof(((struct sockaddr_un *)0)->sun_path)];
 } qwen4_mamba_observer;
@@ -163,8 +170,14 @@ static qwen4_mamba_observer *qwen4_mamba_open(const char *path) {
             memcpy(mamba->gpu_socket, path, strlen(path) + 1);
         mamba->reuse = malloc(sizeof(float) * Q4_REUSE_FLOATS);
         mamba->prefill_horizon = mamba->classic ? 0 : horizon;
-        if (mamba->prefill_horizon)
+        if (mamba->prefill_horizon) {
             mamba->prefill_scores = malloc(sizeof(float) * Q4_PREFILL_FLOATS);
+            const char *retention = getenv("DS4_QWEN4_MAMBA_PREFILL_RETENTION");
+            if (retention && !strcmp(retention, "off"))
+                mamba->prefill_retention = Q4_PREFILL_RETAIN_OFF;
+            else if (retention && !strcmp(retention, "combined"))
+                mamba->prefill_retention = Q4_PREFILL_RETAIN_COMBINED;
+        }
         if (!mamba->reuse || (mamba->prefill_horizon && !mamba->prefill_scores) ||
             (!mamba->classic && !mamba->gpu_socket[0])) {
             qwen4_mamba_free(mamba);
@@ -639,10 +652,14 @@ static void qwen4_mamba_reuse_scope(qwen4_mamba_observer *mamba, uint32_t pos,
                                    uint32_t rows) {
     const float *scores = NULL;
     uint32_t origin = 0;
+    bool retain_ranked = false;
     if (mamba && rows > 8u && mamba->prefill_scores &&
         mamba->prefill_origin == pos && mamba->prefill_horizon > rows) {
-        scores = mamba->prefill_scores + Q4_HINT_LOGITS;
-        origin = pos;
+        if (mamba->prefill_retention != Q4_PREFILL_RETAIN_OFF) {
+            scores = mamba->prefill_scores + Q4_HINT_LOGITS;
+            origin = pos;
+            retain_ranked = mamba->prefill_retention == Q4_PREFILL_RETAIN_COMBINED;
+        }
     } else if (mamba && mamba->reuse_valid && pos >= mamba->reuse_origin) {
         origin = mamba->reuse_origin;
         const uint64_t age = pos - mamba->reuse_origin;
@@ -656,7 +673,7 @@ static void qwen4_mamba_reuse_scope(qwen4_mamba_observer *mamba, uint32_t pos,
             scores = mamba->reuse + (DS4_QWEN4_REUSE_BLOCKS - 5u) * Q4_HINT_LOGITS;
         }
     }
-    ds4_gpu_qwen4_reuse_set(scores, scores ? mamba : NULL, origin, pos);
+    ds4_gpu_qwen4_reuse_set(scores, scores ? mamba : NULL, origin, pos, retain_ranked);
 }
 
 static void qwen4_mamba_advise(qwen4_mamba_observer *mamba, const ds4_model *model,
