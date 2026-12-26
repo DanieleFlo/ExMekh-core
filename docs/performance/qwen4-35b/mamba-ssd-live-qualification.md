@@ -174,6 +174,18 @@ La build CUDA e i quattro contratti memoria CPU passano. Il test di gap verifica
 
 Il gate indipendente e quattro confronti CLI da 2.049 + 64 token sono passati con hash dei logits e token identici. Ogni braccio pubblica sette previsioni della +512. Il prefill misura 77,13 / 78,03 / 81,74 / 78,47 token/s in ordine controllo, staging, ritenzione, combinato. Le promozioni effettive sono 79 in ogni braccio e avvengono tutte al decode. Le valutazioni con score disponibile passano da 341 nel controllo a 615 con la combinazione. In questi input nessuna ammissione della nuova coda prefill supera i vincoli di quota, vecchiaia e domanda. I risultati misurano il costo dei percorsi e dello staging, senza stabilire un vantaggio della ritenzione. Il nuovo test isolato esercita la combinazione a politica efficace con una tripletta già anticipata, e verifica che resti esclusa dalla promozione. L’inventario HTTP viene rilanciato in quattro processi separati dopo che il primo avvio ha rifiutato il gruppo di quattro bracci. La replica usa lo stesso inventario e riavvia il worker per ogni cold start. [Log dell’ablation](../../../.test-tmp/M-long-sgz5tp6z/combined-heads/).
 
+
+La ripetizione HTTP per braccio passa con zero pagine dei due shard Linux residenti all’avvio, stessi argomenti ed esiti a 2.232 token complessivi. La combinazione effettua 185 promozioni nelle frontiere in cui lo staging risulta attivo. Il braccio di sola ritenzione ne effettua 188 nelle frontiere della testa. Il test di gap verifica che le promozioni non usino i pesi già copiati per il gruppo.
+
+| Braccio | Task cold / warm | Prefill append cold / warm | H2D esperti cold / warm |
+| --- | ---: | ---: | ---: |
+| Controllo dell’ablation | 73,82 / 68,45 s | 34,70 / 34,70 s | 145,57 / 140,72 GB |
+| Solo staging | 73,68 / 68,12 s | 34,70 / 34,54 s | 145,57 / 140,72 GB |
+| Solo ritenzione | 72,27 / 67,57 s | 34,08 / 33,93 s | 143,96 / 139,20 GB |
+| Combinato | 73,98 / 68,16 s | 34,72 / 34,34 s | 144,54 / 139,75 GB |
+
+L’effetto più favorevole nel singolo inventario viene dalla ritenzione, con circa 1,5 GB di H2D in meno rispetto allo staging e un append caldo più rapido di 0,61 s. La combinazione riduce il traffico di circa 1 GB mantenendo la latenza quasi uguale. Questi risultati, il rallentamento CLI della +512 contro SSD-L e la recall inferiore nel tool lasciano le teste e il percorso combinato sperimentali. [Dati e gate del task HTTP](../../../.test-tmp/M-long-sgz5tp6z/combined-heads/http-ablation/).
+
 ## Matrice tool a contesto lungo
 
 La fixture inventario effettiva usa due file letti tramite tool prima della scrittura del totale. 2.660 o 5.280 righe archivio per file mirano a un massimo del prompt interamente elaborato vicino a 128K o 256K. Il runner registra la lunghezza effettiva. I bracci A target, B MTP e C MTP + Mamba SSD usano il medesimo binario di controllo, la frontiera tool opt-in, chunk 2.048, due quote esperti, warm-up uguale del worker e le stesse fixture. Ogni sessione misura un processo appena avviato con Linux file cache campionata, seguito dal secondo task sequenziale sullo stesso processo. Il timeout di lettura esteso riguarda il client dei benchmark. [Risultati precedenti](mamba-ssd-followup.md).

@@ -200,6 +200,8 @@ Nel benchmark testuale il worker riporta dieci esecuzioni per 43,7 ms complessiv
 
 | 26 dicembre 2026 | M0, M3, M10 | Matrice 128K auto e verifica del bus | Q8_0, RTX 3090 PCIe Gen4 ×2 sotto carico | Inventario C −7,11% / −7,30% rispetto a B. Con A il decode tool resta più rapido. Larghezza corrente verificata anche su Windows, RX fino a 3.582 MB/s nel campione. | [Confronto 128K](mamba-ssd-live-qualification.md#primo-confronto-completo-128k-con-quota-automatica) |
 
+| 26 dicembre 2026 | M0, M3, M6, M8, M9 | Drafter e ablation verificati | Inferenza 07f3c810, training b21009b4, RTX 3090 | Sidecar e embedded coincidono su 32 tensori. La combinazione evita doppie copie e conserva la parità. Nel tool breve i guadagni di latenza sono piccoli. Le teste restano sperimentali. | [Ablation](mamba-ssd-live-qualification.md#audit-dellablation-staging-e-ritenzione) |
+
 Copiare la scheda sotto il registro e compilare i campi per ogni confronto appaiato.
 
 - **ID, candidato e controllo**
