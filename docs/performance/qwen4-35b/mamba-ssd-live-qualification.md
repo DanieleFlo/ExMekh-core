@@ -92,6 +92,22 @@ Con chunk di 2.048, la testa +512 o +1024 vede solo la prima parte dei token del
 
 
 
+
+### Calibrazione della presenza oltre la recall
+
+La distribuzione normalizzata dell’SSD-L dà un punteggio marginale per ciascun esperto e passo. La formula attuale `1-(1-p)^8` è un’approssimazione con ripetizione, mentre il router attiva otto esperti distinti. Il Gumbel Top-k è un modo per campionare senza ripetizione da probabilità note. Campionarlo in inferenza aggiungerebbe costo e non riprodurrebbe il router esatto. Nel replay abbiamo provato un’alternativa deterministica `q=1-exp(-αp)` con una costante scelta affinché `Σq=8`, e il controllo `q=min(8p,1)`. Per tener conto della correlazione fra passi si applica un fattore globale all’aggregazione della log-survival, scelto su quattro record e misurato sugli altri quattro. [Gumbel Top-k](https://proceedings.mlr.press/v97/kool19a.html).
+
+| Orizzonte | Brier SSD-L corrente | Brier SSD-L ricalibrato | Brier marginali a somma 8 ricalibrati | Recall@32/64/90 corrente |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 0,05366 | 0,05393 | 0,05373 | 81,34 / 92,95 / 96,59% |
+| 32 | 0,09335 | 0,09029 | 0,09220 | 74,63 / 88,67 / 93,84% |
+| 64 | 0,11025 | 0,10497 | 0,10390 | 72,60 / 87,16 / 92,69% |
+| 90 | 0,11351 | 0,10641 | 0,10562 | 71,78 / 86,53 / 92,23% |
+| 120 | 0,11684 | 0,10850 | 0,10803 | 70,79 / 85,69 / 91,57% |
+
+Per 120 passi la ricalibrazione stima 104,66 esperti distinti per layer contro 105,67 osservati. La recall cambia meno di 0,02 punti percentuali con il vincolo sulla cardinalità. Questo rende la calibrazione plausibile quando un valore assoluto decide se una copia costa più del miss evitato, ma lascia quasi invariato l’ordinamento. Non applicare automaticamente il fattore alle nuove teste, che hanno già una supervisione di presenza per intervalli e un’altra distribuzione di input. Replay CPU, 5.040 record di configurazione da otto segmenti, senza nuovo addestramento. [Dati](../../../.test-tmp/M-long-sgz5tp6z/replay-presence-calibration.csv).
+
+
 ### Ammissione pesata e costo della gerarchia
 
 Quattro record dell’analisi online separati dai primi quattro. In base allo storico iniziale, i 128 esperti più frequenti di ogni layer sono attribuiti alla RAM (costo 1), gli altri al file (costo 5). Per rappresentare una stima attenuata, il valore di ritenzione usa la radice quadrata del costo. Il prezzo delle ricariche è simulato e la RAM è statica. Queste condizioni permettono di misurare la direzione dell’effetto, senza stimare tempi assoluti.
@@ -150,7 +166,7 @@ C a 256K con quota automatica completa entrambi gli inventari a prompt massimo 2
 | B · MTP | 440,25 / 415,49 s | 410,98 / 397,33 s | 7,57 / 9,85 t/s | 824,40 / 817,99 GB | 14,08 GiB |
 | C · MTP + SSD-L | 408,94 / 385,14 s | 379,36 / 367,56 s | 8,13 / 10,08 t/s | 757,56 / 740,12 GB | 14,08 GiB |
 
-Esiti e transcript dell’inventario identici. C impiega il 7,11% / 7,30% in meno di B e riduce l’H2D dell’8,11% / 9,52%. Anche rispetto ad A termina prima in questa coppia (circa 2,9% / 2,8%). A conserva il vantaggio sul decode tool e sul follow-up di sola prosa a caldo, 16,13 contro 14,31 token/s. Nei due bracci MTP con stessa capacità nominale automatica il picco di VRAM esperti coincide. Il braccio A dispone di circa 0,39 GiB di esperti in più. La quota bloccata è necessaria per isolare questa differenza. Le conclusioni riguardano il singolo inventario su una RTX 3090. [Matrice aggiornata](../../../.test-tmp/M-long-sgz5tp6z/matrix-summary.md) · [Dati 128K C](../../../.test-tmp/M-long-sgz5tp6z/live-128-auto-C/inventory/report.json).
+Esiti e transcript dell’inventario identici. Nei due inventari 128K, B e C verificano gli stessi 106 primi draft e ne accettano 96. Nel turno lungo sono 25 su 29 in tutte le combinazioni. Il vantaggio di C nel task si osserva con le medesime accettazioni MTP. C impiega il 7,11% / 7,30% in meno di B e riduce l’H2D dell’8,11% / 9,52%. Anche rispetto ad A termina prima in questa coppia (circa 2,9% / 2,8%). A conserva il vantaggio sul decode tool e sul follow-up di sola prosa a caldo, 16,13 contro 14,31 token/s. Nei due bracci MTP con stessa capacità nominale automatica il picco di VRAM esperti coincide. Il braccio A dispone di circa 0,39 GiB di esperti in più. La quota bloccata è necessaria per isolare questa differenza. Le conclusioni riguardano il singolo inventario su una RTX 3090. [Matrice aggiornata](../../../.test-tmp/M-long-sgz5tp6z/matrix-summary.md) · [Dati 128K C](../../../.test-tmp/M-long-sgz5tp6z/live-128-auto-C/inventory/report.json).
 
 
 
