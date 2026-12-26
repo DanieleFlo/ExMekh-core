@@ -123,7 +123,8 @@ class _CompletionStream:
         return timestamp - self._start if timestamp is not None else None
 
 
-def completion(base, model, phase, prompt, *, overrides=None, observe_line=None, keep_tool_ids=False):
+def completion(base, model, phase, prompt, *, overrides=None, observe_line=None,
+               keep_tool_ids=False, timeout=300):
     payload = {
         "model": model, "messages": [{"role": "user", "content": prompt}],
         "chat_template_kwargs": {"enable_thinking": False},
@@ -141,7 +142,7 @@ def completion(base, model, phase, prompt, *, overrides=None, observe_line=None,
     )
     stream = _CompletionStream(phase, start=time.monotonic(), keep_tool_ids=keep_tool_ids)
     try:
-        response = urllib.request.urlopen(request, timeout=300)
+        response = urllib.request.urlopen(request, timeout=timeout)
     except urllib.error.HTTPError as error:
         with error:
             body = error.read(2048).decode(errors="replace")
@@ -315,10 +316,10 @@ def prompt_workload(path, prompt_chars):
     ]
 
 
-def resolve_engines(engines):
+def resolve_engines(engines, *, allowed_counts=(2, 3)):
     """Validate engine definitions and pin each command to a hashed binary."""
-    if not isinstance(engines, dict) or len(engines) not in (2, 3):
-        raise ValueError("Provide two or three engines")
+    if not isinstance(engines, dict) or len(engines) not in allowed_counts:
+        raise ValueError(f"Provide an engine count from {allowed_counts}")
     executables = {}
     for name, engine in engines.items():
         if not name or Path(name).name != name or name in (".", ".."):

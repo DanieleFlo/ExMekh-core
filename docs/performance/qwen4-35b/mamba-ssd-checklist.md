@@ -187,6 +187,11 @@ Nel benchmark testuale il worker riporta dieci esecuzioni per 43,7 ms complessiv
 | Data | ID | Stato e decisione | Condizioni e revisione | Note, anomalie e passi successivi | Evidenza |
 | --- | --- | --- | --- | --- | --- |
 | 26 dicembre 2026 | M1, M3, M6, M8, M10 | Matrice breve e pilot completati | RTX 3090, branch di training 2fc2bd1b | Frontiera tool valida, nuove teste ancora offline, matrice lunga multistep aperta. | [Rapporto](mamba-ssd-followup.md) |
+| 26 dicembre 2026 | M6, M8, M9, M10 | Prototipo live e prima cella lunga | RTX 3090, base inferenza f5cf7f7a, checkpoint training 2fc2bd1b | Due code per staging e residenza, protocollo CPU verificato. Inventario B a 128K auto passato a freddo e a caldo. Matrice rimanente serializzata. | [Qualifica live](mamba-ssd-live-qualification.md) |
+| 26 dicembre 2026 | M6, M8, M9 | Parità CLI e inventario HTTP completati | RTX 3090, head +512 e +1024, runtime training b21009b4 | I due checkpoint producono gli stessi logits e risultati del controllo. Guadagno tool piccolo, regressione CLI. Verifica delle pagine su fixture passata, ripetizione cold con worker fresco in coda. | [Misure delle teste](mamba-ssd-live-qualification.md#prime-prove-cuda-delle-due-teste) |
+
+
+| 26 dicembre 2026 | M1, M5, M8, M9, M10 | Replay prossimo uso e cold start verificato | RTX 3090, quote di replay 53 e 82, RAM controllata 8.500 MiB sui test brevi | Il replay premia ammissione limitata quando le sostituzioni pesano. Prefill CLI +512 e +1024 più lento, scarto tool inferiore a 0,5 s. Parità mantenuta e flag sperimentali. Inventario 256K con C verificato sulla quota auto, confronti ancora in corso. | [Rapporto live](mamba-ssd-live-qualification.md) |
 
 Copiare la scheda sotto il registro e compilare i campi per ogni confronto appaiato.
 

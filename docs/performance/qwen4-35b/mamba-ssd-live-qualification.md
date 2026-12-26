@@ -1,0 +1,123 @@
+# Qualifica live delle teste Mamba SSD e dei task lunghi
+
+Base inferenza `f5cf7f7af66415c48cd9d0434efcb73bffb4ad4a`. Base training `2fc2bd1b93c369b64b1aa537f0b83c2c1f409bf4`. La ripresa mantiene i checkpoint appresi e l'encoder già verificato. Il criterio di adozione richiede esiti dei task invariati, parità con il percorso esatto e vantaggio ripetibile sul tempo o sui trasferimenti utili.
+
+## Audit prima della modifica di dispatch
+
+- Transformers `a190db5d34ade1d6c52fbd6dbfa975f5e461b67e:src/transformers/models/qwen4_moe/modeling_qwen4_moe.py`, `Qwen4MoeTextTopKRouter,Qwen4MoeTextGatedDeltaNet` e llama.cpp `bca9165ac0b4f0d2fba6f3dc5cf487e1c276cbec:src/models/qwen4exp.cpp` definiscono il calcolo causale e gli esperti effettivi. I token futuri noti entrano esclusivamente nella previsione delle copie. L'ordine aritmetico dei kernel e il router reale restano quelli di Qwen4. [Audit delle revisioni](mamba-ssd-reuse.md) · [Segnale dei token per il routing](https://arxiv.org/abs/2612.13265).
+- Strata `3f72fa282604d2405e00a73c928c5076bc0c0df0:engine/include/strata/prefill/routed_stream.hpp` e antirez/ds4 `68112aaa8e8edefd8657d7f7a648c8f98666ed12:ds4_cuda.cu:cuda_model_stage_read_from` illustrano durata dei buffer e priorità della domanda. La geometria e il formato della ricetta Strata Qwen4 V100 differiscono dal Q8_0 locale. Si riusa il ring ExMekh `ds4_qwen4_ring.cuh:ds4_gpu_qwen4_moe_prefill_ranked`, che considera RAM, page cache e copie in volo entro un budget derivato a runtime. [Profilo Strata](https://github.com/Niko1221/Strata/blob/main/docs/QWEN4_35B.md) · [SeqMoE](https://arxiv.org/abs/2609.12978) · [PDScope](https://arxiv.org/abs/2610.39216).
+- Scheduler locale `ds4.c:qwen4_graph_forward_tokens` e `ds4_qwen4_mamba_observe.inc:qwen4_mamba_select,qwen4_mamba_poll`. La versione nuova del socket aggiunge fino a 1.024 ID del prompt inviati in un buffer privato del worker. La testa scelta restituisce due classifiche dense per layer. La prima valuta l'unione prevista entro il chunk corrente. La seconda valuta il riuso residuo nei token noti dopo il chunk. L'aggregazione usa il costo additivo `-log(1-p)` ricavato dai logits di presenza per finestra e pesa la frazione di finestra inclusa. L'ipotesi di indipendenza fra finestre è una stima per il ranking. Il massimo per layer normalizza il risultato senza saturare gli esperti con probabilità alta. Per lo staging si usano tutti i 256 valori. I cutoff di recall restano metriche.
+- Versione 1 del socket e decode restano sui punteggi originali. Se la testa non dispone del suo intero orizzonte con token noti, la versione 1 resta utilizzabile. Un messaggio fallito si limita a disattivare la previsione per quella frontiera. Prompt con immagini e stato non equivalente restano esclusi. La validità è legata all'origine compensata dal reset già usato da ExMekh. I primi dati osservati possono essere vuoti all'inizio del prefill. La prova CUDA usa lo staging effettivo con gli stessi limiti nei tre bracci. Verifica prima la parità numerica e poi l’esecuzione dei task live.
+
+- Riduzione dei trasferimenti della previsione a prompt noto. Il checkpoint nel ramo training `2fc2bd1b93c369b64b1aa537f0b83c2c1f409bf4:mtp_training/routing120/runtime_prefill_heads.py:prepare` usa profondità MTP e feature nulle. Il worker usa lo stesso input nella cattura del CUDA Graph. Il protocollo originale `f5cf7f7af66415c48cd9d0434efcb73bffb4ad4a:tools/qwen4_mamba_gpu_worker.py:Predictor.predict` deve ricevere quei dati per il decode. Per la richiesta con token noti, si possono fissare gli zeri una volta su GPU e inviare solo route, maschera e ID del prompt. Si evita la copia di 417.843 byte tra processi per richiesta. Il risultato numerico atteso si verifica con il test del protocollo, il riferimento isolato e il gate full-model. L'audit precedente su Transformers, Strata, llama.cpp e antirez/ds4 resta applicato ai kernel riceventi, dei quali qui si mantengono le operazioni.
+
+
+## Prime prove CUDA delle due teste
+
+Il gate indipendente Qwen4 Q8_0 passa tokenizzazione, greedy prefill/decode, parità con lettura da storage e caso QSA a 2.856 token. Le tre prove CLI con prefill da 2.049 token, chunk 256 e 64 token generati producono gli stessi dump completi. I due SHA-256, uguali nei tre bracci, sono `dba6eef026bac8c53ee7401bdfe032770839120d71e83d5a00e2ea9d7366b0ee` al termine del prefill e `57a9a4bce63507951b3f0dedb63218c1f2d153b30c72db258678a5b01e56fc32` al termine del decode. Le copie identiche condividono i blocchi fisici.
+
+| Braccio | Prefill | Decode | Previsioni della testa | Layer mediano di pubblicazione | Tempo worker mediano |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MTP + SSD-L, controllo | 77,88 t/s | 11,83 t/s | — | — | — |
+| +512 | 75,82 t/s | 11,87 t/s | 7 | 1 | 6,76 ms |
+| +1024 | 74,66 t/s | 12,09 t/s | 5 | 1 | 9,74 ms |
+
+A origine zero le nuove teste arrivano al layer 0. Nelle altre origini il modello esegue il primo layer mentre la previsione è in corso o pronta per essere raccolta. Il tempo fra invio e pubblicazione misura il punto di osservazione nel loop. Il tempo worker include IPC e attesa del processo che serve la GPU. Nessuno dei due coincide con tempo aggiunto sul percorso critico.
+
+| Braccio | Recall@32/64/90 nei primi 120 token | Recall@32/64/90 nei 256 token | H2D anticipato | H2D poi usato |
+| --- | --- | --- | ---: | ---: |
+| Controllo SSD-L | 81,58 / 92,87 / 96,50% | 80,72 / 92,37 / 96,11% | 2,086 GB | 1,725 GB |
+| +512 | 80,42 / 91,21 / 95,35% | 79,69 / 90,84 / 95,01% | 2,086 GB | 1,845 GB |
+| +1024 | 79,68 / 90,50 / 94,68% | 78,89 / 90,16 / 94,36% | 2,086 GB | 1,812 GB |
+
+Queste metriche usano i 156 record appaiati per posizione e layer in cui entrambe le teste avevano storia e orizzonte completo. La +512 offre circa 120 MB in più di copie utili a parità di staging, ma l’H2D complessivo del benchmark sale da 70,55 a 71,88 GB. Anche la quota automatica in RAM differisce fra i lanci. La misura evidenzia come coprire più esperti mancanti nello staging possa convivere con un throughput più basso e una Recall@K inferiore. Distingue tre domande operative, la qualità della classifica complessiva, i trasferimenti realmente utili e i millisecondi risparmiati. Per attribuire un effetto alla ritenzione dopo il chunk servono ablation staging-only e retention-only con pressione RAM parificata. Tenere entrambe le teste opt-in.
+
+
+
+
+### Primo inventario live con le teste
+
+Tutte le modalità completano letture, scrittura sul filesystem e conferma con gli stessi argomenti, conteggi e output. Il massimo contesto è 2.232 token. L’append effettivo è di 1.752 token e le teste sono pubblicate a partire dalla posizione 408. Prime pubblicazioni al layer 1 in entrambe le configurazioni.
+
+| Braccio | Task iniziale | Task caldo | Prefill append iniziale / caldo | Decode tool nell’append, iniziale / caldo |
+| --- | ---: | ---: | ---: | ---: |
+| Controllo SSD-L | 73,48 s | 63,14 s | 34,59 / 33,63 s | 5,68 / 6,01 t/s |
+| +512 | 71,87 s | 62,72 s | 34,45 / 33,38 s | 5,75 / 6,01 t/s |
+| +1024 | 72,45 s | 63,04 s | 34,37 / 33,52 s | 5,71 / 5,98 t/s |
+
+Un solo confronto a pressioni RAM automatiche e stato iniziale `cold_unknown`. Le variazioni nel prefill tool sono inferiori a 0,25 s e non replicano il rallentamento misurato nel prefill CLI. Il beneficio osservato nel task non basta per adottare un nuovo default. Dati in `heads/inventory/report.json`.
+
+
+### Diagnosi dello stato cold del worker
+
+Nel benchmark delle teste `mincore` riporta 131.944 pagine del primo shard residenti e zero nel secondo anche dopo `POSIX_FADV_DONTNEED`. Sono circa 515 MiB, coerenti con il mapping della tabella Q8_0 che `2fc2bd1b:mtp_training/routing120/runtime_prefill_heads.py:FrozenQwenEmbedding.metadata` percorre per verificarne lo SHA-256. Il campione è `cold_unknown`. La pagina del manuale Linux separa `MADV_DONTNEED` sul mapping da `POSIX_FADV_DONTNEED` sul file. Il primo rimuove il riferimento del processo per una mappa a sola lettura. Il secondo permette al benchmark di controllare l’effettiva residenza Linux con `mincore`. L’audit di llama.cpp `bca9165ac0b4f0d2fba6f3dc5cf487e1c276cbec:src/llama-mmap.cpp` separa mapping e prefetch attraverso range lazy, con un obiettivo di gestione della residenza simile. Strata `3f72fa282604d2405e00a73c928c5076bc0c0df0:engine/include/strata/prefill/routed_stream.hpp` separa la lettura dall’uso in GPU. Non si trasferiscono modifiche al router di Transformers `a190db5d34ade1d6c52fbd6dbfa975f5e461b67e:src/transformers/models/qwen4_moe/modeling_qwen4_moe.py` o ai kernel di ExMekh. Si mantiene il mapping esatto e si rilasciano solo i riferimenti locali alle pagine dell’embedding dopo la verifica. Si qualificano l’hash, il lookup identico nel GGUF e il nuovo campione `mincore` prima di interpretare i tempi cold. [madvise](https://man7.org/linux/man-pages/man2/madvise.2.html) · [posix_fadvise](https://man7.org/linux/man-pages/man2/posix_fadvise.2.html) · [Mapping di llama.cpp](https://github.com/ggml-org/llama.cpp/blob/bca9165ac0b4f0d2fba6f3dc5cf487e1c276cbec/src/llama-mmap.cpp).
+
+
+Il commit training `b21009b43dcf52a0a16acd2d094d5d559b67ce68` contiene il loader e i moduli sorgente minimi del worker, verificati con un checkout isolato. Sul fixture Q8_0 a offset non allineato, hash e lookup sono identici e il campione passa da 1.089 a zero pagine dopo il rilascio del mapping e la richiesta di eviction del file. La ripetizione `qualify_heads_cold.py` riavvia il worker per ogni misura HTTP, parifica la quota RAM del laboratorio a 8.500 MiB e prova anche la +512 con invio dopo gli embedding. La quota adattiva resta quella usata nella matrice rappresentativa. I checkpoint e i GGUF conservano le identità precedenti.
+
+
+
+### Replay del valore della residenza
+
+Il replay precedente `f5cf7f7a:docs/performance/qwen4-35b/mamba-ssd-followup.md` mostra che ammettere più candidati riduce i miss simulati e aumenta le sostituzioni. Nel test hardware la stessa ammissione libera aumenta i trasferimenti. H-OPT impone la scadenza del prossimo accesso e precedenza alla domanda, con un peso per le code. Lykouris e Vassilvitskii dimostrano il vantaggio di combinare un controllo classico con l’oracolo in cache a pagine omogenee. La garanzia teorica non si applica direttamente quando demozione, richieste batched e tier introducono costi diversi. PreScope ottimizza il prefetch considerando la contesa fra layer. I suoi risultati con layout e carichi diversi non determinano il budget di ExMekh. [H-OPT](https://arxiv.org/abs/2612.35846) · [Competitive Caching](https://proceedings.mlr.press/v80/lykouris18a.html) · [PreScope](https://arxiv.org/abs/2509.23638).
+
+La variazione offline mantiene route Transformer, geometria e sorgente invariate. Per ogni esperto e frontiera stima il primo uso successivo al gruppo: `p_t = 1 - (1 - q_t)^8`, `P(T=t) = p_t ∏_{s<t}(1-p_s)`. Il valore sconta `P(T=t)` con emivita di 32 token e confronta il trasferimento evitabile con il costo della sostituzione. Usa tutti i 120 passi e tutti i 256 esperti. Il confronto usa gli stessi slot, ancore e pin del replay precedente, quote 53 e 82, e include un controllo classico, la versione Mamba a blocchi e l’oracolo vincolato. Il costo normalizzato è `miss + ρ × sostituzioni` per confrontare sensibilità al traffico. `ρ` è ipotetico e non è una stima hardware. Un eventuale passaggio al runtime richiede costo per tier misurato e audit della sostituzione nativa.
+
+
+
+### Risultato del replay del prossimo uso
+
+Quattro record tenuti fuori dal controllo iniziale. La geometria 2/4 approssima i piccoli gruppi del verifier. Le unità sono triplette mancanti / sostituzioni. La stessa funzione esegue domanda, pin e soglie in tutti i bracci. La variante usa una posizione dopo il gruppo, mentre il controllo legge la posizione prima del gruppo. Il confronto include l’effetto congiunto di granularità e ancoraggio.
+
+| Gruppo / slot per layer | Classico, 1 swap | SSD-L a blocchi, 1 swap | Prossimo uso, 1 swap | Prossimo uso, 4 swap | SSD-L a blocchi, tutti | Prossimo uso, tutti |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 / 53 | 126.430 / 2.472 | 123.540 / 2.360 | 123.527 / 2.343 | 107.235 / 6.176 | 97.245 / 10.355 | 97.570 / 9.756 |
+| 2 / 82 | 81.467 / 2.414 | 77.875 / 2.383 | 77.788 / 2.362 | 60.901 / 6.226 | 51.535 / 10.440 | 51.789 / 9.889 |
+| 4 / 53 | 111.797 / 2.466 | 109.769 / 2.342 | 109.305 / 2.304 | 96.756 / 5.996 | 90.560 / 9.852 | 90.835 / 8.988 |
+| 4 / 82 | 71.943 / 2.403 | 68.641 / 2.381 | 68.270 / 2.357 | 55.256 / 6.120 | 48.885 / 10.127 | 49.086 / 9.398 |
+| 128 / 53 | 39.007 / 540 | 38.884 / 560 | 38.853 / 561 | 38.331 / 1.302 | 38.362 / 1.455 | 38.284 / 1.389 |
+| 256 / 53 | 26.230 / 213 | 26.217 / 252 | 26.213 / 249 | 26.140 / 545 | 26.146 / 579 | 26.135 / 574 |
+
+Con una sostituzione per finestra il vantaggio rispetto alla politica Mamba esistente è al massimo circa 0,54% sui miss per gruppi 2 e 4. Ammettere quattro candidati aumenta le sostituzioni di circa 2,6 volte. La variante senza limite paga meno espulsioni del controllo corrispondente e incrementa leggermente i miss nel verifier. Per gruppi lunghi, un costo di sostituzione equivalente a un miss rende la modalità aggressiva peggiore del criterio conservativo. Mantenere lo scheduler attuale e limitare le ammissioni finché il replay per tier non può attribuire costo direttamente alla coda. Misure dei gruppi 1/8/128/256 in `replay-next-use.csv` e 2/4 in `replay-next-use-verifier.csv`. Il documento non attribuisce a queste stime vantaggi misurati sulla GPU.
+
+Con chunk di 2.048, la testa +512 o +1024 vede solo la prima parte dei token del blocco, e non può valutare la ritenzione dopo il blocco corrente. La misura CLI precedente mostra 77–78 token/s per chunk 256 contro circa 201 per chunk 2.048. Suddividere il prefill per farlo coincidere con il training sacrificherebbe il riuso batched già disponibile. Per un intervento efficace sul percorso lungo, conviene separare il calcolo dei pesi di un blocco dal momento in cui si inviano e valutare prefetch di layer futuri con tempo di arrivo misurabile. Il confronto necessario è staging di copie con scadenze contro un controllo con gli stessi slot e la stessa banda, distinguendo la ritenzione dopo il router. Le code devono dare precedenza ai pesi richiesti. Le due teste live hanno benefici troppo piccoli per stabilire una scelta su tale percorso.
+
+
+### Ripetizione con cold start verificato
+
+Prima di ogni server entrambe le shard risultano a zero pagine Linux, anche dopo l’avvio del worker. Quota RAM controllata 8.500 MiB. L’inventario conserva argomenti ed esito identici. Le tabelle distinguono il tempo del primo avvio del worker da quello del server. I risultati cold sono processi nuovi e shard Linux fredde. I tempi delle letture reali del sistema host restano separati.
+
+| Braccio | Worker / server | Inventario cold / warm | Prefill append cold / warm | Decode tool append cold / warm |
+| --- | ---: | ---: | ---: | ---: |
+| Controllo SSD-L | 2,41 / 2,03 s | 74,02 / 68,25 s | 34,84 / 34,64 s | 5,16 / 5,22 t/s |
+| +512 | 2,60 / 2,02 s | 72,56 / 68,09 s | 34,75 / 34,46 s | 5,24 / 5,28 t/s |
+| +1024 | 2,82 / 2,15 s | 75,46 / 68,35 s | 35,27 / 34,68 s | 5,10 / 5,18 t/s |
+
+Nel benchmark CLI ripetuto a quota identica il controllo misura 78,20 token/s di prefill. La +512 misura 74,83 prima degli embedding e 74,94 dopo. I due invii conservano sette pubblicazioni su sette, con layer mediano 1 e logits identici. La +1024 misura 74,32 token/s. Spostare l’invio influisce poco su questo carico. Il prefill tool breve mostra un vantaggio di 0,08–0,17 s per la +512 nella seconda prova. Il prefill testuale mostra invece una regressione in entrambe le prove. Manteniamo il controllo SSD-L e i due flag sperimentali. [Dati e log](../../../.test-tmp/M-long-sgz5tp6z/heads-cold/).
+
+
+## Matrice tool a contesto lungo
+
+La fixture inventario effettiva usa due file letti tramite tool prima della scrittura del totale. 2.660 o 5.280 righe archivio per file mirano a un massimo del prompt interamente elaborato vicino a 128K o 256K. Il runner registra la lunghezza effettiva. I bracci A target, B MTP e C MTP + Mamba SSD usano il medesimo binario di controllo, la frontiera tool opt-in, chunk 2.048, due quote esperti, warm-up uguale del worker e le stesse fixture. Ogni sessione misura un processo appena avviato con Linux file cache campionata, seguito dal secondo task sequenziale sullo stesso processo. Il timeout di lettura esteso riguarda il client dei benchmark. [Risultati precedenti](mamba-ssd-followup.md).
+
+### Calibrazione e prima cella verificata
+
+Inventario multistep con lettura dei due report, scrittura sul filesystem e conferma finale. Le righe di archivio sono ripetitive e servono a parificare i contesti. Il workflow e gli effetti dei tool sono eseguiti e verificati. La distribuzione testuale dell’archivio può favorire la località e non rappresenta una misura generale su documenti lunghi. Il tokenizer Qwen4 conta 131.053 token nei due file da 2.660 righe e 262.053 nei due file da 5.280 righe, prima dei delimitatori dei tool.
+
+| Cella | Stato Linux dei pesi | Prompt massimo | Prefill append tool | Decode nell’append | Primo argomento tool lungo | Task |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 128K, quota auto, B, freddo | 0 di 14.646.786 pagine residenti prima dell’avvio | 131.552 | 131.072 token in 410,98 s | 7,57 token/s | 418,31 s | 440,25 s |
+| 128K, quota auto, B, caldo | Secondo task sullo stesso server | 131.552 | 131.072 token in 397,33 s | 9,85 token/s | 402,97 s | 415,49 s |
+
+Avvio server 2,35 s. Nel primo turno breve la stessa cella misura 9,94 / 19,29 token/s e 18,09 / 8,91 s al primo argomento. I token/s provengono dai token emessi e dalla durata di decode del server, perché lo stream può restituire gli argomenti tutti insieme. Il risultato atteso `{ALDER: 50, BIRCH: 42, TOTAL: 92}` è confermato in entrambi i task. Il dato cold riguarda la page cache Linux in WSL. Rimane il limite della cache del sistema Windows. Il binario di controllo ha SHA-256 `9c2dfe2e9562f1beee8d5598d91ae2a7ed631ff08297a49fd49797aeb2a0dada`.
+
+
+Le misure nuove in attesa degli altri bracci usano lo stesso modello, profilo e workload. Alla quota automatica, A target-only completa l’inventario 128K in 421,22 s cold e 396,18 s warm, contro 440,25 e 415,49 s con B MTP. Il decode del turno lungo misura 8,71 e 12,09 token/s con A, contro 7,57 e 9,85 con B. Il follow-up di sola prosa a 131.615 token con A misura 16,13 token/s dopo il primo delta. Il braccio B iniziale precede l’aggiunta del follow-up alla fixture.
+
+C a 256K con quota automatica completa entrambi gli inventari a prompt massimo 262.552 token. Il prefill di 262.072 token misura 1.553,46 / 1.538,33 s cold/warm e il decode del turno 7,76 / 9,30 token/s. Task 1.584,25 / 1.556,93 s. Il follow-up di prosa a 262.615 token misura 13,31 token/s a caldo. Le due celle lunghe iniziali con C campionano a multipli di 2.048. Il prefisso 408 sposta le frontiere e impedisce il campione della residenza. Le celle C rimanenti campionano la frontiera effettiva 131.480 o 262.480. Il benchmark CLI precedente conserva Recall@32/64/90 e conteggio dei tier su tutte le quattro coppie contesto-quota. [Cella 128K target](../../../.test-tmp/M-long-sgz5tp6z/live-128-auto-A/inventory/report.json) · [Cella 256K Mamba](../../../.test-tmp/M-long-sgz5tp6z/live-256-auto-C/inventory/report.json).
+
+### Evidenza riproducibile
+
+Scratch `.test-tmp/M-long-sgz5tp6z`. `run_inventory.py` riproduce la prima cella. `run_matrix.py`, `run_matrix_cell.py` e `matrix-progress.jsonl` registrano gli altri bracci in serie, includendo codici di uscita. Ogni cella conserva comando, profilo, risultato JSON e log CUDA. `qualify_heads.py` registra revisioni dei binari e comandi di qualifica dei due checkpoint. `token-calibration.json` conserva la misura del tokenizer. Nelle celle in coda, una richiesta di sola prosa segue il task caldo con la stessa conversazione e ha metriche separate. I conteggi per livello e Recall@32/64/90 delle quattro combinazioni già completate in CLI sono nel [rapporto precedente](mamba-ssd-followup.md#sweep-e-contesti-lunghi). La prova tool aggiunge il comportamento della richiesta e del task a quei conteggi. Un valore di file read non equivale a I/O fisico SSD.
+
+Verifica CPU del protocollo in `test-worker-protocol.py` e `worker-protocol.log`. Passano il messaggio decode originale, le due geometrie di prefill, il rifiuto di tag e orizzonti non supportati e la lettura troncata. Build CUDA e contratti `test-memory-policy-contracts test-memory-policy-matrix test-qwen4-reclaim-plan test-qwen-image-cache-budget test-qwen4-reuse-gap` in `head-build-final.log`. La build è Linux CUDA. Metal e ROCm rimangono `NOT_VERIFIED_ON_HARDWARE` per questo cambiamento.

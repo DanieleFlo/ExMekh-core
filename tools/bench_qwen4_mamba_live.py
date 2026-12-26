@@ -136,7 +136,8 @@ def edit_tool(project, seen, name, arguments):
     return "Invalid operation. Read both files and edit one complete line."
 
 
-def run_task(base, model, project, seed, pid, scenario, archive_lines, max_tokens):
+def run_task(base, model, project, seed, pid, scenario, archive_lines, max_tokens,
+             request_timeout=300, text_followup=False):
     if scenario == "inventory":
         prepared_project(project, archive_lines)
         user_prompt = "Close inventory across reports 1 and 2. Save the verified counts."
@@ -157,7 +158,7 @@ def run_task(base, model, project, seed, pid, scenario, archive_lines, max_token
     io_before = process_io(pid)
     started = time.monotonic()
     for step in range(1, 9):
-        result = completion(base, model, f"step-{step}", "", keep_tool_ids=True, overrides={
+        result = completion(base, model, f"step-{step}", "", keep_tool_ids=True, timeout=request_timeout, overrides={
             "messages": history, "tools": scenario_tools, "max_tokens": max_tokens, "seed": seed,
         })
         request_results.append(result)
@@ -192,13 +193,32 @@ def run_task(base, model, project, seed, pid, scenario, archive_lines, max_token
     io_after = process_io(pid)
     output_tokens = sum(request["usage"]["completion_tokens"] for request in request_results)
     http_seconds = sum(request["request_seconds"] for request in request_results)
-    return {"success": bool(good), "seconds": seconds,
-            "output_tokens": output_tokens, "http_seconds": http_seconds,
-            "output_tokens_per_task_second": output_tokens / seconds,
-            "output_tokens_per_http_second": output_tokens / http_seconds,
-            "requests": request_results, "tool_calls": tool_results,
-            "process_io": {key: value - io_before[key] for key, value in io_after.items()
-                           if key in io_before}}
+    record = {"success": bool(good), "seconds": seconds,
+              "output_tokens": output_tokens, "http_seconds": http_seconds,
+              "output_tokens_per_task_second": output_tokens / seconds,
+              "output_tokens_per_http_second": output_tokens / http_seconds,
+              "requests": request_results, "tool_calls": tool_results,
+              "process_io": {key: value - io_before[key] for key, value in io_after.items()
+                             if key in io_before}}
+    if text_followup and good:
+        history.extend((
+            {"role": "assistant", "content": request_results[-1]["text"]},
+            {"role": "user", "content": (
+                "Write a plain-text handover note about the completed inventory. "
+                "Include ALDER, BIRCH and the overall total. Explain why the two "
+                "reports exclude rejected entries from the approved counts. "
+                "The task is complete. Reply in prose without calling any tools."
+            )},
+        ))
+        try:
+            extra = completion(base, model, "text-followup", "", timeout=request_timeout, overrides={
+                "messages": history, "tools": scenario_tools, "max_tokens": max_tokens, "seed": seed,
+            })
+            extra["success"] = bool(extra["text"].strip() and not extra["tool_calls"])
+        except (ValueError, RuntimeError, OSError) as exc:
+            extra = {"success": False, "error": str(exc)}
+        record["text_followup"] = extra
+    return record
 
 
 def evict_and_measure(paths):
@@ -230,6 +250,8 @@ def server_observations(path):
     verified = accepted = observations = mtp_features = advice_bytes = 0
     ranked_h2d = ranked_routed = ranked_ram_reads = ranked_layers_ready = 0
     prediction_ready_layers = []
+    prefill_heads = []
+    memory_tiers = []
     request_phases = []
     prompt_done = None
     for line in path.read_text(errors="replace").splitlines():
@@ -263,6 +285,21 @@ def server_observations(path):
             mtp_features += int(match[1])
             if ready := re.search(r"ready_layer=(\d+)", line):
                 prediction_ready_layers.append(int(ready[1]))
+        if match := re.search(
+            r"^ds4: Mamba heads pos=(\d+) rows=(\d+) horizon=(\d+) layer=(\d+) "
+            r"worker_ms=([\d.]+) elapsed_ms=([\d.]+)$", line
+        ):
+            prefill_heads.append({
+                "position": int(match[1]), "rows": int(match[2]),
+                "horizon": int(match[3]), "ready_layer": int(match[4]),
+                "worker_ms": float(match[5]), "elapsed_ms": float(match[6]),
+            })
+        if "Qwen request tiers " in line:
+            fields = line.split("Qwen request tiers ", 1)[1]
+            memory_tiers.append({
+                name: float(value) if "." in value else int(value)
+                for name, value in re.findall(r"(\w+)=([\d.]+)", fields)
+            })
         if line.startswith("ds4: Mamba tiers "):
             fields = dict(re.findall(r"(ready|H2D|used|advice|ram_read)=(\d+)", line))
             ranked_h2d += int(fields.get("H2D", 0))
@@ -283,12 +320,14 @@ def server_observations(path):
             "ranked_h2d_bytes": ranked_h2d, "ranked_routed_h2d_bytes": ranked_routed,
             "ranked_submitted_ram_read_bytes": ranked_ram_reads, "ranked_layers_ready": ranked_layers_ready,
             "prediction_ready_layers": prediction_ready_layers, "request_phases": request_phases,
+            "prefill_heads": prefill_heads, "request_memory_tiers": memory_tiers,
             "median_multi_token_decode_window_tps": (
                 statistics.median(multi_token_rates) if multi_token_rates else None
             )}
 
 
-def measure(engine, root, seed, cold_shards, scenario, archive_lines, max_tokens):
+def measure(engine, root, seed, cold_shards, scenario, archive_lines, max_tokens,
+            request_timeout=300, text_followup=False):
     root.mkdir()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -303,8 +342,9 @@ def measure(engine, root, seed, cold_shards, scenario, archive_lines, max_tokens
         try:
             model = wait_ready(proc, base, root / "server.log")
             ready = time.monotonic() - started
-            cold = run_task(base, model, root / "cold", seed, proc.pid, scenario, archive_lines, max_tokens)
-            warm = run_task(base, model, root / "warm", seed, proc.pid, scenario, archive_lines, max_tokens)
+            cold = run_task(base, model, root / "cold", seed, proc.pid, scenario, archive_lines, max_tokens, request_timeout)
+            warm = run_task(base, model, root / "warm", seed, proc.pid, scenario, archive_lines,
+                            max_tokens, request_timeout, text_followup)
             cold["startup_plus_first_output_seconds"] = ready + cold["requests"][0]["first_output_seconds"]
         finally:
             stop(proc)
@@ -323,6 +363,10 @@ def main():
     parser.add_argument("--scenario", choices=("inventory", "edit"), default="inventory")
     parser.add_argument("--archive-lines-per-report", type=int, default=12,
                         help="Number of archived ledger rows in each inventory input")
+    parser.add_argument("--request-timeout", type=int, default=300,
+                        help="Seconds allowed between HTTP reads, including the first token")
+    parser.add_argument("--text-followup", action="store_true",
+                        help="Measure plain-text generation after the warm inventory task")
     parser.add_argument("--max-tokens-per-step", type=int, default=128,
                         help="Generation budget for each tool or answer request")
     parser.add_argument("--cold-shard", type=Path, action="append", default=[],
@@ -334,8 +378,12 @@ def main():
         parser.error("--archive-lines-per-report must be nonnegative")
     if args.max_tokens_per_step < 1:
         parser.error("--max-tokens-per-step must be positive")
+    if args.request_timeout <= 0:
+        parser.error("--request-timeout must be positive")
+    if args.text_followup and args.scenario != "inventory":
+        parser.error("--text-followup requires the inventory scenario")
     engines = json.loads(args.engines.read_text())
-    binaries = resolve_engines(engines)
+    binaries = resolve_engines(engines, allowed_counts=(1, 2, 3))
     root = args.output.resolve()
     root.mkdir()
     runs = []
@@ -345,7 +393,8 @@ def main():
             destination = root / f"{index:02d}-{arm}"
             try:
                 record = measure(engines[arm], destination, args.seed, args.cold_shard,
-                                 args.scenario, args.archive_lines_per_report, args.max_tokens_per_step)
+                                 args.scenario, args.archive_lines_per_report, args.max_tokens_per_step,
+                                 args.request_timeout, args.text_followup)
                 failures += not (record["cold"]["success"] and record["warm"]["success"])
             except (ValueError, RuntimeError, OSError) as exc:
                 record = {"error": str(exc)}

@@ -61568,14 +61568,20 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
          * while it runs, before the router's host readback dependency. */
 #if defined(__linux__)
         if (ok) qwen4_mamba_poll(g->mamba, il);
-        const bool gpu_ranked = ok && T > 8u && il < 40 && g->mamba &&
-            g->mamba->capture_rows && g->mamba->reuse_valid && g->mamba->reuse_origin == pos0 &&
-            ds4_env_flag_enabled("DS4_QWEN4_MAMBA_GPU_PREFILL", 0);
+        const float *prefill_scores = NULL;
+        if (ok && T > 8u && il < 40 && g->mamba && g->mamba->capture_rows &&
+            ds4_env_flag_enabled("DS4_QWEN4_MAMBA_GPU_PREFILL", 0)) {
+            if (g->mamba->prefill_origin == pos0 && g->mamba->prefill_scores)
+                prefill_scores = g->mamba->prefill_scores;
+            else if (g->mamba->reuse_valid && g->mamba->reuse_origin == pos0)
+                prefill_scores = g->mamba->reuse;
+        }
+        const bool gpu_ranked = prefill_scores != NULL;
         if (ok && T > 8u && il < 40 && g->mamba && g->mamba->capture_rows &&
             (gpu_ranked || g->mamba->ranked)) {
             uint8_t gpu_order[DS4_QWEN4_REUSE_EXPERTS];
             if (gpu_ranked)
-                qwen4_mamba_rank_experts(g->mamba->reuse + il * 256u, gpu_order, sizeof(gpu_order));
+                qwen4_mamba_rank_experts(prefill_scores + il * 256u, gpu_order, sizeof(gpu_order));
             ok = ds4_gpu_qwen4_moe_prefill_ranked(m->map, m->size,
                 l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
                 l->ffn_down_exps->abs_offset, l->ffn_gate_exps->type,
