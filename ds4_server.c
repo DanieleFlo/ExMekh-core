@@ -15232,6 +15232,14 @@ static __thread unsigned server_qwen_lock_depth;
 static __thread bool server_qwen_span_valid;
 #endif
 
+static bool server_qwen_tier_measurement_active(void) {
+#if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    return server_qwen_active_request != NULL;
+#else
+    return false;
+#endif
+}
+
 static void server_inference_lock(server *s) {
     pthread_mutex_lock(&s->inference_mu);
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
@@ -22686,6 +22694,8 @@ decode_again:
                 .snapshot_drafts = proposal_count > 0,
             };
             const double eval_t0 = phase_profile ? now_sec() : 0.0;
+            const bool measure_tiers = server_qwen_tier_measurement_active();
+            if (measure_tiers) server_inference_lock(s);
             if (proposal_count) ntok = ds4_session_eval_draft_tokens(
                 slot->session, proposals, proposal_count, toks, &speculative_next, &rng,
                 constrained_speculative_sample_target, &spec_sampler, err, sizeof(err));
@@ -22697,6 +22707,7 @@ decode_again:
                 &speculative_next,
                 constrained_speculative_sample_target, &spec_sampler,
                 err, sizeof(err));
+            if (measure_tiers) server_inference_unlock(s);
             if (speculative_next >= 0) {
                 have_speculative_next = true;
             }
@@ -22722,6 +22733,8 @@ decode_again:
             }
         } else if (speculative_available) {
             const double eval_t0 = phase_profile ? now_sec() : 0.0;
+            const bool measure_tiers = server_qwen_tier_measurement_active();
+            if (measure_tiers) server_inference_lock(s);
             if (ds4_engine_is_qwen(s->engine)) {
                 /* Qwen's verifier returns the sampled boundary token for the
                  * next cycle. Grammar-aware requests use the callback path
@@ -22744,6 +22757,7 @@ decode_again:
                     toks, (int)(sizeof(toks) / sizeof(toks[0])),
                     err, sizeof(err));
             }
+            if (measure_tiers) server_inference_unlock(s);
             if (phase_profile) {
                 phase.eval_ms += (now_sec() - eval_t0) * 1000.0;
                 phase.eval_calls++;

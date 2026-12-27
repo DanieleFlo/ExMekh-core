@@ -2414,8 +2414,7 @@ static int expert_ram_source(uint64_t off, uint64_t bytes, const char **ptr,
     return 1;
 }
 
-static int expert_transfer(const void *map, uint64_t off, uint64_t bytes,
-                           char *dst, cudaStream_t stream, bool allow_ram_alloc = true) {
+static void expert_account_h2d(uint64_t off, uint64_t bytes, bool is_decode) {
     expert_h2d_bytes += bytes;
     if (reuse_measure_h2d) {
         const ds4_qwen4_workload phase = tuning_phase(transfer_workload_rows);
@@ -2424,9 +2423,13 @@ static int expert_transfer(const void *map, uint64_t off, uint64_t bytes,
             if (!expert_upload_observed.emplace(off, true).second) reuse_reload[phase] += bytes;
         }
     }
-    const bool is_decode = expert_workload_is_decode();
     if (is_decode) decode_h2d_bytes += bytes;
     expert_layers.record_h2d(off, bytes, is_decode);
+}
+
+static int expert_transfer(const void *map, uint64_t off, uint64_t bytes,
+                           char *dst, cudaStream_t stream, bool allow_ram_alloc = true) {
+    expert_account_h2d(off, bytes, expert_workload_is_decode());
     if (!tiered_cache(map)) return cuda_ok(cudaMemcpyAsync(dst, (const char *)map + off,
                                             bytes, cudaMemcpyHostToDevice, stream), "Qwen expert transfer");
     /* Check async pinned-stage read first (used on direct VRAM fill, RAM=0 or RAM full). */

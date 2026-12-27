@@ -284,8 +284,7 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ranked(const void *map, uint64_t size,
                 if (!expert_transfer(map, off, bytes[w], dst, copy, false)) goto failed;
             } else {
                 if (!transfer_upload(dst, (const char *)map + off, bytes[w], copy)) goto failed;
-                expert_h2d_bytes += bytes[w];
-                expert_layers.record_h2d(off, bytes[w], false);
+                expert_account_h2d(off, bytes[w], false);
             }
             ring_ahead.pointers[(uint64_t)w*NE+e] = dst;
             ring_ahead.copied[e] += bytes[w];
