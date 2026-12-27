@@ -32,7 +32,7 @@ static std::unordered_map<uint64_t, bool> ram_slot_by_offset, stable_offsets;
 static std::vector<Slot> expert_slots;
 static unsigned expert_epoch = 1, reuse_origin, reuse_last_origin;
 static uint64_t reuse_evaluations, reuse_bypasses, reuse_promotions;
-static const void *reuse_owner, *reuse_last_owner;
+static uint64_t reuse_history_epoch = 1, reuse_last_history_epoch;
 static bool reuse_evaluated[40];
 static float values[256];
 static float *reuse_scores = values;
@@ -118,5 +118,22 @@ int main() {
     assert(expert_reuse_apply(NULL, gate, staged_and_demanded, 2, 256, NULL, NULL, staged));
     assert(!resident(251) && resident(3) && reuse_promotions == 5);
     assert(resident(0) && resident(1));
-    puts("Qwen4 reuse: protected triplets survive gaps and staged experts avoid duplicate admission.");
+    // A repeat in the same prediction window cannot spend the budget again.
+    ++expert_epoch;
+    values[3] = .02f;
+    values[251] = .99f;
+    demand(reuse_origin, 251);
+    assert(!resident(251) && reuse_promotions == 5);
+    // A restored prefix can publish a fresh forecast at this exact position.
+    ++reuse_history_epoch;
+    demand(reuse_origin, 251);
+    assert(resident(251) && reuse_promotions == 6);
+    // The limit also applies to the new window after its first admission.
+    ++expert_epoch;
+    values[249] = .99f;
+    values[251] = .02f;
+    demand(reuse_origin, 249);
+    assert(!resident(249) && reuse_promotions == 6);
+    assert(resident(0) && resident(1));
+    puts("Qwen4 reuse: protected triplets survive gaps and a restored history renews the promotion budget.");
 }

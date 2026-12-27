@@ -61,6 +61,7 @@ typedef struct {
     bool reuse_enabled, reuse_valid, reuse_after_embedding;
     bool reuse_after_batch, reuse_tail;
     unsigned submitted_position, reuse_origin, decode_stride;
+    uint64_t history_epoch;
     float *reuse;
     float *prefill_scores;
     unsigned prefill_horizon, prefill_origin;
@@ -69,8 +70,12 @@ typedef struct {
     char gpu_socket[sizeof(((struct sockaddr_un *)0)->sun_path)];
 } qwen4_mamba_observer;
 
+static uint64_t qwen4_mamba_history_epoch;
+
 static void qwen4_mamba_reset(qwen4_mamba_observer *mamba) {
     if (!mamba) return;
+    /* A restored prefix can publish at the same origin as the discarded history. */
+    mamba->history_epoch = __atomic_add_fetch(&qwen4_mamba_history_epoch, 1, __ATOMIC_RELAXED);
     memset(mamba->route_position, 0xff, sizeof(mamba->route_position));
     for (size_t i = 0; i < Q4_HINT_CYCLES; ++i) mamba->features[i].position = UINT32_MAX;
     mamba->capture_rows = 0;
@@ -673,7 +678,7 @@ static void qwen4_mamba_reuse_scope(qwen4_mamba_observer *mamba, uint32_t pos,
             scores = mamba->reuse + (DS4_QWEN4_REUSE_BLOCKS - 5u) * Q4_HINT_LOGITS;
         }
     }
-    ds4_gpu_qwen4_reuse_set(scores, scores ? mamba : NULL, origin, pos, retain_ranked);
+    ds4_gpu_qwen4_reuse_set(scores, scores ? mamba->history_epoch : 0, origin, pos, retain_ranked);
 }
 
 static void qwen4_mamba_advise(qwen4_mamba_observer *mamba, const ds4_model *model,

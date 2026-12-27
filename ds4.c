@@ -61607,7 +61607,7 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
         if (ok) ok = qwen4_graph_moe_routed(g, m, l, T, decode_islands); /* reduce folds combine in */
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
         if (g->mamba && g->mamba->reuse_enabled) {
-            ds4_gpu_qwen4_reuse_set(NULL, NULL, 0, 0, false);
+            ds4_gpu_qwen4_reuse_set(NULL, 0, 0, 0, false);
             if (g->mamba->route_tap) ds4_gpu_qwen4_routes_tap(NULL, 0, 0, NULL, NULL);
         }
         if (ok) qwen4_mamba_layer(g->mamba, g->selected, il, T);

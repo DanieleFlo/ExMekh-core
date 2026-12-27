@@ -2629,11 +2629,11 @@ static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,
 #include "ds4_qwen4_reuse.cuh"
 } // namespace qwen4_cuda
 
-extern "C" void ds4_gpu_qwen4_reuse_set(const float *scores, const void *owner,
+extern "C" void ds4_gpu_qwen4_reuse_set(const float *scores, uint64_t history_epoch,
                                          uint32_t origin, uint32_t position, bool retain_ranked) {
     qwen4_cuda::reuse_scores = scores;
     qwen4_cuda::reuse_retain_ranked = retain_ranked;
-    qwen4_cuda::reuse_owner = owner;
+    qwen4_cuda::reuse_history_epoch = history_epoch;
     qwen4_cuda::reuse_origin = origin;
     qwen4_cuda::reuse_position = position;
     qwen4_cuda::reuse_managed_layer = UINT_MAX;

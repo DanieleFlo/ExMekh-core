@@ -10,8 +10,8 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
     if (found == stable_layer_by_gate.end() || found->second >= DS4_QWEN4_REUSE_LAYERS)
         return true;
     const unsigned layer_id = found->second;
-    if (reuse_owner != reuse_last_owner || reuse_origin != reuse_last_origin) {
-        reuse_last_owner = reuse_owner;
+    if (reuse_history_epoch != reuse_last_history_epoch || reuse_origin != reuse_last_origin) {
+        reuse_last_history_epoch = reuse_history_epoch;
         reuse_last_origin = reuse_origin;
         std::fill(reuse_evaluated, reuse_evaluated + DS4_QWEN4_REUSE_LAYERS, false);
     }

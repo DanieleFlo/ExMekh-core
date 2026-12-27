@@ -54,7 +54,7 @@ Branch `codex/qwen4-mamba-ssd-inference`. Revisione di partenza `e74a36a608498cd
 | ID | Intervento | Dipendenze | Stato | Note, revisione ed evidenza |
 | --- | --- | --- | --- | --- |
 | M0 | Congelare fixture, metriche e baseline | | Telemetria corretta e verificata | I totali di processo, di fase e per richiesta coincidono nei test seriali. Per tarare la profondità, misurare separatamente draft, verifica, rifiuto e ripristino. |
-| M1 | Usare la previsione in tutte le decisioni di residenza | M0 | Prossima prova | Limite 1/2/4, score storico a parità di limite e controllo dei rientri. Escludere REUSE_ALL. |
+| M1 | Usare la previsione in tutte le decisioni di residenza | M0 | Ripristino del budget verificato | Riproduzione e correzione del riuso saltato a pari posizione. Passati il gate Q8_0 e la prova con ripristino. Resta il confronto GPU 1/2/4 a pari quota. [Verifica](mamba-ssd-closeout-review.md). |
 | M2 | Misurare Mamba GPU con e senza MTP | M0 | Replica con controllo storico | A/R e B/C su inventario e prosa. C/K a quota automatica. Prima di intervenire sul prefill isolare la stessa riserva di cache e la latenza fra invio e pubblicazione. |
 | M3 | Recuperare il prefisso dopo le tool call | M0 | Qualifica breve passata | 1.056 token recuperati nel task breve. Recupero usato anche negli inventari lunghi, con 128K auto verificato su A/B/C. |
 | M4 | Adattare la profondità di verifica MTP al costo degli esperti | M1, M2 | Condizionato | Misurare prima il costo per token confermato e lo stato NextN. Il callback dei tool vincola la profondità. |
@@ -63,7 +63,7 @@ Branch `codex/qwen4-mamba-ssd-inference`. Revisione di partenza `e74a36a608498cd
 | M7 | Riutilizzare gli esperti tra blocchi di prefill | M0 | Screening eseguito | Misurati 256, 512, 1024 e 2048. Raggruppamento layer-major resta un replay. |
 | M8 | Addestrare e verificare le teste prefill fino a +512 e +1024 | M5, M6 | Addestrate e misurate | Due teste con embedding congelati e proiezioni apprese. Qualifica CLI e HTTP passata. Controllo SSD-L preferito per il default. |
 | M9 | Misurare il momento di esecuzione e il costo dei kernel Mamba | M0, M2 | Screening eseguito | Misurati stride 2–32, invio prima o dopo gli embedding e pubblicazione al layer 0–1. Invio differito entro la variabilità del pilot. |
-| M10 | Confrontare i candidati nel limite di 30 minuti | Interventi candidati | Protocollo pronto | Un solo profilo per giro. Qualifica A/B/C a 128K. Diagnosi breve separata. |
+| M10 | Confrontare i candidati nel limite di 30 minuti | Interventi candidati | Ciclo breve chiuso, matrice lunga parziale | A/B/C a 128K in entrambe le quote. Tre celle a 256K e una replica di prosa a 128K sono ancora aperte. [Stato](mamba-ssd-closeout-review.md#stato-del-piano-verificato). |
 
 [Registro di esecuzione e coordinamento dei branch](mamba-ssd-followup.md) · [Qualifica live, dati cold e decisioni](mamba-ssd-live-qualification.md) · [Matrice dei benchmark lunghi](../../../.test-tmp/M-long-sgz5tp6z/matrix-summary.md).
 
@@ -132,7 +132,7 @@ Nelle [prime prove](mamba-ssd-followup.md#matrice-live-di-partenza-e-decisioni-s
 
 Dopo `write_summary`, la sessione ha 1.111 token, il nuovo prompt 1.128 e il prefisso comune è di 1.095. In tutte e sei le esecuzioni confrontate, il server riparte da zero e genera un solo token. La richiesta richiede circa 24 s e trasferisce circa 71 GB di esperti verso la VRAM. Una frontiera valida a 1.056 lascerebbe 72 token da elaborare su 1.128, pari al 93,6% di righe di prefill in meno in quella richiesta. [Fixture e log dell'inventario](mamba-ssd-reuse.md#riproducibilità-e-chiusura).
 
-- [ ] Estrarre i token e il testo attorno alla prima divergenza. Verificare template, serializzazione degli argomenti, delimitatori e tokenizzazione al confine. Annotare la causa osservata.
+- [x] Estratti i token attorno alla prima divergenza. La serializzazione del JSON ha cambiato l’unione BPE fra `=T` e `OTAL`. [Prova di recupero](mamba-ssd-followup.md#prima-prova-m3-e-correzione-della-guardia).
 - [ ] Provare un checkpoint prima di generare la tool call. Selezionare la frontiera valida più vicina per lo stesso prefisso e misurare il numero di token ripristinati e ricalcolati. Valutare la canonicalizzazione della sequenza solo se preserva il contratto del template.
 - [ ] Ripristinare KV, stato GDN, convoluzioni, stato applicabile di PLE, frontiera MTP e metadati dei token alla stessa posizione. Riallineare o invalidare la storia Mamba e le predizioni già in volo per la continuazione precedente.
 - [ ] Verificare logit e output contro il prefill completo. Controllare chiamate multiple, tool con payload lungo, mismatch prima del checkpoint, cache sotto pressione e ritorno al prefill corretto se lo stato manca.
@@ -209,7 +209,8 @@ Replay esistente su 16 sequenze. Il modello è addestrato fino a +120. I valori 
 
 - [ ] Confrontare persistenza della coda, decadimento verso lo storico classico e fine dell'intervento a +120. Verificare se il segnale oltre +120 evita attese a pari capacità e banda.
 - [ ] Raccogliere route long-context e tool multistep con un partizionamento che tenga intere sessioni e documenti fuori dal training. Annotare distribuzioni di prefill, decode e append e condizioni di cold start rappresentate nella validazione.
-- [ ] Addestrare una testa di presenza dedicata al prefill fino a +512 e una testa distinta fino a +1024, entrambe con embedding Qwen4 congelati e proiezione lineare addestrabile. Condividere l'encoder SSD-L e confrontare proiezione condivisa e separata. Conservare la testa per la distanza al prossimo uso come esperimento di residenza, con supervisione censurata se l'esperto non riappare entro l'orizzonte.
+- [x] Addestrate e integrate le teste di presenza fino a +512 e +1024 con embedding Qwen4 congelati e proiezioni lineari addestrabili. Checkpoint e loader allineati tra i rami. [Training e integrazione](mamba-ssd-followup.md).
+- [ ] Confrontare proiezione condivisa e separata. Conservare la testa per la distanza al prossimo uso come esperimento di residenza, con supervisione censurata se l’esperto non riappare entro l’orizzonte.
 - [ ] Usare gli stessi prefissi e gli stessi documenti tenuti fuori dal training per confrontare +512 e +1024 sui primi 512 token. Per +513…1024 confrontare la testa lunga con persistenza/decadimento della coda +512 e con il classico. Provare finestre +513…640, +641…768 e +769…1024, calibrando separatamente il costo di un miss in VRAM, RAM e SSD.
 - [ ] Includere il primo prefill a freddo, blocchi successivi e append da tool. Verificare che i token futuri provengano interamente dal prompt già ricevuto e che le route future siano usate solo come etichette. Tenere interi documenti e sessioni separati fra train, validazione e test.
 - [ ] Coordinare la versione del formato dei trace, gli hash dei pesi congelati e il formato delle due teste fra i branch. Integrare una testa nel runtime solo dopo la qualifica sui dati tenuti fuori e una misura appaiata dei tempi sul percorso critico.
@@ -255,6 +256,7 @@ Nel benchmark testuale il worker riporta dieci esecuzioni per 43,7 ms complessiv
 | 26 dicembre 2026 | M0, M10 | Confronto ridotto a 30 minuti | Medesimo binario, A/B/C a 128K, 10.390 MiB | Matrice archiviata dopo 9 celle. Opzione `--single-pass`, 5 replay del client e verifica del comando senza avvio GPU. Durata stimata dai dati precedenti. | [Protocollo](mamba-ssd-live-qualification.md#confronto-da-30-minuti) |
 | 26 dicembre 2026 | M0, M1, M2, M4, M7 | Riviste le priorità | Base 2e4d6c44, 9 sessioni GPU archiviate, 56 ingressi CPU distinti | Riconciliati i byte MTP. A 128K quasi tutto il risparmio è nel prefill. Per il decode verificare R, poi sostituzioni limitate contro K. | [Diagnosi](mamba-ssd-traffic-review.md) |
 | 27 dicembre 2026 | M0, M1, M2, M3, M7 | Telemetria CUDA verificata, replica su task e replay lungo | RTX 3090 Gen4 ×2, 8K, quota fissa e automatica | MTP e copie da page cache riconciliati. Mamba riduce byte e accelera la prosa rispetto allo storico, che conclude prima il tool task. Replay a due blocchi da 2.048. | [Rapporto](mamba-ssd-qualification-20261227.md) |
+| 27 dicembre 2026 | M0–M10 | Controllo della chiusura | RTX 3090 Gen4 ×2 e test CPU | Corretto il budget di promozione dopo rewind alla stessa posizione. Parità nei controlli ripetuti. Registrati i gate ancora aperti. | [Verifica finale](mamba-ssd-closeout-review.md) |
 
 Copiare la scheda sotto il registro e compilare i campi per ogni confronto appaiato.
 
