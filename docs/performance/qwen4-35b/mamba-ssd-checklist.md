@@ -16,9 +16,14 @@ Branch `codex/qwen4-mamba-ssd-inference`. Revisione di partenza `e74a36a608498cd
 
 ### Ordine delle prove
 
+- [x] **Verifica dei rallentamenti.** [Audit su 18 processi in 26 minuti](mamba-ssd-inference-audit.md). A parità di byte, il ramo con le statistiche attive impiega lo 0,93% in più di `main` in media su due coppie. Senza tracciamento, 70,38 s contro 70,23 s. Una sola prova pulita lascia incerta la causa.
+- [x] **Prefisso.** In C, 1.128 → 72 token nel terzo prefill, circa 20 s evitate in due ordini. Il benchmark avverte delle ripartenze da zero dopo gli strumenti. Per il confronto K/C mantenere uguale il recupero del prefisso. Era già attivo nei test lunghi.
+- [x] **Copie nella verifica.** A recupero invariato, la deduplicazione riduce il traffico di generazione di circa il 4,7% in C e del 4,9% in B. Il miglioramento del decode non si traduce sempre in un task più rapido.
+- [x] **Banda.** PCIe Gen4 ×2 sotto carico e 3,315 GB/s per proiezione in un test isolato. Registrare la larghezza negoziata per confronto. Separare i risultati ottenuti con link diversi.
+- [ ] **Prima di promuovere le opzioni.** Ripetere il confronto fra rami senza statistiche in entrambi gli ordini. Provare recupero e deduplicazione su un secondo task e con quota automatica. A parità di prefisso, deduplicazione e quota confrontare C con K.
 - [x] **Contabilità.** Riconciliate nove configurazioni. Nelle sette con MTP la somma per richiesta omette i byte della fase MTP. Usare il totale di processo per i confronti storici. Confermate le stesse risposte nella terna a quota fissa e nella coppia 256K automatica.
 - [ ] **Prima di cambiare la cache.** Attribuire i byte delle chiamate speculative a draft, target, verifica, rifiuto e ripristino senza doppio conteggio. Separare prefill, tool e testo. Verificare anche la contabilità KV. Bloccare le conclusioni per fase se i totali non tornano.
-- [ ] **Decode.** Provare R contro A con la stessa quota e gli stessi tool. Sul testo breve R ha già ridotto i byte del 2,78%. Controllare anche B e C. Confrontare tempi per token confermato, latenza del task e prosa. Tenere separata la scelta di attivare MTP da quella di usare Mamba.
+- [x] **Decode breve.** Confrontati A/R e B/C in due giri con recupero del prefisso, stessi strumenti, prosa e quota. Isolata anche la duplicazione delle proiezioni del verifier in B e C. [Audit, tempi e byte](mamba-ssd-inference-audit.md). Una riduzione dei byte non basta a promuovere un default.
 - [x] **Replay.** A parità di massimo quattro sostituzioni per layer ogni 32 token, Mamba riduce le mancanze del 5,59% / 8,40% rispetto allo storico con 53 / 82 posti simulati. Vince in 30 sequenze su 32 per quota. [Risultati e limiti](mamba-ssd-traffic-review.md#replay-a-pari-capacità).
 - [ ] **Residenza.** Confrontare prima una e due sostituzioni, poi quattro se il costo reale è favorevole. Una per gruppo al massimo, solo su domanda. Applicare gli stessi limiti a K. Conservare il percorso ordinario dei miss. Verificare i rientri delle vittime, le copie duplicate e il caso X → Y → X. [Regole M1](#m1--residenza-guidata-dal-prossimo-uso-in-vram-ram-e-ssd).
 - [ ] **Prefill.** Misurare su blocchi contigui da 2.048 quante ricariche si eviterebbero riutilizzando gli stessi pesi per due blocchi. Dare priorità a questa verifica rispetto ad altre teste. [Esperimento M7](#m7--prefill-per-layer-e-riutilizzo-tra-blocchi).
@@ -28,7 +33,7 @@ Branch `codex/qwen4-mamba-ssd-inference`. Revisione di partenza `e74a36a608498cd
 
 | Profilo | Minuti 0–1 | Minuti 1–25 | Minuti 25–30 |
 | --- | --- | --- | --- |
-| Diagnosi breve, prossimo passo | Controllare hash, quota e worker | Inventario con due letture e una scrittura, poi prosa fino a 128 token. Un solo task per A, R, B, C a 8K. In alternativa, per isolare lo score, prova appaiata C/K allo stesso tetto. | Margine, arresto al minuto 27 e controllo dei risultati |
+| Diagnosi breve, eseguita | Controllare hash, quota e worker | Inventario con due letture e una scrittura, poi prosa fino a 128 token. Un solo task per A, R, B, C a 8K. Prossimo confronto C/K allo stesso tetto. | Margine, arresto al minuto 27 e controllo dei risultati |
 | Qualifica 128K | Stesso controllo | Una terna A/B/C, server nuovo per ciascuno, 2.660 righe per file, 131.072 token nuovi, chunk 2.048, stessa quota di laboratorio di 10.390 MiB. Circa 8 minuti per braccio. | Stesso limite |
 
 - [x] Il [comando di qualifica 128K](mamba-ssd-live-qualification.md#confronto-da-30-minuti) è stato controllato con replay e avvio simulato. Dai tempi storici si stimano 23 min 52 s più worker e gestione. Il comando usa il binario congelato. Per nuovi candidati aggiornare esplicitamente profili, hash e percorso del binario.
@@ -47,9 +52,9 @@ Branch `codex/qwen4-mamba-ssd-inference`. Revisione di partenza `e74a36a608498cd
 
 | ID | Intervento | Dipendenze | Stato | Note, revisione ed evidenza |
 | --- | --- | --- | --- | --- |
-| M0 | Congelare fixture, metriche e baseline | | Contatori da completare | Totali di processo verificati su nove celle. Mancano i delta MTP per richiesta. |
+| M0 | Congelare fixture, metriche e baseline | | Avvisi attivi | Il benchmark controlla totale, fasi e richieste. Restano da correggere MTP nelle richieste e le copie dirette della graduatoria nelle fasi. [Audit](mamba-ssd-inference-audit.md). |
 | M1 | Usare la previsione in tutte le decisioni di residenza | M0 | Prossima prova | Limite 1/2/4, score storico a parità di limite e controllo dei rientri. Escludere REUSE_ALL. |
-| M2 | Misurare Mamba GPU con e senza MTP | M0 | Screening eseguito | A/R e B/C passati su testo, inventario ed edit. Replicare il decode senza MTP. |
+| M2 | Misurare Mamba GPU con e senza MTP | M0 | Replica breve eseguita | A/R e B/C ripetuti su inventario e prosa. Separare le copie del verifier dal contributo di Mamba. |
 | M3 | Recuperare il prefisso dopo le tool call | M0 | Qualifica breve passata | 1.056 token recuperati nel task breve. Recupero usato anche negli inventari lunghi, con 128K auto verificato su A/B/C. |
 | M4 | Adattare la profondità di verifica MTP al costo degli esperti | M1, M2 | Condizionato | Misurare prima il costo per token confermato e lo stato NextN. Il callback dei tool vincola la profondità. |
 | M5 | Preservare la risoluzione temporale della previsione | M0 | Replay eseguito | Finestre fini, prossimo uso e costo pesato confrontati in replay. Calibrazione della presenza migliora la stima assoluta, recall quasi invariata. |

@@ -245,6 +245,46 @@ def evict_and_measure(paths):
     return {"state": state, "files": files}
 
 
+def expert_h2d_accounting(log, memory_tiers, request_count):
+    """Compare the counter summaries of one serial server run after shutdown."""
+    totals = re.findall(r"Qwen RAM cache slots=.*?\bh2d_bytes=(\d+)", log)
+    phases = re.findall(
+        r"Qwen reuse traffic prefill=(\d+)/\d+ decode=(\d+)/\d+ mtp=(\d+)/\d+", log
+    )
+    # Each second value is a subset of the first (reloaded weights).
+    # With multiple cache lifetimes we cannot pair summaries safely.
+    total = int(totals[0]) if len(totals) == 1 else None
+    by_phase = (dict(zip(("prefill", "decode", "mtp"), map(int, phases[0])))
+                if len(phases) == 1 and len(totals) <= 1 else None)
+    requests = None
+    if (request_count and len(memory_tiers) == request_count and
+            all("expert_H2D_bytes" in tier for tier in memory_tiers)):
+        requests = sum(tier["expert_H2D_bytes"] for tier in memory_tiers)
+    return {
+        "process_bytes": total,
+        "phase_bytes": by_phase,
+        "request_sum_bytes": requests,
+        "process_minus_phases_bytes": (
+            total - sum(by_phase.values()) if total is not None and by_phase is not None else None
+        ),
+        "process_minus_requests_bytes": (
+            total - requests if total is not None and requests is not None else None
+        ),
+    }
+
+
+def diagnostic_warnings(observations):
+    """Report suspicious work separately from task success in this serial workflow."""
+    requests = observations.get("request_phases", [])
+    for i, (previous, current) in enumerate(zip(requests, requests[1:]), start=2):
+        if previous["finish_reason"] == "tool_calls" and current["prefill_start"] == 0:
+            yield f"request {i} after tool calls started prefill from zero ({current['prefill_tokens']} tokens)"
+    accounting = observations.get("expert_h2d", {})
+    for key in ("process_minus_phases_bytes", "process_minus_requests_bytes"):
+        if accounting.get(key):
+            yield f"expert H2D {key}={accounting[key]}"
+
+
 def server_observations(path):
     decode, prefill = [], []
     verified = accepted = observations = mtp_features = advice_bytes = 0
@@ -254,18 +294,20 @@ def server_observations(path):
     memory_tiers = []
     request_phases = []
     prompt_done = None
-    for line in path.read_text(errors="replace").splitlines():
+    log = path.read_text(errors="replace")
+    for line in log.splitlines():
         span = re.search(r"chat ctx=(\d+)\.\.(\d+):(\d+)", line)
         if span and "prompt start" in line:
             prompt_done = None
         if span and (done := re.search(r"prompt done ([\d.]+)s$", line)):
-            prompt_done = (int(span[3]), float(done[1]))
+            prompt_done = (int(span[1]), int(span[3]), float(done[1]))
         if span and (finish := re.search(r"gen=(\d+).* finish=(\S+) ([\d.]+)s$", line)):
             if prompt_done is not None:
-                rows, prefill_seconds = prompt_done
+                prefill_start, rows, prefill_seconds = prompt_done
                 generated = int(finish[1])
                 decode_seconds = max(0.0, float(finish[3]) - prefill_seconds)
                 request_phases.append({
+                    "prefill_start": prefill_start,
                     "prefill_tokens": rows, "prefill_seconds": prefill_seconds,
                     "decode_tokens": generated, "decode_seconds": decode_seconds,
                     "decode_tokens_per_second": generated / decode_seconds if decode_seconds else None,
@@ -320,6 +362,7 @@ def server_observations(path):
             "ranked_h2d_bytes": ranked_h2d, "ranked_routed_h2d_bytes": ranked_routed,
             "ranked_submitted_ram_read_bytes": ranked_ram_reads, "ranked_layers_ready": ranked_layers_ready,
             "prediction_ready_layers": prediction_ready_layers, "request_phases": request_phases,
+            "expert_h2d": expert_h2d_accounting(log, memory_tiers, len(request_phases)),
             "prefill_heads": prefill_heads, "request_memory_tiers": memory_tiers,
             "median_multi_token_decode_window_tps": (
                 statistics.median(multi_token_rates) if multi_token_rates else None
@@ -414,6 +457,8 @@ def main():
             record.update(arm=arm, run=index, order=order, binary_sha256=binaries[arm][1])
             runs.append(record)
             print(index, arm, {k: record[k].get("success") for k in ("cold", "warm") if k in record}, flush=True)
+            for warning in diagnostic_warnings(record.get("server_observations", {})):
+                print(index, arm, "WARNING", warning, flush=True)
             pending = root / "report.json.tmp"
             with pending.open("w", encoding="utf-8") as stream:
                 json.dump(runs, stream, indent=2)
