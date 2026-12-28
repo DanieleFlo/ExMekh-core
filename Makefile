@@ -590,7 +590,7 @@ docs-check: docs-index
 ds4_qwen4_mamba.o: ds4_qwen4_mamba.c ds4_qwen4_mamba.h ds4_qwen4_mamba_weights.h
 	$(CC) -O3 -march=native -g -Wall -Wextra -std=c99 -funsafe-math-optimizations -fno-finite-math-only -ffp-contract=off -c -o $@ $<
 
-ds4.o: ds4.c ds4_qwen4_mamba.h ds4_qwen4_mamba_weights.h ds4_qwen4_mamba_observe.inc $(DS4_API_HEADERS) ds4_lifecycle.inc ds4_lifecycle_caps.h ds4_lifecycle_text.h ds4_checkpoint.h ds4_sha256.h ds4_resources.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_qwen.h ds4_env.h ds4_qwen4_runtime.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_linux_memory.h ds4_metal_memory.h ds4_engram.h ds4_read_queue.h
+ds4.o: ds4.c ds4_qwen4_mamba.h ds4_qwen4_mamba_weights.h ds4_qwen4_mamba_observe.inc ds4_qwen4_mtp_prefix.h $(DS4_API_HEADERS) ds4_lifecycle.inc ds4_lifecycle_caps.h ds4_lifecycle_text.h ds4_checkpoint.h ds4_sha256.h ds4_resources.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_qwen.h ds4_env.h ds4_qwen4_runtime.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_linux_memory.h ds4_metal_memory.h ds4_engram.h ds4_read_queue.h
 	$(CC) $(CFLAGS) -c -o $@ ds4.c
 
 ds4_image.o: ds4_image.c ds4_image.h third_party/iris/jpeg.h third_party/iris/png.h
@@ -1399,7 +1399,7 @@ clean:
 	rm -f tests/test_qwen4_tuning
 	rm -f tests/test_qwen4_ranks tests/test_qwen4_cpu
 	rm -f tests/test_qwen35_mrope tests/test_qwen35_metal tests/test_qwen35_metal_graph tests/test_qwen35_metal_features tests/test_qwen_test_profile tests/test_metal_memory_policy tests/test_server_agentic_payload tests/test_qwen_mtp_callback tests/test_server_resident_frontier tests/test_agentic_checkpoint tests/qwen_numerics_probe tests/test_mmq_parity tests/test_sha256 tests/test_sha256_portable
-	rm -f tests/test_qwen4_ngrams tests/test_qwen4_reclaim_plan tests/test_memory_policy_contracts
+	rm -f tests/test_qwen4_ngrams tests/test_qwen4_reclaim_plan tests/test_qwen4_mtp_prefix tests/test_memory_policy_contracts
 	rm -f tests/test_qwen4_ngram_state
 	rm -f tests/test_web_recovery
 	rm -f tests/test_metal_ssd_experts
@@ -1466,7 +1466,12 @@ tests/test_qwen4_reuse_gap: tests/test_qwen4_reuse_gap.cpp ds4_qwen4_reuse.cuh
 test-qwen4-reuse-gap: tests/test_qwen4_reuse_gap
 	./tests/test_qwen4_reuse_gap
 
-test: test-qwen4-reclaim-plan test-qwen4-reuse-gap
+.PHONY: test-qwen4-mtp-prefix
+test-qwen4-mtp-prefix: tests/test_qwen4_mtp_prefix.c ds4_qwen4_mtp_prefix.h
+	$(CC) -O2 -std=c99 -Wall -Wextra -Werror -I. -o tests/test_qwen4_mtp_prefix $< -lm
+	./tests/test_qwen4_mtp_prefix
+
+test: test-qwen4-reclaim-plan test-qwen4-reuse-gap test-qwen4-mtp-prefix
 
 test-qwen4-expert-cache: tests/test_qwen4_expert_cache
 	./tests/test_qwen4_expert_cache

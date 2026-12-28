@@ -3792,6 +3792,8 @@ int ds4_gpu_qwen4_moe_mm_down_tensor(
 int ds4_gpu_qwen4_ple_upload_tensor(ds4_gpu_tensor *out, const float *rows, uint64_t bytes);
 /* Optional bounded prefill upload before routing; disabled paths are no-ops. */
 /* Active only while forwarding this session. Scores are in expert-ID order. */
+int ds4_gpu_qwen4_prefix_cost(const float *prob, const uint8_t *previous,
+                              double *h2d, double *file, double *overlap);
 void ds4_gpu_qwen4_reuse_set(const float *scores, uint64_t history_epoch,
                             uint32_t origin, uint32_t position, bool retain_ranked);
 void ds4_gpu_qwen4_routes_tap(const ds4_gpu_tensor *selected, uint32_t rows,

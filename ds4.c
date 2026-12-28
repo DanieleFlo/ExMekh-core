@@ -80981,7 +80981,91 @@ typedef struct {
 typedef struct {
     double replay, target, verify, rollback, draft;
     unsigned rows;
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+    bool prefix_active, prefix_sample;
+    double choice_ms, chain_ms;
+    ds4_gpu_qwen4_tier_stats before;
+    q4_prefix_trial trial;
+#endif
 } qwen4_spec_stage_times;
+
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+static bool qwen4_prefix_enabled(ds4_session *s, float temperature) {
+    const qwen4_mamba_observer *obs = s->qwen4_graph.mamba;
+    if (!obs || !obs->prefix_mode || !s->engine->qwen4_35b_mtp_experimental ||
+        temperature != 0.0f || getenv("DS4_QWEN4_NO_MTP_BATCH") || qwen4_spec_force_accept())
+        return false;
+    const char *fixed = getenv("DS4_QWEN4_MTP_DEPTH");
+    const int depth = fixed ? atoi(fixed) : 0;
+    return depth != 2 && depth != 3;
+}
+
+/* The previous cycle has already produced the first draft. Only issue the
+ * recursive NextN pass once the second proposal clears the cost threshold. */
+static int qwen4_prefix_prepare(ds4_session *s, bool constrained, int cap,
+                                qwen4_spec_stage_times *stages) {
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    qwen4_mamba_observer *obs = g->mamba;
+    const uint32_t pos = g->pos;
+    const bool chain = obs->prefix_chain_ready && g->mtp_pos == pos;
+    obs->prefix_chain_ready = false;
+    s->glm_mtp_have2 = false;
+    if (!s->glm_mtp_have || cap < 2 || pos + 2u > g->ctx_cap || !g->mtp_R ||
+        g->cap_tokens < 2u || !qwen4_graph_fused(g, 2u) || pos < obs->prefix_origin ||
+        pos - obs->prefix_origin > Q4_PREFIX_ROWS - 3u) return 2;
+    const double start = now_sec();
+    q4_prefix_trial *t = &stages->trial;
+    t->age = pos - obs->prefix_origin;
+    t->limit = !constrained && chain && cap >= 3 && pos + 3u <= g->ctx_cap &&
+               g->cap_tokens >= 3u ? 2 : 1;
+    const unsigned slot = pos ? (pos-1) % Q4_HINT_HISTORY : 0;
+    const uint8_t *prev = pos && obs->route_position[slot] == pos-1 ? obs->history[slot] : NULL;
+    if (!ds4_gpu_qwen4_prefix_cost(obs->prefix + t->age * Q4_HINT_LOGITS, prev,
+                                   t->h2d, t->file, t->overlap) ||
+        !ds4_gpu_qwen4_tier_stats_get(&stages->before)) return 2;
+    q4_prefix_choose(&obs->prefix_state[constrained], obs->prefix_mode, t, obs->prefix_margin);
+    stages->choice_ms = (now_sec() - start) * 1000;
+    stages->prefix_sample = true;
+    if (!t->chosen) s->glm_mtp_have = 0;
+    if (t->chosen < 2) return 2;
+    if (!g->snap2_ple_hist && !qwen4_graph_ensure_snap2(g)) {
+        stages->prefix_sample = false;
+        return 2;
+    }
+    const double begin = now_sec();
+    s->glm_mtp_have2 = qwen4_graph_mtp_chain_step(g, &s->engine->model, &s->engine->weights,
+                                                  s->glm_mtp_draft, pos, &s->glm_mtp_draft2);
+    stages->chain_ms = (now_sec() - begin) * 1000;
+    if (!s->glm_mtp_have2) stages->prefix_sample = false;
+    return s->glm_mtp_have2 ? 3 : 2;
+}
+
+static void qwen4_prefix_finish(ds4_session *s, bool constrained, int confirmed,
+                               const qwen4_spec_stage_times *stages, double ms) {
+    qwen4_mamba_observer *obs = s->qwen4_graph.mamba;
+    obs->prefix_chain_ready = confirmed > 0 && s->glm_mtp_have && !s->glm_mtp_have2;
+    const q4_prefix_trial *t = &stages->trial;
+    if (confirmed <= 0 || !stages->prefix_sample ||
+        (stages->rows ? stages->rows - 1 : 0) != t->chosen) return;
+    ds4_gpu_qwen4_tier_stats after;
+    if (!ds4_gpu_qwen4_tier_stats_get(&after)) return;
+    const ds4_gpu_qwen4_tier_stats *before = &stages->before;
+    const double wait = (after.ssd_wait_seconds - before->ssd_wait_seconds) * 1000;
+    q4_prefix_learn(&obs->prefix_state[constrained], obs->prefix_mode, t, confirmed, ms, wait);
+    if (!obs->prefix_trace) return;
+    fprintf(stderr, "ds4: MTP prefix tool=%d pos=%u age=%u cap=%u k=%u probe=%d confirmed=%d "
+            "shadow=%d q=%.5f,%.5f threshold=%.5f,%.5f cost=%.3f,%.3f,%.3f "
+            "copy=%.0f,%.0f,%.0f file=%.0f,%.0f,%.0f overlap=%.2f,%.2f,%.2f "
+            "h2d=%" PRIu64 " read=%" PRIu64 " wait_ms=%.3f choice_ms=%.3f chain_ms=%.3f ms=%.3f\n",
+            constrained, s->qwen4_graph.pos - (unsigned)confirmed, t->age, t->limit, t->chosen,
+            t->probe, confirmed, t->observed_first ? (int)t->first_matched : -1,
+            t->q[0], t->q[1], t->threshold[0], t->threshold[1],
+            t->ms[0], t->ms[1], t->ms[2], t->h2d[0], t->h2d[1], t->h2d[2],
+            t->file[0], t->file[1], t->file[2], t->overlap[0], t->overlap[1], t->overlap[2],
+            after.expert_h2d_bytes - before->expert_h2d_bytes, after.ssd_bytes - before->ssd_bytes,
+            wait, stages->choice_ms, stages->chain_ms, ms);
+}
+#endif
 
 static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, float temperature, int top_k,
                                         float top_p, float min_p, uint64_t *rng, bool exact_sampling,
@@ -81000,13 +81084,20 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
     const uint32_t V = DS4_N_VOCAB;
     const bool depth_two = sampler || (exact_sampling && temperature > 0.0f) ||
         getenv("DS4_QWEN4_NO_MTP_BATCH") != NULL;
-    int depth = depth_two ? 2 : qwen4_spec_depth(s);
+    bool adaptive_prefix = false;
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+    adaptive_prefix = stages && stages->prefix_active;
+#endif
+    int depth = depth_two || adaptive_prefix ? 2 : qwen4_spec_depth(s);
     if (cost_depth && !depth_two && accepted_cap >= 3 && pos + 3u <= g->ctx_cap &&
         g->cap_tokens >= 3u && g->mtp_R) {
         depth = qwen4_spec_cost_depth(s, depth);
         *cost_depth = depth;
     }
     if (s->glm_mtp_have && first_token != s->glm_mtp_parent) s->glm_mtp_have = 0;
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+    if (adaptive_prefix) depth = qwen4_prefix_prepare(s, sampler != NULL, accepted_cap, stages);
+#endif
     if (depth == 3 && s->glm_mtp_have && s->glm_mtp_have2 && !g->snap2_ple_hist &&
         accepted_cap >= 3 && pos + 3u <= g->ctx_cap && g->cap_tokens >= 3u) {
         (void)qwen4_graph_ensure_snap2(g);
@@ -81014,6 +81105,8 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
     const bool deep = depth == 3 && s->glm_mtp_have && s->glm_mtp_have2 &&
         accepted_cap >= 3 && pos + 3u <= g->ctx_cap && g->cap_tokens >= 3u &&
         g->mtp_R && g->snap2_ple_hist != NULL;
+    /* In adaptive mode the next chain is deferred until its own decision. */
+    if (adaptive_prefix) depth = 2;
     if (!s->glm_mtp_have || accepted_cap < 2 || pos + 2u > g->ctx_cap ||
         g->cap_tokens < 2u || !g->mtp_R || !qwen4_graph_fused(g, 2u)) {
         if (stages) stage_started = now_sec();
@@ -81023,6 +81116,13 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
         if (stages) stages->target = now_sec() - stage_started;
         if (rc != 0) return -1;
         const int parent = qwen4_spec_argmax(s->logits, V, excluded_id);
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+        if (adaptive_prefix && stages->prefix_sample && !stages->trial.chosen && !sampler &&
+            g->mamba->prefix_mode == Q4_PREFIX_GUARDED) {
+            stages->trial.observed_first = true;
+            stages->trial.first_matched = parent == s->glm_mtp_draft;
+        }
+#endif
         if (stages) stage_started = now_sec();
         int draft = -1;
         s->glm_mtp_have2 = false;
@@ -81274,15 +81374,22 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     const ds4_qwen4_workload previous = ds4_gpu_qwen4_workload_scope(DS4_QWEN4_WORKLOAD_MTP);
 #endif
-    const bool measure_cost = qwen4_spec_use_measured_cost();
-    const bool profile = s->engine->qwen4_mtp_stage_timing;
-    const double started = (measure_cost || profile) ? now_sec() : 0.0;
     qwen4_spec_stage_times stages = {0};
+    bool prefix = false;
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+    prefix = stages.prefix_active = qwen4_prefix_enabled(s, temperature);
+#endif
+    const bool measure_cost = !prefix && qwen4_spec_use_measured_cost();
+    const bool profile = s->engine->qwen4_mtp_stage_timing;
+    const double started = (measure_cost || profile || prefix) ? now_sec() : 0.0;
     int depth = 0;
     const int result = ds4_session_qwen4_spec_cycle_inner(s, first_token, temperature, top_k,
         top_p, min_p, rng, exact_sampling, excluded_id, sampler, accepted, accepted_cap,
-        measure_cost ? &depth : NULL, profile ? &stages : NULL, err, errlen);
-    const double elapsed = (measure_cost || profile) ? now_sec() - started : 0.0;
+        measure_cost ? &depth : NULL, (profile || prefix) ? &stages : NULL, err, errlen);
+    const double elapsed = (measure_cost || profile || prefix) ? now_sec() - started : 0.0;
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+    if (prefix) qwen4_prefix_finish(s, sampler != NULL, result, &stages, elapsed * 1000);
+#endif
     if (depth && result > 0) qwen4_spec_record_cost(s, depth, result, elapsed * 1000.0);
     if (profile) {
         fprintf(stderr, "ds4: Qwen4 MTP stages constrained=%d rows=%u confirmed=%d "
@@ -82440,6 +82547,11 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             }
         }
         qwen4_mamba_observer *mamba = s->sync_image_count ? NULL : s->qwen4_graph.mamba;
+        if (mamba && mamba->prefix_mode && start < prompt->len) {
+            mamba->prefix_origin = UINT32_MAX;
+            mamba->prefix_chain_ready = false;
+            mamba->submitted_position = UINT32_MAX;
+        }
 #endif
         s->qwen4_graph.vis_spans = s->sync_images;
         s->qwen4_graph.vis_span_count = s->sync_image_count;

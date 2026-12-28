@@ -20,6 +20,8 @@ from routing120.models import Forecaster
 
 TAG = b"DS4GPU1\n"
 PREFILL_TAG = b"DS4GPU2\n"
+PREFIX_TAG = b"DS4GPU3\n"
+PREFIX_ROWS = 35  # stride 32 plus root and two drafts
 COUNTS = (201 * 40 * 8, 201, 51, 51 * 2048 * 4)
 CHECKPOINT_SHA256 = "0151a7e51b67a2dcbb2dbc7694a4a653bf4ae90f0b7c8ac5eba3487fc793a542"
 
@@ -78,6 +80,8 @@ class Predictor:
         # Independent-draw survival proxy for a top-8 router. Sum the
         # complete horizon in blocks, then discount first use by block age.
         probabilities = logits.softmax(-1).clamp_max(1 - 1e-6)
+        # Retain this graph output for opt-in per-position requests only.
+        self.row_probabilities = probabilities
         no_use = torch.exp(8 * torch.log1p(-probabilities).reshape(15, 8, 40, 256).sum(1))
         value = torch.zeros_like(no_use[0])
         backward = []
@@ -88,7 +92,7 @@ class Predictor:
         return torch.stack(list(reversed(backward)))
 
     @torch.inference_mode()
-    def predict(self, blocks):
+    def predict(self, blocks, *, prefix=False):
         for raw, tensor in zip(blocks, self.host):
             view = tensor.numpy()
             np.copyto(view, np.frombuffer(raw, dtype=view.dtype).reshape(view.shape))
@@ -97,7 +101,16 @@ class Predictor:
                 device.copy_(host, non_blocking=True)
             self.graph.replay()
             self.output.copy_(self.prediction, non_blocking=True)
+            if prefix:
+                # Same top-8 approximation as the survival calculation above.
+                if not hasattr(self, "prefix_output"):
+                    self.prefix_output = torch.empty((PREFIX_ROWS, 40, 256),
+                                                     dtype=torch.float32, pin_memory=True)
+                inclusion = -torch.expm1(8 * torch.log1p(-self.row_probabilities[:PREFIX_ROWS]))
+                self.prefix_output.copy_(inclusion, non_blocking=True)
         self.stream.synchronize()
+        if prefix:
+            return self.output.numpy(), self.prefix_output.numpy()
         return self.output.numpy()
 
 
@@ -208,7 +221,7 @@ def open_prefill_heads(args, predictor):
 
 def score_request(connection, predictor, heads):
     tag = bytes(receive(connection, len(TAG)))
-    if tag not in (TAG, PREFILL_TAG):
+    if tag not in (TAG, PREFILL_TAG, PREFIX_TAG):
         return
     counts = COUNTS[:2] if tag == PREFILL_TAG else COUNTS
     blocks = [receive(connection, size) for size in counts]
@@ -218,10 +231,14 @@ def score_request(connection, predictor, heads):
             return
         ids = np.frombuffer(receive(connection, horizon * 4), dtype="<u4")
         result = heads[horizon].predict(blocks, ids, rows)
+    elif tag == PREFIX_TAG:
+        result, rows = predictor.predict(blocks, prefix=True)
     else:
         result = predictor.predict(blocks)
     connection.sendall(tag)
     connection.sendall(memoryview(result).cast("B"))
+    if tag == PREFIX_TAG:
+        connection.sendall(memoryview(rows).cast("B"))
 
 
 def main():

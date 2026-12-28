@@ -214,6 +214,7 @@ tests/test_qwen_image_input
 /tests/test_qwen_image_cache_budget
 /tests/test_qwen4_reclaim_plan
 /tests/test_qwen4_reuse_gap
+/tests/test_qwen4_mtp_prefix
 /tests/test_memory_policy_contracts
 /tests/test_bundle_group_hint
 /tests/probe_qwen_skill_return

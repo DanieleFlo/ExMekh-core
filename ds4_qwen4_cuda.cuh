@@ -2629,6 +2629,45 @@ static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,
 #include "ds4_qwen4_reuse.cuh"
 } // namespace qwen4_cuda
 
+/* Read only the host slot indices. Cost is a forecast, never a cache reservation.
+ * There are three consecutive 40 x 256 planes of per-row inclusion probabilities. */
+extern "C" int ds4_gpu_qwen4_prefix_cost(const float *prob, const uint8_t *previous,
+                                         double *h2d, double *file, double *overlap) {
+    using namespace qwen4_cuda;
+    const unsigned layers = DS4_QWEN4_REUSE_LAYERS, ne = DS4_QWEN4_REUSE_EXPERTS;
+    if (!g_qwen4_tiered_cache || stable_layers.size() < layers ||
+        !prob || !h2d || !file || !overlap) return 0;
+    for (unsigned r = 0; r < 3; ++r) h2d[r] = file[r] = overlap[r] = 0;
+    for (unsigned l = 0; l < layers; ++l) {
+        const auto &layer = stable_layers[l];
+        const auto &p = layer.layout;
+        if (!layer.selected || p.experts != ne) return 0;
+        const uint64_t gb = expert_row_bytes(p.gu_type, p.embd) * p.ff;
+        const uint64_t db = expert_row_bytes(p.down_type, p.ff) * p.embd;
+        const uint64_t base[] = {p.gate, p.up, p.down}, sizes[] = {gb, gb, db};
+        bool last[DS4_QWEN4_REUSE_EXPERTS] = {};
+        if (previous) for (unsigned k = 0; k < 8; ++k) last[previous[l*8 + k]] = true;
+        for (unsigned e = 0; e < ne; ++e) {
+            uint64_t copy = 0, read = 0;
+            for (unsigned w = 0; w < 3; ++w) {
+                const uint64_t off = base[w] + e*sizes[w];
+                if (expert_slot_by_offset.count(off)) continue;
+                copy += sizes[w];
+                if (!ram_slot_by_offset.count(off)) read += sizes[w];
+            }
+            double unseen = 1.0;
+            for (unsigned r = 0; r < 3; ++r) {
+                const double hit = prob[(r*layers + l)*ne + e];
+                h2d[r] += unseen * hit * copy;
+                file[r] += unseen * hit * read;
+                if (last[e]) overlap[r] += hit;
+                unseen *= 1.0 - hit;
+            }
+        }
+    }
+    return 1;
+}
+
 extern "C" void ds4_gpu_qwen4_reuse_set(const float *scores, uint64_t history_epoch,
                                          uint32_t origin, uint32_t position, bool retain_ranked) {
     qwen4_cuda::reuse_scores = scores;
