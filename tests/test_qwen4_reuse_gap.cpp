@@ -33,7 +33,8 @@ static std::vector<Slot> expert_slots;
 static unsigned expert_epoch = 1, reuse_origin, reuse_last_origin;
 static uint64_t reuse_evaluations, reuse_bypasses, reuse_promotions;
 static uint64_t reuse_history_epoch = 1, reuse_last_history_epoch;
-static bool reuse_evaluated[40];
+static unsigned reuse_admitted[40];
+static unsigned reuse_window_limit = 1;
 static float values[256];
 static float *reuse_scores = values;
 
@@ -135,5 +136,49 @@ int main() {
     demand(reuse_origin, 249);
     assert(!resident(249) && reuse_promotions == 6);
     assert(resident(0) && resident(1));
-    puts("Qwen4 reuse: protected triplets survive gaps and a restored history renews the promotion budget.");
+    // A two-promotion window grants one promotion in each of two groups.
+    // The pair of eligible candidates in the first group still shares one slot.
+    reuse_window_limit = 2;
+    ++reuse_origin;
+    const unsigned candidates[] = {247, 248, 249};
+    for (uint64_t base : {gate, up, down})
+        for (const auto e : candidates)
+            ram_slot_by_offset[base + e] = true;
+    values[249] = .9f;
+    values[248] = .8f;
+    values[247] = .7f;
+    values[250] = .01f;
+    values[251] = .02f;
+    const int first_group[] = {249, 248};
+    assert(expert_reuse_apply(NULL, gate, first_group, 2, 256, NULL));
+    assert(resident(249) && !resident(248) && reuse_admitted[0] == 1);
+    ++expert_epoch;
+    demand(reuse_origin, 248);
+    assert(resident(248) && reuse_admitted[0] == 2);
+    ++expert_epoch;
+    values[248] = .01f;
+    demand(reuse_origin, 247);
+    assert(!resident(247) && reuse_admitted[0] == 2);
+    demand(reuse_origin + 1, 247);
+    assert(resident(247) && reuse_admitted[0] == 1);
+    ++reuse_origin;
+    ++expert_epoch;
+    values[248] = .99f;
+    values[247] = .01f;
+    // A pin on a single projection protects the entire resident triplet.
+    auto &active = expert_slots.at(expert_slot_by_offset.at(gate + 247));
+    active.pinned_epoch = expert_epoch;
+    const int pinned_group[] = {248, 249};
+    assert(expert_reuse_apply(NULL, gate, pinned_group, 2, 256, NULL));
+    assert(!resident(248) && resident(247) && reuse_admitted[0] == 0);
+    ++expert_epoch;
+    // Promotion needs the whole candidate in RAM, even if demand can
+    // fetch a missing projection through its ordinary staging path.
+    ram_slot_by_offset.erase(down + 248);
+    assert(expert_reuse_apply(NULL, gate, pinned_group, 2, 256, NULL));
+    assert(!resident(248) && resident(247) && reuse_admitted[0] == 0);
+    ram_slot_by_offset[down + 248] = true;
+    assert(expert_reuse_apply(NULL, gate, pinned_group, 2, 256, NULL));
+    assert(resident(248) && !resident(247) && reuse_admitted[0] == 1);
+    puts("Qwen4 reuse: budgets, rewind, in-flight copies, and RAM-complete triplets passed.");
 }

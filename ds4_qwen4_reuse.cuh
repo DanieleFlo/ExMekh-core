@@ -13,9 +13,9 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
     if (reuse_history_epoch != reuse_last_history_epoch || reuse_origin != reuse_last_origin) {
         reuse_last_history_epoch = reuse_history_epoch;
         reuse_last_origin = reuse_origin;
-        std::fill(reuse_evaluated, reuse_evaluated + DS4_QWEN4_REUSE_LAYERS, false);
+        std::fill_n(reuse_admitted, DS4_QWEN4_REUSE_LAYERS, 0u);
     }
-    if (!managed_layer && reuse_evaluated[layer_id]) return true;
+    if (!managed_layer && reuse_admitted[layer_id] >= reuse_window_limit) return true;
     auto &layer = stable_layers[layer_id];
     if (!layer.selected || !layer.quota) return true;
     if (managed_layer) *managed_layer = layer_id;
@@ -116,7 +116,7 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
     }
     if (!admitted) ++reuse_bypasses;
     else {
-        reuse_evaluated[layer_id] = true;
+        reuse_admitted[layer_id] += admitted;
         reuse_promotions += admitted;
     }
     return true;

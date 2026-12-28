@@ -43811,6 +43811,7 @@ struct ds4_engine {
     bool glm_mtp;
     bool glm_mtp_timing;
     bool qwen4_35b_mtp_experimental;
+    bool qwen4_mtp_stage_timing;
     bool dspark;
     bool dspark_strict;
     bool dspark_exact_sampling;
@@ -61969,7 +61970,7 @@ static bool qwen4_graph_mtp_steps_inner(ds4_qwen4_gpu_graph *g, const ds4_model 
         g->R = last;
         ok = last && qwen4_graph_hc_mix(g, m, l->nextn_hc_head_norm, l->nextn_hc_head_down, l->nextn_hc_head_up, NULL, 1);
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
-        observed = ok && g->mamba && !g->mamba->classic &&
+        observed = ok && g->mamba && g->mamba->use_mtp_features &&
             ds4_gpu_tensor_copy(g->mamba->hidden, 0, g->mixed, 0, emb_bytes);
 #endif
         ok = ok && (gathered ? ds4_gpu_qwen4_matmul_q8_0_weights_tensor(g->logits, g->draft_head, (uint32_t)w->output->dim[0],
@@ -76679,6 +76680,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
     }
     if (opt->qwen4_35b_mtp_experimental) {
         e->qwen4_35b_mtp_experimental = true;
+        e->qwen4_mtp_stage_timing = ds4_env_flag_enabled("DS4_QWEN4_MTP_STAGE_TIMING", 0);
         e->glm_mtp = true;
         e->glm_mtp_timing = true;
         e->dspark_exact_sampling = true;
@@ -80976,16 +80978,24 @@ typedef struct {
     int *next;
 } qwen4_target_sampler;
 
+typedef struct {
+    double replay, target, verify, rollback, draft;
+    unsigned rows;
+} qwen4_spec_stage_times;
+
 static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, float temperature, int top_k,
                                         float top_p, float min_p, uint64_t *rng, bool exact_sampling,
                                         int excluded_id, const qwen4_target_sampler *sampler,
                                         int *accepted, int accepted_cap, int *cost_depth,
+                                        qwen4_spec_stage_times *stages,
                                         char *err, size_t errlen) {
     ds4_engine *e = s->engine;
     ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
     const ds4_model *m = &e->model;
     const ds4_weights *w = &e->weights;
+    double stage_started = stages ? now_sec() : 0.0;
     if (qwen4_session_replay_if_stale(s, err, errlen) != 0) return -1;
+    if (stages) stages->replay = now_sec() - stage_started;
     const uint32_t pos = g->pos;
     const uint32_t V = DS4_N_VOCAB;
     const bool depth_two = sampler || (exact_sampling && temperature > 0.0f) ||
@@ -81006,11 +81016,14 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
         g->mtp_R && g->snap2_ple_hist != NULL;
     if (!s->glm_mtp_have || accepted_cap < 2 || pos + 2u > g->ctx_cap ||
         g->cap_tokens < 2u || !g->mtp_R || !qwen4_graph_fused(g, 2u)) {
+        if (stages) stage_started = now_sec();
         s->glm_spec_inside = 1;
         const int rc = ds4_session_eval_internal(s, first_token, false, err, errlen);
         s->glm_spec_inside = 0;
+        if (stages) stages->target = now_sec() - stage_started;
         if (rc != 0) return -1;
         const int parent = qwen4_spec_argmax(s->logits, V, excluded_id);
+        if (stages) stage_started = now_sec();
         int draft = -1;
         s->glm_mtp_have2 = false;
         if (qwen4_graph_mtp_step(&s->qwen4_graph, m, w, 0, parent, pos, true, NULL, &draft)) {
@@ -81028,6 +81041,7 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
         if (qwen4_spec_trace()) {
             fprintf(stderr, "ds4: spec pos %u token %d plain\n", pos, first_token);
         }
+        if (stages) stages->draft = now_sec() - stage_started;
         accepted[0] = first_token;
         return 1;
     }
@@ -81037,6 +81051,10 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
     const int d2 = deep ? s->glm_mtp_draft2 : -1;
     const int toks[3] = { first_token, d, d2 };
     const uint32_t T = deep ? 3u : 2u;
+    if (stages) {
+        stages->rows = T;
+        stage_started = now_sec();
+    }
     /* Three verifier rows plus the logits before the block, for exact rewinds. */
     if (!s->qwen4_verify_logits) s->qwen4_verify_logits = xmalloc(4u * (size_t)V * sizeof(float));
     float *rows = s->qwen4_verify_logits;
@@ -81062,6 +81080,7 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
         ds4_env_flag_enabled("DS4_QWEN4_35B_VERIFY_ROW_ATTN", 1);
     ds4_gpu_qwen4_set_verify_rows_exact(deep);
     const bool ok = qwen4_graph_verify_tokens(g, m, w, toks, T, rows);
+    if (stages) stages->verify = now_sec() - stage_started;
     ds4_gpu_qwen4_set_verify_rows_exact(false);
     g->verify_rows_exact = false;
     g->verify_attention_serial = false;
@@ -81128,6 +81147,7 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
         memcpy(s->logits, rows + (T - 1u) * V, (size_t)V * sizeof(float));
         const int parent = qwen4_spec_argmax(s->logits, V, excluded_id);
         bool have_next = false;
+        if (stages) stage_started = now_sec();
         int draft = -1;
         if (deep) {
             /* catch the predictor up over all three committed rows (the
@@ -81154,6 +81174,7 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
                 }
             }
         }
+        if (stages) stages->draft = now_sec() - stage_started;
         s->qwen4_spec_accepted++;
         accepted[0] = first_token;
         accepted[1] = d;
@@ -81162,11 +81183,13 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
     }
     if (accept && deep) {
         /* first draft accepted, second rejected: restore the row-1 snapshot */
+        if (stages) stage_started = now_sec();
         if (!g->snap2_valid || !qwen4_graph_state_swap2(g)) {
             if (errlen) snprintf(err, errlen, "Qwen3.8 mtp: rejection restore failed");
             s->checkpoint_valid = false;
             return -1;
         }
+        if (stages) stages->rollback = now_sec() - stage_started;
         s->checkpoint.len = pos + 1;
         token_vec_push(&s->checkpoint, d);
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
@@ -81175,6 +81198,7 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
         memcpy(s->logits, rows + V, (size_t)V * sizeof(float));
         const int parent = qwen4_spec_argmax(s->logits, V, excluded_id);
         const int next_tokens[2] = {d, parent};
+        if (stages) stage_started = now_sec();
         int draft = -1;
         if (qwen4_graph_mtp_steps(g, m, w, 0, next_tokens, 2u, pos, true, NULL, &draft)) {
             s->glm_mtp_draft = draft;
@@ -81188,11 +81212,13 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
                 }
             }
         }
+        if (stages) stages->draft = now_sec() - stage_started;
         s->qwen4_spec_accepted++;
         accepted[0] = first_token;
         accepted[1] = d;
         return 2;
     }
+    if (stages) stage_started = now_sec();
     if (!g->snap_valid || !qwen4_graph_state_swap(g)) {
         if (errlen) snprintf(err, errlen, "Qwen3.8 mtp: rejection restore failed");
         s->checkpoint_valid = false;
@@ -81201,15 +81227,20 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
     if (g->mamba && g->mamba->reuse_enabled) qwen4_mamba_commit(g->mamba, pos, toks, T, 1, false);
 #endif
+    if (stages) stages->rollback = now_sec() - stage_started;
     if (replacement >= 0) {
+        if (stages) stage_started = now_sec();
         /* the residual sample stands in for the draft: run it from the restored state */
         if (!qwen4_graph_forward_token(g, m, w, replacement, s->logits)) {
             if (errlen) snprintf(err, errlen, "Qwen3.8 mtp: replacement replay failed");
             s->checkpoint_valid = false;
             return -1;
         }
+        if (stages) stages->rollback += now_sec() - stage_started;
         token_vec_push(&s->checkpoint, replacement);
+        if (stages) stage_started = now_sec();
         qwen4_session_draft(s, 0, qwen4_spec_argmax(s->logits, V, excluded_id), pos + 1u);
+        if (stages) stages->draft = now_sec() - stage_started;
         accepted[0] = first_token;
         accepted[1] = replacement;
         return 2;
@@ -81217,6 +81248,7 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
     memcpy(s->logits, rows, (size_t)V * sizeof(float));
     {
         const int parent = qwen4_spec_argmax(s->logits, V, excluded_id);
+        if (stages) stage_started = now_sec();
         int draft = -1;
         if (qwen4_graph_mtp_step(g, m, w, 0, parent, pos, true, NULL, &draft)) {
             s->glm_mtp_draft = draft;
@@ -81231,6 +81263,7 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
             }
         }
     }
+    if (stages) stages->draft = now_sec() - stage_started;
     accepted[0] = first_token;
     return 1;
 }
@@ -81242,12 +81275,22 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
     const ds4_qwen4_workload previous = ds4_gpu_qwen4_workload_scope(DS4_QWEN4_WORKLOAD_MTP);
 #endif
     const bool measure_cost = qwen4_spec_use_measured_cost();
-    const double started = measure_cost ? now_sec() : 0.0;
+    const bool profile = s->engine->qwen4_mtp_stage_timing;
+    const double started = (measure_cost || profile) ? now_sec() : 0.0;
+    qwen4_spec_stage_times stages = {0};
     int depth = 0;
     const int result = ds4_session_qwen4_spec_cycle_inner(s, first_token, temperature, top_k,
         top_p, min_p, rng, exact_sampling, excluded_id, sampler, accepted, accepted_cap,
-        measure_cost ? &depth : NULL, err, errlen);
-    if (depth && result > 0) qwen4_spec_record_cost(s, depth, result, (now_sec() - started) * 1000.0);
+        measure_cost ? &depth : NULL, profile ? &stages : NULL, err, errlen);
+    const double elapsed = (measure_cost || profile) ? now_sec() - started : 0.0;
+    if (depth && result > 0) qwen4_spec_record_cost(s, depth, result, elapsed * 1000.0);
+    if (profile) {
+        fprintf(stderr, "ds4: Qwen4 MTP stages constrained=%d rows=%u confirmed=%d "
+                "replay_ms=%.3f target_ms=%.3f verify_ms=%.3f rollback_ms=%.3f draft_ms=%.3f total_ms=%.3f\n",
+                sampler != NULL, stages.rows, result, stages.replay * 1000.0, stages.target * 1000.0,
+                stages.verify * 1000.0, stages.rollback * 1000.0, stages.draft * 1000.0,
+                elapsed * 1000.0);
+    }
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     ds4_gpu_qwen4_workload_scope(previous);
 #endif

@@ -58,6 +58,7 @@ typedef struct {
     ds4_read_queue prediction_queue;
     qwen4_mamba_work *work;
     bool pending, current, classic;
+    bool classic_prefill, submitted_prefill, use_mtp_features;
     bool reuse_enabled, reuse_valid, reuse_after_embedding;
     bool reuse_after_batch, reuse_tail;
     unsigned submitted_position, reuse_origin, decode_stride;
@@ -81,6 +82,7 @@ static void qwen4_mamba_reset(qwen4_mamba_observer *mamba) {
     mamba->capture_rows = 0;
     mamba->ranked = mamba->current = mamba->reuse_valid = false;
     mamba->submitted_position = UINT32_MAX;
+    mamba->submitted_prefill = false;
     mamba->prefill_origin = UINT32_MAX;
     mamba->deferred_prompt = NULL;
     mamba->remaining_hint_bytes = mamba->advised_bytes = 0;
@@ -169,12 +171,16 @@ static qwen4_mamba_observer *qwen4_mamba_open(const char *path) {
     }
     mamba->classic = (mamba->reuse_enabled || ds4_env_flag_enabled("DS4_QWEN4_MAMBA_TIERED", 0)) &&
         ds4_env_flag_enabled("DS4_QWEN4_MAMBA_CLASSIC", 0);
+    mamba->use_mtp_features = !mamba->classic &&
+        (!mamba->reuse_enabled || ds4_env_flag_enabled("DS4_QWEN4_MAMBA_MTP_FEATURES", 1));
     if (mamba->reuse_enabled) {
         const char *path = getenv("DS4_QWEN4_MAMBA_GPU_SOCKET");
         if (path && path[0] == '/' && strlen(path) < sizeof(mamba->gpu_socket))
             memcpy(mamba->gpu_socket, path, strlen(path) + 1);
         mamba->reuse = malloc(sizeof(float) * Q4_REUSE_FLOATS);
-        mamba->prefill_horizon = mamba->classic ? 0 : horizon;
+        mamba->classic_prefill = !mamba->classic &&
+            ds4_env_flag_enabled("DS4_QWEN4_MAMBA_CLASSIC_PREFILL", 0);
+        mamba->prefill_horizon = (mamba->classic || mamba->classic_prefill) ? 0 : horizon;
         if (mamba->prefill_horizon) {
             mamba->prefill_scores = malloc(sizeof(float) * Q4_PREFILL_FLOATS);
             const char *retention = getenv("DS4_QWEN4_MAMBA_PREFILL_RETENTION");
@@ -590,7 +596,7 @@ static void qwen4_mamba_select(qwen4_mamba_observer *mamba, const ds4_model *mod
     if (prefill) for (unsigned i = 0; i < horizon; ++i)
         work->prefill_tokens[i] = (uint32_t)prompt->v[start + i];
     work->ranked = ranked;
-    work->classic = mamba->classic;
+    work->classic = mamba->classic || (prompt != NULL && mamba->classic_prefill);
     work->buffered_advice = buffered_advice && !mamba->reuse_enabled;
     work->hint_budget = host_available / 256u;
     work->route_rows = work->mtp_rows = 0;
@@ -608,7 +614,7 @@ static void qwen4_mamba_select(qwen4_mamba_observer *mamba, const ds4_model *mod
             work->visible[j] = 1;
             ++work->route_rows;
         }
-        if (work->prefill_count || work->classic || lag > Q4_HINT_CYCLES) continue;
+        if (work->prefill_count || work->classic || !mamba->use_mtp_features || lag > Q4_HINT_CYCLES) continue;
         const qwen4_mamba_feature *entry = &mamba->features[pos % Q4_HINT_CYCLES];
         if (entry->position != pos) continue;
         const uint32_t parent_pos = pos + 1u;
@@ -629,6 +635,7 @@ static void qwen4_mamba_select(qwen4_mamba_observer *mamba, const ds4_model *mod
         if (!*end && cap >= 8 && cap < work->window) work->window = (unsigned)cap;
     }
     mamba->submitted_position = start;
+    mamba->submitted_prefill = prompt != NULL;
     if (work->reuse_policy || (ranked && !work->classic && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_ASYNC", 0))) {
         if ((ds4_read_queue_workers(&mamba->prediction_queue) ||
              ds4_read_queue_start(&mamba->prediction_queue, 1, qwen4_mamba_predict, NULL)) &&
@@ -649,6 +656,7 @@ static void qwen4_mamba_decode_begin(qwen4_mamba_observer *mamba, const ds4_mode
     qwen4_mamba_poll(mamba, 0);
     if (mamba->decode_stride &&
         (mamba->submitted_position == UINT32_MAX ||
+         (mamba->classic_prefill && mamba->submitted_prefill) ||
          pos >= mamba->submitted_position + mamba->decode_stride))
         qwen4_mamba_select(mamba, model, weights, NULL, pos, rows, false, tokens[0]);
 }

@@ -17,7 +17,8 @@ static bool reuse_retain_ranked;
 static uint64_t reuse_history_epoch, reuse_last_history_epoch;
 static uint32_t reuse_origin, reuse_last_origin, reuse_position;
 static unsigned reuse_managed_layer = UINT_MAX;
-static bool reuse_evaluated[DS4_QWEN4_REUSE_LAYERS];
+static unsigned reuse_admitted[DS4_QWEN4_REUSE_LAYERS];
+static unsigned reuse_window_limit = 1;
 static uint64_t reuse_evaluations, reuse_promotions, reuse_bypasses;
 
 static unsigned mtp_resident_layers;
@@ -38,7 +39,10 @@ static void stable_reset(void) {
     reuse_origin = reuse_last_origin = reuse_position = 0;
     reuse_managed_layer = UINT_MAX;
     reuse_evaluations = reuse_promotions = reuse_bypasses = 0;
-    std::fill(reuse_evaluated, reuse_evaluated+DS4_QWEN4_REUSE_LAYERS, false);
+    std::fill_n(reuse_admitted, DS4_QWEN4_REUSE_LAYERS, 0u);
+    const char *limit = getenv("DS4_QWEN4_MAMBA_PROMOTIONS_PER_WINDOW");
+    reuse_window_limit = limit && !strcmp(limit, "4") ? 4u :
+                         limit && !strcmp(limit, "2") ? 2u : 1u;
     mtp_resident_layers = 0; mtp_resident_loaded = false;
 }
 
