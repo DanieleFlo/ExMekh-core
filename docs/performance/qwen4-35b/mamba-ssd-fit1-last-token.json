@@ -1,0 +1,123 @@
+{
+  "signature": "7f44c6a9db9bc4e2412c287c9e6d72fe89ba289a0eae1a20a375f9461e16fb88",
+  "cold": [
+    "linux_shards_cold",
+    "linux_shards_cold"
+  ],
+  "original": [
+    {
+      "phase": "plain-1",
+      "cycles": 1,
+      "draft_ms": 12.709,
+      "request_seconds": 5.162900457002252
+    },
+    {
+      "phase": "tools-1",
+      "cycles": 1,
+      "draft_ms": 7.919,
+      "request_seconds": 9.669146198000817
+    },
+    {
+      "phase": "append",
+      "cycles": 7,
+      "draft_ms": 104.696,
+      "request_seconds": 4.963667430998612
+    },
+    {
+      "phase": "plain-2",
+      "cycles": 2,
+      "draft_ms": 2.67,
+      "request_seconds": 2.171161727001163
+    },
+    {
+      "phase": "tools-2",
+      "cycles": 2,
+      "draft_ms": 2.955,
+      "request_seconds": 5.625723408997146
+    },
+    {
+      "phase": "plain-3",
+      "cycles": 3,
+      "draft_ms": 17.813,
+      "request_seconds": 3.05209544200261
+    },
+    {
+      "phase": "tools-3",
+      "cycles": 3,
+      "draft_ms": 5.536,
+      "request_seconds": 4.6318355049988895
+    },
+    {
+      "phase": "plain-8",
+      "cycles": 6,
+      "draft_ms": 41.675,
+      "request_seconds": 3.752984694998304
+    },
+    {
+      "phase": "tools-8",
+      "cycles": 7,
+      "draft_ms": 45.016999999999996,
+      "request_seconds": 5.580141251997702
+    }
+  ],
+  "patched": [
+    {
+      "phase": "plain-1",
+      "cycles": 0,
+      "draft_ms": 0,
+      "request_seconds": 5.278910851000546
+    },
+    {
+      "phase": "tools-1",
+      "cycles": 0,
+      "draft_ms": 0,
+      "request_seconds": 10.302022995998414
+    },
+    {
+      "phase": "append",
+      "cycles": 6,
+      "draft_ms": 97.32300000000001,
+      "request_seconds": 4.906184161001875
+    },
+    {
+      "phase": "plain-2",
+      "cycles": 1,
+      "draft_ms": 8.741,
+      "request_seconds": 2.2042533900021226
+    },
+    {
+      "phase": "tools-2",
+      "cycles": 1,
+      "draft_ms": 5.415,
+      "request_seconds": 5.645247534001101
+    },
+    {
+      "phase": "plain-3",
+      "cycles": 2,
+      "draft_ms": 2.67,
+      "request_seconds": 3.0555969500019273
+    },
+    {
+      "phase": "tools-3",
+      "cycles": 2,
+      "draft_ms": 5.13,
+      "request_seconds": 4.563493421999738
+    },
+    {
+      "phase": "plain-8",
+      "cycles": 5,
+      "draft_ms": 45.729,
+      "request_seconds": 3.616348501000175
+    },
+    {
+      "phase": "tools-8",
+      "cycles": 6,
+      "draft_ms": 29.711,
+      "request_seconds": 5.347496850001335
+    }
+  ],
+  "binaries": {
+    "original": "623cc40d9b15fdecdd5cbc454b39c63b3700d693834316f0731114e757925743",
+    "last-token": "9d45aa4f3c1bf786c356ae44bc2472ba2933551faff89415da02b00c6e6774c8"
+  }
+}

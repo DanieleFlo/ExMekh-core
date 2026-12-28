@@ -1,0 +1,32 @@
+[
+  {
+    "context": "long-128",
+    "arm": "A",
+    "startup_s": 2.4265039519996208,
+    "cold": "linux_shards_cold",
+    "ttft_first_tool_s": 22.30292017699685,
+    "inventory_seconds": 320.5369646120016,
+    "longest_prefill_s": 287.782,
+    "longest_prefill_tokens": 131072,
+    "longest_tool_tps": 6.788447296963685,
+    "prose_tps": 8.95914107988294,
+    "h2d_gb": 616.829222912,
+    "h2d_decode_gb": 49.205870592,
+    "signature": "76ea42c7740aa69eb4b15da14e228113c6de8d769af2795d71ab0d4f60dc6596"
+  },
+  {
+    "context": "long-128",
+    "arm": "fit",
+    "startup_s": 2.8098329239983286,
+    "cold": "linux_shards_cold",
+    "ttft_first_tool_s": 23.7367323269973,
+    "inventory_seconds": 315.64117896899916,
+    "longest_prefill_s": 282.175,
+    "longest_prefill_tokens": 131072,
+    "longest_tool_tps": 7.03504732668203,
+    "prose_tps": 9.37511416416051,
+    "h2d_gb": 604.582903808,
+    "h2d_decode_gb": 50.283216896,
+    "signature": "76ea42c7740aa69eb4b15da14e228113c6de8d769af2795d71ab0d4f60dc6596"
+  }
+]

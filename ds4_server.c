@@ -22648,11 +22648,13 @@ decode_again:
         }
 
         /* Forced prefill and MTP may otherwise advance past the private header
-         * before the worker can take a checkpoint or inspect the sampled name. */
+         * before the worker can take a checkpoint or inspect the sampled name.
+         * With one output position left, refreshing Qwen4 NextN has no consumer. */
         const bool speculative_base_available =
             !scope_fallback && (!j->req.interactive.count || interactive_sampling_body(&j->req, &dsml_tracker,
                 text.ptr ? text.ptr : "", text.len)) && ntok == 0 && !s->batched_mode &&
             ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
+            (max_tokens - completion > 1 || !ds4_engine_is_qwen4(s->engine)) &&
             !ds4_env_flag_enabled("DS4_MTP_SPEC_DISABLE", 0);
         const bool grammar_aware_speculative =
             speculative_base_available &&
