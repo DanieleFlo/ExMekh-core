@@ -38,7 +38,7 @@ Branch `codex/qwen4-mamba-ssd-inference`. Revisione di partenza `e74a36a608498cd
 | Qualifica 128K | Stesso controllo | Una terna A/B/C, server nuovo per ciascuno, 2.660 righe per file, 131.072 token nuovi, chunk 2.048, stessa quota di laboratorio di 10.390 MiB. Circa 8 minuti per braccio. | Stesso limite |
 
 - [x] Il [comando di qualifica 128K](mamba-ssd-live-qualification.md#confronto-da-30-minuti) è stato controllato con replay e avvio simulato. Dai tempi storici si stimano 23 min 52 s più worker e gestione. Il comando usa il binario congelato. Per nuovi candidati aggiornare esplicitamente profili, hash e percorso del binario.
-- [ ] Nel profilo breve usare una sola scadenza esterna per i gruppi A/R e B/C. Il client accetta al massimo tre motori per chiamata. Usare `--runs 1 --single-pass --text-followup` e la fixture breve da 12 righe per file. Confrontare C/K in un giro dedicato alle sostituzioni. Evitare di accodare i due profili. Al minuto 27 interrompere il gruppo con 30 s di tolleranza. Conservare gli esiti completi, segnalare quelli mancanti, nessun riavvio automatico.
+- [x] Profilo di confronto aggiornato. Limite per gruppo e un server nuovo per esecuzione. Il confronto attuale usa A, MTP con Mamba e profilo precedente con Mamba. La coppia con il solo MTP è archiviata. I due inventari lunghi sono celle separate entro 27 minuti ciascuna. [Comandi e dati](mamba-ssd-hardware-adaptive.md).
 - [x] Verificati shard Linux freddi, worker inattivo nei controlli, argomenti e file ALDER 50, BIRCH 42, TOTAL 92. Registrati avvio, primo output, prefill, JSON completo quando presente nel log, decode tool, prosa e H2D. Campione a 131.480 per tutti i layer disponibili. I cutoff 32/64/90 restano diagnostici e la politica di sostituzione valuta tutti i 256 punteggi. [Matrice e contatori](mamba-ssd-plan-experiments-20261227.md#matrice-a-freddo-completata).
 
 ### Strade da sospendere
@@ -160,7 +160,7 @@ Dopo `write_summary`, la sessione ha 1.111 token, il nuovo prompt 1.128 e il pre
 - [x] Esporre nel worker GPU le probabilità per singolo passo necessarie alla scelta. Conservare il valore di riuso sull’intero orizzonte di 120 token, tutti i 256 esperti e il percorso originale a opzione spenta. Validare età, origine, reset e risposta incompleta.
 - [x] Stimare per ogni proposta il costo marginale dell’unione degli esperti. Considerare la sovrapposizione con la riga precedente, l’ultima route vera, i byte di gate/up/down già presenti in VRAM, in RAM e da file. Confrontare con traffico reale e costo per ciclo. Verificare anche la deduplicazione.
 - [x] Provare regressione logistica online e stima Beta del tasso di accettazione condizionato. Tenere separati posizione, tool e testo. Escludere le proposte prive di esito osservabile e quelle successive al primo rifiuto. In greedy la prima proposta saltata è confrontabile a posteriori con l’argmax della riga obbligatoria. [Esito delle due politiche](mamba-ssd-mtp-prefix.md#primo-confronto-e-audit-del-rallentamento).
-- [ ] Decidere sul costo per token confermato, arrestare la catena al primo passo sfavorevole e non generare la coda esclusa. Rispettare contesto, cap utente, callback, rewind, modalità fisse e opzione legacy. Misurare separatamente la scelta e la rete.
+- [x] Arresto sequenziale con costi per singola riga ordinaria, quota residua, callback e verifica dopo restore. Le due regressioni e i limiti di costo hanno la parità C/Python sui cicli raccolti. La prova in memoria copre le larghezze 0/1 e quella HTTP copre anche la larghezza 2. [Misure](mamba-ssd-hardware-adaptive.md).
 - [x] Calibrare soglia e margine sul train per documento, verificare su richieste disgiunte. Confrontare stop marginale e miglior prefisso globale, a parità di informazioni disponibili. Pubblicare Brier, diagramma di affidabilità, distribuzione di k, p50/p95 e ms per conferma. Nessuna garanzia di assenza di regressioni da una sola soglia. [Margini 0–10% indistinguibili nella coorte osservata](mamba-ssd-mtp-prefix.md#copertura-probabilità-e-costi). Nessuna soglia promossa.
 - [x] Ripetere gate indipendente e confronto live con A, B, C fisso, adattivo storico e candidati in due ordini per codice, prosa e strumenti multistep. Riportare TTFT, decode, task, byte, correttezza e overhead. Confronti entro 30 minuti ciascuno. I profili lunghi 128K/256K restano sospesi fino alla ripresa delle prove lunghe.
 - [ ] Estendere oltre due proposte solo dopo avere verificato uno snapshot per ciascun prefisso, correzione NextN, KV, GDN, PLE, RNG e ripresa. Con il callback attuale provare zero o una proposta. Tenere il campionamento stocastico sul percorso esistente finché non è qualificato.
@@ -186,6 +186,15 @@ Dopo `write_summary`, la sessione ha 1.111 token, il nuovo prompt 1.128 e il pre
 - [x] Verificare su codice, prosa e operazioni multistep, controllare tempi, traffico e correttezza, decidere se adottare.
 
 Esito del 28 dicembre 2026. Due ordini completati, parità sulle otto esecuzioni del test, 1150 decisioni di raccolta riprodotte fra C e Python. Profilo esplicito `fit` con margine 1%, tempo decode −5,43% e totale −2,42% rispetto ad A. Il traffico di decode cala rispetto a C ma supera A del 2,71%, il prefill rallenta dell'1,26%. Nessuna promozione di default. La seconda logistica e la stima dei tempi di A richiedono altre osservazioni. [Dati e limiti](mamba-ssd-mtp-fit.md#decisione).
+
+### M4.3 — Modelli residenti e adattamento a runtime
+
+- [x] Spegnere l’osservatore se il modello non usa lo streaming degli esperti o se tutte le proiezioni risiedono sul device. Verificare anche la riattivazione dopo reclaim.
+- [x] Apprendere il costo delle righe ordinarie aggiuntive, ricalibrare i trasferimenti con i contatori osservati e semplificare il modello di accettazione condizionata.
+- [x] Eseguire i confronti con Mamba GPU alle due quote, verificare gli inventari a 128K e 256K, ripetere una frontiera dopo reclaim e conservare output, traffico e tempi per fase.
+- [ ] Qualificare con lo stesso fixture una GPU dove tutto il modello è residente e una piattaforma a memoria unificata. Il dispatch è coperto su CPU, le macchine corrispondenti non sono a disposizione in questa prova.
+
+[Rapporto e misure della qualifica](mamba-ssd-hardware-adaptive.md).
 
 ## M5 — Risoluzione temporale della previsione
 
@@ -232,7 +241,7 @@ Lo screening precedente usa 2.049 token di input e 64 generati con la stessa quo
 - [x] Misurato il limite della residenza tra blocchi da 2.048 con storico e oracolo a pari quota e vincoli. L’oracolo a tetto 4 evita da 0 a 45 miss del secondo blocco. Il profilo nativo a chunk più ampio resta la priorità per questo carico. [Due tracce e limiti](mamba-ssd-plan-experiments-20261227.md#limite-della-ritenzione-dopo-un-blocco-da-2048).
 - [ ] Usare Mamba per stimare l'unione degli esperti, la prima scadenza e il riuso fra gruppi. Caricare una volta i pesi con riuso utile verificando che workspace, staging e reclaim lascino spazio a KV e stato ricorrente.
 - [ ] Provare la conservazione dei pesi del prefill finale utili ai primi token di decode e misurare le seconde copie evitate al confine. Controllare se il vantaggio si mantiene dopo un append del tool.
-- [ ] Confrontare byte ripetuti, picco di VRAM, attesa PCIe e latenza di prefill a 128K e 256K, compreso cold start. Verificare la parità numerica del cambio di ordinamento sugli stessi input e nel gate full-model.
+- [x] Nodo di qualifica dei contesti lunghi. Gli inventari con chunk 4.096 e profilo Q4FIT2 completano a freddo 128K e 256K con firme uguali ai riferimenti. Registrati tempi, H2D e picco VRAM. Gate Q8_0 separato. Per attribuire un effetto al solo chunk a 256K occorre un controllo contemporaneo con chunk 2.048. [Dati e limiti](mamba-ssd-hardware-adaptive.md#contesti-lunghi-e-pagine-fredde).
 
 ## M8 — Teste Mamba SSD per il prefill fino a +512 e +1024
 
@@ -247,13 +256,13 @@ Lo screening precedente usa 2.049 token di input e 64 generati con la stessa quo
 
 Replay esistente su 16 sequenze. Il modello è addestrato fino a +120. I valori successivi applicano la persistenza della coda +81…120 come controllo. [Replay degli orizzonti](mamba-ssd-orizzonti-20261224.md) · [Metodo di estensione](mamba-ssd-reuse.md#estensione-osservata-oltre-la-coda-addestrata).
 
-- [ ] Confrontare persistenza della coda, decadimento verso lo storico classico e fine dell'intervento a +120. Verificare se il segnale oltre +120 evita attese a pari capacità e banda.
+- [x] Confronto offline oltre +120 completato su 24 frontiere riservate. Persistenza, decadimento e ritorno allo storico sono meno efficaci della +1024 sui miss dei candidati nella coda. La misura delle attese evitate a parità di budget resta distinta. [Risultati](mamba-ssd-hardware-adaptive.md#persistenza-oltre-120).
 - [ ] Raccogliere route long-context e tool multistep con un partizionamento che tenga intere sessioni e documenti fuori dal training. Annotare distribuzioni di prefill, decode e append e condizioni di cold start rappresentate nella validazione.
 - [x] Addestrate e integrate le teste di presenza fino a +512 e +1024 con embedding Qwen4 congelati e proiezioni lineari addestrabili. Checkpoint e loader allineati tra i rami. [Training e integrazione](mamba-ssd-followup.md).
 - [x] Proiezione condivisa e separata confrontate a tre seed. Parametri 497.840 e 399.536 per le due teste. Mantengo i checkpoint separati nei confronti live. [Ablation](mamba-ssd-plan-experiments-20261227.md#proiezione-condivisa-o-separata).
 - [x] Addestrata e valutata offline la testa per tempo al primo uso con censura a destra. Scartata per log-loss peggiore delle teste di presenza a quota di dati uguale. [Risultati](mamba-ssd-plan-experiments-20261227.md#testa-censurata-per-il-prossimo-utilizzo).
 - [x] Confrontate le due teste sui primi 512 token e +1024 contro coda +512 nelle tre fasce successive. Recall a 32/64/90, miss a due quote e copie inutilizzate a quattro slot per layer. [Risultati](mamba-ssd-plan-experiments-20261227.md#finestra-utile-delle-teste-addestrate).
-- [ ] Calibrare la scadenza con tempi di trasferimento reali per tier.
+- [x] Tempi di servizio isolati misurati per letture a freddo, page cache e RAM, più H2D con sette profondità di coda. Replay di prossimo uso tarato e verificato in due ipotesi di sovrapposizione. La promozione richiede ancora l'attesa osservata dal vivo per singola copia. [Contatori e replay](mamba-ssd-hardware-adaptive.md#trasferimenti-e-prossimo-uso).
 - [ ] Includere il primo prefill a freddo, blocchi successivi e append da tool. Verificare che i token futuri provengano interamente dal prompt già ricevuto e che le route future siano usate solo come etichette. Tenere interi documenti e sessioni separati fra train, validazione e test.
 - [x] Trace e checkpoint coordinati fra i rami. Loader congelato, lookup e confronto numerico qualificati su documenti di test. Le opzioni sono sperimentali nei profili. [Qualifica delle teste](mamba-ssd-live-qualification.md).
 - [x] Confrontate offline le finestre 120, 160, 192, 256, 384, 512, 640, 768 e 1.024. [Tutte le fasce e due quote](mamba-ssd-plan-experiments-20261227.md#finestra-utile-delle-teste-addestrate).
@@ -266,7 +275,7 @@ Nel benchmark testuale il worker riporta dieci esecuzioni per 43,7 ms complessiv
 
 - [ ] Marcare acquisizione della frontiera confermata, invio a Mamba, attività GPU, ritorno del risultato, pubblicazione e primo consumo. Tracciare copy engine, stream CUDA e pause della GPU del modello.
 - [ ] Confrontare l'avvio subito dopo la conferma della frontiera, in parallelo con embedding/PLE e primi layer, e prima della verifica successiva quando esistono input validi. In prefill includere l'avvio a partire dai token noti. Misurare i layer coperti e le scadenze mancate.
-- [ ] Provare aggiornamenti ogni 2, 4, 8, 16 e 32 token e aggiornamento adattivo alla divergenza del routing, all'append tool e al cambio di fase. Usare anche una modalità a cadenza fissa per confrontare gli stessi input. Tenere traccia delle previsioni scadute e sostituite.
+- [x] Cadenze 2, 4, 8, 16, 32 e automatica provate su codice, prosa e task multistep. Il percorso automatico anticipa dopo una perdita di sovrapposizione tra route confermate, con reset al prompt e al rewind. I profili conservano gli stessi output. Il minimo globale per fase richiede ulteriori repliche. [Cadenza](mamba-ssd-hardware-adaptive.md#adattamento-della-cadenza).
 - [ ] Profilare blocchi SSD, proiezione della storia, testa orizzonti, calibrazione/riduzione, uscite e IPC. Misurare peso dei parametri, allocazioni, riserva CUDA Graph, picco dell'intero processo e costo di avvio con worker freddo. [Tempi di inizializzazione, lookup, H2D, grafo e D2H](mamba-ssd-plan-experiments-20261227.md#profilo-isolato-di-mamba-ssd-l-su-gpu) misurati con parità della previsione. Registra 442 MiB fra inizializzazione di SSD-L e due grafi delle teste.
 - [x] Il costo isolato del socket è 0,182 ms in decode e 0,101–0,113 ms in prefill. Il grafo CUDA dura 1,86–2,35 ms. Concentro questa iterazione su quando il risultato viene pubblicato e su quali copie anticipa. [Profilo e motivazione](mamba-ssd-plan-experiments-20261227.md#profilo-isolato-di-mamba-ssd-l-su-gpu).
 - [ ] Confrontare la cadenza ottima in testo, tool call, prefill breve e lungo. Accettare un aumento di frequenza quando migliora il tempo effettivo con contesa e VRAM misurate.
@@ -283,8 +292,12 @@ Nel benchmark testuale il worker riporta dieci esecuzioni per 43,7 ms complessiv
 ### Controlli per la promozione di modifiche al motore
 
 - [x] Sul candidato della matrice breve passano `test-memory-policy-contracts`, `test-memory-policy-matrix`, `test-qwen4-reclaim-plan`, `test-qwen-image-cache-budget`, `test-qwen4-reuse-gap`, i test server e il gate Qwen4 Q8_0 CUDA con caso sparse. I primi sono controlli CPU. Per gli altri backend il candidato è `NOT_VERIFIED_ON_HARDWARE`. [Compilazione e contratti](../../../.test-tmp/q4-plan-urnynefh/build-stage-profile.log) · [CUDA](../../../.test-tmp/q4-plan-urnynefh/gate.log).
-- [ ] Scegliere il dispatch per fase e disponibilità di memoria sulla base delle repliche. Registrare guadagni, regressioni, intervalli di effetto, condizioni operative e motivi per tenere o scartare il candidato.
-- [ ] Registrare revisioni, fixture, comandi, hash, dati grezzi, decisione e artefatti da conservare. Usare scratch dedicato per prova, controllare lo spazio su WSL e sul volume Windows prima di scritture grandi e rimuovere i duplicati e i checkpoint effimeri quando l'evidenza è stata acquisita. Verificare la pulizia.
+- [x] Gate di residenza prima dell'apertura di Mamba e a prefill concluso. Politica per modelli tiered sulla mappa fisica e sulle proiezioni mancanti. Q4FIT2 e cadenza automatica restano in opt-in dopo la regressione sui tool. Le prove su memoria unificata restano hardware da qualificare. [Esito](mamba-ssd-hardware-adaptive.md).
+- [x] Revisione, comandi, hash e misure dei test Q4FIT2 archiviati nel rapporto. Scratch dedicato, verifica spazio WSL e Windows e rimozione dei binari e oggetti intermedi. Restano dati e sorgenti delle sonde. [Chiusura](mamba-ssd-hardware-adaptive.md#riproducibilita-e-chiusura).
+
+### Esito della revisione del 28 dicembre 2026
+
+Il ciclo Q4FIT2 è completo per i profili eseguiti. Le attività di ricerca ancora aperte hanno criteri distinti. I minuti esposti per singola vittima e le copie in volo richiedono attribuzione dai due stream nel motore. In concorrenza manca la recall condizionata per le triplette parziali. La larghezza oltre due e il campionamento stocastico richiedono qualifica separata di snapshot e RNG. La granularità di coda e il valore degli orizzonti restano da isolare per tier dal vivo. I risultati positivi del replay e delle sonde isolate sono registrati con la loro scala, mentre i profili con regressioni misurate restano opt-in. [Evidenza e decisioni](mamba-ssd-hardware-adaptive.md).
 
 ## Registro avanzamenti e scheda per ogni prova
 

@@ -104,6 +104,7 @@ int ds4_gpu_qwen4_kv_alloc(ds4_gpu_tensor **key, ds4_gpu_tensor **value,
 int ds4_gpu_qwen4_kv_truncate(const ds4_gpu_tensor *key, unsigned rows);
 int ds4_gpu_qwen4_kv_prefetch(const ds4_gpu_tensor *key, unsigned position, unsigned tokens);
 /* Metadata snapshot: call under the engine's inference serialization guard. */
+bool ds4_gpu_qwen4_streams_experts(const void *active_model_map);
 int ds4_gpu_qwen4_tier_stats_get(ds4_gpu_qwen4_tier_stats *out);
 int ds4_gpu_qwen4_layer_stats_get(ds4_gpu_qwen4_layer_cache_stats *out,
                                   uint32_t max_layers, uint32_t *out_count);

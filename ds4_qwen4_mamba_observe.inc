@@ -65,6 +65,9 @@ typedef struct {
     bool reuse_enabled, reuse_valid, reuse_after_embedding;
     bool reuse_after_batch, reuse_tail;
     unsigned submitted_position, reuse_origin, decode_stride;
+    unsigned route_overlap_samples, rapid_refresh_until;
+    float route_overlap;
+    bool adaptive_stride;
     uint64_t history_epoch;
     float *reuse;
     float *prefill_scores;
@@ -73,6 +76,7 @@ typedef struct {
     q4_prefix_mode prefix_mode;
     q4_prefix_state prefix_state[2];
     q4_prefix_fit fit;
+    q4_prefix_feedback fit_feedback[2][3];
     float draft_prob, draft_gap;
     bool target_tail, first_feature;
     bool prefix_chain_ready, prefix_trace;
@@ -99,6 +103,7 @@ static void qwen4_mamba_reset(qwen4_mamba_observer *mamba) {
     mamba->capture_rows = 0;
     mamba->ranked = mamba->current = mamba->reuse_valid = false;
     mamba->submitted_position = UINT32_MAX;
+    mamba->route_overlap_samples = mamba->rapid_refresh_until = 0;
     mamba->submitted_prefill = false;
     mamba->prefill_origin = UINT32_MAX;
     mamba->deferred_prompt = NULL;
@@ -219,7 +224,10 @@ static qwen4_mamba_observer *qwen4_mamba_open(const char *path) {
         }
         mamba->decode_stride = 16;
         const char *stride = getenv("DS4_QWEN4_MAMBA_DECODE_STRIDE");
-        if (stride && *stride) {
+        if (stride && !strcmp(stride, "auto")) {
+            mamba->adaptive_stride = true;
+            mamba->decode_stride = 8;
+        } else if (stride && *stride) {
             char *end = NULL;
             const unsigned long value = strtoul(stride, &end, 10);
             if (*stride != '-' && end != stride && !*end && value <= 120)
@@ -233,7 +241,7 @@ static qwen4_mamba_observer *qwen4_mamba_open(const char *path) {
             if (mamba->prefix && mamba->prefix_work) {
                 if (mode >= Q4_PREFIX_FIT &&
                     !q4_prefix_read(getenv("DS4_QWEN4_MTP_FIT_PATH"), &mamba->fit)) {
-                    fprintf(stderr, "ds4: invalid Q4FIT1 profile, prefix controller disabled\n");
+                    fprintf(stderr, "ds4: invalid Q4FIT profile, prefix controller disabled\n");
                 } else {
                     mamba->prefix_mode = mode;
                 }
@@ -299,6 +307,32 @@ static void qwen4_mamba_layer(qwen4_mamba_observer *mamba, const ds4_gpu_tensor 
                                                  (rows - mamba->capture_rows) * row_bytes, step);
 }
 
+/* Observe only committed routes. A short cadence after a change is bounded
+ * and leaves the normal no-wait submission rules in charge. */
+static void qwen4_mamba_observe_overlap(qwen4_mamba_observer *mamba, uint32_t pos) {
+    if (!pos || mamba->route_position[(pos-1) % Q4_HINT_HISTORY] != pos-1) return;
+    const uint8_t *current = mamba->history[pos % Q4_HINT_HISTORY];
+    const uint8_t *previous = mamba->history[(pos-1) % Q4_HINT_HISTORY];
+    unsigned common = 0;
+    for (unsigned l = 0; l < 40; ++l) {
+        uint64_t active[4] = {0};
+        for (unsigned k = 0; k < 8; ++k) {
+            unsigned id = previous[l*8 + k];
+            active[id/64] |= UINT64_C(1) << (id % 64);
+        }
+        for (unsigned k = 0; k < 8; ++k) {
+            unsigned id = current[l*8 + k];
+            common += (unsigned)((active[id/64] >> (id % 64)) & 1);
+        }
+    }
+    const float overlap = (float)common / Q4_HINT_ROUTES;
+    if (mamba->route_overlap_samples >= 4 && overlap + 0.08f < mamba->route_overlap)
+        mamba->rapid_refresh_until = pos + 4u;
+    if (!mamba->route_overlap_samples) mamba->route_overlap = overlap;
+    else mamba->route_overlap += 0.125f * (overlap - mamba->route_overlap);
+    if (mamba->route_overlap_samples < 4) mamba->route_overlap_samples++;
+}
+
 static void qwen4_mamba_commit(qwen4_mamba_observer *mamba, uint32_t start,
         const int *tokens, unsigned total_rows, unsigned accepted_rows, bool prefill) {
     if (!mamba) return;
@@ -343,6 +377,8 @@ static void qwen4_mamba_commit(qwen4_mamba_observer *mamba, uint32_t start,
         }
         mamba->route_position[slot] = valid ? pos : UINT32_MAX;
         mamba->route_token[slot] = tokens[index];
+        if (!prefill && valid && mamba->adaptive_stride)
+            qwen4_mamba_observe_overlap(mamba, pos);
         if (prefill && valid && mamba->prefill_trace) {
             const uint32_t header[] = {pos, (uint32_t)tokens[index]};
             FILE *trace = mamba->prefill_trace;
@@ -710,11 +746,13 @@ static void qwen4_mamba_decode_begin(qwen4_mamba_observer *mamba, const ds4_mode
     mamba->capture_rows = rows;
     mamba->capture_failed = false;
     qwen4_mamba_poll(mamba, 0);
-    if (mamba->decode_stride &&
+    const unsigned stride = pos <= mamba->rapid_refresh_until && mamba->adaptive_stride ?
+                            4u : mamba->decode_stride;
+    if (stride &&
         (mamba->submitted_position == UINT32_MAX ||
          (mamba->prefix_mode && mamba->submitted_prefill) ||
          (mamba->classic_prefill && mamba->submitted_prefill) ||
-         pos >= mamba->submitted_position + mamba->decode_stride))
+         pos >= mamba->submitted_position + stride))
         qwen4_mamba_select(mamba, model, weights, NULL, pos, rows, false, tokens[0]);
 }
 

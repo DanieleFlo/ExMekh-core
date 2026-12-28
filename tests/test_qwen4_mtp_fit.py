@@ -9,6 +9,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import fit_qwen4_mtp_prefix as fit
+import fit_qwen4_mtp_hardware as hardware
 
 
 CONTROLLER = r"""
@@ -17,12 +18,14 @@ CONTROLLER = r"""
 int main(int argc, char **argv) {
     q4_prefix_fit f = {0};
     assert(argc == 3 && q4_prefix_read(argv[1], &f) && !q4_prefix_read(argv[2], &f));
+    const q4_prefix_feedback feedback[3] = {0};
     q4_prefix_trial t = {0};
     unsigned tool;
     while (scanf("%u %u %u", &tool, &t.age, &t.limit) == 3) {
         assert(scanf("%lf%lf%lf%lf",&t.prob,&t.gap,&t.x[0][1],&t.x[1][1]) == 4);
         for (int j=0; j<3; ++j) assert(scanf("%lf%lf%lf",&t.h2d[j],&t.file[j],&t.overlap[j]) == 3);
-        unsigned choice = q4_prefix_fitted(&f, tool, &t);
+        unsigned choice = f.hardware ? q4_prefix_hardware(&f, feedback, tool, &t) :
+                                       q4_prefix_fitted(&f, tool, &t);
         printf("%u\n",choice);
     }
 }
@@ -74,11 +77,11 @@ class PrefixFit(unittest.TestCase):
         with self.assertRaises(ValueError):
             fit.fit(x, [1]*100, True, 4)
 
-    def test_controller_parity(self):
+    def assert_controller_parity(self, name, decide):
         # The profile is frozen before the HTTP test. Replay both tool and
         # unconstrained decisions with the same coefficients as the C runtime.
         root = Path(__file__).resolve().parents[1]
-        profile = root / "docs/performance/qwen4-35b/mamba-ssd-mtp-model.fit"
+        profile = root / "docs/performance/qwen4-35b" / name
         lines = profile.read_text().splitlines()
         margin = float(lines[0].split()[1])
         models = [np.array([float(x) for x in line.split()]) for line in lines[1:]]
@@ -94,17 +97,23 @@ class PrefixFit(unittest.TestCase):
             for j in range(3):
                 fields.extend((r["copy"][j], r["file"][j], r["overlap"][j]))
             data.append(" ".join(map(str, fields)))
-            expected.append(fit.decide(r, models, margin))
+            expected.append(decide(r, models, margin))
         self.assertEqual(set(expected), {0, 1, 2})
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             bad = directory / "invalid.fit"
-            bad.write_text("Q4FIT1 0.1 0 0 nan")
+            bad.write_text(f"{lines[0].split()[0]} 0.1 0 0 nan")
             exe = directory / "controller"
             subprocess.run(["cc", "-std=c99", "-I", str(root), "-x", "c", "-", "-lm", "-o", str(exe)],
                            input=CONTROLLER, text=True, check=True)
             out = subprocess.check_output([str(exe), str(profile), str(bad)], input="\n".join(data), text=True)
         self.assertEqual(list(map(int, out.split())), expected)
+
+    def test_controller_parity(self):
+        self.assert_controller_parity("mamba-ssd-mtp-model.fit", fit.decide)
+
+    def test_hardware_controller_parity(self):
+        self.assert_controller_parity("mamba-ssd-hardware-model.fit", hardware.choice)
 
     def test_calibration_requires_common_draft(self):
         keys = [(0, i, 123) for i in range(20)]

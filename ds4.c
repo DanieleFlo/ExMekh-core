@@ -81049,7 +81049,10 @@ static int qwen4_prefix_prepare(ds4_session *s, bool constrained, int cap,
         !ds4_gpu_qwen4_tier_stats_get(&stages->before)) return 2;
     q4_prefix_choose(&obs->prefix_state[constrained], obs->prefix_mode, t, obs->prefix_margin);
     if (obs->prefix_mode >= Q4_PREFIX_FIT) {
-        q4_prefix_fitted(&obs->fit, constrained, t);
+        if (obs->fit.hardware)
+            q4_prefix_hardware(&obs->fit, obs->fit_feedback[constrained], constrained, t);
+        else
+            q4_prefix_fitted(&obs->fit, constrained, t);
         if (!t->chosen && obs->prefix_mode == Q4_PREFIX_TAIL) obs->target_tail = true;
     }
     stages->choice_ms = (now_sec() - start) * 1000;
@@ -81087,6 +81090,21 @@ static void qwen4_prefix_finish(ds4_session *s, bool constrained, int confirmed,
     const ds4_gpu_qwen4_tier_stats *before = &stages->before;
     const double wait = (after.ssd_wait_seconds - before->ssd_wait_seconds) * 1000;
     q4_prefix_learn(&obs->prefix_state[constrained], obs->prefix_mode, t, confirmed, ms, wait);
+    if (obs->prefix_mode == Q4_PREFIX_FIT && obs->fit.hardware) {
+        double copy = 0, file = 0;
+        for (unsigned k = 0; k <= t->chosen; ++k) {
+            copy += t->h2d[k];
+            file += t->file[k];
+        }
+        q4_prefix_feedback *feedback = &obs->fit_feedback[constrained][t->chosen];
+        /* The prediction includes the last correction. Add it back to the
+         * observation before changing the underlying residual estimate. */
+        const double correction = feedback->residual_ms * feedback->samples /
+                                  (feedback->samples + 32.0);
+        if (after.expert_h2d_bytes >= before->expert_h2d_bytes && after.ssd_bytes >= before->ssd_bytes)
+            q4_prefix_feedback_update(feedback, ms + correction, t->ms[t->chosen], copy, file,
+                after.expert_h2d_bytes - before->expert_h2d_bytes, after.ssd_bytes - before->ssd_bytes);
+    }
     if (!obs->prefix_trace) return;
     fprintf(stderr, "ds4: MTP prefix tool=%d pos=%u age=%u cap=%u k=%u probe=%d confirmed=%d "
             "token=%d draft=%d prob=%.8g gap=%.8g recent=%.7g,%.7g target_ms=%.3f "
@@ -82589,7 +82607,13 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             ? getenv("DS4_QWEN4_MAMBA_PACK") : NULL;
         const bool mamba_prefetch = getenv("DS4_CUDA_NO_DIRECT_IO") &&
             ds4_env_flag_enabled("DS4_QWEN4_MAMBA_READAHEAD", 0);
-        if (mamba_pack && *mamba_pack && start < prompt->len && !s->sync_image_count &&
+        const bool mamba_streamed = mamba_pack && *mamba_pack &&
+            ds4_gpu_qwen4_streams_experts(e->model.map);
+        if (!mamba_streamed && s->qwen4_graph.mamba) {
+            qwen4_mamba_free(s->qwen4_graph.mamba);
+            s->qwen4_graph.mamba = NULL;
+        }
+        if (mamba_streamed && start < prompt->len && !s->sync_image_count &&
             !s->qwen4_graph.mamba) {
             s->qwen4_graph.mamba = qwen4_mamba_open(mamba_pack);
             if (!s->qwen4_graph.mamba) {
@@ -82598,6 +82622,8 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             }
         }
         qwen4_mamba_observer *mamba = s->sync_image_count ? NULL : s->qwen4_graph.mamba;
+        if (mamba && mamba->adaptive_stride && start < prompt->len)
+            mamba->rapid_refresh_until = mamba->route_overlap_samples = 0;
         if (mamba && mamba->prefix_mode && start < prompt->len) {
             if (mamba->target_tail) qwen4_mamba_reset(mamba);
             mamba->first_feature = false;
@@ -82694,6 +82720,12 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             snprintf(err, errlen, "Qwen3.8 decode cache preparation failed");
             return 1;
         }
+#if defined(__linux__)
+        if (s->qwen4_graph.mamba && !ds4_gpu_qwen4_streams_experts(e->model.map)) {
+            qwen4_mamba_free(s->qwen4_graph.mamba);
+            s->qwen4_graph.mamba = NULL;
+        }
+#endif
 #endif
         s->checkpoint_valid = true;
         s->mtp_draft_valid = false;

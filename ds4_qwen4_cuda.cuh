@@ -985,6 +985,21 @@ public:
             by_gate[layers[l].gate] = l;
         }
     }
+    bool fully_resident(const std::unordered_map<uint64_t, size_t> &resident) const {
+        if (descs.empty()) return false;
+        size_t count = 0;
+        for (const auto &d : descs) count += 3u * d.experts;
+        if (resident.size() < count) return false;
+        for (const auto &d : descs) {
+            if (!d.gu_bytes || !d.down_bytes || !d.experts) return false;
+            for (unsigned e = 0; e < d.experts; ++e) {
+                if (!resident.count(d.gate + e * d.gu_bytes) ||
+                    !resident.count(d.up + e * d.gu_bytes) ||
+                    !resident.count(d.down + e * d.down_bytes)) return false;
+            }
+        }
+        return true;
+    }
     unsigned layer_for_offset(uint64_t off) {
         if (descs.empty()) return UINT_MAX;
         if (last_layer < descs.size() && contains(descs[last_layer], off)) return last_layer;
@@ -2628,6 +2643,14 @@ static int expert_cache_get(const void *map, uint64_t off, uint64_t bytes,
 
 #include "ds4_qwen4_reuse.cuh"
 } // namespace qwen4_cuda
+
+/* Call at request frontiers under the inference guard. Tiered allocation is
+ * independent of whether the GPU shares physical memory with the CPU. */
+extern "C" bool ds4_gpu_qwen4_streams_experts(const void *map) {
+    using namespace qwen4_cuda;
+    return tiered_cache(map) && !expert_layers.empty() &&
+           !expert_layers.fully_resident(expert_slot_by_offset);
+}
 
 /* Read only the host slot indices. Cost is a forecast, never a cache reservation.
  * There are three consecutive 40 x 256 planes of per-row inclusion probabilities. */

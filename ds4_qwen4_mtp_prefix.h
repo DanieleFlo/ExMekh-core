@@ -59,18 +59,28 @@ static inline double q4_prefix_clip(double x, double lo, double hi) {
  * separate, independently timed target-only reference. */
 typedef struct {
     double margin;
-    double accept[2][9], cost[4][7];
+    double accept[2][9], cost[6][7];
+    double copy_ref[3], file_ref[3];
+    bool hardware;
 } q4_prefix_fit;
 
 static inline bool q4_prefix_read(const char *path, q4_prefix_fit *fit) {
     FILE *f = path && *path ? fopen(path, "r") : NULL;
     if (!f) return false;
     q4_prefix_fit tmp = {0};
-    bool ok = fscanf(f, "Q4FIT1 %lf", &tmp.margin) == 1 && tmp.margin >= 0 && tmp.margin <= 1;
-    for (unsigned i = 0; ok && i < 6; ++i) {
+    char magic[8] = {0};
+    bool ok = fscanf(f, "%7s %lf", magic, &tmp.margin) == 2 && tmp.margin >= 0 && tmp.margin <= 1;
+    tmp.hardware = !strcmp(magic, "Q4FIT2");
+    ok = ok && (tmp.hardware || !strcmp(magic, "Q4FIT1"));
+    for (unsigned i = 0; ok && i < (tmp.hardware ? 8u : 6u); ++i) {
         double *p = i < 2 ? tmp.accept[i] : tmp.cost[i-2];
         for (unsigned j = 0; ok && j < (i < 2 ? 9u : 7u); ++j)
             ok = fscanf(f, "%lf", &p[j]) == 1 && isfinite(p[j]) && fabs(p[j]) <= 1e6;
+    }
+    for (unsigned i = 0; ok && tmp.hardware && i < 3; ++i) {
+        ok = fscanf(f, "%lf %lf", &tmp.copy_ref[i], &tmp.file_ref[i]) == 2 &&
+             isfinite(tmp.copy_ref[i]) && isfinite(tmp.file_ref[i]) &&
+             tmp.copy_ref[i] > 0 && tmp.file_ref[i] >= 0;
     }
     char extra;
     ok = ok && fscanf(f, " %c", &extra) == EOF && !ferror(f);
@@ -114,6 +124,81 @@ static inline unsigned q4_prefix_fitted(const q4_prefix_fit *fit, bool tool, q4_
         survival *= t->q[i];
         n += survival;
         prev = next;
+    }
+    return t->chosen = t->limit;
+}
+
+/* An exposed cost correction from observed cycles. Learn after a completed
+ * verification, so the current choice never sees its own service time. */
+typedef struct {
+    double copy_ratio, file_ratio, residual_ms;
+    unsigned samples, copy_samples, file_samples;
+} q4_prefix_feedback;
+
+static inline double q4_prefix_scale(double observed, unsigned count, double reference) {
+    if (!count || !(reference > 0)) return 1;
+    const double weight = (double)count / (count + 16.0);
+    return 1 + weight * (q4_prefix_clip(observed/reference, 0.25, 4) - 1);
+}
+
+static inline void q4_prefix_feedback_update(q4_prefix_feedback *f, double ms, double estimate,
+                                             double predicted_copy, double predicted_file,
+                                             double actual_copy, double actual_file) {
+    if (!isfinite(ms) || !isfinite(estimate) || !(ms > 0) || !(estimate > 0)) return;
+    const double a = 0.125;
+    const double error = q4_prefix_clip(ms-estimate, -estimate/2, estimate/2);
+    f->residual_ms += (f->samples ? a : 1) * (error-f->residual_ms);
+    if (f->samples < 256) f->samples++;
+    if (predicted_copy > 0) {
+        const double ratio = q4_prefix_clip(actual_copy/predicted_copy, 0, 4);
+        f->copy_ratio += (f->copy_samples ? a : 1) * (ratio-f->copy_ratio);
+        if (f->copy_samples < 256) f->copy_samples++;
+    }
+    if (predicted_file > 0) {
+        const double ratio = q4_prefix_clip(actual_file/predicted_file, 0, 4);
+        f->file_ratio += (f->file_samples ? a : 1) * (ratio-f->file_ratio);
+        if (f->file_samples < 256) f->file_samples++;
+    }
+}
+
+static inline double q4_prefix_hw_latency(const q4_prefix_fit *fit, unsigned k,
+        const q4_prefix_feedback *f, double x[7]) {
+    const unsigned width = k > 2 ? 0 : k;
+    x[2] *= q4_prefix_scale(f->copy_ratio, f->copy_samples, fit->copy_ref[width]);
+    x[3] *= q4_prefix_scale(f->file_ratio, f->file_samples, fit->file_ref[width]);
+    const double model_ms = q4_prefix_dot(x, fit->cost[k], 7);
+    return model_ms + f->residual_ms * f->samples / (f->samples + 32.0);
+}
+
+static inline unsigned q4_prefix_hardware(const q4_prefix_fit *fit, const q4_prefix_feedback f[3],
+                                           bool tool, q4_prefix_trial *t) {
+    double h = 0, disk = 0, a_ms[3] = {0};
+    for (unsigned k = 0; k <= t->limit; ++k) {
+        h += t->h2d[k] / 1e9;
+        disk += t->file[k] / 1e9;
+        double x[] = {1, tool, h, disk, t->overlap[k]/320, t->age/32.0, t->prob};
+        t->ms[k] = q4_prefix_hw_latency(fit, k, &f[k], x);
+        /* Actual ordinary cycles after acceptance have their own fitted
+         * cost. Their forecast uses bytes incremental to earlier rows. */
+        double ordinary[] = {1, tool, t->h2d[k]/1e9, t->file[k]/1e9,
+                             t->overlap[k]/320, t->age/32.0, t->prob};
+        a_ms[k] = q4_prefix_hw_latency(fit, 3+k, &f[0], ordinary);
+        if (k) {
+            const double a[] = {1, t->prob, fmin(10, t->gap)/10, tool, t->age/32.0,
+                    t->overlap[k]/320, t->h2d[k]/1e9, t->file[k]/1e9, t->x[k-1][1]};
+            const double z = q4_prefix_dot(a, fit->accept[k-1], 9);
+            t->q[k-1] = 1 / (1 + exp(-q4_prefix_clip(z, -12, 12)));
+        }
+    }
+    t->target_ms = a_ms[0];
+    double prev = fmin(t->target_ms, t->ms[0]), survival = 1;
+    if (!(prev > 0)) return t->chosen = 0;
+    for (unsigned i = 0; i < t->limit; ++i) {
+        if (!(a_ms[i+1] > 0) || !(t->ms[i+1] > 0)) return t->chosen = i;
+        t->threshold[i] = ((1 + fit->margin)*t->ms[i+1] - prev) / (survival*a_ms[i+1]);
+        if (!(t->q[i] > t->threshold[i])) return t->chosen = i;
+        survival *= t->q[i];
+        prev = (1 + fit->margin)*t->ms[i+1];
     }
     return t->chosen = t->limit;
 }

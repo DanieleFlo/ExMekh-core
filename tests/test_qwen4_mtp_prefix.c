@@ -2,7 +2,33 @@
 #include <assert.h>
 #include <stdio.h>
 
+
+static void test_hardware_feedback(void) {
+    q4_prefix_fit f = {.hardware=true, .copy_ref={1,1,1}, .file_ref={1,1,1},
+                      .cost={{110}, {150}, {190}, {100}, {30}, {45}}};
+    q4_prefix_trial t = {.limit=2,.prob=.9,.h2d={1e8,2e8,2e8}};
+    q4_prefix_feedback observed[3] = {0};
+    f.accept[0][1] = 4;
+    f.accept[1][1] = 4;
+    /* Even certain acceptance cannot repay the first extension when
+     * the target's next row is cheap. */
+    assert(q4_prefix_hardware(&f, observed, false, &t) == 0);
+    f.cost[4][0] = 80;
+    f.cost[5][0] = 80;
+    f.cost[1][2] = 80;
+    assert(q4_prefix_hardware(&f, observed, false, &t) == 2);
+    for (unsigned i = 0; i < 100; ++i)
+        q4_prefix_feedback_update(&observed[1], 350, 200, 3e8, 2e8, 1.2e9, 6e8);
+    assert(q4_prefix_hardware(&f, observed, false, &t) == 0);
+    assert(q4_prefix_scale(0, 0, 1) == 1);
+    assert(q4_prefix_scale(0, 32, 1) < 1);
+    assert(q4_prefix_scale(8, 32, 1) <= 4);
+    q4_prefix_feedback_update(&observed[0], NAN, 10, 0, 0, 0, 0);
+    assert(observed[0].samples == 0);
+}
+
 int main(void) {
+    test_hardware_feedback();
     assert(!q4_prefix_parse(NULL) && !q4_prefix_parse("unknown"));
     assert(q4_prefix_parse("beta") == Q4_PREFIX_BETA);
     assert(q4_prefix_parse("logistic") == Q4_PREFIX_LOGISTIC);
