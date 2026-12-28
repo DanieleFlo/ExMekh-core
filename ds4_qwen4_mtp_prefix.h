@@ -4,16 +4,24 @@
 #ifndef DS4_QWEN4_MTP_PREFIX_H
 #define DS4_QWEN4_MTP_PREFIX_H
 #include <math.h>
+#include <stdio.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
-typedef enum { Q4_PREFIX_OFF, Q4_PREFIX_BETA, Q4_PREFIX_LOGISTIC, Q4_PREFIX_GUARDED } q4_prefix_mode;
+typedef enum { Q4_PREFIX_OFF, Q4_PREFIX_BETA, Q4_PREFIX_LOGISTIC, Q4_PREFIX_GUARDED,
+               Q4_PREFIX_COLLECT0, Q4_PREFIX_COLLECT1, Q4_PREFIX_COLLECT2,
+               Q4_PREFIX_FIT, Q4_PREFIX_TAIL } q4_prefix_mode;
 
 static inline q4_prefix_mode q4_prefix_parse(const char *v) {
     if (v && !strcmp(v, "beta")) return Q4_PREFIX_BETA;
     if (v && !strcmp(v, "logistic")) return Q4_PREFIX_LOGISTIC;
     if (v && !strcmp(v, "guarded")) return Q4_PREFIX_GUARDED;
+    if (v && !strcmp(v, "collect0")) return Q4_PREFIX_COLLECT0;
+    if (v && !strcmp(v, "collect1")) return Q4_PREFIX_COLLECT1;
+    if (v && !strcmp(v, "collect2")) return Q4_PREFIX_COLLECT2;
+    if (v && !strcmp(v, "fit")) return Q4_PREFIX_FIT;
+    if (v && !strcmp(v, "tail")) return Q4_PREFIX_TAIL;
     return Q4_PREFIX_OFF;
 }
 
@@ -36,12 +44,78 @@ typedef struct {
 typedef struct {
     double h2d[3], file[3], overlap[3]; /* marginal bytes and expected last-route overlap */
     double x[2][5], q[2], threshold[2], ms[3];
+    double prob, gap, target_ms;
+    int token, draft;
     unsigned age, limit, chosen;
     bool probe, observed_first, first_matched;
 } q4_prefix_trial;
 
 static inline double q4_prefix_clip(double x, double lo, double hi) {
     return x < lo ? lo : x > hi ? hi : x;
+}
+
+/* Offline calibration. Width costs are whole-cycle milliseconds, including
+ * overlap, rollback and preparation of the NEXT draft. The last row is a
+ * separate, independently timed target-only reference. */
+typedef struct {
+    double margin;
+    double accept[2][9], cost[4][7];
+} q4_prefix_fit;
+
+static inline bool q4_prefix_read(const char *path, q4_prefix_fit *fit) {
+    FILE *f = path && *path ? fopen(path, "r") : NULL;
+    if (!f) return false;
+    q4_prefix_fit tmp = {0};
+    bool ok = fscanf(f, "Q4FIT1 %lf", &tmp.margin) == 1 && tmp.margin >= 0 && tmp.margin <= 1;
+    for (unsigned i = 0; ok && i < 6; ++i) {
+        double *p = i < 2 ? tmp.accept[i] : tmp.cost[i-2];
+        for (unsigned j = 0; ok && j < (i < 2 ? 9u : 7u); ++j)
+            ok = fscanf(f, "%lf", &p[j]) == 1 && isfinite(p[j]) && fabs(p[j]) <= 1e6;
+    }
+    char extra;
+    ok = ok && fscanf(f, " %c", &extra) == EOF && !ferror(f);
+    fclose(f);
+    if (ok) *fit = tmp;
+    return ok;
+}
+
+static inline double q4_prefix_dot(const double *x, const double *w, unsigned n) {
+    double y = 0;
+    for (unsigned j = 0; j < n; ++j) y += x[j] * w[j];
+    return y;
+}
+
+static inline unsigned q4_prefix_fitted(const q4_prefix_fit *fit, bool tool, q4_prefix_trial *t) {
+    double h = 0, f = 0;
+    for (unsigned k = 0; k <= t->limit; ++k) {
+        h += t->h2d[k] / 1e9;
+        f += t->file[k] / 1e9;
+        const double x[] = {1, tool, h, f, t->overlap[k]/320, t->age/32.0, t->prob};
+        t->ms[k] = q4_prefix_dot(x, fit->cost[k], 7);
+        if (!k) {
+            t->target_ms = q4_prefix_dot(x, fit->cost[3], 7);
+            continue;
+        }
+        const double a[] = {1, t->prob, fmin(10, t->gap)/10, tool, t->age/32.0,
+                            t->overlap[k]/320, t->h2d[k]/1e9, t->file[k]/1e9, t->x[k-1][1]};
+        const double z = q4_prefix_dot(a, fit->accept[k-1], 9);
+        t->q[k-1] = 1 / (1 + exp(-q4_prefix_clip(z, -12, 12)));
+    }
+    /* A skip with refresh can cost more than an ordinary forward. Require
+     * the first proposal to beat both references. Never bypass a failed row. */
+    if (!(t->target_ms > 0) || !(t->ms[0] > 0)) return t->chosen = 0;
+    const double base = fmin(t->target_ms, t->ms[0]);
+    double n = 1, survival = 1, prev = base;
+    for (unsigned i = 0; i < t->limit; ++i) {
+        const double next = t->ms[i+1];
+        if (!(next > 0)) return t->chosen = i;
+        t->threshold[i] = ((1 + fit->margin) * next - prev) * n / (prev * survival);
+        if (!(t->q[i] > t->threshold[i])) return t->chosen = i;
+        survival *= t->q[i];
+        n += survival;
+        prev = next;
+    }
+    return t->chosen = t->limit;
 }
 
 /* Learned wall time for this width already includes NextN, missed drafts
@@ -96,6 +170,10 @@ static inline unsigned q4_prefix_choose(const q4_prefix_state *s, q4_prefix_mode
         x[3] = h2d ? t->h2d[i] / h2d : 0;
         x[4] = t->h2d[i] ? t->file[i] / t->h2d[i] : 0;
         t->q[i-1] = q4_prefix_probability(m, mode, x);
+    }
+    if (mode >= Q4_PREFIX_COLLECT0) {
+        const unsigned k = mode - Q4_PREFIX_COLLECT0;
+        return t->chosen = k < t->limit ? k : t->limit;
     }
     if (mode == Q4_PREFIX_GUARDED) {
         /* Start with the one-draft verifier. Sample alternatives only when
@@ -166,7 +244,7 @@ static inline void q4_prefix_learn(q4_prefix_state *s, q4_prefix_mode mode,
     if (t->chosen == 1) s->last_anchor = s->cycles;
     /* A rejected ancestor censors the remaining labels. With one target
      * row, its greedy argmax still labels the already-produced first draft. */
-    const bool shadow = mode == Q4_PREFIX_GUARDED && !t->chosen && t->observed_first;
+    const bool shadow = (mode == Q4_PREFIX_GUARDED || mode >= Q4_PREFIX_COLLECT0) && !t->chosen && t->observed_first;
     for (unsigned i = 0; i < (shadow ? 1u : t->chosen) && i < confirmed; ++i) {
         q4_prefix_accept *m = &s->model[i];
         const double y = shadow ? t->first_matched : confirmed > i + 1;

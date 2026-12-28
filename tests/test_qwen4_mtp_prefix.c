@@ -74,5 +74,21 @@ int main(void) {
     assert(q4_prefix_choose(&s, Q4_PREFIX_GUARDED, &t, 0) == 2);
     t = (q4_prefix_trial){.limit=1};
     assert(q4_prefix_choose(&s, Q4_PREFIX_GUARDED, &t, 0) == 1);
+    q4_prefix_fit f = {.cost={{110}, {150}, {160}, {100}}};
+    t = (q4_prefix_trial){.limit=2,.prob=.8};
+    assert(q4_prefix_parse("fit") == Q4_PREFIX_FIT);
+    assert(!q4_prefix_read(NULL, &f));
+    assert(q4_prefix_fitted(&f, false, &t) == 0); /* equality with A */
+    f.accept[0][1] = 2;
+    assert(q4_prefix_fitted(&f, false, &t) == 2);
+    f.cost[2][2] = 60;
+    t.h2d[2] = 1e9;
+    assert(q4_prefix_fitted(&f, false, &t) == 1);
+    f.margin = 0.3;
+    assert(q4_prefix_fitted(&f, false, &t) == 0);
+    t.limit = 1;
+    f.margin = 0;
+    assert(q4_prefix_fitted(&f, true, &t) == 1);
+    assert(q4_prefix_choose(&s, Q4_PREFIX_COLLECT2, &t, 0) == 1);
     puts("Qwen4 MTP prefix tests passed");
 }

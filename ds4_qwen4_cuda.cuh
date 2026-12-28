@@ -3861,6 +3861,34 @@ __global__ void argmax(int *out, max_pair *scratch, const float *logits, unsigne
     if (!tid) { if (FINISH) *out = best[0].index; else scratch[blockIdx.x] = best[0]; }
 }
 
+/* Auxiliary statistics for a full-vocabulary greedy draft. Leave the
+ * argmax (including its tie rule) untouched and reuse its scalar readback. */
+__global__ void draft_confidence(int *out, const float *logits, unsigned n) {
+    __shared__ float mass[256], runner[256];
+    const unsigned tid = threadIdx.x, winner = (unsigned)out[0];
+    const float top = logits[winner];
+    float sum = 0, second = -INFINITY;
+    for (unsigned i = tid; i < n; i += 256) {
+        const float x = logits[i];
+        sum += expf(x - top);
+        if (i != winner) second = fmaxf(second, x);
+    }
+    mass[tid] = sum;
+    runner[tid] = second;
+    __syncthreads();
+    for (unsigned s = 128; s; s /= 2) {
+        if (tid < s) {
+            mass[tid] += mass[tid+s];
+            runner[tid] = fmaxf(runner[tid], runner[tid+s]);
+        }
+        __syncthreads();
+    }
+    if (!tid) {
+        out[1] = __float_as_int(1.0f / mass[0]);
+        out[2] = __float_as_int(n == 1 ? 0 : top - runner[0]);
+    }
+}
+
 __global__ void vis_patch(float *x, const float *a, const float *b, const float *bias,
         const float *pos, unsigned N, unsigned E) {
     const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -4881,6 +4909,14 @@ extern "C" int ds4_gpu_qwen4_argmax_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *
     if (!N || !tensor(out,4) || !tensor(logits,(uint64_t)N*4) || !tensor(scratch,blocks*sizeof(max_pair))) return 0;
     argmax<false><<<blocks,256,0,cuda_decode_stream()>>>((int *)out->ptr,(max_pair *)scratch->ptr,(const float *)logits->ptr,N);
     argmax<true><<<1,256,0,cuda_decode_stream()>>>((int *)out->ptr,(max_pair *)scratch->ptr,NULL,blocks);
+    return launched();
+}
+
+extern "C" int ds4_gpu_qwen4_draft_confidence_tensor(ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *logits, uint32_t N) {
+    using namespace qwen4_cuda;
+    if (!N || !tensor(out,12) || !tensor(logits,(uint64_t)N*4)) return 0;
+    draft_confidence<<<1,256,0,cuda_decode_stream()>>>((int *)out->ptr,(const float *)logits->ptr,N);
     return launched();
 }
 

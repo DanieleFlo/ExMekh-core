@@ -1,0 +1,156 @@
+{
+  "profile_sha256": "81506cbdbaf05a2e1f6663bc540d995be126bc13558c02410d4c1231369d1f3b",
+  "calibration": [
+    4,
+    5
+  ],
+  "heads": [
+    {
+      "train": 264,
+      "validation": 108,
+      "train_mean": 0.8257575757575758,
+      "validation_mean": 0.7407407407407407,
+      "brier": 0.12420129155897482,
+      "constant_brier": 0.19927175798387917,
+      "without_forecast_brier": 0.12342173915695141
+    },
+    {
+      "train": 105,
+      "validation": 49,
+      "train_mean": 0.6761904761904762,
+      "validation_mean": 0.6938775510204082,
+      "brier": 0.22529608584118285,
+      "constant_brier": 0.21272432782636863,
+      "without_forecast_brier": 0.1984118279982378
+    },
+    {
+      "train": 413,
+      "validation": 156,
+      "train_mean": 104.26282566585958,
+      "validation_mean": 108.92153205128206,
+      "mae_ms": 24.22670773576789,
+      "constant_mae_ms": 27.38124223939902
+    },
+    {
+      "train": 226,
+      "validation": 91,
+      "train_mean": 181.60422123893804,
+      "validation_mean": 182.24019780219777,
+      "mae_ms": 36.31485952194893,
+      "constant_mae_ms": 44.93133822814354
+    },
+    {
+      "train": 137,
+      "validation": 71,
+      "train_mean": 230.6911313868613,
+      "validation_mean": 231.9922394366197,
+      "mae_ms": 49.184080110417774,
+      "constant_mae_ms": 64.89481505088928
+    },
+    {
+      "train": 413,
+      "validation": 156,
+      "train_mean": 100.06549152542372,
+      "validation_mean": 102.79463461538462,
+      "mae_ms": 23.672008141894665,
+      "constant_mae_ms": 25.877929704476312
+    }
+  ],
+  "margin": 0.01,
+  "target_ms": 106.50639285714286,
+  "grid": [
+    {
+      "margin": 0.0,
+      "choices": [
+        32,
+        20,
+        4
+      ],
+      "ms_per_token": 97.84274390243901
+    },
+    {
+      "margin": 0.01,
+      "choices": [
+        32,
+        20,
+        4
+      ],
+      "ms_per_token": 97.84274390243901
+    },
+    {
+      "margin": 0.02,
+      "choices": [
+        33,
+        19,
+        4
+      ],
+      "ms_per_token": 98.35885185185182
+    },
+    {
+      "margin": 0.03,
+      "choices": [
+        34,
+        18,
+        4
+      ],
+      "ms_per_token": 99.05474999999998
+    },
+    {
+      "margin": 0.05,
+      "choices": [
+        41,
+        14,
+        1
+      ],
+      "ms_per_token": 103.78733333333331
+    },
+    {
+      "margin": 0.075,
+      "choices": [
+        49,
+        7,
+        0
+      ],
+      "ms_per_token": 108.2776825396825
+    },
+    {
+      "margin": 0.1,
+      "choices": [
+        56,
+        0,
+        0
+      ],
+      "ms_per_token": 111.92837499999997
+    },
+    {
+      "margin": 0.15,
+      "choices": [
+        56,
+        0,
+        0
+      ],
+      "ms_per_token": 111.92837499999997
+    },
+    {
+      "margin": 0.2,
+      "choices": [
+        56,
+        0,
+        0
+      ],
+      "ms_per_token": 111.92837499999997
+    }
+  ],
+  "signature": "d2f92301a13d39787293671651bf79c6aebecbdfd041c22a4e78aeb01d7a6444",
+  "target_rows": 584,
+  "rows": [
+    569,
+    317,
+    264
+  ],
+  "matched": [
+    569,
+    317,
+    264
+  ]
+}

@@ -175,6 +175,18 @@ Dopo `write_summary`, la sessione ha 1.111 token, il nuovo prompt 1.128 e il pre
 - [ ] Verificare che un aggiornamento della previsione dopo il primo vero stato MTP riduca l’errore di costo a inizio risposta. Confrontare con lo stride già misurato e registrare quante decisioni usano effettivamente una feature NextN. Non attendere il worker sul percorso della verifica.
 - [ ] Ripetere il cambio k=0→1→2→0 con checkpoint e ripristino alla medesima posizione, confini tool, cap residuo 1 e mismatch del parent. Confrontare logits, stato ricorrente, token, sequenza di tool e file finale. Eseguire un confronto senza tracing prima di qualunque promozione.
 
+### M4.2 — Addestramento offline e confronto con Qwen ordinario
+
+[Protocollo e risultati](mamba-ssd-mtp-fit.md). Sospeso B su richiesta. Confrontare A, MTP con Mamba a profondità fissa e la scelta appresa con Mamba.
+
+- [x] Misurare la probabilità e il margine del primo draft senza copiare il vocabolario, confrontare con il riferimento e conservare l’argmax.
+- [x] Raccogliere durate di A, una e due proposte Mamba. Allineare i prefissi, separare documenti di addestramento e validazione, controllare le etichette censurate.
+- [x] Addestrare offline l’accettazione condizionata e il costo in ms. Scegliere il margine su dati separati e bloccare i coefficienti prima delle prove live.
+- [x] Confrontare con il vero target, evitare la seconda proposta se la prima non paga e qualificare il passaggio a Qwen senza avanzamenti NextN inutili.
+- [x] Verificare su codice, prosa e operazioni multistep, controllare tempi, traffico e correttezza, decidere se adottare.
+
+Esito del 28 dicembre 2026. Due ordini completati, parità sulle otto esecuzioni del test, 1150 decisioni di raccolta riprodotte fra C e Python. Profilo esplicito `fit` con margine 1%, tempo decode −5,43% e totale −2,42% rispetto ad A. Il traffico di decode cala rispetto a C ma supera A del 2,71%, il prefill rallenta dell'1,26%. Nessuna promozione di default. La seconda logistica e la stima dei tempi di A richiedono altre osservazioni. [Dati e limiti](mamba-ssd-mtp-fit.md#decisione).
+
 ## M5 — Risoluzione temporale della previsione
 
 Il worker valuta tutti i 120 passi e tutti i 256 esperti per layer, poi usa finestre da otto token. In decode una verifica può consumare una o due righe. Verificare l'allineamento fra fine del batch confermato, età della previsione e scadenza del prossimo uso. [Worker GPU](../../../tools/qwen4_mamba_gpu_worker.py) · [Selezione della finestra](../../../ds4_qwen4_mamba_observe.inc).

@@ -72,6 +72,9 @@ typedef struct {
     unsigned prefix_origin;
     q4_prefix_mode prefix_mode;
     q4_prefix_state prefix_state[2];
+    q4_prefix_fit fit;
+    float draft_prob, draft_gap;
+    bool target_tail, first_feature;
     bool prefix_chain_ready, prefix_trace;
     double prefix_margin;
     unsigned prefill_horizon, prefill_origin;
@@ -87,6 +90,8 @@ static void qwen4_mamba_reset(qwen4_mamba_observer *mamba) {
     /* A restored prefix can publish at the same origin as the discarded history. */
     mamba->prefix_origin = UINT32_MAX;
     mamba->prefix_chain_ready = false;
+    mamba->target_tail = mamba->first_feature = false;
+    mamba->draft_prob = mamba->draft_gap = 0;
     memset(mamba->prefix_state, 0, sizeof(mamba->prefix_state));
     mamba->history_epoch = __atomic_add_fetch(&qwen4_mamba_history_epoch, 1, __ATOMIC_RELAXED);
     memset(mamba->route_position, 0xff, sizeof(mamba->route_position));
@@ -226,7 +231,12 @@ static qwen4_mamba_observer *qwen4_mamba_open(const char *path) {
             mamba->prefix = malloc(Q4_PREFIX_BYTES);
             mamba->prefix_work = malloc(Q4_PREFIX_BYTES);
             if (mamba->prefix && mamba->prefix_work) {
-                mamba->prefix_mode = mode;
+                if (mode >= Q4_PREFIX_FIT &&
+                    !q4_prefix_read(getenv("DS4_QWEN4_MTP_FIT_PATH"), &mamba->fit)) {
+                    fprintf(stderr, "ds4: invalid Q4FIT1 profile, prefix controller disabled\n");
+                } else {
+                    mamba->prefix_mode = mode;
+                }
                 mamba->prefix_trace = ds4_env_flag_enabled("DS4_QWEN4_MTP_PREFIX_TRACE", 0);
                 const char *margin = getenv("DS4_QWEN4_MTP_PREFIX_MARGIN");
                 char *end = NULL;
