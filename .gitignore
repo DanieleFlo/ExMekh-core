@@ -224,3 +224,5 @@ tests/test_qwen_image_input
 /build/metal-venv
 /build/image-progress-20261110/
 /build/clean-code-review-20261110/
+.spec
+/formal/.lake/

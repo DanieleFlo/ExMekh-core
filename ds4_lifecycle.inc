@@ -470,8 +470,9 @@ static ds4_status lifecycle_resume(ds4_session *s) {
         ds4_resource_owner_enter((uint64_t)(uintptr_t)s);
 #ifdef DS4_HAS_QWEN4_GPU
     if (ds4_session_is_qwen4(s)) {
+        const bool adaptive_scratch = qwen4_adaptive_prefill_workspace(s->engine);
         if (!qwen4_graph_alloc(&s->qwen4_graph, &s->engine->model, &s->engine->weights, s->ctx_size,
-                               s->prefill_cap, s->engine->glm_mtp, NULL, NULL, NULL, 0))
+                               s->prefill_cap, adaptive_scratch, s->engine->glm_mtp, NULL, NULL, NULL, 0))
             return DS4_STATUS_NOMEM;
         qwen4_graph_reset(&s->qwen4_graph);
         if (!qwen4_graph_load_steering(&s->qwen4_graph, s->engine->directional_steering_file,

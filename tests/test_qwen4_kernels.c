@@ -800,10 +800,22 @@ static void test_idx_score_mm(uint32_t T, uint32_t n, uint32_t pos0) {
     }
     ds4_gpu_tensor *gq = upload(q, (uint64_t)T * Hi * Di);
     ds4_gpu_tensor *gk = ds4_gpu_tensor_alloc((uint64_t)n * Di * 2);
-    ds4_gpu_tensor *gs = upload(NULL, (uint64_t)T * n);
+    const uint64_t count = (uint64_t)T * n;
+    ds4_gpu_tensor *gs = upload(NULL, count);
+    const bool compare_reuse = getenv("DS4_TEST_QWEN4_QSA_LONG_PREFILL") != NULL;
+    if (compare_reuse) setenv("DS4_CUDA_QWEN4_QSA_REUSE_KEYS", "0", 1);
     require_ok(gq && gk && gs && ds4_gpu_tensor_write(gk, 0, keyh, (uint64_t)n * Di * 2) &&
                ds4_gpu_qwen4_idx_score_tensor(gs, NULL, gq, gk, T, n, Hi, Di, pos0, ratio), "idx score mm");
-    float *got = download(gs, (uint64_t)T * n);
+    float *got = download(gs, count);
+    if (compare_reuse) {
+        setenv("DS4_CUDA_QWEN4_QSA_REUSE_KEYS", "1", 1);
+        require_ok(ds4_gpu_qwen4_idx_score_tensor(gs, NULL, gq, gk, T, n, Hi, Di, pos0, ratio),
+                   "idx score pooled-key reuse");
+        float *reuse = download(gs, count);
+        require_ok(memcmp(got, reuse, count * sizeof(*got)) == 0, "QSA scores preserve all bits");
+        free(reuse);
+        unsetenv("DS4_CUDA_QWEN4_QSA_REUSE_KEYS");
+    }
     /* invisible entries are -3e38 on both sides: compare them exactly by mapping to 0 */
     for (uint64_t i = 0; i < (uint64_t)T * n; i++) {
         if (ref[i] < -1e37) {
@@ -870,31 +882,36 @@ static void test_idx_select(uint32_t T, uint32_t n, uint32_t k, uint32_t visible
 }
 
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+static void test_idx_selection_parity(const char *flag, unsigned T, unsigned N) {
+    const unsigned K = 512;
+    for (unsigned pattern = 0; pattern < 3; ++pattern) {
+        float *scores = rand_vec((uint64_t)T * N, 4.0f);
+        for (unsigned t = 0; t < T; ++t) for (unsigned i = 0; i < N; ++i) {
+            if (pattern == 1) scores[(uint64_t)t * N + i] = (float)(i % 7u);
+            if (pattern == 2) scores[(uint64_t)t * N + i] = 0;
+            if (i >= N - t - 4u) scores[(uint64_t)t * N + i] = -3e38f;
+        }
+        ds4_gpu_tensor *gs = upload(scores, (uint64_t)T * N);
+        const uint64_t bytes = (uint64_t)T * K * sizeof(int);
+        ds4_gpu_tensor *sel = ds4_gpu_tensor_alloc(bytes);
+        int *ref = malloc(bytes), *got = malloc(bytes);
+        setenv(flag, "0", 1);
+        require_ok(gs && sel && ref && got && ds4_gpu_qwen4_idx_select_tensor(sel, gs, NULL, N, T, K) &&
+            ds4_gpu_tensor_read(sel, 0, ref, bytes), "original ordered QSA IDs");
+        setenv(flag, "1", 1);
+        require_ok(ds4_gpu_qwen4_idx_select_tensor(sel, gs, NULL, N, T, K) &&
+            ds4_gpu_tensor_read(sel, 0, got, bytes) && !memcmp(ref, got, bytes),
+            "QSA IDs preserve greater/tie order and bounded fallbacks");
+        ds4_gpu_tensor_free(gs); ds4_gpu_tensor_free(sel); free(ref); free(got); free(scores);
+    }
+    unsetenv(flag);
+}
+
 static void test_idx_register_keys(void) {
     const unsigned sizes[] = {4095, 8192, 16384, 32768, 33792, 33793};
     const unsigned rows[] = {1, 3, 8, 9};
     for (unsigned ti = 0; ti < 4; ++ti) for (unsigned ni = 0; ni < 6; ++ni)
-        for (unsigned pattern = 0; pattern < 3; ++pattern) {
-            const unsigned T = rows[ti], N = sizes[ni], K = 512;
-            float *scores = rand_vec((uint64_t)T * N, 4.0f);
-            for (unsigned t = 0; t < T; ++t) for (unsigned i = 0; i < N; ++i) {
-                if (pattern == 1) scores[(uint64_t)t * N + i] = (float)(i % 7u);
-                if (pattern == 2) scores[(uint64_t)t * N + i] = 0;
-                if (i >= N - t - 4u) scores[(uint64_t)t * N + i] = -3e38f;
-            }
-            ds4_gpu_tensor *gs = upload(scores, (uint64_t)T * N);
-            ds4_gpu_tensor *sel = ds4_gpu_tensor_alloc((uint64_t)T * K * 4u);
-            int *ref = malloc((uint64_t)T * K * 4u), *got = malloc((uint64_t)T * K * 4u);
-            setenv("DS4_CUDA_QWEN4_QSA_REGISTER_KEYS", "0", 1);
-            require_ok(gs && sel && ds4_gpu_qwen4_idx_select_tensor(sel, gs, NULL, N, T, K) &&
-                ds4_gpu_tensor_read(sel, 0, ref, (uint64_t)T * K * 4u), "original ordered QSA IDs");
-            setenv("DS4_CUDA_QWEN4_QSA_REGISTER_KEYS", "1", 1);
-            require_ok(ds4_gpu_qwen4_idx_select_tensor(sel, gs, NULL, N, T, K) &&
-                ds4_gpu_tensor_read(sel, 0, got, (uint64_t)T * K * 4u) && !memcmp(ref, got, (uint64_t)T * K * 4u),
-                "register QSA IDs preserve greater/tie order and bounded fallbacks");
-            ds4_gpu_tensor_free(gs); ds4_gpu_tensor_free(sel); free(ref); free(got); free(scores);
-        }
-    unsetenv("DS4_CUDA_QWEN4_QSA_REGISTER_KEYS");
+        test_idx_selection_parity("DS4_CUDA_QWEN4_QSA_REGISTER_KEYS", rows[ti], sizes[ni]);
     puts("Qwen register QSA: 72 ordered-ID comparisons including exact ties and dispatch boundaries: PASS");
 }
 #endif
@@ -949,11 +966,19 @@ static void test_attn_mm_keys(uint32_t T, uint32_t pos0, bool sparse, uint32_t k
     require_ok(!split || partial, "attention partial allocation");
     require_ok(gk && gv && gsel && gcnt && ds4_gpu_tensor_write(gk, 0, kc, kvn * 2) && ds4_gpu_tensor_write(gv, 0, vc, kvn * 2) &&
                ds4_gpu_tensor_write(gsel, 0, sel, (uint64_t)T * sel_stride * 4) && ds4_gpu_tensor_write(gcnt, 0, cnt, T * 4), "attn mm setup");
+    const bool compare_v_prefetch = getenv("DS4_TEST_QWEN4_QSA_V_PREFETCH") != NULL;
+    if (compare_v_prefetch) setenv("DS4_CUDA_QWEN4_QSA_V_PREFETCH", "0", 1);
     setenv("DS4_QWEN4_NO_ATTN_MM", "1", 1);
-    require_ok(ds4_gpu_qwen4_attn_decode_tensor(go_ref, gq, ggate, gk, gv, gsel, gcnt, NULL, T, H, Hkv, D, pos0, sparse, sel_stride, 0.0625f), "attn reference");
+    require_ok(ds4_gpu_qwen4_attn_decode_tensor(go_ref, gq, ggate, gk, gv, gsel, gcnt,
+        compare_v_prefetch ? partial : NULL, T, H, Hkv, D, pos0, sparse, sel_stride, 0.0625f), "attn reference");
     unsetenv("DS4_QWEN4_NO_ATTN_MM");
+    if (compare_v_prefetch) setenv("DS4_CUDA_QWEN4_QSA_V_PREFETCH", "1", 1);
     require_ok(ds4_gpu_qwen4_attn_decode_tensor(go_new, gq, ggate, gk, gv, gsel, gcnt, partial, T, H, Hkv, D, pos0, sparse, sel_stride, 0.0625f), "attn mm");
     float *ref = download(go_ref, qn), *got = download(go_new, qn);
+    if (compare_v_prefetch) {
+        require_ok(memcmp(ref, got, qn * sizeof(*ref)) == 0, "QSA V prefetch bit parity");
+        unsetenv("DS4_CUDA_QWEN4_QSA_V_PREFETCH");
+    }
     double worst = 0.0, scale = 0.0;
     for (uint64_t i = 0; i < qn; i++) {
         require_ok(isfinite(got[i]) && isfinite(ref[i]), "finite attention output");
@@ -3250,8 +3275,9 @@ static int bench_p_attn_sparse(void *ud) {
 }
 static int bench_p_gdn_r4(void *ud) { bench_ctx *c = ud; return ds4_gpu_qwen4_gdn_scan_tensor(c->t[15], c->t[1], c->t[11], c->t[13], c->t[14], 1024, 16, 48, 128, NULL, 0u, NULL, 0u); }
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
-static void test_prefill_ring(arena_t *a) {
-    const unsigned E = 256, F = 640, DF = 768, NE = 17, T = 513, NS = 3;
+static void test_prefill_ring(arena_t *a, unsigned gu_type, unsigned down_type) {
+    const unsigned E = 256, F = 640, NE = 17, T = 513, NS = 3;
+    const unsigned down_width = down_type == 10 ? 768 : F;
     const uint64_t mid_n = (uint64_t)T*NS*F, part_n = (uint64_t)T*NS*E;
     setenv("DS4_CUDA_QWEN4_EXPERT_POLICY", "stable", 1);
     setenv("DS4_CUDA_QWEN4_PREFILL_RING_MB", "1", 1);
@@ -3259,9 +3285,9 @@ static void test_prefill_ring(arena_t *a) {
     for (unsigned mode = 0; mode < 3; ++mode) {
         setenv("DS4_CUDA_QWEN4_EXPERT_CACHE_MB", budgets[mode], 1);
         double *w = NULL;
-        const uint64_t go = arena_tier(a, 16, (uint64_t)NE*F, E, &w); free(w);
-        const uint64_t uo = arena_tier(a, 16, (uint64_t)NE*F, E, &w); free(w);
-        const uint64_t d = arena_tier(a, 10, (uint64_t)NE*E, DF, &w); free(w);
+        const uint64_t go = arena_tier(a, gu_type, (uint64_t)NE*F, E, &w); free(w);
+        const uint64_t uo = arena_tier(a, gu_type, (uint64_t)NE*F, E, &w); free(w);
+        const uint64_t d = arena_tier(a, down_type, (uint64_t)NE*E, down_width, &w); free(w);
         float *x = rand_vec((uint64_t)T*E, 0.5f);
         int32_t *selected = malloc((uint64_t)T*NS*4);
         require_ok(selected != NULL, "whole expert routes");
@@ -3282,8 +3308,8 @@ static void test_prefill_ring(arena_t *a) {
         require_ok(ds4_gpu_tensor_fill_f32(mid, -1234.5f, mid_n+16) &&
             ds4_gpu_tensor_fill_f32(part, -1234.5f, part_n+16) &&
             ds4_gpu_qwen4_moe_build_lists_tensor(lists,counts,ids,T,NS,NE,T) &&
-            ds4_gpu_qwen4_moe_mm_mid_tensor(mid,gx,lists,counts,a->base,a->size,go,uo,16,NE,T,NS,NS,E,F,T) &&
-            ds4_gpu_qwen4_moe_mm_down_tensor(part,mid,lists,counts,a->base,a->size,d,10,NE,T,NS,NS,F,E,T),
+            ds4_gpu_qwen4_moe_mm_mid_tensor(mid,gx,lists,counts,a->base,a->size,go,uo,gu_type,NE,T,NS,NS,E,F,T) &&
+            ds4_gpu_qwen4_moe_mm_down_tensor(part,mid,lists,counts,a->base,a->size,d,down_type,NE,T,NS,NS,F,E,T),
             "whole expert serial reference");
         float *ref_mid = download(mid, mid_n+16), *ref_part = download(part, part_n+16);
         setenv("DS4_CUDA_QWEN4_PREFILL_RING", "1", 1);
@@ -3297,8 +3323,8 @@ static void test_prefill_ring(arena_t *a) {
                     ds4_gpu_tensor_fill_f32(mid,-1234.5f,mid_n+16) &&
                     ds4_gpu_tensor_fill_f32(part,-1234.5f,part_n+16) &&
                     ds4_gpu_qwen4_moe_build_lists_tensor(lists,counts,ids,T,NS,NE,T) &&
-                    ds4_gpu_qwen4_moe_mm_mid_tensor(mid,gx,lists,counts,a->base,a->size,go,uo,16,NE,T,NS,NS,E,F,T) &&
-                    ds4_gpu_qwen4_moe_mm_down_tensor(part,mid,lists,counts,a->base,a->size,d,10,NE,T,NS,NS,F,E,T),
+                    ds4_gpu_qwen4_moe_mm_mid_tensor(mid,gx,lists,counts,a->base,a->size,go,uo,gu_type,NE,T,NS,NS,E,F,T) &&
+                    ds4_gpu_qwen4_moe_mm_down_tensor(part,mid,lists,counts,a->base,a->size,d,down_type,NE,T,NS,NS,F,E,T),
                     "whole expert new domain serial oracle");
                 free(ref_mid); free(ref_part);
                 ref_mid = download(mid,mid_n+16); ref_part = download(part,part_n+16);
@@ -3307,27 +3333,27 @@ static void test_prefill_ring(arena_t *a) {
             setenv("DS4_CUDA_QWEN4_PREFILL_AHEAD", round ? "1" : "0", 1);
             setenv("DS4_CUDA_QWEN4_PREFILL_AHEAD_ALL", round == 1 ? "1" : "0", 1);
             setenv("DS4_CUDA_QWEN4_PREFILL_AHEAD_MIN", "9", 1);
-            require_ok(ds4_gpu_qwen4_moe_prefill_ahead(a->base,a->size,go,uo,d,16,10,NE,T,E,F),
+            require_ok(ds4_gpu_qwen4_moe_prefill_ahead(a->base,a->size,go,uo,d,gu_type,down_type,NE,T,E,F),
                        "whole expert upload before route selection");
             if (round == 2) {
                 /* An abandoned request must drain before its physical ring
                  * is reused; no router consumes the first upload. */
                 require_ok(ds4_gpu_qwen4_prefill_finish() &&
-                    ds4_gpu_qwen4_moe_prefill_ahead(a->base,a->size,go,uo,d,16,10,NE,T,E,F),
+                    ds4_gpu_qwen4_moe_prefill_ahead(a->base,a->size,go,uo,d,gu_type,down_type,NE,T,E,F),
                     "whole expert abandoned upload and reuse");
             }
             require_ok(ds4_gpu_tensor_fill_f32(mid, -1234.5f, mid_n+16) &&
                 ds4_gpu_tensor_fill_f32(part, -1234.5f, part_n+16) &&
                 ds4_gpu_qwen4_moe_build_lists_tensor(lists,counts,ids,T,NS,NE,T), "whole expert frozen routes");
             require_ok(ds4_gpu_qwen4_moe_prefill_ring_tensor(mid,part,gx,lists,counts,
-                a->base,a->size,go,uo,d,16,10,NE,T,NS,E,F,T) == 1, "whole expert streamed dispatch");
+                a->base,a->size,go,uo,d,gu_type,down_type,NE,T,NS,E,F,T) == 1, "whole expert streamed dispatch");
             float *got_mid = download(mid,mid_n+16), *got_part = download(part,part_n+16);
             check_exact_f32("whole expert GU/SwiGLU and tail guards",got_mid,ref_mid,mid_n+16);
-            check_exact_f32("whole expert Q2_K padded down and tail guards",got_part,ref_part,part_n+16);
+            check_exact_f32("whole expert down and tail guards",got_part,ref_part,part_n+16);
             free(got_mid); free(got_part);
         }
         require_ok(ds4_gpu_qwen4_moe_prefill_ring_tensor(mid,part,gx,lists,counts,
-            a->base,a->size,go,uo,d,16,10,NE,T,NS,E,F,T) == -1, "whole expert external lists keep legacy API");
+            a->base,a->size,go,uo,d,gu_type,down_type,NE,T,NS,E,F,T) == -1, "whole expert external lists keep legacy API");
         free(x);free(selected);free(ref_mid);free(ref_part);
         ds4_gpu_tensor_free(gx);ds4_gpu_tensor_free(ids);ds4_gpu_tensor_free(lists);ds4_gpu_tensor_free(counts);
         ds4_gpu_tensor_free(mid);ds4_gpu_tensor_free(part);
@@ -4325,6 +4351,17 @@ int main(void) {
     }
 #endif
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    if (getenv("DS4_TEST_QWEN4_QSA_LONG_PREFILL")) {
+        test_idx_score_mm(7, 8193, 32765);
+        test_idx_score_mm(33, 65536, 262111);
+        test_idx_selection_parity("DS4_CUDA_QWEN4_QSA_WARP_HIST", 512, 32773);
+        test_idx_selection_parity("DS4_CUDA_QWEN4_QSA_WARP_HIST", 1024, 32773);
+        ds4_gpu_cleanup();
+        munmap(arena.base, arena.size);
+        if (tiered_file) fclose(tiered_file);
+        puts("Qwen long prefill QSA scores and ordered IDs: PASS");
+        return 0;
+    }
     if (getenv("DS4_TEST_QWEN4_QSA_REGISTER_KEYS")) {
         test_idx_register_keys();
         ds4_gpu_cleanup();
@@ -4359,7 +4396,10 @@ int main(void) {
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     if (getenv("DS4_TEST_QWEN4_PREFILL_RING")) {
         require_ok(tiered_file != NULL, "whole expert ring needs the tiered fixture");
-        test_prefill_ring(&arena);
+        test_prefill_ring(&arena, 16, 10);
+        setenv("DS4_CUDA_QWEN4_PREFILL_SPLIT_COPY", "1", 1);
+        test_prefill_ring(&arena, 8, 8);
+        unsetenv("DS4_CUDA_QWEN4_PREFILL_SPLIT_COPY");
         {
             const uint64_t go = arena.used + 1048576u;
             setenv("DS4_CUDA_QWEN4_EXPERT_POLICY", "stable", 1);
@@ -4379,6 +4419,15 @@ int main(void) {
 #endif
 
 #ifndef __APPLE__
+    if (getenv("DS4_TEST_QWEN4_QSA_V_PREFETCH")) {
+        test_attn_mm_keys(1, 256, false, 6, 24, true);
+        test_attn_mm_keys(1, 4096, true, 512, 24, false);
+        test_attn_mm_keys(1, 8191, true, 512, 24, true);
+        ds4_gpu_cleanup(); munmap(arena.base, arena.size);
+        if (tiered_file) fclose(tiered_file);
+        puts("Qwen QSA V prefetch bit parity: PASS");
+        return 0;
+    }
     if (getenv("DS4_TEST_QWEN4_KV_STREAMING")) {
         test_kv_streaming(&arena); test_kv_prefill_stage(); ds4_gpu_cleanup(); munmap(arena.base, arena.size);
         if (tiered_file) fclose(tiered_file);

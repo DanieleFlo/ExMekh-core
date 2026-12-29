@@ -1,0 +1,6 @@
+name = "ds4"
+version = "0.1.0"
+defaultTargets = ["DS4"]
+
+[[lean_lib]]
+name = "DS4"

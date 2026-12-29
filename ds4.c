@@ -59695,6 +59695,8 @@ typedef struct ds4_qwen4_gpu_graph {
     uint32_t ctx_cap;
     uint32_t pos;
     uint32_t cap_tokens;
+    uint32_t scratch_tokens;
+    bool adaptive_scratch;
     uint32_t k_blocks;
     uint32_t n_block_cap;
     uint32_t sel_stride;
@@ -59880,6 +59882,24 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
     return true;
 }
 
+static void qwen4_graph_free_scratch(ds4_qwen4_gpu_graph *g) {
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    qwen4_ple_free(g->ple_prefetch);
+    g->ple_prefetch = NULL;
+#endif
+    ds4_gpu_tensor **scratch[] = {
+#define QWEN4_SCRATCH_PTR(field_) &g->field_,
+        DS4_QWEN4_SCRATCH_FIELDS(QWEN4_SCRATCH_PTR)
+#undef QWEN4_SCRATCH_PTR
+    };
+    for (size_t i = 0; i < sizeof(scratch) / sizeof(scratch[0]); i++) {
+        ds4_gpu_tensor_free(*scratch[i]);
+        *scratch[i] = NULL;
+    }
+    free(g->host_row);
+    g->host_row = NULL;
+}
+
 static void qwen4_graph_free(ds4_qwen4_gpu_graph *g) {
     if (!g) return;
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
@@ -59893,7 +59913,6 @@ static void qwen4_graph_free(ds4_qwen4_gpu_graph *g) {
         ds4_gpu_decode_graphs_invalidate();
     }
     qwen4_ple_discard(g->ple_prefetch);
-    if (g->owns_scratch) qwen4_ple_free(g->ple_prefetch);
 #endif
     ds4_gpu_tensor **all[] = {
         &g->ple_hist, &g->logits,
@@ -59902,15 +59921,7 @@ static void qwen4_graph_free(ds4_qwen4_gpu_graph *g) {
         &g->draft_head, &g->steer_dirs,
     };
     if (g->owns_scratch) {
-        ds4_gpu_tensor **scratch[] = {
-#define QWEN4_SCRATCH_PTR(field_) &g->field_,
-            DS4_QWEN4_SCRATCH_FIELDS(QWEN4_SCRATCH_PTR)
-#undef QWEN4_SCRATCH_PTR
-        };
-        for (size_t i = 0; i < sizeof(scratch) / sizeof(scratch[0]); i++) {
-            ds4_gpu_tensor_free(*scratch[i]);
-            *scratch[i] = NULL;
-        }
+        qwen4_graph_free_scratch(g);
         ds4_gpu_tensor_free(g->batch_logits);
         ds4_gpu_tensor_free(g->batch_attn_rows);
         ds4_gpu_tensor_free(g->batch_attn_part);
@@ -59918,7 +59929,6 @@ static void qwen4_graph_free(ds4_qwen4_gpu_graph *g) {
         ds4_gpu_tensor_free(g->batch_gdn_rows);
         g->batch_logits = g->batch_attn_rows = g->batch_attn_part = g->batch_head_x = g->batch_gdn_rows = NULL;
         g->batch_logit_rows = 0;
-        free(g->host_row);
     }
     g->host_row = NULL;
     free(g->host_pos3);
@@ -60002,6 +60012,7 @@ static void qwen4_state_pool_free(ds4_engine *e) {
 static void qwen4_graph_transfer_scratch(ds4_qwen4_gpu_graph *dst, ds4_qwen4_gpu_graph *src) {
     memset(dst, 0, sizeof(*dst));
     dst->cap_tokens = src->cap_tokens;
+    dst->scratch_tokens = src->scratch_tokens;
     dst->n_block_cap = src->n_block_cap;
     dst->k_blocks = src->k_blocks;
     dst->sel_stride = src->sel_stride;
@@ -60270,53 +60281,27 @@ static bool qwen4_prepare_cuda_weights(const ds4_model *model, const ds4_weights
 }
 #endif
 
-/* shared borrows the engine arena for the transients; NULL allocates private
- * ones.  A borrowing graph must fit inside the arena it borrows: the caller
- * checks cap_tokens and n_block_cap before passing one.
- *
- * state_pool/hist_pool, when given, hold every slot's recurrent state in one
- * tensor per layer and this graph takes slot's view of it.  A batched decode
- * then advances all its rows with one dispatch; without a pool each session
- * keeps its own tensors and the batch falls back to a dispatch per row. */
-static bool qwen4_graph_alloc(ds4_qwen4_gpu_graph *g, const ds4_model *model, const ds4_weights *w, uint32_t ctx_cap, uint32_t cap_tokens,
-                              bool mtp, const ds4_qwen4_gpu_graph *shared,
-                              ds4_gpu_tensor *const *state_pool,
-                              ds4_gpu_tensor *const *hist_pool, uint32_t slot) {
-    memset(g, 0, sizeof(*g));
-    if (!qwen4_graph_weights_supported(w)) return false;
-    mtp = mtp && DS4_N_NEXTN_PREDICT != 0;
-    const uint64_t E = DS4_N_EMBD, hc = DS4_N_HC, hc_dim = E * hc, T = cap_tokens;
+static bool qwen4_adaptive_prefill_workspace(const ds4_engine *e) {
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    return qwen4_cuda_plan_needed(e) && !e->glm_mtp &&
+        ds4_env_flag_enabled("DS4_CUDA_QWEN4_ADAPTIVE_PREFILL_WORKSPACE", 0);
+#else
+    (void)e;
+    return false;
+#endif
+}
+
+static bool qwen4_graph_alloc_scratch(ds4_qwen4_gpu_graph *g, uint32_t rows) {
+    const uint64_t E = DS4_N_EMBD, hc = DS4_N_HC, hc_dim = E * hc, T = rows;
     const uint64_t conv_dim = DS4_N_LIN_CONV_DIM;
     const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
     const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
     const uint64_t kv_dim = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
     const uint64_t iq_dim = (uint64_t)DS4_N_INDEXER_HEAD * DS4_N_INDEXER_HEAD_DIM;
-    g->ctx_cap = ctx_cap;
-    g->cap_tokens = cap_tokens;
-    g->k_blocks = DS4_N_INDEXER_TOP_K / 4u;
-    g->n_logit_rows = mtp ? 3u : 1u;
-    g->n_block_cap = ctx_cap / 4u + 1u;
-    static bool warned_ctx = false;
-    if (!warned_ctx && g_qwen4_native_ctx && ctx_cap > g_qwen4_native_ctx && !g_qwen4_rope_yarn) {
-        warned_ctx = true;
-        fprintf(stderr, "ds4: context %u exceeds the native %u tokens; prompts past that need "
-                "DS4_QWEN4_YARN_FACTOR (see README)\n", ctx_cap, g_qwen4_native_ctx);
-    }
-    g->sel_stride = g->k_blocks * 4u + 4u;
-
     bool ok = true;
-    g->owns_scratch = shared == NULL;
-#define QWEN4_ALLOC(field_, n_) do { g->field_ = qwen4_graph_alloc_f32(n_); ok = ok && g->field_; } while (0)
-    if (shared) {
-#define QWEN4_BORROW(field_) g->field_ = shared->field_;
-        DS4_QWEN4_SCRATCH_FIELDS(QWEN4_BORROW)
-#undef QWEN4_BORROW
-        g->host_row = shared->host_row;
-#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
-        g->ple_prefetch = shared->ple_prefetch;
-#endif
-        goto private_state;
-    }
+#define QWEN4_ALLOC(field_, n_) do { \
+        if (ok) { g->field_ = qwen4_graph_alloc_f32(n_); ok = g->field_ != NULL; } \
+    } while (0)
     QWEN4_ALLOC(R, T * hc_dim);
     QWEN4_ALLOC(xn, T * hc_dim);
     QWEN4_ALLOC(lo, T * DS4_N_HC_LOWRANK);
@@ -60363,10 +60348,104 @@ static bool qwen4_graph_alloc(ds4_qwen4_gpu_graph *g, const ds4_model *model, co
     QWEN4_ALLOC(sh_out, T * E);
     QWEN4_ALLOC(hc_u, T * hc_dim);
     QWEN4_ALLOC(hc_lo_act, T * DS4_N_HC_LOWRANK);
-    g->host_row = xmalloc(T * hc_dim * sizeof(float));
+    g->host_row = malloc(T * hc_dim * sizeof(float));
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
-    g->ple_prefetch = qwen4_ple_new(cap_tokens);
+    if (ok && g->host_row) g->ple_prefetch = qwen4_ple_new(rows);
 #endif
+#undef QWEN4_ALLOC
+    return ok && g->host_row;
+}
+
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+/* The planner reserves room for the full chunk. A request changes only
+ * transient allocations; the chunk ceiling and the authoritative state
+ * retain their original sizes and addresses. */
+static bool qwen4_graph_resize_scratch(ds4_qwen4_gpu_graph *g, uint32_t needed) {
+    if (!g->adaptive_scratch || !needed) return true;
+    if (needed >= g->scratch_tokens / 2u && needed <= g->scratch_tokens) return true;
+    const uint32_t minimum = g->cap_tokens < 3u ? g->cap_tokens : 3u;
+    uint32_t rows = needed <= minimum ? minimum : 1u;
+    while (rows < needed)
+        rows = rows <= g->cap_tokens / 2u ? rows * 2u : g->cap_tokens;
+    if (rows == g->scratch_tokens) return true;
+
+    ds4_qwen4_gpu_graph replacement = {
+        .k_blocks = g->k_blocks,
+        .n_block_cap = g->n_block_cap,
+        .sel_stride = g->sel_stride,
+    };
+    if (!ds4_gpu_synchronize()) return false;
+    if (!qwen4_graph_alloc_scratch(&replacement, rows)) {
+        qwen4_graph_free_scratch(&replacement);
+        /* Releasing excess workspace is opportunistic. */
+        return needed <= g->scratch_tokens;
+    }
+    if (ds4_env_flag_enabled("DS4_CUDA_QWEN4_DECODE_GRAPHS", 0))
+        ds4_gpu_decode_graphs_invalidate();
+    const uint32_t previous = g->scratch_tokens;
+    qwen4_graph_free_scratch(g);
+#define QWEN4_REPLACE(field_) g->field_ = replacement.field_;
+    DS4_QWEN4_SCRATCH_FIELDS(QWEN4_REPLACE)
+#undef QWEN4_REPLACE
+    g->host_row = replacement.host_row;
+    g->ple_prefetch = replacement.ple_prefetch;
+    g->scratch_tokens = rows;
+    if (ds4_env_flag_enabled("DS4_CUDA_QWEN4_CACHE_STATS", 0)) {
+        fprintf(stderr, "ds4: Qwen prefill workspace %u -> %u rows (%llu bytes), request=%u cap=%u\n",
+                previous, rows, (unsigned long long)qwen4_graph_scratch_bytes(g), needed, g->cap_tokens);
+    }
+    return true;
+}
+#endif
+
+/* shared borrows the engine arena for the transients; NULL allocates private
+ * ones.  A borrowing graph must fit inside the arena it borrows: the caller
+ * checks cap_tokens and n_block_cap before passing one.
+ *
+ * state_pool/hist_pool, when given, hold every slot's recurrent state in one
+ * tensor per layer and this graph takes slot's view of it.  A batched decode
+ * then advances all its rows with one dispatch; without a pool each session
+ * keeps its own tensors and the batch falls back to a dispatch per row. */
+static bool qwen4_graph_alloc(ds4_qwen4_gpu_graph *g, const ds4_model *model, const ds4_weights *w, uint32_t ctx_cap, uint32_t cap_tokens,
+                              bool adaptive_scratch, bool mtp, const ds4_qwen4_gpu_graph *shared,
+                              ds4_gpu_tensor *const *state_pool,
+                              ds4_gpu_tensor *const *hist_pool, uint32_t slot) {
+    memset(g, 0, sizeof(*g));
+    if (!qwen4_graph_weights_supported(w)) return false;
+    mtp = mtp && DS4_N_NEXTN_PREDICT != 0;
+    const uint64_t E = DS4_N_EMBD, hc = DS4_N_HC, hc_dim = E * hc;
+    const uint64_t conv_dim = DS4_N_LIN_CONV_DIM;
+    const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
+    const uint64_t kv_dim = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+    g->ctx_cap = ctx_cap;
+    g->cap_tokens = cap_tokens;
+    g->adaptive_scratch = adaptive_scratch && !shared && !mtp;
+    g->scratch_tokens = g->adaptive_scratch && cap_tokens > 3u ? 3u : cap_tokens;
+    g->k_blocks = DS4_N_INDEXER_TOP_K / 4u;
+    g->n_logit_rows = mtp ? 3u : 1u;
+    g->n_block_cap = ctx_cap / 4u + 1u;
+    static bool warned_ctx = false;
+    if (!warned_ctx && g_qwen4_native_ctx && ctx_cap > g_qwen4_native_ctx && !g_qwen4_rope_yarn) {
+        warned_ctx = true;
+        fprintf(stderr, "ds4: context %u exceeds the native %u tokens; prompts past that need "
+                "DS4_QWEN4_YARN_FACTOR (see README)\n", ctx_cap, g_qwen4_native_ctx);
+    }
+    g->sel_stride = g->k_blocks * 4u + 4u;
+
+    bool ok = true;
+    g->owns_scratch = shared == NULL;
+#define QWEN4_ALLOC(field_, n_) do { g->field_ = qwen4_graph_alloc_f32(n_); ok = ok && g->field_; } while (0)
+    if (shared) {
+#define QWEN4_BORROW(field_) g->field_ = shared->field_;
+        DS4_QWEN4_SCRATCH_FIELDS(QWEN4_BORROW)
+#undef QWEN4_BORROW
+        g->host_row = shared->host_row;
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+        g->ple_prefetch = shared->ple_prefetch;
+#endif
+        goto private_state;
+    }
+    ok = qwen4_graph_alloc_scratch(g, g->scratch_tokens);
 
 private_state:
     /* The PLE conv history carries across calls and the logits belong to the
@@ -60431,7 +60510,7 @@ private_state:
     }
     g->pos3 = qwen4_graph_alloc_f32((uint64_t)ctx_cap * 4u);
     ok = ok && g->pos3;
-    g->host_pos3 = xmalloc(T * 4u * sizeof(uint32_t));
+    g->host_pos3 = xmalloc((uint64_t)cap_tokens * 4u * sizeof(uint32_t));
     g->host_logits = xmalloc((uint64_t)g->n_logit_rows * DS4_N_VOCAB * sizeof(float));
     if (!ok) {
         fprintf(stderr, "ds4: Qwen3.8 graph allocation failed (ctx %u)\n", ctx_cap);
@@ -61142,7 +61221,7 @@ static bool qwen4_graph_moe_routed(ds4_qwen4_gpu_graph *g, const ds4_model *m,
         bool ring_used = false;
         if (ok) {
             ok = ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected, T, DS4_N_EXPERT_USED,
-                                                      DS4_N_EXPERT, g->cap_tokens) &&
+                                                      DS4_N_EXPERT, g->scratch_tokens) &&
                  qwen4_moe_profile_boundary(profile, &last, &elapsed[1]);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
             if (ok) {
@@ -61151,7 +61230,7 @@ static bool qwen4_graph_moe_routed(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                     l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
                     l->ffn_down_exps->abs_offset, l->ffn_gate_exps->type,
                     l->ffn_down_exps->type, DS4_N_EXPERT, T, DS4_N_EXPERT_USED,
-                    DS4_N_EMBD, DS4_N_FF_EXP, g->cap_tokens);
+                    DS4_N_EMBD, DS4_N_FF_EXP, g->scratch_tokens);
                 if (ring == 0) ok = false;
                 ring_used = ring > 0;
             }
@@ -61160,7 +61239,7 @@ static bool qwen4_graph_moe_routed(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                  ds4_gpu_qwen4_moe_mm_mid_tensor(g->mid, g->mixed, g->moe_lists, g->moe_counts, m->map, m->size,
                                                  l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
                                                  l->ffn_gate_exps->type, DS4_N_EXPERT, T, DS4_N_EXPERT_USED,
-                                                 DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_FF_EXP, g->cap_tokens)) &&
+                                                 DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_FF_EXP, g->scratch_tokens)) &&
                  qwen4_moe_profile_boundary(profile, &last, &elapsed[2]) &&
                  qwen4_gemv(g->sh_gate, m, l->ffn_gate_shexp, g->mixed, T) &&
                  qwen4_gemv(g->sh_up, m, l->ffn_up_shexp, g->mixed, T) &&
@@ -61171,7 +61250,7 @@ static bool qwen4_graph_moe_routed(ds4_qwen4_gpu_graph *g, const ds4_model *m,
             ok = (ring_used || ds4_gpu_qwen4_moe_mm_down_tensor(g->part, g->mid, g->moe_lists, g->moe_counts, m->map, m->size,
                                                   l->ffn_down_exps->abs_offset, l->ffn_down_exps->type, DS4_N_EXPERT, T,
                                                   DS4_N_EXPERT_USED, DS4_N_EXPERT_USED, DS4_N_FF_EXP, DS4_N_EMBD,
-                                                  g->cap_tokens)) &&
+                                                  g->scratch_tokens)) &&
                  qwen4_moe_profile_boundary(profile, &last, &elapsed[4]) &&
                  qwen4_gemv(g->sh_out, m, l->ffn_down_shexp, g->sh_mid, T) &&
                  qwen4_moe_profile_boundary(profile, &last, &elapsed[5]);
@@ -61216,13 +61295,13 @@ static bool qwen4_graph_moe_routed(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                          getenv("DS4_QWEN4_MOE_NO_GROUP") == NULL;
     if (ok && grouped) {
         ok = ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected, T, DS4_N_EXPERT_USED,
-                                                  DS4_N_EXPERT, g->cap_tokens) &&
+                                                  DS4_N_EXPERT, g->scratch_tokens) &&
              ds4_gpu_qwen4_moe_mid_grouped_tensor(g->mid, g->mixed, g->selected, g->moe_lists, g->moe_counts,
-                                                  g->cap_tokens, m->map, m->size, l->ffn_gate_exps->abs_offset,
+                                                  g->scratch_tokens, m->map, m->size, l->ffn_gate_exps->abs_offset,
                                                   l->ffn_up_exps->abs_offset, l->ffn_gate_exps->type, DS4_N_EXPERT, T,
                                                   DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_FF_EXP) &&
              ds4_gpu_qwen4_moe_down_grouped_tensor(g->part, g->mid, g->selected, g->moe_lists, g->moe_counts,
-                                                   g->cap_tokens, m->map, m->size, l->ffn_down_exps->abs_offset,
+                                                   g->scratch_tokens, m->map, m->size, l->ffn_down_exps->abs_offset,
                                                    l->ffn_down_exps->type, DS4_N_EXPERT, T, DS4_N_EXPERT_USED,
                                                    DS4_N_FF_EXP, DS4_N_EMBD);
     } else
@@ -61442,7 +61521,7 @@ static bool qwen4_graph_stage_ngrams(ds4_qwen4_gpu_graph *g, const ds4_model *m,
  * chunk.  g->R keeps the pre-mixer streams of every row afterwards. */
 static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                                        const int *tokens, uint32_t T, float *logits_out, bool all_rows) {
-    if (!g || T == 0 || T > g->cap_tokens || g->pos + T > g->ctx_cap) return false;
+    if (!g || T == 0 || T > g->scratch_tokens || g->pos + T > g->ctx_cap) return false;
     if (all_rows && T > g->n_logit_rows) return false;
     for (uint32_t t = 0; t < T; t++) {
         if (tokens[t] < 0 || tokens[t] >= (int)DS4_N_VOCAB) {
@@ -61914,7 +61993,7 @@ static bool qwen4_graph_mtp_steps_inner(ds4_qwen4_gpu_graph *g, const ds4_model 
                                  uint32_t row, const int *next_tokens, uint32_t T, uint32_t idx, bool want_logits,
                                  float *logits_out, int *draft_out) {
     if (!g->mtp_R || T == 0u || T > 3u || idx > g->ctx_cap || T > g->ctx_cap - idx ||
-        row > g->cap_tokens || T > g->cap_tokens - row) return false;
+        row > g->scratch_tokens || T > g->scratch_tokens - row) return false;
     const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC;
     const uint32_t il = DS4_N_LAYER - 1u;
     const ds4_layer_weights *l = &w->layer[il];
@@ -62138,6 +62217,7 @@ static int generate_qwen4_graph_argmax(
         int                 n_predict,
         int                 ctx_size,
         uint32_t            prefill_chunk,
+        bool                adaptive_prefill_workspace,
         const char        * directional_steering_file,
         float               directional_steering_attn,
         float               directional_steering_ffn,
@@ -62152,11 +62232,21 @@ static int generate_qwen4_graph_argmax(
     }
     ds4_qwen4_gpu_graph *g = xcalloc(1, sizeof(*g));
     const uint32_t ctx = (uint32_t)ctx_size;
-    if (!qwen4_graph_alloc(g, model, weights, ctx, qwen4_prefill_capacity(ctx, prefill_chunk),
-                           false, NULL, NULL, NULL, 0)) {
+    const uint32_t cap = qwen4_prefill_capacity(ctx, prefill_chunk);
+    if (!qwen4_graph_alloc(g, model, weights, ctx, cap, adaptive_prefill_workspace,
+                          false, NULL, NULL, NULL, 0)) {
         free(g);
         return 1;
     }
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    const uint32_t suffix = (uint32_t)prompt->len;
+    if (!qwen4_graph_resize_scratch(g, suffix < cap ? suffix : cap)) {
+        fprintf(stderr, "ds4: unable to resize Qwen prefill workspace\n");
+        qwen4_graph_free(g);
+        free(g);
+        return 1;
+    }
+#endif
     if (!qwen4_graph_load_steering(g, directional_steering_file,
                                   directional_steering_attn, directional_steering_ffn)) {
         qwen4_graph_free(g);
@@ -62243,6 +62333,7 @@ static int generate_metal_graph_raw_swa(
         uint64_t            ssd_streaming_prefill_headroom_bytes,
         int                 power_percent,
         uint32_t            prefill_chunk,
+        bool                adaptive_prefill_workspace,
         const char        * directional_steering_file,
         float               directional_steering_attn,
         float               directional_steering_ffn,
@@ -62260,10 +62351,13 @@ static int generate_metal_graph_raw_swa(
 #ifdef DS4_HAS_QWEN4_GPU
     if (ds4_model_is_qwen4()) {
         return generate_qwen4_graph_argmax(model, vocab, weights, prompt, n_predict, ctx_size, prefill_chunk,
+                                           adaptive_prefill_workspace,
                                            directional_steering_file,
                                            directional_steering_attn, directional_steering_ffn,
                                            emit, done, emit_ud, progress, progress_ud);
     }
+#else
+    (void)adaptive_prefill_workspace;
 #endif
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
         if (power_percent > 0 && power_percent < 100) {
@@ -70801,6 +70895,10 @@ int ds4_engine_generate_argmax(
             return 1;
         }
 #endif
+        bool adaptive_prefill_workspace = false;
+#ifdef DS4_HAS_QWEN4_GPU
+        adaptive_prefill_workspace = qwen4_adaptive_prefill_workspace(e);
+#endif
         return generate_metal_graph_raw_swa(model, vocab, weights, prompt,
                                             n_predict, ctx_size, e->quality,
                                             e->ssd_streaming,
@@ -70810,6 +70908,7 @@ int ds4_engine_generate_argmax(
                                             e->ssd_streaming_prefill_headroom_bytes,
                                             e->power_percent,
                                             e->prefill_chunk,
+                                            adaptive_prefill_workspace,
                                             e->directional_steering_file,
                                             e->directional_steering_attn_scale,
                                             e->directional_steering_ffn_scale,
@@ -73420,7 +73519,7 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
             return 1;
         }
         ds4_qwen4_gpu_graph *g = xcalloc(1, sizeof(*g));
-        if (!qwen4_graph_alloc(g, model, weights, 8192u, 128u, false, NULL, NULL, NULL, 0)) {
+        if (!qwen4_graph_alloc(g, model, weights, 8192u, 128u, false, false, NULL, NULL, NULL, 0)) {
             free(g);
             fclose(lf);
             return 1;
@@ -73558,7 +73657,7 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
             return 1;
         }
         ds4_qwen4_gpu_graph *g = xcalloc(1, sizeof(*g));
-        if (!qwen4_graph_alloc(g, model, weights, n_seq + 4u, chunk, draft != NULL, NULL, NULL, NULL, 0)) {
+        if (!qwen4_graph_alloc(g, model, weights, n_seq + 4u, chunk, false, draft != NULL, NULL, NULL, NULL, 0)) {
             free(g);
             return 1;
         }
@@ -79629,8 +79728,9 @@ static int ds4_session_create_internal(ds4_session **out, ds4_engine *e, int ctx
                                                   ? e->placement_session_count_hint : 0))) {
             s->qwen4_slot = qwen4_state_pool_take(e);
         }
+        const bool adaptive_scratch = qwen4_adaptive_prefill_workspace(e);
         if (!qwen4_graph_alloc(&s->qwen4_graph, &e->model, &e->weights, (uint32_t)ctx_size, cap_tokens,
-                               e->glm_mtp, shared,
+                               adaptive_scratch, e->glm_mtp, shared,
                                s->qwen4_slot >= 0 ? e->qwen4_lin_state_pool : NULL,
                                s->qwen4_slot >= 0 ? e->qwen4_lin_hist_pool : NULL,
                                s->qwen4_slot >= 0 ? (uint32_t)s->qwen4_slot : 0u)) {
@@ -82579,13 +82679,21 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
         int start = 0;
         s->glm_mtp_have = 0;
         s->glm_mtp_have2 = false;
-        if (s->checkpoint_valid &&
+        const bool reuse = s->checkpoint_valid &&
             s->qwen4_graph.pos == (uint32_t)s->checkpoint.len &&
             (!s->qwen4_rewound || prompt->len > s->checkpoint.len) &&
             prompt->len >= s->checkpoint.len &&
-            ds4_tokens_starts_with(prompt, &s->checkpoint)) {
-            start = s->checkpoint.len;
-        } else {
+            ds4_tokens_starts_with(prompt, &s->checkpoint);
+        if (reuse) start = s->checkpoint.len;
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+        const uint32_t suffix = (uint32_t)(prompt->len - start);
+        const uint32_t cap = s->qwen4_graph.cap_tokens;
+        if (!qwen4_graph_resize_scratch(&s->qwen4_graph, suffix < cap ? suffix : cap)) {
+            snprintf(err, errlen, "unable to resize Qwen prefill workspace");
+            return 1;
+        }
+#endif
+        if (!reuse) {
             qwen4_graph_reset(&s->qwen4_graph);
             s->checkpoint.len = 0;
             s->checkpoint_valid = false;

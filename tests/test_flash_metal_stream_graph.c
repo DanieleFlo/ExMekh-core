@@ -202,9 +202,9 @@ int main(void) {
     ds4_resources_totals(ds4_gpu_resources(), 0, &baseline);
     CHECK(ds4_gpu_set_model_map(fixture.model.map, fixture.model.size));
     ds4_qwen4_gpu_graph reference = {0}, streamed = {0};
-    CHECK(qwen4_graph_alloc(&reference, &fixture.model, &fixture.weights, CONTEXT, ROWS, false,
+    CHECK(qwen4_graph_alloc(&reference, &fixture.model, &fixture.weights, CONTEXT, ROWS, false, false,
                             NULL, NULL, NULL, 0));
-    CHECK(qwen4_graph_alloc(&streamed, &fixture.model, &fixture.weights, CONTEXT, ROWS, false, NULL,
+    CHECK(qwen4_graph_alloc(&streamed, &fixture.model, &fixture.weights, CONTEXT, ROWS, false, false, NULL,
                             NULL, NULL, 0));
     float expected[32], actual[32];
     replay(&reference, expected);

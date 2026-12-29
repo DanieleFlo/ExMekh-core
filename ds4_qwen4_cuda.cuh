@@ -113,6 +113,53 @@ __global__ void idx_score(float *out, const float *q, const __half *key,
     if (!lane) out[(uint64_t)t * N + b] = score;
 }
 
+/* Reuse one pooled FP16 key across four queries. Strata's reduce-scatter
+ * keeps the warp's XOR pairings while reducing the four head sums together. */
+__global__ void idx_score_reuse4(float *out, const float *q, const __half *key,
+        unsigned N, unsigned T, unsigned pos0, unsigned ratio) {
+    constexpr unsigned D = 128, H = 4, Rows = 4, all = 0xffffffffu;
+    const unsigned b = blockIdx.x * 4 + threadIdx.x / 32;
+    const unsigned t0 = blockIdx.y * Rows, lane = threadIdx.x & 31;
+    if (b >= N) return;
+    const unsigned last = min(t0 + Rows, T) - 1;
+    float k[D / 32] = {};
+    if (b < (pos0 + last + 1) / ratio) {
+#pragma unroll
+        for (unsigned i = 0; i < D / 32; ++i)
+            k[i] = __half2float(key[(uint64_t)b * D + lane + i * 32]);
+    }
+#pragma unroll
+    for (unsigned row = 0; row < Rows; ++row) {
+        const unsigned t = t0 + row;
+        if (t >= T) break;
+        float score = 0;
+        if (b >= (pos0 + t + 1) / ratio) score = -3e38f;
+        else {
+            float dots[H];
+#pragma unroll
+            for (unsigned h = 0; h < H; ++h) {
+                float a = 0;
+#pragma unroll
+                for (unsigned i = 0; i < D / 32; ++i)
+                    a += q[((uint64_t)t * H + h) * D + lane + i * 32] * k[i];
+                dots[h] = a;
+            }
+            const bool hi16 = (lane & 16u) != 0, hi8 = (lane & 8u) != 0;
+            const float even = dots[hi16 ? 2 : 0] + __shfl_xor_sync(all, dots[hi16 ? 0 : 2], 16);
+            const float odd = dots[hi16 ? 3 : 1] + __shfl_xor_sync(all, dots[hi16 ? 1 : 3], 16);
+            float r = (hi8 ? odd : even) + __shfl_xor_sync(all, hi8 ? even : odd, 8);
+            r += __shfl_xor_sync(all, r, 4);
+            r += __shfl_xor_sync(all, r, 2);
+            r += __shfl_xor_sync(all, r, 1);
+            score += fmaxf(r, 0);
+            score += fmaxf(__shfl_sync(all, r, 8), 0);
+            score += fmaxf(__shfl_sync(all, r, 16), 0);
+            score += fmaxf(__shfl_sync(all, r, 24), 0);
+        }
+        if (!lane) out[(uint64_t)t * N + b] = score;
+    }
+}
+
 __global__ void tile_max(unsigned *out, const float *scores, unsigned N, unsigned tiles) {
     const unsigned tile = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (tile >= tiles) return;
@@ -124,24 +171,49 @@ __global__ void tile_max(unsigned *out, const float *scores, unsigned N, unsigne
 
 /* Exact radix threshold and stable gather, with the same greater-than then
  * equal-score ordering as Metal. No context-dependent candidate truncation. */
+template<bool WarpHistogram = false>
 __global__ void idx_select(int *out, const float *score, unsigned N, unsigned K) {
     const unsigned tid = threadIdx.x, t = blockIdx.x;
-    __shared__ unsigned hist[256], gt[256], eq[256], threshold, need;
+    __shared__ unsigned hist[WarpHistogram ? 8 : 1][256], gt[256], eq[256], threshold, need;
     const float *row = score + (uint64_t)t * N;
     if (!tid) { threshold = 0; need = K; }
     __syncthreads();
     for (unsigned pass = 0; pass < 4; pass++) {
         const unsigned shift = 24 - 8 * pass, mask = pass ? (0xffffffffu << (shift + 8)) : 0;
-        hist[tid] = 0;
-        __syncthreads();
-        for (unsigned i = tid; i < N; i += 256) {
-            const unsigned key = __float_as_uint(fmaxf(row[i], 0));
-            if ((key & mask) == threshold) atomicAdd(hist + ((key >> shift) & 255), 1u);
+#if __CUDA_ARCH__ >= 700
+        if constexpr (WarpHistogram) {
+            for (unsigned w = 0; w < 8; ++w) hist[w][tid] = 0;
+            __syncthreads();
+            const unsigned lane = tid & 31u, warp = tid / 32u;
+            for (unsigned base = 0; base < N; base += 256) {
+                const unsigned i = base + tid;
+                unsigned bin = 256;
+                if (i < N) {
+                    const unsigned key = __float_as_uint(fmaxf(row[i], 0));
+                    if ((key & mask) == threshold) bin = (key >> shift) & 255;
+                }
+                const unsigned peers = __match_any_sync(0xffffffffu, bin);
+                if (bin != 256 && lane == (unsigned)(__ffs(peers) - 1))
+                    atomicAdd(&hist[warp][bin], __popc(peers));
+            }
+            __syncthreads();
+            unsigned total = 0;
+            for (unsigned w = 0; w < 8; ++w) total += hist[w][tid];
+            hist[0][tid] = total;
+        } else
+#endif
+        {
+            hist[0][tid] = 0;
+            __syncthreads();
+            for (unsigned i = tid; i < N; i += 256) {
+                const unsigned key = __float_as_uint(fmaxf(row[i], 0));
+                if ((key & mask) == threshold) atomicAdd(hist[0] + ((key >> shift) & 255), 1u);
+            }
         }
         __syncthreads();
         if (!tid) for (int d = 255; d >= 0; d--) {
-            if (hist[d] >= need) { threshold |= (unsigned)d << shift; break; }
-            need -= hist[d];
+            if (hist[0][d] >= need) { threshold |= (unsigned)d << shift; break; }
+            need -= hist[0][d];
         }
         __syncthreads();
     }
@@ -242,7 +314,7 @@ __global__ void idx_expand(int *out, unsigned *count, const int *blocks,
     if (!threadIdx.x) count[t] = K * ratio + pos + 1 - tail;
 }
 
-template<unsigned D>
+template<unsigned D, unsigned Cells = 1>
 __global__ void attention(float *out, float *partial, const float *q, const float *gate,
         const __half *kc, const __half *vc, const int *sel, const unsigned *counts,
         unsigned H, unsigned Hkv, unsigned pos0, unsigned stride, bool sparse,
@@ -252,17 +324,50 @@ __global__ void attention(float *out, float *partial, const float *q, const floa
     const unsigned lane = threadIdx.x & 31, kh = h / (H / Hkv), n = sparse ? counts[t] : pos0 + t + 1;
     float qv[D / 32], acc[D / 32] = {}, m = -3e38f, denom = 0;
     for (unsigned i = 0; i < D / 32; i++) qv[i] = q[((uint64_t)t * H + h) * D + lane + 32 * i] * scale;
-    for (unsigned j = split * per; j < min(n, (split + 1) * per); j++) {
-        const unsigned logical = sparse ? (unsigned)sel[(uint64_t)t * stride + j] : j;
-        if (logical > pos0 + t) continue;
-        const unsigned p = page_table ? (unsigned)page_table[logical / 4u] * 4u + logical % 4u : logical;
-        float score = 0;
-        for (unsigned i = 0; i < D / 32; i++) score += qv[i] * __half2float(kc[((uint64_t)p * Hkv + kh) * D + lane + 32 * i]);
-        score = sum(score);
-        const float nm = fmaxf(m, score), correction = expf(m - nm), w = expf(score - nm);
-        denom = denom * correction + w;
-        for (unsigned i = 0; i < D / 32; i++) acc[i] = acc[i] * correction + w * __half2float(vc[((uint64_t)p * Hkv + kh) * D + lane + 32 * i]);
-        m = nm;
+    const unsigned end = min(n, (split + 1) * per);
+    if constexpr (Cells == 1) {
+        for (unsigned j = split * per; j < end; j++) {
+            const unsigned logical = sparse ? (unsigned)sel[(uint64_t)t * stride + j] : j;
+            if (logical > pos0 + t) continue;
+            const unsigned p = page_table ? (unsigned)page_table[logical / 4u] * 4u + logical % 4u : logical;
+            float score = 0;
+            for (unsigned i = 0; i < D / 32; i++) score += qv[i] * __half2float(kc[((uint64_t)p * Hkv + kh) * D + lane + 32 * i]);
+            score = sum(score);
+            const float nm = fmaxf(m, score), correction = expf(m - nm), w = expf(score - nm);
+            denom = denom * correction + w;
+            for (unsigned i = 0; i < D / 32; i++) acc[i] = acc[i] * correction + w * __half2float(vc[((uint64_t)p * Hkv + kh) * D + lane + 32 * i]);
+            m = nm;
+        }
+    } else {
+        /* Preload independent V rows together, as in Strata's sm_86 QSA.
+         * Keep the original K dot products and ascending online fold. */
+        for (unsigned j = split * per; j < end; j += Cells) {
+            bool valid[Cells];
+            uint64_t row[Cells];
+            __half values[Cells][D / 32];
+#pragma unroll
+            for (unsigned cell = 0; cell < Cells; cell++) {
+                const unsigned k = j + cell;
+                const unsigned logical = k < end ? (sparse ? (unsigned)sel[(uint64_t)t * stride + k] : k) : UINT_MAX;
+                valid[cell] = logical <= pos0 + t;
+                if (!valid[cell]) continue;
+                const unsigned p = page_table ? (unsigned)page_table[logical / 4u] * 4u + logical % 4u : logical;
+                row[cell] = ((uint64_t)p * Hkv + kh) * D + lane;
+#pragma unroll
+                for (unsigned i = 0; i < D / 32; i++) values[cell][i] = vc[row[cell] + 32 * i];
+            }
+#pragma unroll
+            for (unsigned cell = 0; cell < Cells; cell++) {
+                if (!valid[cell]) continue;
+                float score = 0;
+                for (unsigned i = 0; i < D / 32; i++) score += qv[i] * __half2float(kc[row[cell] + 32 * i]);
+                score = sum(score);
+                const float nm = fmaxf(m, score), correction = expf(m - nm), w = expf(score - nm);
+                denom = denom * correction + w;
+                for (unsigned i = 0; i < D / 32; i++) acc[i] = acc[i] * correction + w * __half2float(values[cell][i]);
+                m = nm;
+            }
+        }
     }
     if (splits == 1) {
         for (unsigned i = 0; i < D / 32; i++) {
@@ -274,6 +379,26 @@ __global__ void attention(float *out, float *partial, const float *q, const floa
         if (!lane) { dst[0] = m; dst[1] = denom; }
         for (unsigned i = 0; i < D / 32; i++) dst[2 + lane + 32 * i] = acc[i];
     }
+}
+
+static bool device_is_sm86(const ds4_gpu_tensor *tensor) {
+    const int tier = ds4_tensor_device_idx(tensor);
+    if (tier >= g_n_gpus) return false;
+    const int device = g_gpu[tier].device_id;
+    static thread_local int checked_device = -1;
+    static thread_local bool is_sm86 = false;
+    if (device != checked_device) {
+        cudaDeviceProp prop;
+        if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) return false;
+        checked_device = device;
+        is_sm86 = prop.major == 8 && prop.minor == 6;
+    }
+    return is_sm86;
+}
+
+static bool attention_v_prefetch_enabled(const ds4_gpu_tensor *out, unsigned T, unsigned keys) {
+    return T == 1 && keys >= 256u &&
+        ds4_env_flag_enabled("DS4_CUDA_QWEN4_QSA_V_PREFETCH", 0) && device_is_sm86(out);
 }
 
 __global__ void attn_merge(float *out, const float *partial, const float *gate,
@@ -733,6 +858,7 @@ static uint64_t expert_row_bytes(unsigned type, unsigned K) {
     return row_bytes(type, type == 10 ? ((uint64_t)K + 255) / 256 * 256 : K);
 }
 
+template<bool WarpSelect>
 __global__ void router(int *selected, float *weights, const float *logits,
         const float *x, const char *gate, float *shared_gate,
         unsigned NE, unsigned NS, unsigned K, unsigned type) {
@@ -763,19 +889,45 @@ __global__ void router(int *selected, float *weights, const float *logits,
         float best = -1;
         unsigned id = UINT_MAX;
         for (unsigned e = tid; e < NE; e += 256) if (p[e] > best) { best = p[e]; id = e; }
-        maxima[tid] = best; ids[tid] = id;
-        __syncthreads();
-        for (unsigned stride = 128; stride; stride /= 2) {
-            if (tid < stride && (maxima[tid + stride] > maxima[tid] ||
-                (maxima[tid + stride] == maxima[tid] && ids[tid + stride] < ids[tid]))) {
-                maxima[tid] = maxima[tid + stride]; ids[tid] = ids[tid + stride];
+        if constexpr (WarpSelect) {
+            /* Select from the same FP32 probabilities and keep the lower ID
+             * on ties. Only the max reduction moves into warp registers. */
+#pragma unroll
+            for (int d = 16; d; d >>= 1) {
+                const float other = __shfl_down_sync(0xffffffffu, best, d);
+                const unsigned other_id = __shfl_down_sync(0xffffffffu, id, d);
+                if (other > best || (other == best && other_id < id)) {
+                    best = other;
+                    id = other_id;
+                }
             }
+            if (!(tid & 31u)) { maxima[tid / 32u] = best; ids[tid / 32u] = id; }
             __syncthreads();
+            if (!tid) {
+#pragma unroll
+                for (unsigned warp = 1; warp < 8; warp++) {
+                    if (maxima[warp] > best || (maxima[warp] == best && ids[warp] < id)) {
+                        best = maxima[warp];
+                        id = ids[warp];
+                    }
+                }
+            }
+        } else {
+            maxima[tid] = best; ids[tid] = id;
+            __syncthreads();
+            for (unsigned stride = 128; stride; stride /= 2) {
+                if (tid < stride && (maxima[tid + stride] > maxima[tid] ||
+                    (maxima[tid + stride] == maxima[tid] && ids[tid + stride] < ids[tid]))) {
+                    maxima[tid] = maxima[tid + stride]; ids[tid] = ids[tid + stride];
+                }
+                __syncthreads();
+            }
+            if (!tid) { best = maxima[0]; id = ids[0]; }
         }
         if (!tid) {
-            selected[(uint64_t)t * NS + s] = ids[0];
-            weights[(uint64_t)t * NS + s] = maxima[0];
-            p[ids[0]] = -1;
+            selected[(uint64_t)t * NS + s] = id;
+            weights[(uint64_t)t * NS + s] = best;
+            p[id] = -1;
         }
         __syncthreads();
     }
@@ -1141,6 +1293,8 @@ static const int *route_selected, *route_lists, *route_counts;
 static unsigned route_T, route_NS, route_NE, route_cap;
 static int *route_host;
 static uint64_t route_host_capacity, route_readback_bytes, route_readbacks;
+static uint64_t decode_resident_tables;
+static uint64_t decode_reused_down_tables;
 
 /* Borrowed only for one target layer. The source must be the exact ordered
  * IDs from that layer's already-synchronized route readback. */
@@ -1384,6 +1538,12 @@ static unsigned expert_read_workers, expert_read_active;
 /* Encapsulates double-buffered decode staging, router readback reuse (mid->down)
  * and event-based copy/compute handoff for tiered decode. */
 class decode_async_state {
+    struct resident_down_table {
+        const void *map;
+        uint64_t offset, stride, table_offset;
+        cudaStream_t stream;
+        unsigned buffer;
+    };
     const int *router_sel = NULL;
     bool router_armed = false;
     const int *route_sel = NULL;
@@ -1404,6 +1564,7 @@ class decode_async_state {
     cudaEvent_t compute_done = NULL;
     bool compute_recorded = false;
     bool evict_waited = false;
+    resident_down_table resident_down = {};
 public:
     const int *route_ids(void) const { return route_host; }
     char *stage_device(unsigned buf) const { return stage_dev[buf]; }
@@ -1412,17 +1573,19 @@ public:
         router_sel = sel;
         router_armed = true;
         route_valid = false;
+        resident_down = {};
     }
     void invalidate_route(void) {
         route_valid = false;
         router_armed = false;
+        resident_down = {};
     }
     unsigned next_buffer(void) {
         const unsigned buf = ptrs_next++ & 1u;
         stage_active = buf;
         return buf;
     }
-    int ensure(uint64_t n, uint64_t stage_bytes, unsigned buf) {
+    int ensure(uint64_t n, uint64_t n_ptrs, uint64_t stage_bytes, unsigned buf) {
         if (!expert_copy_stream &&
             !cuda_ok(cudaStreamCreateWithFlags(&expert_copy_stream, cudaStreamNonBlocking), "Qwen decode copy stream")) return 0;
         if (!expert_copy_ready &&
@@ -1445,7 +1608,7 @@ public:
             if (!cuda_ok(cudaMallocHost((void **)&route_host, alloc), "Qwen decode route host")) return 0;
             route_host_cap = alloc;
         }
-        const uint64_t ptr_bytes = n * 2u * sizeof(char *);
+        const uint64_t ptr_bytes = n_ptrs * sizeof(char *);
         if (ptr_bytes > ptrs_host_cap[buf]) {
             if (ptrs_busy[buf]) {
                 if (!cuda_ok(cudaEventSynchronize(ptrs_done[buf]), "Qwen decode ptrs resize")) return 0;
@@ -1467,6 +1630,20 @@ public:
         }
         return 1;
     }
+    void remember_resident_down(const void *map, uint64_t offset, uint64_t stride,
+                                uint64_t table_offset, cudaStream_t stream, unsigned buf) {
+        if (route_valid) resident_down = {map, offset, stride, table_offset, stream, buf};
+    }
+    const char *const *take_resident_down(const void *map, uint64_t offset, uint64_t stride,
+                                        cudaStream_t stream, const char *const *ptrs, unsigned n) {
+        const resident_down_table saved = resident_down;
+        resident_down = {};
+        if (saved.map != map || saved.offset != offset || saved.stride != stride ||
+            saved.stream != stream || !std::equal(ptrs, ptrs + n, ptrs_host[saved.buffer]+2u*n))
+            return NULL;
+        stage_active = saved.buffer;
+        return (const char *const *)(stage_dev[saved.buffer] + saved.table_offset);
+    }
     bool can_reuse_route(const int *selected, unsigned T, unsigned NS, unsigned NE, bool pair) const {
         return !pair && route_valid && route_sel == selected &&
                route_T == T && route_NS == NS && route_NE == NE;
@@ -1480,6 +1657,7 @@ public:
             evict_waited = false;
             return 1;
         }
+        resident_down = {};
         if (!cuda_ok(cudaMemcpyAsync(route_host, selected, n * sizeof(int),
                                      cudaMemcpyDeviceToHost, stream), "Qwen selected expert IDs") ||
             !cuda_ok(cudaStreamSynchronize(stream), "Qwen selected expert IDs ready")) return 0;
@@ -1513,17 +1691,17 @@ public:
         }
         return 1;
     }
-    int publish_and_handoff(unsigned buf, uint64_t table_off, uint64_t n,
+    int publish_and_handoff(unsigned buf, uint64_t table_off, uint64_t n_ptrs,
                             cudaStream_t copy, cudaStream_t compute) {
         if (!cuda_ok(cudaMemcpyAsync(stage_dev[buf] + table_off, ptrs_host[buf],
-                                     n * sizeof(char *) * 2u, cudaMemcpyHostToDevice, copy),
+                                     n_ptrs * sizeof(char *), cudaMemcpyHostToDevice, copy),
                      "Qwen expert pointer table") ||
-            !cuda_ok(cudaEventRecord(ptrs_done[buf], copy), "Qwen decode ptrs copied") ||
-            !cuda_ok(cudaEventRecord(expert_copy_ready, copy), "Qwen decode experts ready") ||
-            !cuda_ok(cudaStreamWaitEvent(compute, expert_copy_ready, 0), "Qwen decode compute wait"))
+            !cuda_ok(cudaEventRecord(ptrs_done[buf], copy), "Qwen decode ptrs copied"))
             return 0;
         ptrs_busy[buf] = true;
-        return 1;
+        return copy == compute ||
+            (cuda_ok(cudaEventRecord(expert_copy_ready, copy), "Qwen decode experts ready") &&
+             cuda_ok(cudaStreamWaitEvent(compute, expert_copy_ready, 0), "Qwen decode compute wait"));
     }
     int record_compute_done(cudaStream_t stream) {
         if (!cuda_ok(cudaEventRecord(stage_consumed[stage_active], stream), "Qwen decode stage consumed") ||
@@ -1560,7 +1738,7 @@ public:
         if (route_host) (void)cudaFreeHost(route_host);
         route_host = NULL; route_host_cap = 0;
         router_sel = route_sel = NULL;
-        router_armed = route_valid = false;
+        invalidate_route();
     }
 };
 static decode_async_state decode_async;
@@ -2028,6 +2206,10 @@ static void expert_cache_reset(void) {
     const bool has_cache_activity = route_readbacks || expert_hits || expert_misses ||
         expert_async_reads || expert_copy_groups || expert_ring_groups;
     if (has_cache_activity && ds4_env_flag_enabled("DS4_CUDA_QWEN4_CACHE_STATS", 0)) {
+        if (decode_resident_tables)
+            fprintf(stderr, "ds4: Qwen decode resident pointer tables=%llu reused_down=%llu\n",
+                    (unsigned long long)decode_resident_tables,
+                    (unsigned long long)decode_reused_down_tables);
         fprintf(stderr, "ds4: Qwen routing readbacks=%llu bytes=%llu copy_groups=%llu ring_groups=%llu expert_read_ms=%.3f expert_h2d_ms=%.3f gpu_wait_ms=%.3f victim_select_ms=%.3f\n",
                 (unsigned long long)route_readbacks, (unsigned long long)route_readback_bytes,
                 (unsigned long long)expert_copy_groups, (unsigned long long)expert_ring_groups,
@@ -2044,6 +2226,8 @@ static void expert_cache_reset(void) {
     expert_async_reads = 0; expert_read_wait_seconds = 0; expert_read_workers = 0;
     expert_page_cache_reads = expert_page_cache_bytes = 0;
     route_readbacks = route_readback_bytes = expert_copy_groups = expert_ring_groups = 0;
+    decode_resident_tables = 0;
+    decode_reused_down_tables = 0;
     expert_read_seconds = expert_h2d_seconds = expert_gpu_wait_seconds = victim_cpu_seconds = 0;
     decode_expert_hits = decode_expert_misses = decode_h2d_bytes = decode_ssd_bytes = 0;
     gpu_victim_heaps.clear(); ram_victim_heaps.clear();
@@ -2864,8 +3048,11 @@ static int stage_experts_tiered(const void *map, uint64_t o0, uint64_t o1,
         bool pair, bool cache_enabled, uint64_t table_off, uint64_t total_stage,
         cudaStream_t stream, const char *const **p0, const char *const **p1) {
     const uint64_t n = (uint64_t)T * NS;
+    bool resident = cache_enabled && T == 1 && NS <= 32u &&
+        ds4_env_flag_enabled("DS4_CUDA_QWEN4_DECODE_RESIDENT_TABLES", 0);
+    const uint64_t extra = resident && pair ? n : 0u;
     const unsigned buf = decode_async.next_buffer();
-    if (!decode_async.ensure(n, total_stage, buf)) return 0;
+    if (!decode_async.ensure(n, 2u*n + extra, total_stage + extra*sizeof(char *), buf)) return 0;
     const double wait_start = cuda_wall_sec();
     if (!decode_async.can_reuse_route(selected, T, NS, NE, pair) &&
         expert_read_active && !expert_reads_finish()) return 0;
@@ -2878,6 +3065,8 @@ static int stage_experts_tiered(const void *map, uint64_t o0, uint64_t o1,
     }
 
     const expert_layer_desc *layer_desc = pair ? expert_layers.find_by_gate(o0, NE) : NULL;
+    bool bundle_down = resident && layer_desc && layer_desc->down_bytes;
+    const char *down_ptrs[32] = {};
     if (cache_enabled) {
         expert_cache_next_epoch();
         expert_cache_observe(o0, bytes, NE, T, NS, ids);
@@ -2885,21 +3074,47 @@ static int stage_experts_tiered(const void *map, uint64_t o0, uint64_t o1,
         for (uint64_t i = 0; i < n; i++) {
             if (ids[i] < 0 || (unsigned)ids[i] >= NE) continue;
             const uint64_t e = (uint64_t)ids[i];
-            for (unsigned w = 0; w < (pair ? 2u : 1u); w++)
-                expert_cache_touch((w ? o1 : o0) + e * bytes);
-            if (layer_desc && layer_desc->down_bytes)
-                expert_cache_touch(layer_desc->down + e * layer_desc->down_bytes);
+            const char *first = expert_cache_touch(o0 + e * bytes);
+            if (!first) resident = false;
+            if (!pair && reuse_route && i < 32u) down_ptrs[i] = first;
+            if (pair && !expert_cache_touch(o1 + e * bytes)) resident = false;
+            if (layer_desc && layer_desc->down_bytes) {
+                const char *down = expert_cache_touch(layer_desc->down + e * layer_desc->down_bytes);
+                if (bundle_down) {
+                    down_ptrs[i] = down;
+                    if (!down) bundle_down = false;
+                }
+            }
+        }
+    }
+    if (resident && reuse_route) {
+        const char *const *table =
+            decode_async.take_resident_down(map, o0, bytes, stream, down_ptrs, (unsigned)n);
+        if (table) {
+            for (uint64_t i = 0; i < n; i++) {
+                if (!down_ptrs[i]) continue;
+                const char *cached = NULL;
+                if (!expert_cache_get(map, o0 + (uint64_t)ids[i]*bytes, bytes, stream, &cached)) return 0;
+            }
+            if (expert_read_active && !expert_reads_finish()) return 0;
+            decode_reused_down_tables++;
+            expert_gpu_wait_seconds += cuda_wall_sec() - wait_start;
+            *p0 = table;
+            *p1 = NULL;
+            return 1;
         }
     }
     /* Submit async SSD reads for gate/up and deterministic down prefetch. */
     if (!reuse_route) decode_async_prefetch_misses(o0, o1, bytes, ids, n, NE, pair, layer_desc);
-    const cudaStream_t copy = expert_copy_stream;
+    /* A resident group only uploads the pointer table. Queue it on the
+     * consumer stream while retaining the two buffer-lifetime events. */
+    const cudaStream_t copy = resident ? stream : expert_copy_stream;
     if (!decode_async.wait_buffers_ready(buf, copy)) return 0;
 
     char *tmp = decode_async.stage_device(buf);
     const char **ptrs = decode_async.ptrs_host_buf(buf);
     memset(ptrs, 0, n * 2u * sizeof(char *));
-    const bool pageable_batch = expert_ram_is_pageable();
+    const bool pageable_batch = !resident && expert_ram_is_pageable();
     if (pageable_batch && !transfer_batch_begin(copy)) { (void)expert_reads_finish(); return 0; }
     const bool manage_reuse = pair && cache_enabled && reuse_scores &&
         tuning_phase(T) != DS4_QWEN4_WORKLOAD_PREFILL &&
@@ -2938,10 +3153,16 @@ static int stage_experts_tiered(const void *map, uint64_t o0, uint64_t o1,
         (void)cudaStreamSynchronize(copy);
         return 0;
     }
-    if (!decode_async.publish_and_handoff(buf, table_off, n, copy, stream)) {
+    bundle_down = bundle_down && resident;
+    if (bundle_down) std::copy_n(down_ptrs, n, ptrs+2u*n);
+    if (!decode_async.publish_and_handoff(buf, table_off, n*(bundle_down ? 3u : 2u), copy, stream)) {
         (void)expert_reads_finish();
         return 0;
     }
+    if (bundle_down)
+        decode_async.remember_resident_down(map, layer_desc->down, layer_desc->down_bytes,
+                                            table_off + 2u*n*sizeof(char *), stream, buf);
+    if (resident) decode_resident_tables++;
     if (!pair && expert_read_active && !expert_reads_finish()) return 0;
     expert_gpu_wait_seconds += cuda_wall_sec() - wait_start;
     *p0 = (const char *const *)(tmp + table_off);
@@ -4515,8 +4736,14 @@ extern "C" int ds4_gpu_qwen4_idx_score_tensor(ds4_gpu_tensor *out, ds4_gpu_tenso
     if (!T || !N || !H || !D || !ratio || !tensor(out, (uint64_t)T * N * 4) ||
         !tensor(q, (uint64_t)T * H * D * 4) || !tensor(key, (uint64_t)N * D * 2) ||
         (tiles && !tensor(tiles, (uint64_t)T * nt * 4))) return 0;
-    idx_score<<<dim3((N + 3) / 4, T), 128, 0, cuda_decode_stream()>>>((float *)out->ptr,
-        (const float *)q->ptr, (const __half *)key->ptr, N, H, D, pos0, ratio);
+    if (H == 4 && D == 128 && N >= 8192u &&
+        ds4_env_flag_enabled("DS4_CUDA_QWEN4_QSA_REUSE_KEYS", 0) && device_is_sm86(out)) {
+        idx_score_reuse4<<<dim3((N + 3) / 4, (T + 3) / 4), 128, 0, cuda_decode_stream()>>>(
+            (float *)out->ptr, (const float *)q->ptr, (const __half *)key->ptr, N, T, pos0, ratio);
+    } else {
+        idx_score<<<dim3((N + 3) / 4, T), 128, 0, cuda_decode_stream()>>>((float *)out->ptr,
+            (const float *)q->ptr, (const __half *)key->ptr, N, H, D, pos0, ratio);
+    }
     if (!launched()) return 0;
     if (tiles) tile_max<<<dim3((nt + 255) / 256, T), 256, 0, cuda_decode_stream()>>>(
         (unsigned *)tiles->ptr, (const float *)out->ptr, N, nt);
@@ -4531,7 +4758,10 @@ extern "C" int ds4_gpu_qwen4_idx_select_tensor(ds4_gpu_tensor *out, const ds4_gp
     if (g_n_gpus == 1 && T <= 8u && N >= 8192u && N <= 1024u * 33u &&
         ds4_env_flag_enabled("DS4_CUDA_QWEN4_QSA_REGISTER_KEYS", 0))
         idx_select_cached<1024,33><<<T,1024,0,cuda_decode_stream()>>>((int *)out->ptr, (const float *)score->ptr, N, K);
-    else idx_select<<<T, 256, 0, cuda_decode_stream()>>>((int *)out->ptr, (const float *)score->ptr, N, K);
+    else if (T >= 512u && N >= 32768u &&
+        ds4_env_flag_enabled("DS4_CUDA_QWEN4_QSA_WARP_HIST", 0) && device_is_sm86(out))
+        idx_select<true><<<T, 256, 0, cuda_decode_stream()>>>((int *)out->ptr, (const float *)score->ptr, N, K);
+    else idx_select<><<<T, 256, 0, cuda_decode_stream()>>>((int *)out->ptr, (const float *)score->ptr, N, K);
     return launched();
 }
 
@@ -4604,8 +4834,14 @@ extern "C" int ds4_gpu_qwen4_router_topk_tensor(ds4_gpu_tensor *sel, ds4_gpu_ten
     const char *wg = K ? weight(map, size, off, row_bytes(type, K)) : NULL;
     if (K && (!wg || !tensor(x, (uint64_t)T*K*4) || !tensor(sg, (uint64_t)T*4))) return 0;
     decode_async.arm_router((const int *)sel->ptr);
-    router<<<T,256,0,cuda_decode_stream()>>>((int *)sel->ptr, (float *)weights->ptr, (const float *)logits->ptr,
-        K ? (const float *)x->ptr : NULL, wg, K ? (float *)sg->ptr : NULL, NE, NS, K, type);
+    const bool warp_select = NE == 256 && NS == 8 &&
+        ds4_env_flag_enabled("DS4_CUDA_QWEN4_ROUTER_WARP", 0) && device_is_sm86(sel);
+#define QWEN_ROUTER(WARP_SELECT) router<WARP_SELECT><<<T,256,0,cuda_decode_stream()>>>( \
+        (int *)sel->ptr, (float *)weights->ptr, (const float *)logits->ptr, \
+        K ? (const float *)x->ptr : NULL, wg, K ? (float *)sg->ptr : NULL, NE, NS, K, type)
+    if (warp_select) { QWEN_ROUTER(true); }
+    else { QWEN_ROUTER(false); }
+#undef QWEN_ROUTER
     return launched();
 }
 
@@ -5064,13 +5300,14 @@ extern "C" int ds4_gpu_qwen4_attn_decode_tensor(ds4_gpu_tensor *out, const ds4_g
     const unsigned splits = partial ? std::min(64u, (keys + 31) / 32) : 1;
     if (partial && !tensor(partial, (uint64_t)T * H * splits * (D + 2) * 4)) return 0;
     const dim3 grid((H + 3) / 4, T, splits);
-#define QWEN_ATTN(DIM) attention<DIM><<<grid, 128, 0, cuda_decode_stream()>>>((float *)out->ptr, \
+#define QWEN_ATTN(DIM, CELLS) attention<DIM, CELLS><<<grid, 128, 0, cuda_decode_stream()>>>((float *)out->ptr, \
         partial ? (float *)partial->ptr : NULL, (const float *)q->ptr, (const float *)gate->ptr, \
         (const __half *)kc->ptr, (const __half *)vc->ptr, sparse ? (const int *)sel->ptr : NULL, \
         sparse ? (const unsigned *)count->ptr : NULL, H, Hkv, pos0, stride, sparse, splits, (keys + splits - 1) / splits, scale,NULL)
-    if (D == 32) { QWEN_ATTN(32); }
-    else if (D == 128) { QWEN_ATTN(128); }
-    else { QWEN_ATTN(256); }
+    if (D == 32) { QWEN_ATTN(32, 1); }
+    else if (D == 128) { QWEN_ATTN(128, 1); }
+    else if (attention_v_prefetch_enabled(out, T, keys)) { QWEN_ATTN(256, 4); }
+    else { QWEN_ATTN(256, 1); }
 #undef QWEN_ATTN
     if (!launched()) return 0;
     if (splits > 1) attn_merge<<<dim3(H, T), D, 0, cuda_decode_stream()>>>((float *)out->ptr,

@@ -22,6 +22,7 @@ from perf_harness import (
 )
 
 REQUEST_PHASES = ("cold_process", "warm_weights")
+DEFAULT_REQUEST_TIMEOUT = 300
 
 
 def wait_ready(process, base, log_path=None):
@@ -133,7 +134,7 @@ class _CompletionStream:
 
 
 def completion(base, model, phase, prompt, *, overrides=None, observe_line=None,
-               keep_tool_ids=False, timeout=300):
+               keep_tool_ids=False, timeout=DEFAULT_REQUEST_TIMEOUT):
     payload = {
         "model": model, "messages": [{"role": "user", "content": prompt}],
         "chat_template_kwargs": {"enable_thinking": False},
@@ -181,7 +182,7 @@ def process_io(pid):
     return {name: int(counters[name]) for name in names if name in counters}
 
 
-def measure(engine, workload, output):
+def measure(engine, workload, output, *, request_timeout=DEFAULT_REQUEST_TIMEOUT):
     output.mkdir()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -218,19 +219,20 @@ def measure(engine, workload, output):
                         server = subprocess.Popen(command, env=env, stdout=log, stderr=log)
                         model = wait_ready(server, base, output / "server.log")
                         ready_seconds = time.monotonic() - started
-                    requests.append(measure_step(base, model, server.pid, step, ready_seconds))
+                    requests.append(measure_step(base, model, server.pid, step, ready_seconds, request_timeout))
             finally:
                 if server is not None:
                     stop(server)
         finally:
             stop(sensor)
-    return {"command": command, "startup_seconds": requests[0]["startup_seconds"], "requests": requests}
+    return {"command": command, "request_timeout_seconds": request_timeout,
+            "startup_seconds": requests[0]["startup_seconds"], "requests": requests}
 
 
-def measure_step(base, model, pid, step, ready_seconds):
+def measure_step(base, model, pid, step, ready_seconds, request_timeout=DEFAULT_REQUEST_TIMEOUT):
     """Send one replay step and attach process I/O and startup timings."""
     io_before = process_io(pid)
-    result = completion(base, model, step["phase"], "", overrides=step["payload"])
+    result = completion(base, model, step["phase"], "", overrides=step["payload"], timeout=request_timeout)
     io_after = process_io(pid)
     cached_tokens = cached_token_count(result)
     if cached_tokens < step.get("min_cached_tokens", 0):
@@ -398,11 +400,15 @@ def main():
     counts.add_argument("--pairs", type=int, help="Number of two-engine runs (default: 5)")
     counts.add_argument("--triplets", type=int, help="Number of three-engine runs (default: 6)")
     parser.add_argument("--order-seed", type=int, default=35)
+    parser.add_argument("--request-timeout-seconds", type=int, default=DEFAULT_REQUEST_TIMEOUT,
+                        help="Socket timeout for a request or stream read. Increase for long prefill.")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--strict", action="store_true", help="Fail if paired usage or generated text differs")
     parser.add_argument("--allow-cache-differences", action="store_true",
                         help="Allow paired cached-token counts to differ in cache policy experiments")
     args = parser.parse_args()
+    if args.request_timeout_seconds < 1:
+        parser.error("Request timeout must be positive")
     engines = json.loads(args.engines.read_text(encoding="utf-8"))
     try:
         workload = (load_replay_workload(args.replay_file) if args.replay_file
@@ -430,7 +436,8 @@ def main():
     for number, order in enumerate(orders, start=1):
         for name in order:
             print(f"{'Triplet' if triplet else 'Pair'} {number}, {name}", flush=True)
-            result = measure(engines[name], workload, args.output / f"{number:02d}-{name}")
+            result = measure(engines[name], workload, args.output / f"{number:02d}-{name}",
+                             request_timeout=args.request_timeout_seconds)
             binary, digest = executables[name]
             result["binary_sha256"] = verify_binary_identity(binary, digest)
             runs[name].append(result)

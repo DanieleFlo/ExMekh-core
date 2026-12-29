@@ -3533,203 +3533,210 @@
               "title": "5. `allowed_tools` e `allowed_skills`",
               "level": 1,
               "start": 180,
-              "end": 215,
+              "end": 257,
               "summary": "`allowed_tools` contiene i tool ordinari utilizzabili nello scope corrente."
+            },
+            {
+              "title": "Sostituzione di un tentativo fuori scope",
+              "level": 2,
+              "start": 204,
+              "end": 257,
+              "summary": "Nelle richieste Responses con grammatica DSML o Qwen nativa, il client può"
             },
             {
               "title": "6. Tool masking",
               "level": 1,
-              "start": 216,
-              "end": 241,
+              "start": 258,
+              "end": 283,
               "summary": "Durante una call il modello deve poter generare solamente uno dei nomi presenti in:"
             },
             {
               "title": "7. Il path non serve all'inference engine",
               "level": 1,
-              "start": 242,
-              "end": 267,
+              "start": 284,
+              "end": 309,
               "summary": "Il modello può ricevere informazioni sul path corrente tramite le istruzioni della skill o altri messaggi costruiti dal runtime."
             },
             {
               "title": "8. Apertura di una skill",
               "level": 1,
-              "start": 268,
-              "end": 305,
+              "start": 310,
+              "end": 347,
               "summary": "Una skill viene aperta attraverso una normale tool call."
             },
             {
               "title": "9. Il `call_id` è un riferimento logico",
               "level": 1,
-              "start": 306,
-              "end": 344,
+              "start": 348,
+              "end": 386,
               "summary": "Non utilizzare il `call_id` stesso come rappresentazione fisica del checkpoint."
             },
             {
               "title": "10. Posizione esatta del checkpoint",
               "level": 1,
-              "start": 345,
-              "end": 376,
+              "start": 387,
+              "end": 418,
               "summary": "Il checkpoint associato alla skill deve rappresentare:"
             },
             {
               "title": "11. Entrata nella skill",
               "level": 1,
-              "start": 377,
-              "end": 414,
+              "start": 419,
+              "end": 456,
               "summary": "Dopo aver salvato su SSD lo stato ricorrente e registrato la frontiera parent, il runtime può aggiungere i nuovi token necessari alla skill:"
             },
             {
               "title": "12. Non serve un'operazione `enter`",
               "level": 1,
-              "start": 415,
-              "end": 449,
+              "start": 457,
+              "end": 491,
               "summary": "Non è necessario introdurre:"
             },
             {
               "title": "13. Esecuzione interna della skill",
               "level": 1,
-              "start": 450,
-              "end": 470,
+              "start": 492,
+              "end": 512,
               "summary": "Durante l'esecuzione interna la sequence può continuare normalmente:"
             },
             {
               "title": "14. Chiusura della skill",
               "level": 1,
-              "start": 471,
-              "end": 493,
+              "start": 513,
+              "end": 535,
               "summary": "La skill termina tramite il proprio tool di uscita e produce un risultato."
             },
             {
               "title": "15. API di return",
               "level": 1,
-              "start": 494,
-              "end": 549,
+              "start": 536,
+              "end": 591,
               "summary": "In fase di risalita il runtime invia:"
             },
             {
               "title": "16. Semantica di `return`",
               "level": 1,
-              "start": 550,
-              "end": 582,
+              "start": 592,
+              "end": 624,
               "summary": "Quando riceve:"
             },
             {
               "title": "17. History prima e dopo il return",
               "level": 1,
-              "start": 583,
-              "end": 608,
+              "start": 625,
+              "end": 650,
               "summary": "Prima:"
             },
             {
               "title": "18. Prefill alla risalita",
               "level": 1,
-              "start": 609,
-              "end": 656,
+              "start": 651,
+              "end": 698,
               "summary": "Il risultato della skill deve essere processato nuovamente nel contesto parent."
             },
             {
               "title": "19. Implementazione della frontiera e checkpoint SSD",
               "level": 1,
-              "start": 657,
-              "end": 703,
+              "start": 699,
+              "end": 745,
               "summary": "La sessione deve rappresentare logicamente una struttura tipo:"
             },
             {
               "title": "20. Skill annidate",
               "level": 1,
-              "start": 704,
-              "end": 752,
+              "start": 746,
+              "end": 794,
               "summary": "Il sistema deve supportare skill annidate arbitrariamente."
             },
             {
               "title": "21. Skill ricorsive",
               "level": 1,
-              "start": 753,
-              "end": 780,
+              "start": 795,
+              "end": 822,
               "summary": "Non assumere che ogni `skill_id` compaia una sola volta."
             },
             {
               "title": "22. API finale da supportare",
               "level": 1,
-              "start": 781,
-              "end": 833,
+              "start": 823,
+              "end": 875,
               "summary": "\"agentic\": {"
             },
             {
               "title": "Caso normale",
               "level": 2,
-              "start": 783,
-              "end": 802,
+              "start": 825,
+              "end": 844,
               "summary": "\"agentic\": {"
             },
             {
               "title": "Return da skill",
               "level": 2,
-              "start": 803,
-              "end": 833,
+              "start": 845,
+              "end": 875,
               "summary": "\"agentic\": {"
             },
             {
               "title": "23. Compatibilità",
               "level": 1,
-              "start": 834,
-              "end": 865,
+              "start": 876,
+              "end": 907,
               "summary": "Il campo:"
             },
             {
               "title": "24. Stato interno da verificare durante restore",
               "level": 1,
-              "start": 866,
-              "end": 888,
+              "start": 908,
+              "end": 930,
               "summary": "Il restore non riguarda necessariamente solo i tensori KV."
             },
             {
               "title": "25. Test fondamentale: apertura",
               "level": 1,
-              "start": 889,
-              "end": 926,
+              "start": 931,
+              "end": 968,
               "summary": "Creare un parent prefix molto lungo."
             },
             {
               "title": "26. Test fondamentale: return",
               "level": 1,
-              "start": 927,
-              "end": 965,
+              "start": 969,
+              "end": 1007,
               "summary": "Esempio:"
             },
             {
               "title": "27. Test API sintetici, classificazione e masking",
               "level": 1,
-              "start": 966,
-              "end": 1031,
+              "start": 1008,
+              "end": 1073,
               "summary": "Implementare una suite Python sottile che invii richieste HTTP fittizie alle API esistenti e concateni normali response/tool output/skill return."
             },
             {
               "title": "28. Metriche utili",
               "level": 1,
-              "start": 1032,
-              "end": 1056,
+              "start": 1074,
+              "end": 1098,
               "summary": "Aggiungere o verificare metriche equivalenti a:"
             },
             {
               "title": "29. Logging utile",
               "level": 1,
-              "start": 1057,
-              "end": 1084,
+              "start": 1099,
+              "end": 1126,
               "summary": "Apertura:"
             },
             {
               "title": "30. Requisito finale",
               "level": 1,
-              "start": 1085,
-              "end": 1147,
+              "start": 1127,
+              "end": 1189,
               "summary": "Il comportamento che vogliamo ottenere è:"
             },
             {
               "title": "31. Implementazione e gate di validazione",
               "level": 1,
-              "start": 1148,
-              "end": 1164,
+              "start": 1190,
+              "end": 1206,
               "summary": "Il server usa il payload KV completo della sessione, comprendente full-attention,"
             }
           ]
@@ -8004,6 +8011,382 @@
           ]
         },
         {
+          "path": "docs/roadmaps/live-task-harness.md",
+          "sections": [
+            {
+              "title": "ExMekh-core — Live Task Harness",
+              "level": 1,
+              "start": 1,
+              "end": 660,
+              "summary": "> Piano di implementazione e migrazione della suite live"
+            },
+            {
+              "title": "1. Obiettivo",
+              "level": 2,
+              "start": 8,
+              "end": 48,
+              "summary": "Sostituire i live test agentici frammentati con un numero ridotto di task realistici, complessi e multi-turn, mantenendo la capacità di rilevare regressioni funzionali, errori di protocollo, problemi di history, anomalie…"
+            },
+            {
+              "title": "1.1 Risultati attesi",
+              "level": 3,
+              "start": 16,
+              "end": 26,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "1.2 Non obiettivi",
+              "level": 3,
+              "start": 27,
+              "end": 34,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "1.3 Modello della fase iniziale",
+              "level": 3,
+              "start": 35,
+              "end": 40,
+              "summary": "**Qwen4-35B-A3B Unsloth `Q8_0`** è l'unico modello previsto per le esecuzioni live di questa roadmap, inclusi baseline M0, MVP, ripetizioni, confronto di migrazione e qualificazione."
+            },
+            {
+              "title": "1.4 Qualifica delle prestazioni CUDA",
+              "level": 3,
+              "start": 41,
+              "end": 48,
+              "summary": "Per Qwen4-35B-A3B `Q8_0` su CUDA la priorità è il prefill di prefissi inediti, seguito dal decode target-only."
+            },
+            {
+              "title": "2. Componenti esistenti da riutilizzare",
+              "level": 2,
+              "start": 49,
+              "end": 77,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "2.1 Lacune rilevate nell'audit esistente",
+              "level": 3,
+              "start": 70,
+              "end": 77,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "3. Architettura",
+              "level": 2,
+              "start": 78,
+              "end": 123,
+              "summary": "flowchart TD"
+            },
+            {
+              "title": "3.1 Responsabilità",
+              "level": 3,
+              "start": 101,
+              "end": 114,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "3.2 Vincoli architetturali",
+              "level": 3,
+              "start": 115,
+              "end": 123,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "4. Catalogo iniziale dei live task",
+              "level": 2,
+              "start": 124,
+              "end": 208,
+              "summary": "I cinque task rappresentano famiglie di scenari da eseguire con Qwen4-35B-A3B."
+            },
+            {
+              "title": "LT-01 — Project Workflow",
+              "level": 3,
+              "start": 128,
+              "end": 146,
+              "summary": "**Obiettivo:** riparare ed estendere un piccolo progetto Python reale in un workspace preparato dal runner."
+            },
+            {
+              "title": "LT-02 — Hierarchical Investigation",
+              "level": 3,
+              "start": 147,
+              "end": 161,
+              "summary": "**Obiettivo:** risolvere un problema distribuito in documenti e componenti accessibili attraverso capability differenti."
+            },
+            {
+              "title": "LT-03 — Long-running Conversation",
+              "level": 3,
+              "start": 162,
+              "end": 177,
+              "summary": "**Obiettivo:** proseguire una conversazione articolata con vincoli iniziali, documenti estesi, cambi di requisito, compaction e ricaricamento della sessione."
+            },
+            {
+              "title": "LT-04 — Interruption and Recovery",
+              "level": 3,
+              "start": 178,
+              "end": 193,
+              "summary": "**Obiettivo:** verificare la resilienza di un task complesso quando l'utente modifica la richiesta o interrompe l'esecuzione."
+            },
+            {
+              "title": "LT-05 — Multimodal Analysis",
+              "level": 3,
+              "start": 194,
+              "end": 208,
+              "summary": "**Obiettivo:** analizzare un dossier con immagini, PDF e testo, confrontarne i contenuti e produrre un report verificabile."
+            },
+            {
+              "title": "5. Contratto degli scenari",
+              "level": 2,
+              "start": 209,
+              "end": 232,
+              "summary": "Ogni task deve definire:"
+            },
+            {
+              "title": "6. Modello di valutazione",
+              "level": 2,
+              "start": 233,
+              "end": 273,
+              "summary": "Verificare soltanto contratti effettivamente applicabili all'esecuzione osservata:"
+            },
+            {
+              "title": "6.1 Hard invariants — gate automatici",
+              "level": 3,
+              "start": 235,
+              "end": 248,
+              "summary": "Verificare soltanto contratti effettivamente applicabili all'esecuzione osservata:"
+            },
+            {
+              "title": "6.2 Task outcome — qualità funzionale",
+              "level": 3,
+              "start": 249,
+              "end": 252,
+              "summary": "Valutare il risultato attraverso oracle indipendenti: test del progetto, hash, dati attesi, schema richiesto, fatti verificabili."
+            },
+            {
+              "title": "6.3 Intelligent inspection — revisione esterna",
+              "level": 3,
+              "start": 253,
+              "end": 258,
+              "summary": "Valutare le evidenze per riconoscere loop, recupero dagli errori, incoerenze, omissioni, tool ridondanti, prompt ambigui, context degradation, prefill inutili, restore e I/O superflui."
+            },
+            {
+              "title": "6.4 Stati indipendenti",
+              "level": 3,
+              "start": 259,
+              "end": 273,
+              "summary": "Non utilizzare `pytest.skip()` dopo un'esecuzione soltanto perché il modello ha scelto un percorso inatteso."
+            },
+            {
+              "title": "7. CLI unica per esecuzione e investigazione",
+              "level": 2,
+              "start": 274,
+              "end": 312,
+              "summary": "Entry point proposto dalla root della repository:"
+            },
+            {
+              "title": "7.1 Comportamento",
+              "level": 3,
+              "start": 291,
+              "end": 301,
+              "summary": "Lo script shell deve delegare a `uv run python -m live_tasks`, risolvendo correttamente la root e preservando l'exit status."
+            },
+            {
+              "title": "7.2 Exit code proposti",
+              "level": 3,
+              "start": 302,
+              "end": 312,
+              "summary": "Il report conserva tutte le dimensioni anche quando si applica un solo exit code; precedenza proposta `1 > 2 > 3 > 0`."
+            },
+            {
+              "title": "8. Evidence collector e correlazione",
+              "level": 2,
+              "start": 313,
+              "end": 363,
+              "summary": "Riutilizzare i callback disponibili nel runner:"
+            },
+            {
+              "title": "8.1 Eventi agentici",
+              "level": 3,
+              "start": 315,
+              "end": 327,
+              "summary": "Riutilizzare i callback disponibili nel runner:"
+            },
+            {
+              "title": "8.2 Server capture",
+              "level": 3,
+              "start": 328,
+              "end": 339,
+              "summary": "Riutilizzare `HttpDiagnosticsClient`, `JsonlDiagnosticsReader`, `AuditSession`, `AuditPolicy` e `TraceAuditor`."
+            },
+            {
+              "title": "8.3 Schema minimo della timeline",
+              "level": 3,
+              "start": 340,
+              "end": 363,
+              "summary": "{"
+            },
+            {
+              "title": "9. History abbreviata e report per l'agente",
+              "level": 2,
+              "start": 364,
+              "end": 405,
+              "summary": "Generare la vista sintetica in modo deterministico, senza chiamate a un LLM per riassumere preventivamente le evidenze."
+            },
+            {
+              "title": "9.1 Regole di abbreviazione",
+              "level": 3,
+              "start": 366,
+              "end": 376,
+              "summary": "Generare la vista sintetica in modo deterministico, senza chiamate a un LLM per riassumere preventivamente le evidenze."
+            },
+            {
+              "title": "9.2 Esempio di output (sintetico, non misurato)",
+              "level": 3,
+              "start": 377,
+              "end": 397,
+              "summary": "LIVE TASK: project_workflow | run=run-0042"
+            },
+            {
+              "title": "9.3 Metriche",
+              "level": 3,
+              "start": 398,
+              "end": 405,
+              "summary": "Correlare `prefill_ms` e `prefill_tps` dai record server con token effettivamente elaborati, token recuperati e TTFT lato client."
+            },
+            {
+              "title": "10. Artefatti per run",
+              "level": 2,
+              "start": 406,
+              "end": 444,
+              "summary": "agent/.test-tmp/live-tasks/<run-id>/"
+            },
+            {
+              "title": "10.1 Manifest e isolamento",
+              "level": 3,
+              "start": 437,
+              "end": 444,
+              "summary": "Registrare commit e stato dirty, versione scenario, seed quando supportato, modello effettivo, versione ExMekh-Lib, provider/API, backend, parametri di inferenza, capability/profile, hardware disponibile, configurazione …"
+            },
+            {
+              "title": "11. Coverage dinamica e migrazione",
+              "level": 2,
+              "start": 445,
+              "end": 482,
+              "summary": "Per ogni capability conservare target, stato osservato, evento/evidenza, oracle applicato ed eventuale motivazione di mancata copertura."
+            },
+            {
+              "title": "11.1 Registro di coverage",
+              "level": 3,
+              "start": 447,
+              "end": 463,
+              "summary": "Per ogni capability conservare target, stato osservato, evento/evidenza, oracle applicato ed eventuale motivazione di mancata copertura."
+            },
+            {
+              "title": "11.2 Matrice iniziale di migrazione",
+              "level": 3,
+              "start": 464,
+              "end": 482,
+              "summary": "Prima di rimuovere un test, mappare ogni suo contratto a un oracle o invariante del nuovo task, a un test deterministico, oppure a un probe conservato."
+            },
+            {
+              "title": "12. Protocollo investigativo per l'agente sviluppatore",
+              "level": 2,
+              "start": 483,
+              "end": 522,
+              "summary": "L'agente esterno è il valutatore intelligente."
+            },
+            {
+              "title": "12.1 Formato finding",
+              "level": 3,
+              "start": 498,
+              "end": 518,
+              "summary": "id: F-003"
+            },
+            {
+              "title": "12.2 Confronto tra run",
+              "level": 3,
+              "start": 519,
+              "end": 522,
+              "summary": "Confrontare outcome, coverage, finding per categoria/codice, metriche aggregate e metriche per fase."
+            },
+            {
+              "title": "13. Organizzazione dei file proposta",
+              "level": 2,
+              "start": 523,
+              "end": 564,
+              "summary": "ExMekh-core/"
+            },
+            {
+              "title": "14. Roadmap di implementazione",
+              "level": 2,
+              "start": 565,
+              "end": 635,
+              "summary": "**Done:** baseline riproducibile, perimetro documentato e nessun test rimosso."
+            },
+            {
+              "title": "M0 — Inventario e baseline",
+              "level": 3,
+              "start": 567,
+              "end": 575,
+              "summary": "**Done:** baseline riproducibile, perimetro documentato e nessun test rimosso."
+            },
+            {
+              "title": "M1 — Evidence capture affidabile",
+              "level": 3,
+              "start": 576,
+              "end": 584,
+              "summary": "**Done:** trace registrate o simulate producono artefatti completi; eventuali perdite sono esplicite; nessun errore viene trasformato in pass silenzioso."
+            },
+            {
+              "title": "M2 — Timeline e diagnostica consultabile",
+              "level": 3,
+              "start": 585,
+              "end": 594,
+              "summary": "**Done:** l'agente può ricostruire un'esecuzione registrata senza accedere al modello o leggere manualmente l'intero log."
+            },
+            {
+              "title": "M3 — MVP con LT-01 Project Workflow",
+              "level": 3,
+              "start": 595,
+              "end": 604,
+              "summary": "**Done:** un task reale end-to-end produce report abbreviato, evidenze raw, esito funzionale indipendente e coverage osservata."
+            },
+            {
+              "title": "M4 — Estensione dei task",
+              "level": 3,
+              "start": 605,
+              "end": 614,
+              "summary": "**Done:** cinque famiglie eseguibili separatamente, con limiti e prerequisiti espliciti; ogni coverage dichiarata è supportata da evidenze."
+            },
+            {
+              "title": "M5 — Validazione diagnostica e confronto",
+              "level": 3,
+              "start": 615,
+              "end": 624,
+              "summary": "**Done:** regressioni note e casi negativi non vengono nascosti dall'abbreviazione; gli errori oggettivi sono rilevati automaticamente e le anomalie non deterministiche risultano investigabili."
+            },
+            {
+              "title": "M6 — Migrazione e adozione",
+              "level": 3,
+              "start": 625,
+              "end": 635,
+              "summary": "**Done:** riduzione misurata del costo della suite, nessun contratto rimosso senza copertura sostitutiva, workflow documentato e utilizzabile dall'agente sviluppatore."
+            },
+            {
+              "title": "15. Criteri di accettazione globali",
+              "level": 2,
+              "start": 636,
+              "end": 651,
+              "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "16. Decisioni e limiti della proposta",
+              "level": 2,
+              "start": 652,
+              "end": 660,
+              "summary": "**Priorità immediata:** M0 → M1 → M2 → M3."
+            }
+          ]
+        },
+        {
           "path": "docs/roadmaps/metal-apple-silicon-support-20261028.md",
           "sections": [
             {
@@ -8711,249 +9094,291 @@
           "path": "docs/roadmaps/qwen4-35b-cuda-strata-20261209.md",
           "sections": [
             {
-              "title": "Roadmap CUDA per Qwen4-35B-A3B da Strata 0.2.29",
+              "title": "Roadmap CUDA per Qwen4-35B-A3B Q8_0",
               "level": 1,
               "start": 1,
-              "end": 413,
-              "summary": "La migrazione a Q8_0 applica parte di questi esperimenti alla versione Unsloth Q8."
+              "end": 492,
+              "summary": "La migrazione a Q8_0 definisce l'artefatto in uso."
             },
             {
               "title": "1. Fonti e limiti del confronto",
               "level": 2,
               "start": 18,
-              "end": 25,
+              "end": 72,
+              "summary": "Seguire la cadenza settimanale di `AGENTS.md` e rifare il confronto prima di ogni intervento e a ogni discrepanza."
+            },
+            {
+              "title": "Revisione upstream settimanale e porting",
+              "level": 3,
+              "start": 27,
+              "end": 34,
+              "summary": "Seguire la cadenza settimanale di `AGENTS.md` e rifare il confronto prima di ogni intervento e a ogni discrepanza."
+            },
+            {
+              "title": "Primo aggiornamento delle fonti · 12 dicembre 2026",
+              "level": 3,
+              "start": 35,
+              "end": 43,
               "summary": "Sezione strutturale; consultare il contenuto locale indicato."
+            },
+            {
+              "title": "Nuove fonti Q8 su Ampere · 12 dicembre 2026",
+              "level": 3,
+              "start": 44,
+              "end": 53,
+              "summary": "<a id=\"q8-ninfer-plan\"></a>"
+            },
+            {
+              "title": "Sequenza di porting Q8 da NInfer-All e Basalt-Ampere",
+              "level": 3,
+              "start": 54,
+              "end": 72,
+              "summary": "Il controllo è Qwen4-35B-A3B Unsloth Q8_0 su una sola RTX 3090, con gli stessi shard, Engram/PLE Q8_0, KV FP16 e offload a livelli."
             },
             {
               "title": "2. Baseline e gate comuni",
               "level": 2,
-              "start": 26,
-              "end": 109,
+              "start": 73,
+              "end": 161,
               "summary": "<a id=\"t00\"></a>"
             },
             {
               "title": "T00 · Congelare e riprodurre",
               "level": 3,
-              "start": 36,
-              "end": 109,
+              "start": 83,
+              "end": 161,
               "summary": "I comandi sono per Bash nella radice del checkout Linux."
             },
             {
               "title": "T00.1 · Preparare un controllo riproducibile",
               "level": 4,
-              "start": 43,
-              "end": 95,
+              "start": 90,
+              "end": 147,
               "summary": "I comandi sono per Bash nella radice del checkout Linux."
             },
             {
               "title": "T00.2 · Definire i casi e leggere le misure",
               "level": 4,
-              "start": 96,
-              "end": 109,
+              "start": 148,
+              "end": 161,
               "summary": "Il TTFT HTTP dell'harness scatta sul primo `delta.content` non vuoto."
             },
             {
               "title": "3. Sequenza degli esperimenti Qwen4",
               "level": 2,
-              "start": 110,
-              "end": 356,
+              "start": 162,
+              "end": 422,
               "summary": "<a id=\"t01\"></a>"
             },
             {
               "title": "T01 · Salvare il prefisso che il turno successivo potrà riusare",
               "level": 3,
-              "start": 114,
-              "end": 141,
+              "start": 166,
+              "end": 193,
               "summary": "Strata protegge la radice della conversazione, sceglie i checkpoint periodici su una griglia ancorata al prefisso ripristinato e può conservare una frontiera vicino alla coda a fine chunk."
             },
             {
               "title": "T01.1 · Ricostruire una decisione della cache",
               "level": 4,
-              "start": 122,
-              "end": 127,
+              "start": 174,
+              "end": 179,
               "summary": "1."
             },
             {
               "title": "T01.2 · Sperimentare una sola politica alla volta",
               "level": 4,
-              "start": 128,
-              "end": 141,
+              "start": 180,
+              "end": 193,
               "summary": "Costruire due rami `P+A` e `P+B`, con P identico, e una terza richiesta con una modifica *dentro* P."
             },
             {
               "title": "T02 · Ridurre la pausa di capture, scrittura e restore",
               "level": 3,
-              "start": 142,
-              "end": 179,
+              "start": 194,
+              "end": 231,
               "summary": "In Strata `conversation_checkpoint_save` può mettere in staging lo stato GDN."
             },
             {
               "title": "T02.1 · Trovare la copia ridondante prima di introdurre un worker",
               "level": 4,
-              "start": 151,
-              "end": 160,
+              "start": 203,
+              "end": 212,
               "summary": "Nel kvstore la pubblicazione visibile passa per `fflush`, chiusura e `rename`."
             },
             {
               "title": "T02.2 · Proprietà dei buffer e comportamento al guasto",
               "level": 4,
-              "start": 161,
-              "end": 179,
+              "start": 213,
+              "end": 231,
               "summary": "1."
             },
             {
-              "title": "T03 · Scegliere chunk e trasferimenti per il prefill del Q6",
+              "title": "T03 · Scegliere chunk e trasferimenti per il prefill del Q8",
               "level": 3,
-              "start": 180,
-              "end": 209,
+              "start": 232,
+              "end": 271,
               "summary": "Il planner Strata stima insieme chunk, spazio preso in prestito dalla cache esperti, ring, velocità H2D/SSD e capacità della page cache."
             },
             {
               "title": "T03.1 · Capire cosa attraversa davvero PCIe",
               "level": 4,
-              "start": 189,
-              "end": 201,
+              "start": 241,
+              "end": 253,
               "summary": "1."
             },
             {
               "title": "T03.2 · Scegliere la variante di calcolo e il gate",
               "level": 4,
-              "start": 202,
-              "end": 209,
-              "summary": "Per un collo di bottiglia MoE a pesi caldi congelare una singola chiamata con input FP32, `selected`, pesi routing, liste per esperto e blocchi GGUF originali."
+              "start": 254,
+              "end": 261,
+              "summary": "Per un collo di bottiglia MoE a pesi caldi congelare una singola chiamata con input FP32, `selected`, pesi routing, liste per esperto e blocchi Q8_0 originali."
+            },
+            {
+              "title": "T03.3 · Allocare il workspace sul suffisso effettivo",
+              "level": 4,
+              "start": 262,
+              "end": 271,
+              "summary": "Il profilo prenota 2.048 righe per sessione."
             },
             {
               "title": "T04 · Decode senza drafter e costo dei miss MoE",
               "level": 3,
-              "start": 210,
-              "end": 230,
-              "summary": "Strata distingue l'ammissione in VRAM dal calcolo: nel percorso Blackwell per `.strata` deduplica gli ID routed sul device e pubblica una tabella di puntatori effettivi dopo il trasferimento."
+              "start": 272,
+              "end": 294,
+              "summary": "Il controllo usa gli stessi token forzati e frontiere per attribuire il costo a T=1, poi ripete il decode greedy e il replay HTTP per osservare tok/s confermati e ITL."
             },
             {
               "title": "T04.1 · Seguire un token attraverso il grafo",
               "level": 4,
-              "start": 218,
-              "end": 230,
+              "start": 282,
+              "end": 294,
               "summary": "Seguire `qwen4_graph_decode_island` → `ds4_gpu_qwen4_router_topk_tensor` → `stage_experts_tiered` per gate/up → calcolo → staging down."
             },
             {
               "title": "T05 · QSA a contesto lungo e memoria KV",
               "level": 3,
-              "start": 231,
-              "end": 264,
-              "summary": "DS4_TEST_QWEN4_IDX_PREFILTER_ONLY=1 ./tests/test_qwen4_cuda"
+              "start": 295,
+              "end": 330,
+              "summary": "Il limite di qualifica è **262.144 token allocati**, con il prompt popolato fino alla capienza necessaria per lasciare posto al decode."
             },
             {
               "title": "T05.1 · Trovare il primo indice che cambia",
               "level": 4,
-              "start": 237,
-              "end": 249,
+              "start": 303,
+              "end": 315,
               "summary": "DS4_TEST_QWEN4_IDX_PREFILTER_ONLY=1 ./tests/test_qwen4_cuda"
             },
             {
               "title": "T05.2 · Valutare il KV elastico senza cambiare precisione",
               "level": 4,
-              "start": 250,
-              "end": 264,
+              "start": 316,
+              "end": 330,
               "summary": "`ds4_gpu_qwen4_kv_alloc` crea già due copie host logiche FP16 e un insieme limitato di slot device con mappe `page_slot`/`slot_page`."
             },
             {
               "title": "T06 · Qualificare il verifier e misurare il nuovo MTP",
               "level": 3,
-              "start": 265,
-              "end": 298,
+              "start": 331,
+              "end": 364,
               "summary": "Nel pilot DS4 il NextN incorporato ha ridotto la latenza HTTP a caldo su due prompt, con vantaggi diversi per prosa e conteggio."
             },
             {
               "title": "T06.1 · Verificare separatamente il forward a più righe e il rewind",
               "level": 4,
-              "start": 273,
-              "end": 289,
+              "start": 339,
+              "end": 355,
               "summary": "Il loader controlla `ds4_model_is_qwen4_35b()` all'apertura e rifiuta, fra l'altro, `mtp_path`, `mtp_auto` e `glm_mtp` su questo modello."
             },
             {
               "title": "T06.2 · Cambiare il solo drafter e contare il costo reale",
               "level": 4,
-              "start": 290,
-              "end": 298,
+              "start": 356,
+              "end": 364,
               "summary": "1."
             },
             {
               "title": "T07 · Lookup per edit e DFlash2 per codice e tool",
               "level": 3,
-              "start": 299,
-              "end": 326,
+              "start": 365,
+              "end": 392,
               "summary": "Per lookup costruire una fixture di edit con intervallo copiato e una singola sostituzione."
             },
             {
               "title": "T07.1 · Integrare la sorgente di proposte nella frontiera qualificata",
               "level": 4,
-              "start": 305,
-              "end": 310,
+              "start": 371,
+              "end": 376,
               "summary": "Per lookup costruire una fixture di edit con intervallo copiato e una singola sostituzione."
             },
             {
               "title": "T07.2 · Riprodurre il drafter DFlash2 prima di collegarlo al decode",
               "level": 4,
-              "start": 311,
-              "end": 326,
+              "start": 377,
+              "end": 392,
               "summary": "La configurazione pubblicata da RadixArk a `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7` dà cinque layer draft, GQA 16/2, head dim **128**, finestra 2.048, blocchi da 8, mask ID `248077` e tap target `[19,23,27,31,35]`."
             },
             {
               "title": "T08 · Avvio, residenza vision e interattività del server",
               "level": 3,
-              "start": 327,
-              "end": 356,
+              "start": 393,
+              "end": 422,
               "summary": "Seguire `PinnedStore.inspect`, `_matches_receipt`, `ensure` e `_verify` in `tools/managed_assets.py`, poi gli eventi del worker e il caricamento reale nel server."
             },
             {
               "title": "T08.1 · Separare cold start e riavvio con modello già predisposto",
               "level": 4,
-              "start": 333,
-              "end": 338,
+              "start": 399,
+              "end": 404,
               "summary": "Seguire `PinnedStore.inspect`, `_matches_receipt`, `ensure` e `_verify` in `tools/managed_assets.py`, poi gli eventi del worker e il caricamento reale nel server."
             },
             {
               "title": "T08.2 · Verificare l'intero giro testo → vision → testo",
               "level": 4,
-              "start": 339,
-              "end": 344,
+              "start": 405,
+              "end": 410,
               "summary": "1."
             },
             {
               "title": "T08.3 · Misurare la latenza del secondo client",
               "level": 4,
-              "start": 345,
-              "end": 356,
+              "start": 411,
+              "end": 422,
               "summary": "Il server ha già `server_prefill_enter`, `server_prefill_leave`, `server_prefill_quantum_for` e `server_session_sync`."
             },
             {
-              "title": "4. Modelli secondari e registro decisioni",
+              "title": "4. Sequenza operativa e registro decisioni",
               "level": 2,
-              "start": 357,
-              "end": 413,
-              "summary": "**Registro iniziale.** T00–T08 sono **DA ESEGUIRE**."
+              "start": 423,
+              "end": 477,
+              "summary": "Il registro del ciclo Q8 conserva i risultati correnti."
             },
             {
               "title": "Primo ciclo di lavoro sulla 3090",
               "level": 3,
-              "start": 366,
-              "end": 378,
+              "start": 427,
+              "end": 439,
               "summary": "1."
             },
             {
               "title": "Come prendere in carico il task successivo",
               "level": 3,
-              "start": 379,
-              "end": 402,
+              "start": 440,
+              "end": 463,
               "summary": "Per riprendere il lavoro usare il report della precedente prova sotto performance Qwen4 e aggiungere i dati al report pertinente."
             },
             {
               "title": "Prove riprese nella migrazione Q8",
               "level": 3,
-              "start": 403,
-              "end": 413,
-              "summary": "Registro Q8 · Misure CUDA e riferimenti DS4/Strata"
+              "start": 464,
+              "end": 477,
+              "summary": "Il ciclo del 10 dicembre ha qualificato la scrittura diretta T02.1 e abilitato la lettura adattiva T03 nel profilo standard."
+            },
+            {
+              "title": "5. Registro del 12 dicembre",
+              "level": 2,
+              "start": 478,
+              "end": 492,
+              "summary": "Report con audit, campioni grezzi, gate e decisioni"
             }
           ]
         },

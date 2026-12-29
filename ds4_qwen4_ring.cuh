@@ -486,11 +486,11 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
      * staging slots. When all misses fit within one staging buffer (including
      * warm layers with 0 misses), the entire layer runs in a single mid+down
      * wave instead of splitting across NE/width tiny kernel launches. */
-    struct ring_range { unsigned first, last; };
+    struct ring_range { unsigned first, last; bool stages_weights; };
     std::vector<ring_range> ranges;
     if (ahead && !ranked) {
         for (unsigned first = 0; first < NE; first += width)
-            ranges.push_back({first, std::min(first + width, NE)});
+            ranges.push_back({first, std::min(first + width, NE), false});
     } else {
         unsigned start = 0, misses = 0;
         for (unsigned e = 0; e < NE; ++e) {
@@ -507,13 +507,13 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
             const unsigned demand_width = ranked && ranges.size()%2u == 0
                 ? (unsigned)ranked_buffer0_slots.size() : width;
             if (need_stage && misses >= demand_width) {
-                ranges.push_back({start, e});
+                ranges.push_back({start, e, misses != 0});
                 start = e;
                 misses = 0;
             }
             if (need_stage) misses++;
         }
-        if (start < NE) ranges.push_back({start, NE});
+        if (start < NE) ranges.push_back({start, NE, misses != 0});
     }
     const unsigned groups = (unsigned)ranges.size();
     if (!expert_group_ensure(NE, groups, 3)) return 0;
@@ -541,9 +541,12 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
         expert_reads_pump();
     }
     const bool pageable_batch = expert_ram_is_pageable();
+    const bool split_copy_enabled = !ahead && gu_type == 8 && down_type == 8 &&
+        ds4_env_flag_enabled("DS4_CUDA_QWEN4_PREFILL_SPLIT_COPY", 0);
     int ok = 0;
     for (unsigned group = 0; group < groups; ++group) {
         const unsigned first = ranges[group].first, last = ranges[group].last;
+        const bool split_copy = split_copy_enabled && ranges[group].stages_weights;
         unsigned pairs = 0, active = 0;
         for (unsigned e = first; e < last; ++e) if (uses[e] > 0) {
             host_counts[(uint64_t)group*NE+e] = std::min(uses[e], (int)cap);
@@ -555,7 +558,30 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
             "Qwen whole expert reuse")) goto ring_done;
         if (pageable_batch && !transfer_batch_begin(copy)) goto ring_done;
         char *base = cache.prefill_ptr+buffer*group_bytes;
+        int *group_counts = expert_group_counts+(uint64_t)group*NE;
+        const auto publish_copies = [&](unsigned begin, unsigned end) {
+            if (pageable_batch && !transfer_batch_end()) return false;
+            if (begin == 0 && !cuda_ok(cudaMemcpyAsync(group_counts, host_counts+(uint64_t)group*NE,
+                NE*sizeof(int), cudaMemcpyHostToDevice, copy), "Qwen whole expert counts")) return false;
+            for (unsigned w = begin; w < end; ++w)
+                if (!cuda_ok(cudaMemcpyAsync(table+((uint64_t)w*NE+first)*sizeof(char *),
+                    ptrs+(uint64_t)w*NE+first, (last-first)*sizeof(char *),
+                    cudaMemcpyHostToDevice, copy), "Qwen whole expert pointers")) return false;
+            return cuda_ok(cudaEventRecord(expert_copy_ready, copy), "Qwen whole expert ready") &&
+                   cuda_ok(cudaStreamWaitEvent(stream, expert_copy_ready, 0), "Qwen whole expert dependency");
+        };
+        const auto launch_gate_up = [&]() {
+            return matrix_dispatch((float *)mid->ptr, (const float *)x->ptr, base, base+width*gb,
+                (const int *)lists->ptr, group_counts, gu_type, NE, T, NS, NS, E, F, cap, false,
+                (const char *const *)table, (const char *const *)table+NE, pairs, active);
+        };
         for (unsigned w = 0; w < 3; ++w) {
+            if (split_copy && w == 2) {
+                /* Gate/up can run while down weights are queued. The
+                 * consumer releases the whole buffer after down completes. */
+                if (!publish_copies(0, 2) || !launch_gate_up() ||
+                    (pageable_batch && !transfer_batch_begin(copy))) goto ring_done;
+            }
             const uint64_t projection_offset = w*width*gb;
             unsigned stage_slot = 0;
             for (unsigned e = first; e < last; ++e) if (uses[e] > 0) {
@@ -574,21 +600,10 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ring_tensor(ds4_gpu_tensor *mid,
                 ptrs[(uint64_t)w*NE+e] = cached ? cached : staged ? staged : dst;
             }
         }
-        if (pageable_batch && !transfer_batch_end()) goto ring_done;
-        int *group_counts = expert_group_counts+(uint64_t)group*NE;
-        if (!cuda_ok(cudaMemcpyAsync(group_counts, host_counts+(uint64_t)group*NE,
-            NE*sizeof(int), cudaMemcpyHostToDevice, copy), "Qwen whole expert counts")) goto ring_done;
-        for (unsigned w = 0; w < 3; ++w)
-            if (!cuda_ok(cudaMemcpyAsync(table+((uint64_t)w*NE+first)*sizeof(char *),
-                ptrs+(uint64_t)w*NE+first, (last-first)*sizeof(char *),
-                cudaMemcpyHostToDevice, copy), "Qwen whole expert pointers")) goto ring_done;
-        if (!cuda_ok(cudaEventRecord(expert_copy_ready, copy), "Qwen whole expert ready") ||
-            !cuda_ok(cudaStreamWaitEvent(stream, expert_copy_ready, 0), "Qwen whole expert dependency")) goto ring_done;
+        if (!publish_copies(split_copy ? 2 : 0, 3)) goto ring_done;
         ++expert_copy_groups;
         ++expert_ring_groups;
-        if (!matrix_dispatch((float *)mid->ptr, (const float *)x->ptr, base, base+width*gb,
-            (const int *)lists->ptr, group_counts, gu_type, NE, T, NS, NS, E, F, cap, false,
-            (const char *const *)table, (const char *const *)table+NE, pairs, active) ||
+        if ((!split_copy && !launch_gate_up()) ||
             !matrix_dispatch((float *)part->ptr, (const float *)mid->ptr, base+2u*width*gb, NULL,
             (const int *)lists->ptr, group_counts, down_type, NE, T, NS, NS, F, E, cap, true,
             (const char *const *)table+2u*NE, NULL, pairs, active) ||

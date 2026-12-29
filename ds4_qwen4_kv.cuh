@@ -295,12 +295,13 @@ static int kv_dispatch(kv_cache *c, ds4_gpu_tensor *out, const ds4_gpu_tensor *q
     if (partial && !tensor(partial, (uint64_t)original_T * H * splits * (D + 2u) * 4u)) return 0;
     float *pp = partial ? (float *)partial->ptr + (uint64_t)begin * H * splits * (D + 2u) : NULL;
     const dim3 grid((H + 3u) / 4u, T, splits);
-#define QWEN_STREAM_ATTN(DIM) attention<DIM><<<grid,128,0,stream>>>(op, pp, qp, gp, \
+#define QWEN_STREAM_ATTN(DIM, CELLS) attention<DIM, CELLS><<<grid,128,0,stream>>>(op, pp, qp, gp, \
         kp, vp, ids, counts, H, Hkv, \
         pos0 + begin, stride, sparse, splits, (keys + splits - 1u) / splits, scale, pages)
-    if (D == 32) { QWEN_STREAM_ATTN(32); }
-    else if (D == 128) { QWEN_STREAM_ATTN(128); }
-    else { QWEN_STREAM_ATTN(256); }
+    if (D == 32) { QWEN_STREAM_ATTN(32, 1); }
+    else if (D == 128) { QWEN_STREAM_ATTN(128, 1); }
+    else if (c->direct && attention_v_prefetch_enabled(out, original_T, keys)) { QWEN_STREAM_ATTN(256, 4); }
+    else { QWEN_STREAM_ATTN(256, 1); }
 #undef QWEN_STREAM_ATTN
     if (!launched()) return 0;
     if (splits > 1) attn_merge<<<dim3(H,T),D,0,stream>>>(op, pp, gp, H, D, splits);

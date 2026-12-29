@@ -252,6 +252,63 @@ dopo ogni path, una call ID e nuovi exchange ID/indici per i singoli edit.
 - righe 366–399: **12. Qualifica locale del 9 ottobre 2026** — Implementazione disponibile in `ds4_server.c`, `ds4_interactive_config.h`, `ds4_interactive_grammar.h`, `ds4_interactive_runtime.h`, `ds4_interactive_edit.h` e `ds4_edit_constraint.h`.
 - righe 400–418: **13. Revisione delle responsabilità** — Il protocollo ora conserva configurazione e stato opachi del comportamento.
 
+## [ExMekh-core — Live Task Harness](live-task-harness.md)
+
+Sostituire i live test agentici frammentati con un numero ridotto di task realistici, complessi e multi-turn, mantenendo la capacità di rilevare regressioni funzionali, errori di protocollo, problemi di history, anomalie…
+
+- righe 8–48: **1. Obiettivo** — Sostituire i live test agentici frammentati con un numero ridotto di task realistici, complessi e multi-turn, mantenendo la capacità di rilevare regressioni funzionali, errori di protocollo, problemi di history, anomalie…
+  - righe 16–26: **1.1 Risultati attesi** — Sezione strutturale; consultare il contenuto locale indicato.
+  - righe 27–34: **1.2 Non obiettivi** — Sezione strutturale; consultare il contenuto locale indicato.
+  - righe 35–40: **1.3 Modello della fase iniziale** — **Qwen4-35B-A3B Unsloth `Q8_0`** è l'unico modello previsto per le esecuzioni live di questa roadmap, inclusi baseline M0, MVP, ripetizioni, confronto di migrazione e qualificazione.
+  - righe 41–48: **1.4 Qualifica delle prestazioni CUDA** — Per Qwen4-35B-A3B `Q8_0` su CUDA la priorità è il prefill di prefissi inediti, seguito dal decode target-only.
+- righe 49–77: **2. Componenti esistenti da riutilizzare** — Sezione strutturale; consultare il contenuto locale indicato.
+  - righe 70–77: **2.1 Lacune rilevate nell'audit esistente** — Sezione strutturale; consultare il contenuto locale indicato.
+- righe 78–123: **3. Architettura** — flowchart TD
+  - righe 101–114: **3.1 Responsabilità** — Sezione strutturale; consultare il contenuto locale indicato.
+  - righe 115–123: **3.2 Vincoli architetturali** — Sezione strutturale; consultare il contenuto locale indicato.
+- righe 124–208: **4. Catalogo iniziale dei live task** — I cinque task rappresentano famiglie di scenari da eseguire con Qwen4-35B-A3B.
+  - righe 128–146: **LT-01 — Project Workflow** — **Obiettivo:** riparare ed estendere un piccolo progetto Python reale in un workspace preparato dal runner.
+  - righe 147–161: **LT-02 — Hierarchical Investigation** — **Obiettivo:** risolvere un problema distribuito in documenti e componenti accessibili attraverso capability differenti.
+  - righe 162–177: **LT-03 — Long-running Conversation** — **Obiettivo:** proseguire una conversazione articolata con vincoli iniziali, documenti estesi, cambi di requisito, compaction e ricaricamento della sessione.
+  - righe 178–193: **LT-04 — Interruption and Recovery** — **Obiettivo:** verificare la resilienza di un task complesso quando l'utente modifica la richiesta o interrompe l'esecuzione.
+  - righe 194–208: **LT-05 — Multimodal Analysis** — **Obiettivo:** analizzare un dossier con immagini, PDF e testo, confrontarne i contenuti e produrre un report verificabile.
+- righe 209–232: **5. Contratto degli scenari** — Ogni task deve definire:
+- righe 233–273: **6. Modello di valutazione** — Verificare soltanto contratti effettivamente applicabili all'esecuzione osservata:
+  - righe 235–248: **6.1 Hard invariants — gate automatici** — Verificare soltanto contratti effettivamente applicabili all'esecuzione osservata:
+  - righe 249–252: **6.2 Task outcome — qualità funzionale** — Valutare il risultato attraverso oracle indipendenti: test del progetto, hash, dati attesi, schema richiesto, fatti verificabili.
+  - righe 253–258: **6.3 Intelligent inspection — revisione esterna** — Valutare le evidenze per riconoscere loop, recupero dagli errori, incoerenze, omissioni, tool ridondanti, prompt ambigui, context degradation, prefill inutili, restore e I/O superflui.
+  - righe 259–273: **6.4 Stati indipendenti** — Non utilizzare `pytest.skip()` dopo un'esecuzione soltanto perché il modello ha scelto un percorso inatteso.
+- righe 274–312: **7. CLI unica per esecuzione e investigazione** — Entry point proposto dalla root della repository:
+  - righe 291–301: **7.1 Comportamento** — Lo script shell deve delegare a `uv run python -m live_tasks`, risolvendo correttamente la root e preservando l'exit status.
+  - righe 302–312: **7.2 Exit code proposti** — Il report conserva tutte le dimensioni anche quando si applica un solo exit code; precedenza proposta `1 > 2 > 3 > 0`.
+- righe 313–363: **8. Evidence collector e correlazione** — Riutilizzare i callback disponibili nel runner:
+  - righe 315–327: **8.1 Eventi agentici** — Riutilizzare i callback disponibili nel runner:
+  - righe 328–339: **8.2 Server capture** — Riutilizzare `HttpDiagnosticsClient`, `JsonlDiagnosticsReader`, `AuditSession`, `AuditPolicy` e `TraceAuditor`.
+  - righe 340–363: **8.3 Schema minimo della timeline** — {
+- righe 364–405: **9. History abbreviata e report per l'agente** — Generare la vista sintetica in modo deterministico, senza chiamate a un LLM per riassumere preventivamente le evidenze.
+  - righe 366–376: **9.1 Regole di abbreviazione** — Generare la vista sintetica in modo deterministico, senza chiamate a un LLM per riassumere preventivamente le evidenze.
+  - righe 377–397: **9.2 Esempio di output (sintetico, non misurato)** — LIVE TASK: project_workflow | run=run-0042
+  - righe 398–405: **9.3 Metriche** — Correlare `prefill_ms` e `prefill_tps` dai record server con token effettivamente elaborati, token recuperati e TTFT lato client.
+- righe 406–444: **10. Artefatti per run** — agent/.test-tmp/live-tasks/<run-id>/
+  - righe 437–444: **10.1 Manifest e isolamento** — Registrare commit e stato dirty, versione scenario, seed quando supportato, modello effettivo, versione ExMekh-Lib, provider/API, backend, parametri di inferenza, capability/profile, hardware disponibile, configurazione …
+- righe 445–482: **11. Coverage dinamica e migrazione** — Per ogni capability conservare target, stato osservato, evento/evidenza, oracle applicato ed eventuale motivazione di mancata copertura.
+  - righe 447–463: **11.1 Registro di coverage** — Per ogni capability conservare target, stato osservato, evento/evidenza, oracle applicato ed eventuale motivazione di mancata copertura.
+  - righe 464–482: **11.2 Matrice iniziale di migrazione** — Prima di rimuovere un test, mappare ogni suo contratto a un oracle o invariante del nuovo task, a un test deterministico, oppure a un probe conservato.
+- righe 483–522: **12. Protocollo investigativo per l'agente sviluppatore** — L'agente esterno è il valutatore intelligente.
+  - righe 498–518: **12.1 Formato finding** — id: F-003
+  - righe 519–522: **12.2 Confronto tra run** — Confrontare outcome, coverage, finding per categoria/codice, metriche aggregate e metriche per fase.
+- righe 523–564: **13. Organizzazione dei file proposta** — ExMekh-core/
+- righe 565–635: **14. Roadmap di implementazione** — **Done:** baseline riproducibile, perimetro documentato e nessun test rimosso.
+  - righe 567–575: **M0 — Inventario e baseline** — **Done:** baseline riproducibile, perimetro documentato e nessun test rimosso.
+  - righe 576–584: **M1 — Evidence capture affidabile** — **Done:** trace registrate o simulate producono artefatti completi; eventuali perdite sono esplicite; nessun errore viene trasformato in pass silenzioso.
+  - righe 585–594: **M2 — Timeline e diagnostica consultabile** — **Done:** l'agente può ricostruire un'esecuzione registrata senza accedere al modello o leggere manualmente l'intero log.
+  - righe 595–604: **M3 — MVP con LT-01 Project Workflow** — **Done:** un task reale end-to-end produce report abbreviato, evidenze raw, esito funzionale indipendente e coverage osservata.
+  - righe 605–614: **M4 — Estensione dei task** — **Done:** cinque famiglie eseguibili separatamente, con limiti e prerequisiti espliciti; ogni coverage dichiarata è supportata da evidenze.
+  - righe 615–624: **M5 — Validazione diagnostica e confronto** — **Done:** regressioni note e casi negativi non vengono nascosti dall'abbreviazione; gli errori oggettivi sono rilevati automaticamente e le anomalie non deterministiche risultano investigabili.
+  - righe 625–635: **M6 — Migrazione e adozione** — **Done:** riduzione misurata del costo della suite, nessun contratto rimosso senza copertura sostitutiva, workflow documentato e utilizzabile dall'agente sviluppatore.
+- righe 636–651: **15. Criteri di accettazione globali** — Sezione strutturale; consultare il contenuto locale indicato.
+- righe 652–660: **16. Decisioni e limiti della proposta** — **Priorità immediata:** M0 → M1 → M2 → M3.
+
 ## [Piano di supporto Metal del fork su Apple Silicon](metal-apple-silicon-support-20261028.md)
 
 Il piano copre i modelli LLM, image ed embedding e i flussi fondamentali di ExMekh.
@@ -369,44 +426,50 @@ Il report del 1 ottobre 2026
 - righe 208–244: **Registro breve di decisioni e risultati** — Sezione strutturale; consultare il contenuto locale indicato.
 - righe 245–266: **Comandi e risultati da compilare durante il lavoro** — Sezione strutturale; consultare il contenuto locale indicato.
 
-## [Roadmap CUDA per Qwen4-35B-A3B da Strata 0.2.29](qwen4-35b-cuda-strata-20261209.md)
+## [Roadmap CUDA per Qwen4-35B-A3B Q8_0](qwen4-35b-cuda-strata-20261209.md)
 
-<a id="t00"></a>
+Seguire la cadenza settimanale di `AGENTS.md` e rifare il confronto prima di ogni intervento e a ogni discrepanza.
 
-- righe 18–25: **1. Fonti e limiti del confronto** — Sezione strutturale; consultare il contenuto locale indicato.
-- righe 26–109: **2. Baseline e gate comuni** — <a id="t00"></a>
-  - righe 36–109: **T00 · Congelare e riprodurre** — I comandi sono per Bash nella radice del checkout Linux.
-    - righe 43–95: **T00.1 · Preparare un controllo riproducibile** — I comandi sono per Bash nella radice del checkout Linux.
-    - righe 96–109: **T00.2 · Definire i casi e leggere le misure** — Il TTFT HTTP dell'harness scatta sul primo `delta.content` non vuoto.
-- righe 110–356: **3. Sequenza degli esperimenti Qwen4** — <a id="t01"></a>
-  - righe 114–141: **T01 · Salvare il prefisso che il turno successivo potrà riusare** — Strata protegge la radice della conversazione, sceglie i checkpoint periodici su una griglia ancorata al prefisso ripristinato e può conservare una frontiera vicino alla coda a fine chunk.
-    - righe 122–127: **T01.1 · Ricostruire una decisione della cache** — 1.
-    - righe 128–141: **T01.2 · Sperimentare una sola politica alla volta** — Costruire due rami `P+A` e `P+B`, con P identico, e una terza richiesta con una modifica *dentro* P.
-  - righe 142–179: **T02 · Ridurre la pausa di capture, scrittura e restore** — In Strata `conversation_checkpoint_save` può mettere in staging lo stato GDN.
-    - righe 151–160: **T02.1 · Trovare la copia ridondante prima di introdurre un worker** — Nel kvstore la pubblicazione visibile passa per `fflush`, chiusura e `rename`.
-    - righe 161–179: **T02.2 · Proprietà dei buffer e comportamento al guasto** — 1.
-  - righe 180–209: **T03 · Scegliere chunk e trasferimenti per il prefill del Q6** — Il planner Strata stima insieme chunk, spazio preso in prestito dalla cache esperti, ring, velocità H2D/SSD e capacità della page cache.
-    - righe 189–201: **T03.1 · Capire cosa attraversa davvero PCIe** — 1.
-    - righe 202–209: **T03.2 · Scegliere la variante di calcolo e il gate** — Per un collo di bottiglia MoE a pesi caldi congelare una singola chiamata con input FP32, `selected`, pesi routing, liste per esperto e blocchi GGUF originali.
-  - righe 210–230: **T04 · Decode senza drafter e costo dei miss MoE** — Strata distingue l'ammissione in VRAM dal calcolo: nel percorso Blackwell per `.strata` deduplica gli ID routed sul device e pubblica una tabella di puntatori effettivi dopo il trasferimento.
-    - righe 218–230: **T04.1 · Seguire un token attraverso il grafo** — Seguire `qwen4_graph_decode_island` → `ds4_gpu_qwen4_router_topk_tensor` → `stage_experts_tiered` per gate/up → calcolo → staging down.
-  - righe 231–264: **T05 · QSA a contesto lungo e memoria KV** — DS4_TEST_QWEN4_IDX_PREFILTER_ONLY=1 ./tests/test_qwen4_cuda
-    - righe 237–249: **T05.1 · Trovare il primo indice che cambia** — DS4_TEST_QWEN4_IDX_PREFILTER_ONLY=1 ./tests/test_qwen4_cuda
-    - righe 250–264: **T05.2 · Valutare il KV elastico senza cambiare precisione** — `ds4_gpu_qwen4_kv_alloc` crea già due copie host logiche FP16 e un insieme limitato di slot device con mappe `page_slot`/`slot_page`.
-  - righe 265–298: **T06 · Qualificare il verifier e misurare il nuovo MTP** — Nel pilot DS4 il NextN incorporato ha ridotto la latenza HTTP a caldo su due prompt, con vantaggi diversi per prosa e conteggio.
-    - righe 273–289: **T06.1 · Verificare separatamente il forward a più righe e il rewind** — Il loader controlla `ds4_model_is_qwen4_35b()` all'apertura e rifiuta, fra l'altro, `mtp_path`, `mtp_auto` e `glm_mtp` su questo modello.
-    - righe 290–298: **T06.2 · Cambiare il solo drafter e contare il costo reale** — 1.
-  - righe 299–326: **T07 · Lookup per edit e DFlash2 per codice e tool** — Per lookup costruire una fixture di edit con intervallo copiato e una singola sostituzione.
-    - righe 305–310: **T07.1 · Integrare la sorgente di proposte nella frontiera qualificata** — Per lookup costruire una fixture di edit con intervallo copiato e una singola sostituzione.
-    - righe 311–326: **T07.2 · Riprodurre il drafter DFlash2 prima di collegarlo al decode** — La configurazione pubblicata da RadixArk a `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7` dà cinque layer draft, GQA 16/2, head dim **128**, finestra 2.048, blocchi da 8, mask ID `248077` e tap target `[19,23,27,31,35]`.
-  - righe 327–356: **T08 · Avvio, residenza vision e interattività del server** — Seguire `PinnedStore.inspect`, `_matches_receipt`, `ensure` e `_verify` in `tools/managed_assets.py`, poi gli eventi del worker e il caricamento reale nel server.
-    - righe 333–338: **T08.1 · Separare cold start e riavvio con modello già predisposto** — Seguire `PinnedStore.inspect`, `_matches_receipt`, `ensure` e `_verify` in `tools/managed_assets.py`, poi gli eventi del worker e il caricamento reale nel server.
-    - righe 339–344: **T08.2 · Verificare l'intero giro testo → vision → testo** — 1.
-    - righe 345–356: **T08.3 · Misurare la latenza del secondo client** — Il server ha già `server_prefill_enter`, `server_prefill_leave`, `server_prefill_quantum_for` e `server_session_sync`.
-- righe 357–413: **4. Modelli secondari e registro decisioni** — **Registro iniziale.** T00–T08 sono **DA ESEGUIRE**.
-  - righe 366–378: **Primo ciclo di lavoro sulla 3090** — 1.
-  - righe 379–402: **Come prendere in carico il task successivo** — Per riprendere il lavoro usare il report della precedente prova sotto performance Qwen4 e aggiungere i dati al report pertinente.
-  - righe 403–413: **Prove riprese nella migrazione Q8** — Registro Q8 · Misure CUDA e riferimenti DS4/Strata
+- righe 18–72: **1. Fonti e limiti del confronto** — Seguire la cadenza settimanale di `AGENTS.md` e rifare il confronto prima di ogni intervento e a ogni discrepanza.
+  - righe 27–34: **Revisione upstream settimanale e porting** — Seguire la cadenza settimanale di `AGENTS.md` e rifare il confronto prima di ogni intervento e a ogni discrepanza.
+  - righe 35–43: **Primo aggiornamento delle fonti · 12 dicembre 2026** — Sezione strutturale; consultare il contenuto locale indicato.
+  - righe 44–53: **Nuove fonti Q8 su Ampere · 12 dicembre 2026** — <a id="q8-ninfer-plan"></a>
+  - righe 54–72: **Sequenza di porting Q8 da NInfer-All e Basalt-Ampere** — Il controllo è Qwen4-35B-A3B Unsloth Q8_0 su una sola RTX 3090, con gli stessi shard, Engram/PLE Q8_0, KV FP16 e offload a livelli.
+- righe 73–161: **2. Baseline e gate comuni** — <a id="t00"></a>
+  - righe 83–161: **T00 · Congelare e riprodurre** — I comandi sono per Bash nella radice del checkout Linux.
+    - righe 90–147: **T00.1 · Preparare un controllo riproducibile** — I comandi sono per Bash nella radice del checkout Linux.
+    - righe 148–161: **T00.2 · Definire i casi e leggere le misure** — Il TTFT HTTP dell'harness scatta sul primo `delta.content` non vuoto.
+- righe 162–422: **3. Sequenza degli esperimenti Qwen4** — <a id="t01"></a>
+  - righe 166–193: **T01 · Salvare il prefisso che il turno successivo potrà riusare** — Strata protegge la radice della conversazione, sceglie i checkpoint periodici su una griglia ancorata al prefisso ripristinato e può conservare una frontiera vicino alla coda a fine chunk.
+    - righe 174–179: **T01.1 · Ricostruire una decisione della cache** — 1.
+    - righe 180–193: **T01.2 · Sperimentare una sola politica alla volta** — Costruire due rami `P+A` e `P+B`, con P identico, e una terza richiesta con una modifica *dentro* P.
+  - righe 194–231: **T02 · Ridurre la pausa di capture, scrittura e restore** — In Strata `conversation_checkpoint_save` può mettere in staging lo stato GDN.
+    - righe 203–212: **T02.1 · Trovare la copia ridondante prima di introdurre un worker** — Nel kvstore la pubblicazione visibile passa per `fflush`, chiusura e `rename`.
+    - righe 213–231: **T02.2 · Proprietà dei buffer e comportamento al guasto** — 1.
+  - righe 232–271: **T03 · Scegliere chunk e trasferimenti per il prefill del Q8** — Il planner Strata stima insieme chunk, spazio preso in prestito dalla cache esperti, ring, velocità H2D/SSD e capacità della page cache.
+    - righe 241–253: **T03.1 · Capire cosa attraversa davvero PCIe** — 1.
+    - righe 254–261: **T03.2 · Scegliere la variante di calcolo e il gate** — Per un collo di bottiglia MoE a pesi caldi congelare una singola chiamata con input FP32, `selected`, pesi routing, liste per esperto e blocchi Q8_0 originali.
+    - righe 262–271: **T03.3 · Allocare il workspace sul suffisso effettivo** — Il profilo prenota 2.048 righe per sessione.
+  - righe 272–294: **T04 · Decode senza drafter e costo dei miss MoE** — Il controllo usa gli stessi token forzati e frontiere per attribuire il costo a T=1, poi ripete il decode greedy e il replay HTTP per osservare tok/s confermati e ITL.
+    - righe 282–294: **T04.1 · Seguire un token attraverso il grafo** — Seguire `qwen4_graph_decode_island` → `ds4_gpu_qwen4_router_topk_tensor` → `stage_experts_tiered` per gate/up → calcolo → staging down.
+  - righe 295–330: **T05 · QSA a contesto lungo e memoria KV** — Il limite di qualifica è **262.144 token allocati**, con il prompt popolato fino alla capienza necessaria per lasciare posto al decode.
+    - righe 303–315: **T05.1 · Trovare il primo indice che cambia** — DS4_TEST_QWEN4_IDX_PREFILTER_ONLY=1 ./tests/test_qwen4_cuda
+    - righe 316–330: **T05.2 · Valutare il KV elastico senza cambiare precisione** — `ds4_gpu_qwen4_kv_alloc` crea già due copie host logiche FP16 e un insieme limitato di slot device con mappe `page_slot`/`slot_page`.
+  - righe 331–364: **T06 · Qualificare il verifier e misurare il nuovo MTP** — Nel pilot DS4 il NextN incorporato ha ridotto la latenza HTTP a caldo su due prompt, con vantaggi diversi per prosa e conteggio.
+    - righe 339–355: **T06.1 · Verificare separatamente il forward a più righe e il rewind** — Il loader controlla `ds4_model_is_qwen4_35b()` all'apertura e rifiuta, fra l'altro, `mtp_path`, `mtp_auto` e `glm_mtp` su questo modello.
+    - righe 356–364: **T06.2 · Cambiare il solo drafter e contare il costo reale** — 1.
+  - righe 365–392: **T07 · Lookup per edit e DFlash2 per codice e tool** — Per lookup costruire una fixture di edit con intervallo copiato e una singola sostituzione.
+    - righe 371–376: **T07.1 · Integrare la sorgente di proposte nella frontiera qualificata** — Per lookup costruire una fixture di edit con intervallo copiato e una singola sostituzione.
+    - righe 377–392: **T07.2 · Riprodurre il drafter DFlash2 prima di collegarlo al decode** — La configurazione pubblicata da RadixArk a `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7` dà cinque layer draft, GQA 16/2, head dim **128**, finestra 2.048, blocchi da 8, mask ID `248077` e tap target `[19,23,27,31,35]`.
+  - righe 393–422: **T08 · Avvio, residenza vision e interattività del server** — Seguire `PinnedStore.inspect`, `_matches_receipt`, `ensure` e `_verify` in `tools/managed_assets.py`, poi gli eventi del worker e il caricamento reale nel server.
+    - righe 399–404: **T08.1 · Separare cold start e riavvio con modello già predisposto** — Seguire `PinnedStore.inspect`, `_matches_receipt`, `ensure` e `_verify` in `tools/managed_assets.py`, poi gli eventi del worker e il caricamento reale nel server.
+    - righe 405–410: **T08.2 · Verificare l'intero giro testo → vision → testo** — 1.
+    - righe 411–422: **T08.3 · Misurare la latenza del secondo client** — Il server ha già `server_prefill_enter`, `server_prefill_leave`, `server_prefill_quantum_for` e `server_session_sync`.
+- righe 423–477: **4. Sequenza operativa e registro decisioni** — Il registro del ciclo Q8 conserva i risultati correnti.
+  - righe 427–439: **Primo ciclo di lavoro sulla 3090** — 1.
+  - righe 440–463: **Come prendere in carico il task successivo** — Per riprendere il lavoro usare il report della precedente prova sotto performance Qwen4 e aggiungere i dati al report pertinente.
+  - righe 464–477: **Prove riprese nella migrazione Q8** — Il ciclo del 10 dicembre ha qualificato la scrittura diretta T02.1 e abilitato la lettura adattiva T03 nel profilo standard.
+- righe 478–492: **5. Registro del 12 dicembre** — Report con audit, campioni grezzi, gate e decisioni
 
 ## [**ExMekh-core — Roadmap di integrazione Qwen4-35B-A3B**](qwen4-35b-integration.md)
 

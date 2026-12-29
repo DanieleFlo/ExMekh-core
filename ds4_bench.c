@@ -963,6 +963,9 @@ int main(int argc, char **argv) {
     ds4_session_snapshot snap = {0};
     const uint64_t snapshot_max_bytes = bench_snapshot_max_bytes();
     bool warned_large_snapshot = false;
+#if defined(DS4_BENCH_HAVE_CUDA_PROFILER)
+    const bool report_prefill_tiers = getenv("DS4_BENCH_TIER_PREFILL") && ds4_gpu_qwen4_tier_stats_get;
+#endif
     char err[256];
     int rc = 0;
     for (int repetition = 0; repetition < cfg.repetitions && rc == 0; repetition++) {
@@ -974,6 +977,10 @@ int main(int argc, char **argv) {
             .cap = frontier,
         };
 
+#if defined(DS4_BENCH_HAVE_CUDA_PROFILER)
+        ds4_gpu_qwen4_tier_stats prefill_before = {0};
+        const bool tier_prefill = report_prefill_tiers && ds4_gpu_qwen4_tier_stats_get(&prefill_before);
+#endif
         const double prefill_t0 = bench_now_sec();
         progress_started = prefill_t0;
 #if defined(DS4_BENCH_HAVE_CUDA_PROFILER)
@@ -998,6 +1005,25 @@ int main(int argc, char **argv) {
             fprintf(stderr, "ds4-bench: prefill window mono %.1f .. %.1f ms\n",
                     prefill_t0 * 1e3, prefill_t1 * 1e3);
         const int prefill_tokens = frontier - previous;
+#if defined(DS4_BENCH_HAVE_CUDA_PROFILER)
+        ds4_gpu_qwen4_tier_stats prefill_after;
+        if (tier_prefill && ds4_gpu_qwen4_tier_stats_get(&prefill_after)) {
+            fprintf(stderr, "ds4-bench: prefill tiers ctx=%d tokens=%d SSD_bytes=%llu expert_H2D=%llu KV_H2D=%llu "
+                    "expert_misses=%llu KV_misses=%llu ssd_wait_ms=%.3f gpu_wait_ms=%.3f "
+                    "expert_VRAM=%llu KV_VRAM=%llu KV_workspace=%llu\n",
+                    frontier, prefill_tokens,
+                    (unsigned long long)(prefill_after.ssd_bytes - prefill_before.ssd_bytes),
+                    (unsigned long long)(prefill_after.expert_h2d_bytes - prefill_before.expert_h2d_bytes),
+                    (unsigned long long)(prefill_after.kv_h2d_bytes - prefill_before.kv_h2d_bytes),
+                    (unsigned long long)(prefill_after.expert_misses - prefill_before.expert_misses),
+                    (unsigned long long)(prefill_after.kv_misses - prefill_before.kv_misses),
+                    (prefill_after.ssd_wait_seconds - prefill_before.ssd_wait_seconds) * 1000.0,
+                    (prefill_after.gpu_weight_wait_seconds - prefill_before.gpu_weight_wait_seconds) * 1000.0,
+                    (unsigned long long)prefill_after.expert_vram_bytes,
+                    (unsigned long long)prefill_after.kv_resident_bytes,
+                    (unsigned long long)prefill_after.kv_workspace_bytes);
+        }
+#endif
 
         if (write_frontier_logits_json(&cfg, engine, session, frontier, previous) != 0) {
             rc = 1;
@@ -1037,7 +1063,7 @@ int main(int argc, char **argv) {
 
 #if defined(DS4_BENCH_HAVE_CUDA_PROFILER)
         ds4_gpu_qwen4_tier_stats decode_tiers_before = {0};
-        const bool tier_decode = getenv("DS4_BENCH_TIER_DECODE") && ds4_gpu_qwen4_tier_stats_get &&
+        const bool tier_decode = generation_goal > 0 && getenv("DS4_BENCH_TIER_DECODE") && ds4_gpu_qwen4_tier_stats_get &&
             ds4_gpu_qwen4_tier_stats_get(&decode_tiers_before);
 #endif
         const double gen_t0 = bench_now_sec();
