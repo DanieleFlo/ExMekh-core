@@ -153,7 +153,7 @@ Le percentuali sono rispetto alla residenza iniziale senza cambi. Con 82 posti e
 
 ## Costi osservati del ripristino e attese del motore
 
-Nell'inventario già archiviato, la frontiera ripristinata è 131.480 o 262.480 token, a seconda del contesto, e l'append successivo elabora 72 token. Il checkpoint del ricorrente occupa fino a 63,09 MiB per frontiera nelle due taglie. A 128K, i processi A/B/C con inventario cold e warm registrano 6–7 catture, 52,98–66,28 ms complessivi, e due ripristini, 2,76–3,09 ms complessivi. A 256K con quota automatica i processi B e C registrano 64,52 e 69,89 ms complessivi di cattura e 4,19 e 4,56 ms per due ripristini. L'inventario A in passaggio singolo registra quattro catture per 39,10 ms e un ripristino di 2,26 ms. I valori includono le catture inutilizzate. La misura del costo sotto pressione concorrente è separata. [Contatori per processo](../../../.test-tmp/q4-plan-urnynefh/server-costs.csv) · [Confronto breve con prefill completo](mamba-ssd-inference-audit.md#1-il-server-perde-un-prefisso-valido-dopo-una-chiamata).
+Nell'inventario già archiviato, la frontiera ripristinata è 131.480 o 262.480 token, a seconda del contesto, e l'append successivo elabora 72 token. Il checkpoint del ricorrente occupa fino a 63,09 MiB per frontiera nelle due taglie. A 128K, i processi A/B/C con inventario cold e warm registrano 6–7 catture, 52,98–66,28 ms complessivi, e due ripristini, 2,76–3,09 ms complessivi. A 256K con quota automatica i processi B e C registrano 64,52 e 69,89 ms complessivi di cattura e 4,19 e 4,56 ms per due ripristini. L'inventario A in passaggio singolo registra quattro catture per 39,10 ms e un ripristino di 2,26 ms. I valori includono le catture inutilizzate. La misura del costo sotto pressione concorrente è separata. [Contatori per processo](../../../.test-tmp/q4-plan-urnynefh/server-costs.csv) · [Confronto breve con prefill completo](mamba-ssd-inference-audit.md#prefisso-dopo-una-chiamata).
 
 I tempi di `expert_read_ms` sommano il lavoro dei lettori anche quando concorrenti. `expert_h2d_ms` include il tempo host di preparazione, invio CUDA e alcuni percorsi sincroni. `gpu_wait_ms` misura a parete il tratto di attesa dello staging decode del motore e include lavoro host nello stesso intervallo. Nel confronto storico B/C a 256K automatico risulta 26,38 / 25,44 s per intero processo. Il totale di selezione delle vittime, 246,84 / 240,86 ms, comprende gli altri percorsi cache. Per i vecchi contatori HTTP, la numerazione delle richieste non attribuisce l'intero MTP. Nessuna somma fra questi tempi fornisce i millisecondi risparmiati sul percorso critico per singola copia. [Codice dei contatori](../../../ds4_qwen4_cuda.cuh) · [Script di estrazione](../../../.test-tmp/q4-plan-urnynefh/server-costs.py).
 
@@ -187,16 +187,36 @@ Il 27 dicembre hanno terminato tutte e quattro le esecuzioni aggiuntive, ciascun
 
 C conclude l'inventario freddo in 1,63% in meno di A e in 1,00% in meno di B. Il prefill lungo scende di 25,95 s rispetto ad A. Il decode del turno lungo perde 7,42% rispetto ad A e guadagna 4,36% rispetto a B. A e C usano la stessa quota e un solo inventario freddo seguito da prosa. In A/C il totale H2D di processo scende da 1.951,15 a 1.857,63 GB, −4,79%, mentre la prosa scende da 10,79 a 9,86 token/s. I 3.912,00 GB del processo B includono inventario freddo e caldo, quindi per quel braccio uso tempi e contatori del turno di interesse. L'avvio del server a quota fissa misura 3,02 / 2,42 / 5,10 s per A/B/C. Il primo output del primo tool dopo avvio misura 25,27 / 21,52 / 25,11 s. Nel follow-up B a 128K automatico, il task misura 435,89 s, +128 token di prosa a 13,33 token/s. La prosa è una richiesta di continuazione, con il prefisso del tool in cache.
 
-### Recall e residenza nella frontiera HTTP a 256K
+### Recall e residenza a entrambe le quote nelle frontiere HTTP
 
 Alla fine del prefill che arriva a 262.480 token, il log C a quota fissa contiene un campione di 40 layer. La tabella include anche il campione corrispondente a 128K, frontiera 131.480. Recall su 38.400 eventi dei primi 120 token in ciascun chunk diagnostico, usando la tripletta completa per determinare il tier.
 
 | Campione HTTP | Recall@32 | Recall@64 | Recall@90 | VRAM | RAM del runtime | Page cache Linux | Miss file |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 128K, 10.390 MiB | 58,97% | 79,66% | 88,69% | 3.202 | 6.302 | 16 | 720 |
+| 128K, automatica | 58,97% | 79,66% | 88,69% | 4.391 | 1.649 | 3.861 | 339 |
 | 256K, 10.390 MiB | 37,97% | 58,78% | 72,08% | 3.202 | 6.339 | 9 | 690 |
+| 256K, automatica | 37,97% | 58,78% | 72,08% | 4.038 | 1.672 | 4.051 | 479 |
 
 Dei 3.600 esperti nel top 90 dei 40 layer, 1.868 sono in VRAM, 1.718 sono servibili dalla RAM del runtime e 14 passano dal file. Nel top 32 i conteggi sono 897 e 383, tutti servibili da VRAM o RAM. Le due quote e le due lunghezze hanno anche [quattro campioni CLI](#recall-e-collocamento-già-verificati-a-entrambe-le-quote). Il workload influenza la recall: alla fine del prompt tool la distribuzione osservata è diversa dal CLI. [Log HTTP](../../../.test-tmp/q4-plan-urnynefh/live-256-10390-C/inventory/01-C/server.log).
+
+Con quota automatica a 128K, la replica C completa il task in 426,48 s contro 435,89 s di B, −2,16%. Il prefill lungo scende da 404,95 a 395,20 s. Le copie di processo scendono da 870,68 a 805,22 GB, −7,52%, a parità di firma, uno stesso giro freddo e prosa. Il decode del turno lungo passa da 7,83 a 7,43 t/s e la prosa da 13,33 a 12,34 t/s. La quota effettiva di C è 14.950.268.928 byte per gli esperti, 15,60 MB in meno di B. Il picco dell'intera GPU è 23.658 MiB su 438 campioni con PCIe Gen4 ×2. I conteggi alla frontiera prendono in considerazione lo stato effettivo della cache di quel chunk, che varia con la quota. [Nuova replica C](../../../.test-tmp/q4-plan-urnynefh/live-128-auto-C-tier-sample/inventory/report.json) · [Picco VRAM e PCIe](../../../.test-tmp/q4-plan-urnynefh/live-128-auto-C-tier-sample/gpu-samples.csv) · [Campioni completi dei 40 layer](../../../.test-tmp/q4-plan-urnynefh/http-tier-samples.csv).
+
+Con quota automatica a 256K, C replica l'inventario freddo in 1.622,25 s con stesso output, rispetto a 1.638,35 s di A e 1.647,31 s di B. Il risultato C è tra questi controlli e il precedente C da 1.584,25 s. La variazione di C fra le due esecuzioni è 38,00 s. Le due quote automatiche effettive di C raggiungono 13,77 e 14,00 GB in VRAM per gli esperti, mentre A raggiunge 14,59 GB. Nel nuovo C il turno lungo misura 1.590,08 s di prefill e 7,33 token/s di decode tool. La prosa di continuazione misura 11,77 token/s, rispetto a 13,54 di A applicato allo stesso protocollo in passaggio singolo. Il picco dell'intera GPU è 23.514 MiB su 1.623 campioni a PCIe Gen4 ×2. I due shard hanno zero pagine Linux residenti. Il processo registra 1.197,44 GB di `rchar` e 35,22 GB di `read_bytes` durante l'inventario. [Replica C a 256K](../../../.test-tmp/q4-plan-urnynefh/live-256-auto-C-tier-sample/inventory/report.json) · [Picco e link](../../../.test-tmp/q4-plan-urnynefh/live-256-auto-C-tier-sample/gpu-samples.csv).
+
+### Letture file e letture attribuite a un dispositivo Linux
+
+Per ogni richiesta completa uso il delta di `/proc/PID/io` del server già raccolto dal client. `rchar` conta i byte passati attraverso le chiamate di lettura e può includere pagine già residenti. `read_bytes` è il contatore Linux delle letture servite dal livello a blocchi per quel processo. Entrambi includono anche letture del motore diverse dalle proiezioni degli esperti. Su WSL il dispositivo virtuale può essere servito dalla cache di Windows. Le letture SSD fisiche dell'host richiedono un'altra misura. [Dati per inventario](../../../.test-tmp/q4-plan-urnynefh/matrix-process-io.csv).
+
+| C, inventario | Linux `rchar`, GB | Linux `read_bytes`, GB |
+| --- | ---: | ---: |
+| 128K, quota fissa, freddo | 47,11 | 38,69 |
+| 128K, automatica, freddo con campione tier | 586,10 | 35,05 |
+| 256K, quota fissa, freddo | 47,24 | 38,89 |
+| 256K, automatica, freddo archiviato | 1.176,51 | 35,28 |
+| 256K, automatica, replica a caldo archiviata | 469,34 | 1,49 |
+
+Nelle prove automatiche più pesi possono passare spesso da file e page cache, anche a fronte di meno letture attribuite al dispositivo Linux. Contare le chiamate di lettura o i miss file come traffico SSD fisico attribuirebbe al supporto un collo di bottiglia che in parte è nel percorso RAM e nelle copie host.
 
 ## Selezione per fase e tetto delle sostituzioni
 
@@ -239,7 +259,7 @@ Il riscontro riduce le sostituzioni del 5–12% rispetto al tetto 4, rinunciando
 - **Weighted paging con predizioni e costi ignoti.** L'oracolo a costi diversi è più pertinente di Belady con peso uniforme. Il prezzo di una vittima dipende anche dalla copia RAM effettivamente disponibile e dalla coda. Nei replay sopra il costo è ancora un'ipotesi. La qualifica del motore richiede campionare tempi delle copie a domanda, condizionati per tier e carico, e verificare il saldo end-to-end. [Learning-Augmented Weighted Paging](https://arxiv.org/abs/2011.09076v2) · [Online Weighted Paging with Unknown Weights](https://proceedings.neurips.cc/paper_files/paper/2024/hash/8f9d459c19b59b5400ce396e0f8c23e0-Abstract-Conference.html).
 - **Cadenza e composizione dei segnali.** La predizione parsimoniosa motiva aggiornamenti quando possono cambiare una scelta reale. MoE-Infinity studia la stabilità del working set per richieste individuali, per cui lo storico locale resta un controllo pertinente. ST-MoE sfrutta anche correlazioni tra layer tramite hardware dedicato. Il lavoro di Madan et al. prova anche a eseguire esperti predetti. Il confronto ExMekh usa sempre gli esperti selezionati dal router originale e mantiene la matrice di parità. [Parsimonious Learning-Augmented Caching](https://proceedings.mlr.press/v162/im22a.html) · [MoE-Infinity](https://arxiv.org/abs/2401.14361v3) · [ST-MoE](https://arxiv.org/html/2606.15453v1#S4) · [Speculating Experts](https://arxiv.org/abs/2603.19289v1).
 
-Per un singolo gruppo, il criterio utile è il ritardo evitabile quando una copia manca al consumo, meno il tempo sottratto a domanda e KV e il costo delle nuove ricariche della vittima. Con i 3,315 GB/s isolati misurati sul link, una proiezione Q8_0 da circa 1,11 MB richiede circa 0,34 ms di sola banda. Quattro triplette già accodate rappresentano circa 4 ms di servizio anche senza un ritardo lato host. La priorità del CUDA stream è un suggerimento di scheduling e non interrompe il lavoro già avviato. Per questo la futura prova di deadline deve confrontare un budget di byte in volo esplicito, con la stessa politica di residenza, e misurare quanto tempo rimane esposto. [Calibrazione H2D](mamba-ssd-inference-audit.md#3-la-banda-pcie-limita-il-decode) · [CUDA 12.4.1, stream priority](https://docs.nvidia.com/cuda/archive/12.4.1/cuda-runtime-api/group__CUDART__STREAM.html).
+Per un singolo gruppo, il criterio utile è il ritardo evitabile quando una copia manca al consumo, meno il tempo sottratto a domanda e KV e il costo delle nuove ricariche della vittima. Con i 3,315 GB/s isolati misurati sul link, una proiezione Q8_0 da circa 1,11 MB richiede circa 0,34 ms di sola banda. Quattro triplette già accodate rappresentano circa 4 ms di servizio anche senza un ritardo lato host. La priorità del CUDA stream è un suggerimento di scheduling e non interrompe il lavoro già avviato. Per questo la futura prova di deadline deve confrontare un budget di byte in volo esplicito, con la stessa politica di residenza, e misurare quanto tempo rimane esposto. [Calibrazione H2D](mamba-ssd-inference-audit.md#collegamento-tra-host-e-gpu) · [CUDA 12.4.1, stream priority](https://docs.nvidia.com/cuda/archive/12.4.1/cuda-runtime-api/group__CUDART__STREAM.html).
 
 ## Repliche delle teste sul task con strumenti
 
@@ -268,6 +288,12 @@ L'audit delle sorgenti di questa iterazione resta il riferimento per ordine e co
 
 Il candidato isolato evita l'invio solo quando entrambi i consumatori sono disabilitati per quel chunk. Conserva la storia e segue il comportamento della frontiera temporale precedente. Il confronto previsto è su +1024 a chunk 2.048 con solo ritenzione, con la stessa richiesta e verifica degli output, e su +1024 a chunk 256 dove la testa ha un consumatore. La misura del prefill e il gate full-model sono separati. I binari della coda corrente rimangono congelati per le coppie già avviate.
 
+### Esito della correzione del dispatch
+
+Il candidato isolato ha passato l'oracolo Q8_0 CLI e il caso sparse, poi sei esecuzioni HTTP con lo stesso estratto e 48 token di output. La firma è uguale in ogni coppia. La correzione elimina due chiamate con chunk 2.048 e staging spento, mantiene 15 chiamate con chunk 256 e mantiene due chiamate con staging acceso a chunk 2.048. Il numero di byte H2D di processo coincide esattamente in ogni coppia: 76.532.809.728 quando la testa è inutilizzata, 246.397.009.920 quando serve la ritenzione con chunk 256, 76.556.206.080 quando serve lo staging con chunk 2.048. [Gate indipendente](../../../.test-tmp/q4-plan-urnynefh/unused-head/isolated-gate.log) · [Confronti e hash](../../../.test-tmp/q4-plan-urnynefh/unused-head/report.json).
+
+Per la sola ritenzione a chunk 2.048 la richiesta scende da 36,93 a 36,14 s. Il controllo parte con shard freddi. Il candidato ha pagine residue. Uso il confronto per qualificare l'eliminazione delle chiamate e la parità, senza attribuire la differenza di latenza al dispatch. La modifica da integrare restringe il salto ai chunk che consumano interamente l'orizzonte con staging spento. In questo modo conserva anche la semantica del caso distinto `retention=off` con un orizzonte oltre il chunk, in cui il runtime può sopprimere il punteggio precedente alla pubblicazione della nuova testa. Si ripete il gate sul binario finale.
+
 ## Profondità MTP nel task con strumenti
 
 A, B a profondità 2 e B a profondità 3 provano due ordini con stessi prompt, file e quota. Tutti gli shard Linux partono freddi. Il riepilogo del motore registra 118 verifiche e 109 primi draft accettati nei bracci B, tasso 92,4%. La firma funzionale coincide. Nel profilo separato, sia la richiesta di profondità 2 sia quella di profondità 3 eseguono 118 cicli a due righe e cinque passi con target singolo. Il callback vincolato impedisce concretamente la seconda proposta aggiuntiva in questo workflow. [Tempi per richiesta](../../../.test-tmp/q4-plan-urnynefh/short-verified.csv) · [Tempi per ciclo](../../../.test-tmp/q4-plan-urnynefh/depth-tool-stages.csv).
@@ -292,6 +318,8 @@ Per ogni braccio, un processo freddo riceve un task di implementazione Python e 
 | Adattivo sul tempo per token | 7,40 t/s, 7,38–7,41 | 11,57 t/s, 11,53–11,60 | 61,47 GB |
 
 La verifica a tre righe è effettivamente attiva nella richiesta libera. Nei campioni profilati, il costo a parete per token confermato è 109,56 ms per i cicli a due righe del braccio fisso e 109,02 ms per quelli a tre del braccio fisso. Il profilo adattivo sceglie 127 cicli a due e nove a tre righe, che costano rispettivamente 105,00 e 138,05 ms per token nei campioni scelti. La scelta on-line dipende dalla sequenza, quindi i due gruppi del profilo adattivo non sono campioni intercambiabili. Tra le richieste libere qui verificate, la prosa favorisce il target e il codice beneficia delle due righe nei due ordini. La terza riga e il profilo adattivo non giustificano un cambio generale. Allargare il draft esclusivamente per generare nuove feature Mamba resta un candidato a priorità bassa: l'ablation della feature attuale muove i byte meno dello 0,02% nel decode, mentre gli extra draft aumenterebbero certamente il lavoro del drafter.
+
+Separando il profilo per richiesta, la profondità 2 conferma 1,94 token per ciclo nel codice e 1,70 nella prosa. La profondità 3 conferma 2,76 e 2,14. Alle tre righe il codice conferma più token per ciclo e passa da 130,28 a 126,08 ms per token nei cicli profilati. La prosa passa invece da 88,84 a 91,83 ms. L'adattivo tenta le tre righe solo nel codice in questa traccia. La prima richiesta inizia con shard freddi e la seconda è su processo caldo con prompt indipendente. Il confronto isola la profondità all'interno di ciascuna richiesta, mentre dominio e stato del processo cambiano tra le due. [Cicli per richiesta e costo per token](../../../.test-tmp/q4-plan-urnynefh/depth-by-request-stage.csv).
 
 ### Draft aggiuntivi per la sola previsione
 
@@ -408,3 +436,89 @@ La coda del 27 dicembre si è interrotta dopo la matrice, il gate CUDA e i confr
 La prima invocazione della prova di prefill diretto ha presentato 9.508 token a un server con 8.192 posizioni. Il preflight ha poi congelato un estratto reale di 4.695 token per ripetere tutte le configurazioni sullo stesso input. La prima invocazione del reclaim non è entrata nel motore perché GNU timeout ha rifiutato il formato della durata. Gli errori e i tentativi corretti sono registrati separatamente. [Input congelato](../../../.test-tmp/q4-plan-urnynefh/prefill-task-excerpt.json) · [Ripresa](../../../.test-tmp/q4-plan-urnynefh/recovery-queue.log).
 
 I 22 dump numerici dei chunk hanno due soli hash distinti. Una copia fisica per hash, conservando i percorsi originali come hard link, libera 62.616.870 byte. La verifica numerica ripetuta dopo la deduplicazione passa. [Manifest di deduplicazione](../../../.test-tmp/q4-plan-urnynefh/chunk-dump-dedup.json).
+
+## Primo prefill con e senza staging delle teste
+
+Estratto congelato di 4.695 token prima del rendering della richiesta. Due ordini su `docs/roadmaps/todo-agentic-server-performance.md`, quota esperti identica, chunk 256, modello e worker uguali. Tutti i 14 risultati hanno la stessa firma di testo e token per la richiesta iniziale e per una richiesta successiva indipendente. Il tredicesimo profilo ha completato entro il limite di 30 minuti. Il controllo finale è stato eseguito separatamente dopo la scadenza, con un nuovo worker. Il controllo e il primo giro +512 anticipato iniziano con zero pagine Linux. Le altre teste trovano pagine residue dei GGUF e sono etichettate `cold_unknown`. [Estratto e hash](../../../.test-tmp/q4-plan-urnynefh/prefill-task-excerpt.json) · [Misure e firme](../../../.test-tmp/q4-plan-urnynefh/first-prefill-verified.csv).
+
+| Profilo | Mediana prefill | Mediana primo output | Mediana fine richiesta | H2D complessivo di prefill |
+| --- | ---: | ---: | ---: | ---: |
+| Controllo SSD-L | 95,15 s | 95,43 s | 110,27 s | 259,85 GB |
+| +512, staging prima degli embedding | 94,66 s | 94,94 s | 110,21 s | 260,29 GB |
+| +512, staging dopo gli embedding | 95,22 s | 95,50 s | 111,06 s | 260,29 GB |
+| +512, sola ritenzione | 95,90 s | 96,19 s | 111,61 s | 259,85 GB |
+| +1024, staging prima degli embedding | 95,92 s | 96,21 s | 111,44 s | 260,25 GB |
+| +1024, staging dopo gli embedding | 95,07 s | 95,36 s | 111,09 s | 260,26 GB |
+| +1024, sola ritenzione | 95,63 s | 95,91 s | 111,61 s | 259,85 GB |
+
+Tutte le teste hanno una storia vuota all'origine iniziale e pubblicano al layer 0 in questo esercizio. Nei chunk successivi la pubblicazione avviene dopo il layer 0. La +512 anticipata, nel solo appaiamento con entrambi gli shard freddi, migliora di 1,01 s il prefill. Nell'altro ordine ottiene 95,33 s di prefill contro 95,29 del controllo con nuovo worker e shard freddi. Lo staging aggiunge 0,41–0,44 GB di copie. La sola ritenzione lascia invariato il conteggio di copie. Non emerge un guadagno ripetibile cambiando il momento di invio. La richiesta successiva ha zero token recuperati e TTFT fra 3,88 e 4,01 s. I processi server partono in 2,11–2,44 s. I due worker con entrambe le teste diventano pronti dopo 3,43 e 4,26 s. Il risultato del recupero dopo il tool è riportato separatamente nella matrice lunga.
+
+### Tetto quattro sul task indipendente di modifica
+
+Due ordini con gli stessi file, budget esperti e controlli funzionali della prova route-only. Tutti gli shard Linux partono freddi. Il worker resta caricato nei controlli. Nei bracci C pubblica otto volte e vede le feature MTP. Il tempo del task include i passi di lettura, modifica e verifica. [Firme, byte e tempi](../../../.test-tmp/q4-plan-urnynefh/edit-verified.csv).
+
+| Braccio | Fine task, andata / ritorno | Decode tool, mediana andata / ritorno | Decode più verifica, GB |
+| --- | ---: | ---: | ---: |
+| B · MTP | 35,43 / 35,40 s | 10,66 / 10,25 t/s | 17,635 / 17,635 |
+| C · MTP, Mamba, tetto 1 | 34,90 / 34,55 s | 10,44 / 10,27 t/s | 17,503 / 17,502 |
+| C · MTP, Mamba, tetto 4 | 34,93 / 35,28 s | 10,51 / 10,36 t/s | 17,231 / 17,231 |
+
+Il tetto 4 evita 271–272 MB in decode e verifica, ma introduce 273–276 MB di copie nel resto del processo. Il totale cambia di appena 2–4 MB verso l'alto. L'inventario guadagna in entrambi gli ordini. La modifica dei file con tetto 4 richiede 0,03 e 0,72 s in più di C con tetto 1. Il tetto 4 rimane selezionabile per l'inventario e il tetto 1 resta il controllo generale. La differenza fra fasi rende concreta l'idea di separare il limite del prefill da quello del decode. La sua utilità dipende dalle copie nel prefill e dallo stato che lascia ai primi passi di generazione.
+
+## Reclaim CUDA con Mamba attiva
+
+La sonda usa le API del motore e una sessione Qwen4 Q8_0 a 8.192 posizioni, chunk 256 esplicito, cache tiered stable, quota auto e worker route-only. In ogni processo elabora l'estratto da 4.695 token, salva la frontiera, esegue otto token, ripristina la frontiera e ripete. Due ordini controllo e reclaim, quattro processi con shard Linux freddi. Tutti registrano venti pubblicazioni Mamba. La prima invocazione valida del comando interrotto per opzioni ha evidenziato che la sonda doveva passare il chunk nell'API del motore. La prova finale lo passa esplicitamente. [Sorgente della sonda](../../../.test-tmp/q4-plan-urnynefh/reclaim-probe.c) · [Dati e firme](../../../.test-tmp/q4-plan-urnynefh/reclaim-live/report.json).
+
+| Prova | Byte richiesti al reclaim | Byte liberati | Byte demossi in RAM | VRAM esperti prima / dopo / dopo gli otto token |
+| --- | ---: | ---: | ---: | --- |
+| Andata | 2.255.798.272 | 2.415.919.104 | 2.081.161.216 | 18.046.386.176 / 15.639.904.256 / 16.290.545.664 |
+| Ritorno | 2.253.397.504 | 2.415.919.104 | 2.081.161.216 | 18.025.218.048 / 15.618.736.128 / 16.268.263.424 |
+
+Il percorso demuove prima di liberare gli arena. Il ritorno progressivo degli esperti necessari è visibile nei 650.641.408 byte riallocati fra reclaim e fine decode. I logits del prefill, del ripristino e dell'ultima frontiera dopo otto token coincidono bit per bit fra i quattro processi. Anche gli otto ID coincidono. I profili di reclaim hanno più H2D di decode perché ricaricano parte dei pesi espulsi. Questa è una prova di correttezza e residenza, non un profilo per migliorare il throughput del decode.
+
+### Tutti i punteggi e capacità dei tier
+
+Il worker SSD-L restituisce 15 valori temporali per ciascuno dei 256 esperti di ciascun layer, derivati dai 120 passi. La ritenzione confronta i 256 valori dello strato con tripletta servibile e vittime effettivamente sostituibili. Nello staging GPU, `qwen4_mamba_rank_experts` ordina tutti e 256 gli ID e li passa al ring. Un limite `DS4_QWEN4_MAMBA_TRANSFER_TOP` ha effetto se viene impostato esplicitamente. La variante CPU storica del ring usa il formato precedente da 90 ID. I tre cutoff dei log di recall costituiscono un campionamento diagnostico. [Selezione GPU e chiamata al ring](../../../ds4.c#L61572) · [Confronto delle triplette](../../../ds4_qwen4_reuse.cuh#L29).
+
+Il modello ha 10.240 esperti nel trunk. A 3.342.336 byte per tripletta, il catalogo richiede circa 34,23 GB per i soli pesi degli esperti. Nel campione HTTP a quota fissa gli slot in VRAM coprono circa 3.202 esperti completi. Il ring esamina la lista finché rimangono slot di staging o budget per preletture. Gli esperti già residenti non generano una nuova copia. Per gli altri propone le proiezioni mancanti a RAM o page cache entro i limiti, e li promuove a VRAM quando sono accessibili e c'è spazio. Il router effettivo conserva un percorso a domanda per ogni miss. Tenerne uno residente attraverso una lacuna, quando ha più valore della vittima, evita la ricarica al successivo uso. Riempire la VRAM con tutti i candidati nuovi del ranking espellerebbe pesi già disponibili. [Percorso VRAM/RAM/file](../../../ds4_qwen4_ring.cuh#L224) · [Capacità e recall della matrice](#recall-e-residenza-a-entrambe-le-quote-nelle-frontiere-http).
+
+### Ammissione a ogni miss contro bypass
+
+Due coorti di test indipendenti, gruppi da due token, ancoraggio di metà degli esperti residenti e stesso stato dei tier. Il controllo LRU ordina gli ingressi per ultimo uso noto prima della domanda corrente ed espelle la vittima meno recente. Un braccio ammette tutti i miss RAM eleggibili. L'altro ammette al più uno per gruppo e due per finestra da 32. Il braccio SSD-L usa gli stessi limiti del secondo e confronta il valore futuro di candidato e vittima, ammettendo solo se supera il margine. Il controllo senza cambi serve i miss da staging. I costi RAM/page cache/file sono 1/1,5/5, un proxy per il replay. [Script](../../../.test-tmp/q4-plan-urnynefh/replay-bypass.py) · [Dati e conteggi](../../../.test-tmp/q4-plan-urnynefh/replay-bypass.csv).
+
+| Coorte | Posti/layer | LRU a ogni miss, costo contro cache fissa | LRU a tetto 2 | SSD-L con bypass a tetto 2 |
+| --- | ---: | ---: | ---: | ---: |
+| 00002 | 53 | +21,80% | +1,99% | −8,11% |
+| 00002 | 82 | +25,47% | +0,45% | −8,58% |
+| 00011 | 53 | +21,59% | +3,59% | −8,22% |
+| 00011 | 82 | +20,59% | +0,98% | −7,58% |
+
+A quota 82 nella prima coorte, ammettere ogni miss riduce il loro numero da 80.083 a 72.736 ma fa 23.364 scambi ed espelle 1.910 esperti senza copia in RAM. Con SSD-L il replay termina con 63.111 miss, 3.883 scambi e 688 vittime senza copia in RAM. Se tutte le copie dei residenti iniziali sono disponibili anche in RAM, il [replay di sensibilità](../../../.test-tmp/q4-plan-urnynefh/replay-bypass-residents-ram-backed.csv) riduce il costo anche per l'ammissione estesa. Questo cambio di segno motiva l'uso del livello effettivo della vittima nella decisione. Nessuna di queste percentuali misura il guadagno end-to-end.
+
+## Ritenzione al confine tra prefill e decode
+
+Replay sulle due tracce continue di prefill da 4.224 token. Tratto quattro posizioni di ciascun documento come frontiere. I successivi 120 token osservati sono il riferimento teacher-forced. SSD-L vede solo le ultime 201 route prima della frontiera, senza feature MTP. Gli ingressi sono esperti già richiesti nelle ultime 256 righe e disponibili in RAM. La quota e l'ancoraggio restano fissi. Il replay conta i miss del seguito con quella residenza senza altre promozioni. Il controllo storico usa la frequenza delle ultime 256 righe. L'oracolo usa i prossimi 120 token solo per misurare il massimo di questa politica. [Script](../../../.test-tmp/q4-plan-urnynefh/replay-prefill-to-decode.py) · [Dati e quantità per frontiera](../../../.test-tmp/q4-plan-urnynefh/replay-prefill-to-decode.csv).
+
+| Slot per layer | Finestra | Storico, costo rispetto alla cache fissa | SSD-L | Oracolo |
+| ---: | ---: | ---: | ---: | ---: |
+| 53 | 8 | −13,91% | −20,89% | −25,06% |
+| 53 | 32 | −13,45% | −16,35% | −24,32% |
+| 53 | 120 | −11,60% | −12,69% | −24,05% |
+| 82 | 8 | −14,08% | −19,50% | −23,60% |
+| 82 | 32 | −13,14% | −15,84% | −22,12% |
+| 82 | 120 | −10,90% | −12,00% | −21,34% |
+
+La tabella usa al massimo quattro sostituzioni per layer alla frontiera. Ai primi otto token SSD-L evita 1.072 e 615 richieste mancanti rispetto alla base, per circa 1.277 cambi complessivi di residenza. Se ogni ingresso richiede una nuova copia H2D dopo il prefill, il numero di copie aggiunte può superare quello risparmiato all'inizio. È più interessante trattenere una tripletta già arrivata dal prefill sul device, assicurando la correttezza degli eventi e il bilancio di memoria. È un replay su route di prompt, con budget fisso e costo per tier ipotizzato. I dati non misurano il comportamento dopo una tool call reale.
+
+## Chunk da 4.096 sull’inventario a 128K
+
+Singolo confronto a freddo con il log archiviato del chunk da 2.048, stesso binario, modello, quota esperti da 10.390 MiB, prompt e file finali. I due shard hanno zero pagine residenti in Linux prima del server. Il prefill lungo elabora 131.072 token in entrambi i profili. La firma dell'inventario coincide. Il nuovo profilo misura 20.977 MiB di picco complessivo della GPU in campioni da un secondo. [Confronto, quote e firma](../../../.test-tmp/q4-plan-urnynefh/wide-128-10390-C/wide-comparison.json) · [Log grezzi](../../../.test-tmp/q4-plan-urnynefh/wide-128-10390-C/inventory/report.json).
+
+| Chunk | Inventario freddo | Prefill lungo | Decode tool nel turno lungo |
+| ---: | ---: | ---: | ---: |
+| 2.048 | 449,85 s | 417,71 s | 6,57 t/s |
+| 4.096 | 314,97 s | 280,69 s | 6,13 t/s |
+
+L'inventario chiude 134,88 s prima, −29,98%, grazie al prefill, −32,80%. Il decode del turno lungo rallenta del 6,61%. I contatori completi del vecchio processo includono la replica calda, mentre il nuovo processo esegue un solo inventario e prosa. Il confronto dei byte deve usare intervalli equivalenti. Lo sweep breve conserva i logits bit per bit. A 128K la verifica riguarda la firma funzionale del task.
+
+La coda è stata fermata su richiesta al termine del 128K. Il confronto con chunk da 4.096 a 256K, il gate della versione finale della correzione di dispatch e gli esperimenti sulla profondità della coda DMA non sono partiti. [Registro di arresto](../../../.test-tmp/q4-plan-urnynefh/wide-suite.log).

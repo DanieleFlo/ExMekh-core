@@ -663,7 +663,17 @@ static void qwen4_mamba_select(qwen4_mamba_observer *mamba, const ds4_model *mod
     const bool prefill = prompt && horizon && chunk > 8u &&
         start <= (unsigned)prompt->len && (unsigned)prompt->len - start >= horizon;
     if ((!start && !prefill) || (chunk < 9 && !mamba->reuse_enabled)) return;
-    if (prefill) mamba->prefill_origin = UINT32_MAX;
+    if (prefill) {
+        mamba->prefill_origin = UINT32_MAX;
+        if (chunk >= horizon &&
+            !ds4_env_flag_enabled("DS4_QWEN4_MAMBA_GPU_PREFILL", 0)) {
+            /* The current chunk consumes the whole horizon. With staging
+             * disabled neither score is used. Keep the decode cadence. */
+            mamba->submitted_position = start;
+            mamba->submitted_prefill = true;
+            return;
+        }
+    }
     const bool ranked = !mamba->reuse_enabled && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_TIERED", 0);
     if (!mamba->reuse_enabled && !ranked && buffered_advice &&
         ds4_env_flag_enabled("DS4_QWEN4_MAMBA_COLD_ONLY", 0)) {
