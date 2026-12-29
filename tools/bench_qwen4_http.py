@@ -328,6 +328,8 @@ def prompt_workload(path, prompt_chars):
 def resolve_engines(engines, *, allowed_counts=(2, 3)):
     """Validate engine definitions and pin each command to a hashed binary."""
     if not isinstance(engines, dict) or len(engines) not in allowed_counts:
+        if allowed_counts == (2, 3):
+            raise ValueError("Provide two or three engines")
         raise ValueError(f"Provide an engine count from {allowed_counts}")
     executables = {}
     for name, engine in engines.items():
