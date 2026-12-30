@@ -841,9 +841,9 @@ class ManagedCoreTests(unittest.TestCase):
             self.assertEqual(source.read_bytes(), b"corrupted bytes!")
 
     def test_root_launcher_opens_managed_http_with_or_without_saved_profile(self):
-        for configured, native_env in product((False, True), repeat=2):
+        for configured, native_env, bind in product((False, True), repeat=3):
             with (
-                self.subTest(configured=configured, native_env=native_env),
+                self.subTest(configured=configured, native_env=native_env, bind=bind),
                 tempfile.TemporaryDirectory() as directory,
             ):
                 root = Path(directory)
@@ -871,8 +871,11 @@ class ManagedCoreTests(unittest.TestCase):
                     (state / "profile.json").write_text(
                         json.dumps({"version": 1, "revision": 1, "profile": profile})
                     )
+                command = ["bash", str(ROOT / "start-ds4-server.sh")]
+                if bind:
+                    command.extend(["--port", "0.0.0.0:0"])
                 with subprocess.Popen(
-                    ["bash", str(ROOT / "start-ds4-server.sh")],
+                    command,
                     cwd=root,
                     env=env,
                     text=True,
@@ -882,10 +885,12 @@ class ManagedCoreTests(unittest.TestCase):
                     try:
                         self.assertTrue(select.select([process.stdout], [], [], 5)[0])
                         line = process.stdout.readline()
-                        endpoint = re.search(r"http://127\.0\.0\.1:\d+/v1", line)
-                        self.assertIsNotNone(endpoint, line)
+                        host = "0.0.0.0" if bind else "127.0.0.1"
+                        address = re.search(rf"http://{re.escape(host)}:(\d+)/v1", line)
+                        self.assertIsNotNone(address, line)
+                        endpoint = f"http://127.0.0.1:{address[1]}/v1"
                         with urllib.request.urlopen(
-                            endpoint[0] + "/manage/status", timeout=2
+                            endpoint + "/manage/status", timeout=2
                         ) as response:
                             status = json.load(response)
                         self.assertFalse(status["chat_ready"])
@@ -900,11 +905,27 @@ class ManagedCoreTests(unittest.TestCase):
                             self.assertIsNone(status["saved_profile"])
                             self.assertEqual(list((root / "gguf").glob("*.gguf*")), [])
                         with self.assertRaises(urllib.error.HTTPError) as unavailable:
-                            urllib.request.urlopen(endpoint[0] + "/models", timeout=2)
+                            urllib.request.urlopen(endpoint + "/models", timeout=2)
                         self.assertEqual(unavailable.exception.code, 503)
                     finally:
                         process.terminate()
                         process.communicate(timeout=5)
+
+    def test_invalid_bind_does_not_fall_back_to_native_or_listen_on_all_hosts(self):
+        for bind in (":8080", "127.0.0.1:", "localhost:abc", "localhost:65536"):
+            with self.subTest(bind=bind), tempfile.TemporaryDirectory() as directory:
+                result = subprocess.run(
+                    ["bash", str(ROOT / "start-ds4-server.sh"), "--port", bind],
+                    env=dict(
+                        os.environ, DS4_STATE_DIR=directory, DS4_GGUF_DIR=directory
+                    ),
+                    text=True,
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("HOST:PORT", result.stderr)
 
     def test_http_reports_saved_profile_restore_while_model_work_is_blocked(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1461,6 +1482,38 @@ signal.pause()
             NativeModel.from_catalog(models).available_features(["embeddings"]),
             ["embeddings"],
         )
+
+    def test_core_index_only_publishes_endpoints_and_readiness(self):
+        class FakeCore:
+            ready = False
+
+            def is_chat_ready(self):
+                return self.ready
+
+        core = FakeCore()
+        with ServerFixture(ManagedHTTP(("127.0.0.1", 0), core, "secret")) as base:
+            for path in ("/", "/v1", "/v1/"):
+                with (
+                    self.subTest(path=path),
+                    urllib.request.urlopen(base + path, timeout=2) as response,
+                ):
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(
+                        json.load(response),
+                        {
+                            "service": "ExMekh Core",
+                            "chat_ready": False,
+                            "api_base": "/v1",
+                            "models": "/v1/models",
+                            "management_status": "/v1/manage/status",
+                        },
+                    )
+            core.ready = True
+            with urllib.request.urlopen(base + "/?check=1", timeout=2) as response:
+                self.assertTrue(json.load(response)["chat_ready"])
+            with self.assertRaises(urllib.error.HTTPError) as missing:
+                urllib.request.urlopen(base + "/missing", timeout=2)
+            self.assertEqual(missing.exception.code, 404)
 
     def test_empty_core_and_authentication(self):
         with tempfile.TemporaryDirectory() as directory:

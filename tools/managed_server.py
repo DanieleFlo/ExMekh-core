@@ -396,19 +396,22 @@ class Core:
             )
         return {"deleted": True}
 
+    def _state_locked(self):
+        if self._running_profile() and not self._draining:
+            return "ready"
+        if self._activation:
+            return "starting"
+        return "error" if self._error else "empty"
+
+    def is_chat_ready(self):
+        """Public readiness without collecting any profile or job details."""
+        with self._lock:
+            return self._state_locked() == "ready"
+
     def status(self):
         with self._lock:
-            self._running_profile()
+            state = self._state_locked()
             activation = self._jobs.get(self._activation)
-            state = (
-                "ready"
-                if self._active and not self._draining
-                else "starting"
-                if self._activation
-                else "error"
-                if self._error
-                else "empty"
-            )
             return {
                 "version": 1,
                 "boot_id": self._boot_id,

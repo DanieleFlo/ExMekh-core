@@ -231,6 +231,16 @@ cd ExMekh-core
 
 Core listens on **`http://127.0.0.1:8080/v1`** before it needs model weights or a native build. The first launch waits for a model selection. Later launches restore the last successful profile from `~/.ds4/managed`. Use `--managed` to supply explicit options such as `--backend`, `--port`, `--state-dir` and `--model-dir`.
 
+Open [the Core status page](http://127.0.0.1:8080/) to see `chat_ready` and the API paths as JSON. The same response is available at `/v1` and `/v1/`. The chat interface runs separately in Agent.
+
+To restore the saved profile and listen on all IPv4 interfaces, use the following command on a trusted network.
+
+```bash
+./start-ds4-server.sh --port 0.0.0.0:8080
+```
+
+The `--port HOST:PORT` shortcut is equivalent to `--managed --host HOST --port PORT`. A numeric `--port PORT` alone retains native launch behavior. Set `DS4_MANAGE_TOKEN` for remote management. The token protects management requests only.
+
 During restore, `GET /v1/manage/status` remains available and includes the current activation job, phase, elapsed time, and an ETA once a comparable load is available. Inference returns `503 MODEL_NOT_READY` until the worker is ready. Agent displays the same information on its startup page.
 
 If Agent is already open, it reconnects to the configured endpoint and follows the restore automatically.

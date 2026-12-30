@@ -124,7 +124,19 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         try:
             path = urlsplit(self.path).path
-            if path.startswith("/v1/manage/"):
+            if self.command == "GET" and path in ("/", "/v1", "/v1/"):
+                # Only expose readiness. Detailed status requires management access.
+                self.json_response(
+                    200,
+                    {
+                        "service": "ExMekh Core",
+                        "chat_ready": self.server.core.is_chat_ready(),
+                        "api_base": "/v1",
+                        "models": "/v1/models",
+                        "management_status": "/v1/manage/status",
+                    },
+                )
+            elif path.startswith("/v1/manage/"):
                 self.manage(path.removeprefix("/v1/manage/"))
             elif path.startswith("/v1/") and self.path.startswith("/"):
                 self.proxy()

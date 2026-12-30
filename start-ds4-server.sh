@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-# A bare launch always restores managed Core. Native launches can use --manual.
+# A bare launch or --port HOST:PORT restores managed Core.
 start_managed() {
     if [[ -f "$SCRIPT_DIR/config/native-suite.env" ]]; then
         set -a
@@ -19,6 +19,13 @@ if [[ "${1:-}" == --manual ]]; then
     shift
 elif [[ $# -eq 0 ]]; then
     start_managed
+elif [[ "$1" == --port && "${2:-}" == *:* ]]; then
+    # Keep numeric --port overrides on the existing native path.
+    if [[ ! "$2" =~ ^([^:[:space:]]+):([0-9]{1,5})$ ]] || (( 10#${BASH_REMATCH[2]} > 65535 )); then
+        echo "Expected --port HOST:PORT (port 0-65535)" >&2
+        exit 2
+    fi
+    start_managed --host "${BASH_REMATCH[1]}" --port "${BASH_REMATCH[2]}" "${@:3}"
 fi
 SERVER_PORT="${DS4_SERVER_PORT:-8080}"
 profile="${DS4_MODEL_PROFILE:-qwen27}"
