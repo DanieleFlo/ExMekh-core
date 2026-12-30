@@ -10917,151 +10917,6 @@ static DS4_SERVER_MAYBE_UNUSED bool agentic_validate_headers(const request *r,
     return true;
 }
 
-static DS4_SERVER_MAYBE_UNUSED bool agentic_validate_structural_candidate(
-    const dsml_decode_tracker *tracker,
-    const char *raw,
-    size_t raw_len,
-    size_t history_base)
-{
-    if (!tracker || !raw) return true;
-
-    /*
-     * Per ora questo validator si occupa del caso in cui siamo
-     * già dentro un blocco DSML e il tracker è in STRUCTURAL.
-     *
-     * OUTSIDE / apertura del blocco verranno trattati nel passo
-     * successivo.
-     */
-    if (tracker->mode != DSML_TRACK_STRUCTURAL)
-        return true;
-
-    if (!tracker->syn)
-        return false;
-
-    /*
-     * tracker->pos è un offset assoluto in f->raw.
-     * raw invece è il tail storico + il candidate.
-     */
-    if (tracker->pos < history_base)
-        return false;
-
-    size_t pos = tracker->pos - history_base;
-
-    if (pos > raw_len)
-        return false;
-
-    bool inside_invoke = tracker->inside_invoke;
-    const dsml_syntax *syn = tracker->syn;
-
-    for (;;) {
-        while (pos < raw_len &&
-               isspace((unsigned char)raw[pos])) {
-            pos++;
-        }
-
-        if (pos >= raw_len)
-            return true;
-
-        if (!inside_invoke) {
-            /*
-             * Tra due invoke sono ammessi soltanto:
-             *
-             *   <invoke ...
-             *   </tool_calls>
-             */
-            if (raw_full_lit(
-                    raw, raw_len, pos,
-                    syn->tool_calls_end)) {
-                pos += strlen(syn->tool_calls_end);
-
-                /*
-                 * Dopo la chiusura siamo di nuovo fuori dal
-                 * protocollo. Non validiamo eventuale testo
-                 * ordinario successivo in questa patch.
-                 */
-                return true;
-            }
-
-            if (raw_full_lit(
-                    raw, raw_len, pos,
-                    syn->invoke_start)) {
-                const char *tag_end =
-                    memchr(raw + pos,
-                           '>',
-                           raw_len - pos);
-
-                /*
-                 * Prefisso di header ancora incompleto.
-                 * agentic_validate_headers() controlla
-                 * name="..." e la whitelist.
-                 */
-                if (!tag_end)
-                    return true;
-
-                pos = (size_t)(tag_end - raw) + 1;
-                inside_invoke = true;
-                continue;
-            }
-
-            if (raw_partial_lit(
-                    raw, raw_len, pos,
-                    syn->tool_calls_end) ||
-                raw_partial_lit(
-                    raw, raw_len, pos,
-                    syn->invoke_start)) {
-                return true;
-            }
-
-            return false;
-        }
-
-        /*
-         * Dentro un invoke sono ammessi soltanto:
-         *
-         *   <parameter ...
-         *   </invoke>
-         */
-        if (raw_full_lit(
-                raw, raw_len, pos,
-                syn->invoke_end)) {
-            pos += strlen(syn->invoke_end);
-            inside_invoke = false;
-            continue;
-        }
-
-        if (raw_full_lit(
-                raw, raw_len, pos,
-                syn->param_start)) {
-            const char *tag_end =
-                memchr(raw + pos,
-                       '>',
-                       raw_len - pos);
-
-            if (!tag_end)
-                return true;
-
-            /*
-             * Dopo l'header entriamo nel payload.
-             * In questa prima patch ci fermiamo qui:
-             * il candidate è strutturalmente valido fino
-             * al punto in cui inizia il valore.
-             */
-            return true;
-        }
-
-        if (raw_partial_lit(
-                raw, raw_len, pos,
-                syn->invoke_end) ||
-            raw_partial_lit(
-                raw, raw_len, pos,
-                syn->param_start)) {
-            return true;
-        }
-
-        return false;
-    }
-}
-
 typedef enum {
     AGENTIC_TAG_INVALID,
     AGENTIC_TAG_PARTIAL,
@@ -21644,10 +21499,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                     cache_diag.rewind_to = pos;
                     live_materialized = true;
                     server_log(DS4_LOG_KVCACHE,
-                               "qwen4 tool frontier restored live=%d prefix=%d prompt=%d ms=%.3f",
+                               DS4_SERVER_TEXT_QWEN4_TOOL_FRONTIER_RESTORED,
                                old_pos, pos, j->req.prompt.len, (now_sec() - frontier_t0) * 1000.0);
                 } else if (!job_cancelled(j)) {
-                    server_log(DS4_LOG_WARNING, "qwen4 tool frontier restore failed: %s", frontier_err);
+                    server_log(DS4_LOG_WARNING, DS4_SERVER_TEXT_QWEN4_TOOL_FRONTIER_RESTORE_FAILED, frontier_err);
                 }
             }
         }
@@ -22075,7 +21930,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             ds4_tokens_copy(&f->tokens, ds4_session_tokens(slot->session));
             f->valid = true;
             server_log(DS4_LOG_KVCACHE,
-                       "qwen4 tool frontier captured tokens=%d MiB=%.2f ms=%.3f",
+                       DS4_SERVER_TEXT_QWEN4_TOOL_FRONTIER_CAPTURED,
                        f->tokens.len, (double)resident_kv_frontier_bytes(f) / (1024.0 * 1024.0),
                        (now_sec() - capture_t0) * 1000.0);
         }
@@ -23765,7 +23620,7 @@ decode_again:
         const int prefix = j->response_frontier.tokens.len;
         const int live = ds4_session_pos(slot->session);
         slot_deferred_canon_stage(slot, &j->response_frontier, NULL, live);
-        server_log(DS4_LOG_KVCACHE, "qwen4 tool frontier staged live=%d prefix=%d", live, prefix);
+        server_log(DS4_LOG_KVCACHE, DS4_SERVER_TEXT_QWEN4_TOOL_FRONTIER_STAGED, live, prefix);
     }
     if (response_ok && post_canonicalize_chat_tools) {
         /* Chat/completions lacks a call-id-to-session protocol binding.  The

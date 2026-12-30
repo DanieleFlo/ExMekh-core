@@ -354,10 +354,11 @@ typedef struct {
 static void test_qwen_capture_prefill(void *ud, const char *event, int current, int total) {
     test_qwen_prefill_checkpoint *p = ud;
     if (strcmp(event, "prefill_chunk") || current <= 0 || current >= total || p->captured) return;
-    p->captured = true;
     p->pos = current;
     char err[192] = {0};
     int rc = ds4_session_stage_payload(p->session, &p->payload, err, sizeof(err));
+    /* Qwen4-35B refuses to save once cancelled, so cancel after staging. */
+    p->captured = true;
     if (rc) fprintf(stderr, "ds4-test: prefill checkpoint at %d: %s\n", current, err);
     TEST_ASSERT(rc == 0);
 }
@@ -526,6 +527,11 @@ cleanup:
 static void test_session_snapshot_roundtrip(void) {
     ds4_engine *engine = test_get_engine(false);
     if (!engine) return;
+
+    /* Qwen4-35B sizes its prefill chunk from free VRAM and saves it in the
+     * header. Two sessions must use the same one to compare payload bytes. */
+    char *saved_chunk = test_save_env("DS4_QWEN4_PREFILL_CHUNK");
+    if (!saved_chunk) setenv("DS4_QWEN4_PREFILL_CHUNK", "512", 1);
 
     ds4_session *reference = NULL;
     ds4_session *restored = NULL;
@@ -736,6 +742,7 @@ cleanup:
     ds4_session_snapshot_free(&snapshot);
     ds4_session_free(restored);
     ds4_session_free(reference);
+    test_restore_env("DS4_QWEN4_PREFILL_CHUNK", saved_chunk);
 }
 
 static uint64_t test_round_up_u64(uint64_t n, uint64_t align) {
