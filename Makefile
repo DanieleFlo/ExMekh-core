@@ -635,7 +635,7 @@ ds4_eval_cases.o: ds4_eval_cases.c ds4_eval_cases.h
 ds4_kvstore.o: ds4_kvstore.c ds4_kvstore.h $(DS4_API_HEADERS) ds4_ssd.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_kvstore.c
 
-ds4_test.o: tests/ds4_test.c ds4_server.c $(DS4_API_HEADERS) ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h ds4_env.h ds4_qwen4_runtime.h
+ds4_test.o: tests/ds4_test.c ds4_prompt_prefix.h ds4_server.c $(DS4_API_HEADERS) ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h ds4_env.h ds4_qwen4_runtime.h
 	$(CC) $(CFLAGS) -Wno-unused-function -DDS4_TEST_HOOKS -c -o $@ tests/ds4_test.c
 
 

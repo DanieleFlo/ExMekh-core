@@ -4374,6 +4374,12 @@ static bool parse_messages(const char **p, chat_msgs *msgs,
         if (!msg.role) msg.role = xstrdup("user");
         if (!msg.content) msg.content = xstrdup("");
         if (msg.images.len && strcmp(msg.role, "user")) goto fail;
+        /* Must-echo clients may pad missing reasoning with whitespace. Keep
+         * precedence between reasoning_content and reasoning during parsing. */
+        if (msg.reasoning && !msg.reasoning[strspn(msg.reasoning, " \t\r\n\v\f")]) {
+            free(msg.reasoning);
+            msg.reasoning = NULL;
+        }
         chat_msgs_push(msgs, msg);
         memset(&msg, 0, sizeof(msg));
         json_ws(p);
@@ -21350,6 +21356,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      * live in slot_probe_reuse_locked(); below we only materialize the tier
      * the probe selected. */
     slot_reuse reuse = slot_probe_reuse(s, slot, &j->req);
+    if (reuse.kind == REUSE_RESPONSES_VISIBLE || reuse.kind == REUSE_THINKING_VISIBLE) {
+        reuse.suffix_off = ds4_kvstore_visible_suffix_offset(
+            s->engine, ds4_session_tokens(slot->session), j->req.prompt_text, reuse.suffix_off);
+    }
 
     if (responses_protocol &&
         j->req.responses_requires_live_tool_state &&
@@ -28077,6 +28087,37 @@ static void test_render_think_max_prompt_prefix(void) {
 
     free(prompt);
     chat_msgs_free(&msgs);
+}
+
+static void test_render_blank_reasoning_is_absent(void) {
+    const char *pad_json =
+        "[{\"role\":\"user\",\"content\":\"Hello\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\" \","
+        "\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\","
+        "\"function\":{\"name\":\"run\",\"arguments\":\"{}\"}}]}]";
+    const char *none_json =
+        "[{\"role\":\"user\",\"content\":\"Hello\"},"
+        "{\"role\":\"assistant\",\"content\":\"\","
+        "\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\","
+        "\"function\":{\"name\":\"run\",\"arguments\":\"{}\"}}]}]";
+
+    chat_msgs pad = {0}, none = {0};
+    const char *p1 = pad_json, *p2 = none_json;
+    TEST_ASSERT(parse_messages(&p1, &pad, NULL, 0));
+    TEST_ASSERT(parse_messages(&p2, &none, NULL, 0));
+
+    char *a = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_DEEPSEEK41,
+                                                &pad, NULL, NULL, DS4_THINK_MEDIUM);
+    char *b = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_DEEPSEEK41,
+                                                &none, NULL, NULL, DS4_THINK_MEDIUM);
+    TEST_ASSERT(a != NULL);
+    TEST_ASSERT(b != NULL);
+    TEST_ASSERT(strcmp(a, b) == 0);
+
+    free(a);
+    free(b);
+    chat_msgs_free(&pad);
+    chat_msgs_free(&none);
 }
 
 static void test_render_non_thinking_prompt_closes_think(void) {
@@ -36355,6 +36396,7 @@ void ds4_server_unit_tests_run(void) {
     test_api_thinking_controls_parse();
     test_render_think_max_prompt_prefix();
     test_render_non_thinking_prompt_closes_think();
+    test_render_blank_reasoning_is_absent();
     test_render_drops_old_reasoning_without_tools();
     test_render_preserves_reasoning_with_tools();
     test_render_chat_prompt_text_renders_tools_before_system();

@@ -779,6 +779,33 @@ bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
            (prefix_len == 0 || memcmp(text, prefix, prefix_len) == 0);
 }
 
+/* Match the complete visible turn, including its closing delimiter, so an
+ * edited answer that just starts the same cannot hit. Decoding stops BEFORE
+ * evaluating EOS, however. In that case the next sync must evaluate it.
+ * Qwen's visible key may also include the newline following <|im_end|>. */
+size_t ds4_kvstore_visible_suffix_offset(ds4_engine *engine, const ds4_tokens *kv,
+                                         const char *text, size_t matched) {
+    const int eos = ds4_token_eos(engine);
+    if (eos < 0) return matched;
+    size_t n = matched, len = 0;
+    if (n && text[n-1] == '\n') n--;
+    char *end = ds4_token_text(engine, eos, &len);
+    if (len && n >= len && !memcmp(text + n - len, end, len)) {
+        if (kv->len && kv->v[kv->len - 1] == eos) {
+            matched = n;  /* Only the optional newline remains. */
+        } else if (matched > n && kv->len >= 2 && kv->v[kv->len - 2] == eos) {
+            size_t tail_len = 0;
+            char *tail = ds4_token_text(engine, kv->v[kv->len - 1], &tail_len);
+            if (tail_len != 1 || tail[0] != '\n') matched = n - len;
+            free(tail);
+        } else {
+            matched = n - len;
+        }
+    }
+    free(end);
+    return matched;
+}
+
 void ds4_kvstore_tokens_copy_prefix(ds4_tokens *dst, const ds4_tokens *src, int n) {
     dst->len = 0;
     if (!src) return;
@@ -1419,9 +1446,14 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                  * the exact token history stored in the payload.  Build the
                  * prompt from that exact history and tokenize only the text
                  * suffix after the byte prefix. */
+                size_t offset = text_bytes;
+                if (hdr.ext_flags & (DS4_KVSTORE_EXT_RESPONSES_VISIBLE |
+                                     DS4_KVSTORE_EXT_THINKING_VISIBLE)) {
+                    offset = ds4_kvstore_visible_suffix_offset(
+                        engine, loaded_tokens, prompt_text, offset);
+                }
                 ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
-                    engine, loaded_tokens, prompt_text + text_bytes,
-                    effective_prompt);
+                    engine, loaded_tokens, prompt_text + offset, effective_prompt);
             }
             if (hooks && hooks->load && (hdr.ext_flags & hooks->ext_flag)) {
                 hooks->load(hooks->ud, fp, hooks->load_wanted);
