@@ -181,7 +181,14 @@ int main(void) {
     http_request parsed = {0};
     assert(read_http_request(sockets[1], &parsed) == 0 && parsed.spool && parsed.body_len == h.length);
     assert(!memcmp(parsed.body, h.body, h.length));
-    http_request_free(&parsed); buf_free(&wire); close(sockets[0]); close(sockets[1]);
+    http_request_free(&parsed);
+    /* Multipart upload stalled after creating its spool. */
+    struct timeval idle = {.tv_usec = 20000};
+    assert(!setsockopt(sockets[1], SOL_SOCKET, SO_RCVTIMEO, &idle, sizeof(idle)));
+    assert(send_all(sockets[0], wire.ptr, wire.len - 1));
+    assert(read_http_request(sockets[1], &parsed) == 408);
+    assert(!parsed.spool && !parsed.body);
+    buf_free(&wire); close(sockets[0]); close(sockets[1]);
     suite_state q = {.quota = SUITE_RECEIPT_MAX};
     snprintf(q.directory, sizeof(q.directory), "/tmp/ds4-suite-test-XXXXXX");
     assert(mkdtemp(q.directory));

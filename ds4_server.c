@@ -24414,7 +24414,7 @@ typedef struct {
 
 static void append_model_json_values(buf *b, const char *id, const char *name,
                                      int ctx, int default_tokens,
-                                     uint32_t qwen_vision_max_tokens) {
+                                     bool has_vision, uint32_t qwen_vision_max_tokens) {
     const int max_completion = default_tokens < ctx ? default_tokens : ctx;
     buf_printf(b,
         "{\"id\":");
@@ -24428,6 +24428,9 @@ static void append_model_json_values(buf *b, const char *id, const char *name,
     buf_printf(b,
         ","
         "\"context_length\":%d,"
+        "\"architecture\":{"
+            "\"input_modalities\":[\"text\"%s],"
+            "\"output_modalities\":[\"text\"]},"
         "\"top_provider\":{"
             "\"context_length\":%d,"
             "\"max_completion_tokens\":%d,"
@@ -24446,6 +24449,7 @@ static void append_model_json_values(buf *b, const char *id, const char *name,
             "\"stream\","
             "\"reasoning_effort\"]",
         ctx,
+        has_vision ? ",\"image\"" : "",
         ctx,
         max_completion);
     if (qwen_vision_max_tokens)
@@ -24463,6 +24467,7 @@ static void append_model_json(buf *b, const server *s, const char *id) {
                              name,
                              s->ctx_size,
                              s->default_tokens,
+                             ds4_engine_has_vision(s->engine),
                              ds4_engine_qwen_image_max_tokens(s->engine));
 }
 
@@ -31842,7 +31847,9 @@ static void test_tool_history_validation_handles_large_replays(void) {
 static void test_model_metadata_clamps_completion_to_context(void) {
     buf b = {0};
     append_model_json_values(&b, "deepseek-v4-flash", "DeepSeek V4 Flash",
-                             32768, 393216, 0);
+                             32768, 393216, false, 0);
+    TEST_ASSERT(strstr(b.ptr, "\"input_modalities\":[\"text\"]") != NULL);
+    TEST_ASSERT(strstr(b.ptr, "\"output_modalities\":[\"text\"]") != NULL);
     TEST_ASSERT(strstr(b.ptr, "\"id\":\"deepseek-v4-flash\"") != NULL);
     TEST_ASSERT(strstr(b.ptr, "\"name\":\"DeepSeek V4 Flash\"") != NULL);
     TEST_ASSERT(strstr(b.ptr, "\"context_length\":32768") != NULL);
@@ -31851,7 +31858,9 @@ static void test_model_metadata_clamps_completion_to_context(void) {
     buf_free(&b);
 
     append_model_json_values(&b, "deepseek-v4-pro", "DeepSeek V4 Pro",
-                             100000, 4096, 0);
+                             100000, 4096, true, 0);
+    TEST_ASSERT(strstr(b.ptr, "\"input_modalities\":[\"text\",\"image\"]") != NULL);
+    TEST_ASSERT(strstr(b.ptr, "\"output_modalities\":[\"text\"]") != NULL);
     TEST_ASSERT(strstr(b.ptr, "\"id\":\"deepseek-v4-pro\"") != NULL);
     TEST_ASSERT(strstr(b.ptr, "\"name\":\"DeepSeek V4 Pro\"") != NULL);
     TEST_ASSERT(strstr(b.ptr, "\"context_length\":100000") != NULL);
@@ -31861,7 +31870,8 @@ static void test_model_metadata_clamps_completion_to_context(void) {
     append_model_json_values(&b,
                              "Qwen3.8-27B-UD-Q4_K_S",
                              "Qwen3.8-27B-UD-Q4_K_S",
-                             65536, 262144, 2048);
+                             65536, 262144, true, 2048);
+    TEST_ASSERT(strstr(b.ptr, "\"input_modalities\":[\"text\",\"image\"]") != NULL);
     TEST_ASSERT(strstr(b.ptr, "\"qwen_vision_max_tokens\":2048") != NULL);
     TEST_ASSERT(strstr(b.ptr,
                        "\"id\":\"Qwen3.8-27B-UD-Q4_K_S\"") != NULL);
