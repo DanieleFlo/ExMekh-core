@@ -1,0 +1,182 @@
+--- a/exmekh_lib/capabilities/tools/get_execution_history/main.py
++++ b/exmekh_lib/capabilities/tools/get_execution_history/main.py
+@@ -17,9 +17,10 @@
+ )
+ def run(
+     work_root: Path,
+-    read_history: Callable[[int | None, int], PreformattedToolResult],
++    read_history: Callable[[int | None, int, str], PreformattedToolResult],
+     start_position: int | None = None,
+     limit: int = RUNTIME.memory_default_page_limit,
++    query: str = "",
+ ) -> PreformattedToolResult:
+     del work_root
+-    return read_history(start_position, limit)
++    return read_history(start_position, limit, query)
+--- a/exmekh_lib/capabilities/tools/get_execution_history/tool.py
++++ b/exmekh_lib/capabilities/tools/get_execution_history/tool.py
+@@ -10,7 +10,7 @@
+ 
+ 
+ def create_tool(
+-    read_history: Callable[[int | None, int], PreformattedToolResult],
++    read_history: Callable[[int | None, int, str], PreformattedToolResult],
+     work_root: Path,
+ ) -> Tool:
+     return DeepTool(run, work_root, read_history, cache_result=False)
+--- a/exmekh_lib/config/history_compaction.py
++++ b/exmekh_lib/config/history_compaction.py
+@@ -73,8 +73,9 @@
+         "Keep short exact evidence required for the next action. Use at most 75 words."
+     )
+     assistant_prompt: str = (
+-        "Summarize assistant notes as a handoff. Preserve commitments, completed "
+-        "actions, why decisions were made and the next unresolved step. "
++        "Start with the current objective, latest confirmed evidence and next "
++        "unresolved step when present. Distinguish plans from completed actions. "
++        "Preserve commitments, changed decisions, failed attempts and blockers. "
+         "Keep recorded user constraints. Use at most 60 words."
+     )
+     read_original_hint: str = (
+--- a/exmekh_lib/config/runtime.py
++++ b/exmekh_lib/config/runtime.py
+@@ -190,6 +190,7 @@
+             "</header-glossary>\n"
+             f'<if-tool name="{self.history_tool_name}">'
+             f"Use {self.history_tool_name} to list this node's calls and retrievable output IDs. "
++            "Pass query to recall earlier conversation text after compaction. "
+             "</if-tool>"
+             f'<if-tool name="{self.search_tool_name}">'
+             f"Use {self.search_tool_name} to find saved or running outputs and saved steering "
+@@ -281,6 +282,9 @@
+     def get_execution_history_description(self) -> str:
+         return (
+             "List this node's calls, saved steering and retrievable output IDs. "
++            "Supply query to search this conversation across compaction instead. "
++            "Search returns matching user and assistant excerpts and tool previews "
++            "in chronological order. Page matches from 1 using next-position. "
+             "Omit start_position or use null for an overview. Page entries from 1 using next-position "
+             f"and limit {self.history_min_page_limit}-{self.memory_max_page_limit}. "
+             "total counts entries, position is the entry number, id is the call ID, and "
+--- a/exmekh_lib/core/agents/node/node.py
++++ b/exmekh_lib/core/agents/node/node.py
+@@ -257,6 +257,17 @@
+             )
+         return self._runtime.read_tool_output(output_id, cursor, summary_mode)
+ 
++    def set_conversation_search(
++        self,
++        search: Callable[
++            [Sequence[Message[object]], str, int | None, int], PreformattedToolResult
++        ],
++    ) -> None:
++        """Bind the host's archive to this node's existing history tool."""
++        if self._runtime is None:
++            raise RuntimeError(HISTORY_COMPACTION.uninitialized_node)
++        self._runtime.set_conversation_search(search)
++
+     def set_output_archive(self, namespace: str) -> None:
+         """Enable persistent output snapshots for this node's conversation namespace."""
+         if self._runtime is None:
+--- a/exmekh_lib/core/agents/node/node_runtime.py
++++ b/exmekh_lib/core/agents/node/node_runtime.py
+@@ -45,6 +45,7 @@
+ from exmekh_lib.core.history_compaction import HistoryCompactionPolicy, HistoryCompactor
+ from exmekh_lib.core.history_compaction.projection import (
+     compaction_spans,
++    recent_tool_batch,
+     reopened_original_batch,
+ )
+ from exmekh_lib.core.models.assistant_message import FunctionCall, ToolCall
+@@ -371,10 +372,15 @@
+                 )
+             ),
+         )
++        protected = self._protected_compaction_indices(original)
++        if request is not None and budget is not None and budget.fits(request):
++            # At the soft threshold, let the next inference see fresh results.
++            # A hard limit or an explicit compaction can reclaim the entire tail.
++            protected += recent_tool_batch(original, protected)
+         result = compactor.compact(
+             self._client.create_history_checkpoint(),
+             tools=self._client.tools,
+-            protected_indices=self._protected_compaction_indices(original),
++            protected_indices=protected,
+         )
+         if self._client.get_history() != original:
+             raise RuntimeError(HISTORY_COMPACTION.changed_history)
+@@ -502,6 +508,16 @@
+             skill_executions=self._executor.skill_executions,
+         )
+ 
++    def set_conversation_search(
++        self,
++        search: Callable[
++            [Sequence[Message[object]], str, int | None, int], PreformattedToolResult
++        ],
++    ) -> None:
++        self._memory_tools.conversation_search = lambda query, start, limit: search(
++            self._client.get_history(), query, start, limit
++        )
++
+     def set_output_archive(self, namespace: str) -> None:
+         self._output_files.set_archive(namespace)
+ 
+--- a/exmekh_lib/core/history_compaction/projection.py
++++ b/exmekh_lib/core/history_compaction/projection.py
+@@ -85,6 +85,29 @@
+     return tuple(spans)
+ 
+ 
++def recent_tool_batch(
++    messages: Sequence[HistoryMessage], protected_indices: Sequence[int]
++) -> tuple[int, ...]:
++    """Keep the last exchange intact when an older exchange can be compacted."""
++    tail = len(messages) - 1
++    while tail >= 0 and isinstance(messages[tail], UserMessage):
++        tail -= 1
++    if tail < 0 or not isinstance(messages[tail], ToolMessage):
++        return ()
++    spans = compaction_spans(messages, protected_indices)
++    if not any(span.start <= tail < span.end for span in spans):
++        return ()
++    # Protecting one result extends to every parallel call in the same batch.
++    earlier = compaction_spans(messages, (*protected_indices, tail))
++    if any(
++        isinstance(messages[index], ToolMessage)
++        for span in earlier
++        for index in range(span.start, span.end)
++    ):
++        return (tail,)
++    return ()
++
++
+ def reopened_original_batch(
+     history: Sequence[HistoryMessage], files: OutputFileWorkspace
+ ) -> tuple[int, ...]:
+--- a/exmekh_lib/core/tool_calls/harness_memory_tools.py
++++ b/exmekh_lib/core/tool_calls/harness_memory_tools.py
+@@ -63,6 +63,9 @@
+             raise ValueError(RUNTIME_TEXT.ambiguous_search_tokenizer)
+         resolved_work_root = work_root or Path.cwd()
+         self._history = history
++        self.conversation_search: Callable[
++            [str, int | None, int], PreformattedToolResult
++        ] | None = None
+         self._cache_provider = cache_provider
+         self._execution_manager = execution_manager
+         self._output_preparer = output_preparer
+@@ -93,7 +96,13 @@
+         self,
+         start_position: int | None = None,
+         limit: int = RUNTIME.memory_default_page_limit,
++        query: str = "",
+     ) -> PreformattedToolResult:
++        if query.strip():
++            if self.conversation_search is None:
++                raise ValueError("Conversation search is unavailable in this node")
++            self._history.select(start_position=start_position, limit=limit)
++            return self.conversation_search(query.strip(), start_position, limit)
+         return render_execution_history(
+             self._history, self._cache_provider(), start_position, limit
+         )

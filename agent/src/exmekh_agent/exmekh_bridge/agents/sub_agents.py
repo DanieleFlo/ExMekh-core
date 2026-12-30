@@ -26,6 +26,7 @@ from exmekh_agent.exmekh_bridge.history.compaction import (
     ModelContextCheckpoint,
     latest_model_context,
 )
+from exmekh_agent.exmekh_bridge.history.conversation_search import search_conversation
 from exmekh_agent.exmekh_bridge.history.converter import (
     exmekh_message_to_raw_dict,
     restore_node_history,
@@ -187,6 +188,14 @@ class ObservedNode(Node):
         self._active_conversation_id: str | None = None
         self._archive = HistoryArchive()
         self._tracker: ExecutionScopeTracker | None = None
+
+    def bind_conversation_search(self) -> None:
+        # A restore or a new non-persistent run can replace the archive.
+        self.set_conversation_search(
+            lambda messages, query, start, limit: search_conversation(
+                self._archive, messages, query, start, limit
+            )
+        )
 
     def restore_conversation(
         self,

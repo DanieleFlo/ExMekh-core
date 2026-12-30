@@ -52,6 +52,7 @@ from exmekh_agent.exmekh_bridge.history.compaction import (
     ModelContextCheckpoint,
     latest_model_context,
 )
+from exmekh_agent.exmekh_bridge.history.conversation_search import search_conversation
 from exmekh_agent.exmekh_bridge.history.converter import (
     convert_to_exmekh_messages,
     exmekh_message_to_raw_dict,
@@ -447,11 +448,14 @@ def _run_agent_with_provider(
         parameter_descriptions_in_schema=request.parameter_descriptions_in_schema,
     )
     archive_scope = request.output_archive_scope or request.agent_context_id
-    if archive_scope:
-        for node in agent.capabilities_by_node:
-            if node is root_node:
+    for node in agent.capabilities_by_node:
+        if node is root_node:
+            node.set_conversation_search(partial(search_conversation, archive))
+            if archive_scope:
                 node.set_output_archive(f"{archive_scope}/main")
-            elif isinstance(node, ObservedNode) and node.persistent_history:
+        elif isinstance(node, ObservedNode):
+            node.bind_conversation_search()
+            if archive_scope and node.persistent_history:
                 node.set_output_archive(f"{archive_scope}/child/{node.path}")
     if any((request.image_routes or {}).values()) and not any(
         tool.get_name() == AGENT_DEFAULTS["image_tool"]

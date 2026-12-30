@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 from unittest.mock import MagicMock
+from xml.etree import ElementTree as ET
 
 import pytest
 from exmekh_lib.core.agents.deep_agent import (
@@ -9,6 +10,10 @@ from exmekh_lib.core.agents.deep_agent import (
     DeepAgentHistoryCompactionEvent,
 )
 from exmekh_lib.core.history_compaction.progress import CompactionProgress
+from exmekh_lib.core.history_compaction.projection import (
+    compaction_spans,
+    recent_tool_batch,
+)
 from exmekh_lib.core.models.assistant_message import (
     AssistantMessage,
     FunctionCall,
@@ -38,6 +43,7 @@ from exmekh_agent.exmekh_bridge.history.compaction import (
     ModelContextCheckpoint,
     replay_model_context,
 )
+from exmekh_agent.exmekh_bridge.history.conversation_search import search_conversation
 from exmekh_agent.exmekh_bridge.history.converter import (
     convert_to_exmekh_messages,
     exmekh_message_to_raw_dict,
@@ -1143,3 +1149,186 @@ def test_different_image_geometries_have_distinct_compact_identities():
         UserMessage(user_content("same", [url])).message_dump() for url in urls
     ]
     assert identities[0] != identities[1]
+
+
+def test_tool_reserve_is_soft_bounded_and_scoped_to_current_turn(monkeypatch):
+    monkeypatch.setattr(config, "auto_compaction_threshold_percent", 90)
+    tracker = MagicMock()
+    tracker.request_budget.return_value = RequestBudget(8192, lambda request: 0)
+    policy = AutoCompactionPolicy(tracker)
+    task = UserMessage("Write the file")
+    call = tool_call("mock-tool", {"text": "line\n" * 2048}, "large")
+    result = ToolMessage("done", "large", "mock-tool")
+    request = ProviderRequest([task, call, result])
+    tracker.effective_context.return_value = ProviderContextUsage(prompt_tokens=6143)
+    assert not policy.before_inference(request)
+    tracker.effective_context.return_value = ProviderContextUsage(prompt_tokens=6144)
+    assert policy.before_inference(request)
+    policy.after_compaction(request)
+    assert not policy.before_inference(request)
+    assert not policy.before_inference(
+        ProviderRequest([task, call, result, UserMessage("new")])
+    )
+    assert tracker.request_budget().prompt_limit == 7168
+
+
+def test_recent_parallel_tool_batch_survives_as_a_unit():
+    history = [
+        UserMessage("task"),
+        tool_call("mock-tool", {"text": "old"}, "older"),
+        ToolMessage("prior evidence", "older", "mock-tool"),
+        AssistantMessage(
+            None,
+            tool_calls=[
+                ToolCall("first", FunctionCall("mock-tool", {"text": "a"})),
+                ToolCall("second", FunctionCall("mock-tool", {"text": "b"})),
+            ],
+        ),
+        ToolMessage("b", "second", "mock-tool"),
+        ToolMessage("a", "first", "mock-tool"),
+        UserMessage("steering"),
+    ]
+    protected = recent_tool_batch(history, ())
+    assert [
+        (span.start, span.end) for span in compaction_spans(history, protected)
+    ] == [(1, 3)]
+    assert not recent_tool_batch(history, (1,))
+    assert not recent_tool_batch(history, (3,))
+    with pytest.raises(ValueError):
+        recent_tool_batch(history[:5], ())
+
+
+def test_history_tool_finds_original_call_after_compaction_and_restore(probe, tmp_path):
+    session = ChatSession()
+    run_turn(tmp_path, session)
+    restored = ChatSession.model_validate_json(session.model_dump_json())
+    probe.usage_tokens = 0
+    probe.script = [
+        tool_call("get_execution_history", {"query": "PRobe-1"}, "recall"),
+        tool_call("get_execution_history", {}, "overview"),
+        AssistantMessage("RECALLED"),
+    ]
+    run_turn(tmp_path, restored, "Find the earlier invocation")
+    answer = restored.messages[-1]
+    result = answer.output_for_call("recall")
+    assert "conversation-matches" in result
+    assert "mock-tool probe-1" in result
+    assert "ORIGINAL_1" not in result
+    assert "execution-history" in answer.output_for_call("overview")
+
+
+def test_conversation_search_filters_private_content_and_pages_literal_matches():
+    archive = HistoryArchive(
+        ModelContextCheckpoint(
+            replacements={
+                "saved": [
+                    {
+                        "role": "assistant",
+                        "content": "first <x> & [needle]",
+                        "reasoning_content": "private [needle]",
+                    },
+                    {"role": "tool", "content": "secret result [needle]"},
+                ],
+                "unreachable": [{"role": "assistant", "content": "unrelated [needle]"}],
+            }
+        )
+    )
+    messages = [
+        SystemMessage("system [needle]"),
+        UserMessage(["hello [NEEDLE]"]),
+        tool_call("compact_history", {}, "saved"),
+        tool_call("bash", {"command": "echo [needle]\n" + "x" * 150 + "secret"}, "cmd"),
+        ToolMessage("private [needle]", "cmd", "bash"),
+        tool_call("get_execution_history", {"query": "[needle]"}, "search"),
+    ]
+    page = ET.fromstring(
+        search_conversation(archive, messages, "[needle]", None, 2).content
+    )
+    assert [item.get("role") for item in page.findall("match")] == ["user", "assistant"]
+    assert page.findall("match")[1].findtext("excerpt") == "first <x> & [needle]"
+    assert page.findtext("next-position") == "3"
+    last = ET.fromstring(
+        search_conversation(archive, messages, "[needle]", 3, 2).content
+    )
+    assert len(last.findall("match")) == 1
+    assert last.findtext("match/excerpt").startswith("bash cmd echo [needle]")
+    assert "secret" not in last.findtext("match/excerpt")
+    assert last.find("next-position") is None
+
+
+def test_small_and_synthetic_calls_do_not_trigger_early_compaction(monkeypatch):
+    monkeypatch.setattr(config, "auto_compaction_threshold_percent", 90)
+    tracker = MagicMock()
+    tracker.request_budget.return_value = RequestBudget(8192, lambda request: 0)
+    tracker.effective_context.return_value = ProviderContextUsage(prompt_tokens=6200)
+    policy = AutoCompactionPolicy(tracker)
+    request = ProviderRequest(
+        [
+            UserMessage("task"),
+            AssistantMessage("short note"),
+            tool_call("mock-tool", {}, "tiny"),
+            ToolMessage("ok", "tiny", "mock-tool"),
+            tool_call("compact_history", {"text": "line\n" * 2048}, "saved"),
+            ToolMessage("handoff", "saved", "compact_history"),
+        ]
+    )
+    assert not policy.before_inference(request)
+
+
+def test_child_search_does_not_read_the_parent_log(probe, tmp_path):
+    probe.usage_tokens = 0
+    probe.script = [
+        tool_call(
+            "call_sub_agent",
+            {"sub_agent": "coding-agent", "text": "child keyword"},
+            "child",
+        ),
+        tool_call("get_execution_history", {"query": "keyword"}, "lookup"),
+        AssistantMessage("child reply"),
+        AssistantMessage("done"),
+    ]
+    session = ChatSession()
+    run_turn(tmp_path, session, "parent keyword")
+    observed = next(
+        message.get_message()
+        for request in probe.requests
+        for message in request.get_messages()
+        if isinstance(message, ToolMessage) and message.get_tool_call_id() == "lookup"
+    )
+    assert "child keyword" in observed
+    assert "parent keyword" not in observed
+
+
+def test_search_handles_missing_command_and_no_matches():
+    messages = [tool_call("bash", {}, "missing")]
+    result = search_conversation(HistoryArchive(), messages, "absent", None, 2)
+    assert ET.fromstring(result.content).find("match") is None
+
+
+def test_context_before_first_user_keeps_original_threshold(monkeypatch):
+    monkeypatch.setattr(config, "auto_compaction_threshold_percent", 90)
+    tracker = MagicMock()
+    tracker.request_budget.return_value = RequestBudget(8192, lambda request: 0)
+    tracker.effective_context.return_value = ProviderContextUsage(prompt_tokens=7372)
+    policy = AutoCompactionPolicy(tracker)
+    request = ProviderRequest([SystemMessage("initial context")])
+    assert not policy.before_inference(request)
+    tracker.effective_context.return_value = ProviderContextUsage(prompt_tokens=7373)
+    assert policy.before_inference(request)
+
+
+def test_threshold_protects_latest_round_in_model_request(probe, tmp_path):
+    probe.usage_tokens = 100
+
+    def reach_threshold(request):
+        if len(probe.requests) == 2:
+            probe.usage_tokens = 85000
+
+    probe.on_request = reach_threshold
+    session = ChatSession()
+    run_turn(tmp_path, session)
+    assert len(probe.requests) == 3
+    visible = str([msg.message_dump() for msg in probe.requests[-1].get_messages()])
+    assert "ORIGINAL_2" in visible
+    assert "ORIGINAL_1" not in visible
+    assert "ORIGINAL_1" in session.model_dump_json()

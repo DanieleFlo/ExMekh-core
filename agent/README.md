@@ -38,7 +38,22 @@ A Python frontend inspired by modern local LLM interfaces such as **LM Studio**,
 
 - **Readable execution results**: tool rows remain compact until clicked or activated with Enter/Space. Expanded results scroll within a bounded panel; completed skills offer their result in the last row of the expanded skill. Raw History preserves the XML header at the top of content with readable indentation while copying the original JSON. Archived read_tool_output results are matched by output ID and summary mode, including older saved chats.
 - **Responsive tabs**: chat, execution graph, history, dialogs, and the agent editor adapt to desktop, tablet, and phone widths.
+- **Conversation recall**. Call `get_execution_history(query="migration", limit=5)`
+  to find earlier user messages, assistant replies and tool names or IDs on the
+  current branch, including turns restored from a compacted chat. Search is
+  literal and case-insensitive. Each match includes the turn, role and up to
+  240 characters. Bash previews include the first 120 command characters.
+  Pass the returned `next-position` as `start_position` to continue.
+  Each agent searches its own conversation. System instructions, reasoning,
+  attachments and tool output bodies stay outside search. Use
+  `get_execution_history()` for the execution overview and `read_tool_output`
+  for a specific result.
 - **Automatic context compaction**: each DeepAgent node compacts its working history before the next inference at 80% of the server-reported context limit. Change the percentage (1–99) in Global Settings. Unknown server limits do not activate compaction. Graph and Raw retain original calls and outputs; a switch in Raw selects the complete execution archive or the current model context. Saved chats resume from the compact context while keeping their inspectable archive.
+  During tool use the node may compact earlier to leave room for the response
+  and twice the largest assistant tool call batch in the current turn. This
+  reserve is capped at a quarter of the context. At the soft threshold, the
+  latest complete batch stays together when older tool results can be compacted.
+  Explicit compaction and the hard context limit can still reclaim it.
   A budgeted automatic replacement is applied only when the complete request
   becomes smaller and fits. Short outputs whose synthetic wrappers would grow
   the context remain unchanged. An oversized request that cannot be reduced

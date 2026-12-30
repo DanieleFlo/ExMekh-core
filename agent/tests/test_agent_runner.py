@@ -314,6 +314,9 @@ def test_execute_agent_turn_sync_deep_agent(tmp_path: Path) -> None:
     ):
         mock_agent_instance = MagicMock()
         mock_agent_instance.run.side_effect = fake_deep_agent_run
+        # An SDK extension node without an observed history must stay isolated.
+        extension = MagicMock()
+        mock_agent_instance.capabilities_by_node = {extension: MagicMock()}
 
         def set_stream_cb(**kwargs):
             fake_deep_agent_run.on_stream = kwargs.get("on_stream")
@@ -339,6 +342,8 @@ def test_execute_agent_turn_sync_deep_agent(tmp_path: Path) -> None:
         )
 
         assert res == "Deep agent final output"
+        extension.set_conversation_search.assert_not_called()
+        extension.bind_conversation_search.assert_not_called()
         assert tokens == [("Final token", "/second-skill", 1)]
         assert len(reasoning) >= 4
         assert len(tools) == 1

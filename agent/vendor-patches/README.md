@@ -1,5 +1,29 @@
 # ExMekh Lib patches in the bundled wheel
 
+## 2026-12-30 · Conversation recall and tool-aware compaction
+
+[The conversation patch](exmekh-lib-conversation.patch) adds a per-node search
+callback to `get_execution_history`, keeps the latest parallel tool batch at
+the soft threshold when an earlier batch is eligible, and makes the compaction
+prompt lead with the current objective, evidence and next step. The frontend
+owns archive selection, search scope and the soft reserve.
+
+Rebuild from the repository root with Python 3.11 or later and Git. The
+[rebuild script](rebuild_conversation.py) reads the bundled wheel from DS4
+`79e5a917b845593434d3cc2efd1e85d4e4763f4d` to retain local changes absent
+from the standalone SDK at `82566d1cc8ed0191326576e43ce043b02a93379f`.
+It applies the source patch in a temporary directory and rebuilds and checks
+all 304 payload entries against the wheel's RECORD.
+
+```sh
+python3 agent/vendor-patches/rebuild_conversation.py /tmp/exmekh-rebuilt.whl
+cmp /tmp/exmekh-rebuilt.whl agent/wheels/exmekh_lib-0.1.0-py3-none-any.whl
+```
+
+The packaged SHA-256 is
+`00b1524ddaac3b701c500948a0e52cd4336caa1deaf4e02d7417550b6f9b247b`.
+The corresponding local wheel hash is pinned in `agent/uv.lock`.
+
 ## 2026-12-30 · Search backends
 
 The [web backend patch](exmekh-lib-web-backends.patch) removes Bing from
