@@ -6,7 +6,7 @@ GLM_ANTIREZ_REPO="antirez/GLM-5.2-GGUF"
 QWEN38_27B_REPO="unsloth/Qwen3.8-27B-GGUF"
 QWEN38_REVISION="4ca720788d1e01f1bff70c033e0d0028fd02e502"
 QWEN4_35B_REPO="unsloth/Qwen4-35B-A3B-GGUF"
-QWEN4_35B_REVISION="9bf175881f7277a5721b020e78d42b0983b07cb1"
+QWEN4_35B_REVISION="61e125a455b30ec3f2c024c3dc241c12587fad19"
 GLM53_REPO="antirez/glm-5.3-flash-gguf"
 GLM53_FULL_REPO="antirez/glm-5.3-gguf"
 QWEN38_REPO="antirez/qwen3.8-flash-next-gguf"
@@ -50,10 +50,11 @@ QWEN38_Q2_FILE="Qwen3.8-Flash-Next-Q2.gguf"
 QWEN38_VISION_FILE="mmproj-Qwen3.8-Flash-Next-Q8_0.gguf"
 QWEN38_27B_VISION_REMOTE="mmproj-F16.gguf"
 QWEN38_27B_VISION_FILE="mmproj-Qwen3.8-27B-F16.gguf"
-QWEN4_35B_SHARD1_REMOTE="Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
-QWEN4_35B_SHARD2_REMOTE="Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
-QWEN4_35B_SHARD1_FILE="Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
-QWEN4_35B_SHARD2_FILE="Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
+QWEN4_35B_SHARD1_FILE="Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"
+QWEN4_35B_SHARD2_FILE="Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf"
+QWEN4_35B_SHARD1_REMOTE="UD-Q8_K_XL/$QWEN4_35B_SHARD1_FILE"
+QWEN4_35B_SHARD2_REMOTE="UD-Q8_K_XL/$QWEN4_35B_SHARD2_FILE"
+QWEN4_35B_Q8_SHARD2_FILE="Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
 QWEN4_35B_Q6_SHARD2_FILE="Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
 QWEN4_35B_VISION_REMOTE="mmproj-F16.gguf"
 QWEN4_35B_VISION_FILE="mmproj-Qwen4-35B-A3B-F16.gguf"
@@ -255,10 +256,9 @@ Targets:
        with --vision; this target does not update ./ds4flash.gguf.
 
   qwen4-q8 (alias: qwen4-35b)
-       Qwen4-35B-A3B Unsloth Q8_0 (only supported Qwen4-35B quant),
-       pinned from unsloth/Qwen4-35B-A3B-GGUF. Downloads both shards
-       (35.61 GiB backbone + 20.27 GiB Engram Q8_0, 55.87 GiB total),
-       reuses a verified local Q6 PLE shard when present, verifies free
+        Qwen4-35B-A3B Unsloth UD-Q8_K_XL Dynamic v3.5. Downloads both shards
+        (38.79 GiB backbone + 20.27 GiB Q8_0 Engram), reuses a verified
+        local Q8_0 or UD-Q6_K_XL Engram when present, verifies free
        space and SHA-256 checksums, and links ./ds4flash.gguf to shard 1.
 
   qwen4-vision (alias: qwen4-35b-vision)
@@ -563,8 +563,8 @@ artifact_identity() {
             expected_sha=cbb841a9ee0636b2ec172f5bb8df2ea8dfeb01e90fe7c6126581d662a0b4e43e
             ;;
         "$QWEN4_35B_SHARD1_FILE")
-            expected_bytes=38232743776
-            expected_sha=6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04
+            expected_bytes=41651081312
+            expected_sha=2a199b175fe27557ead317ce53982960ea8c9d507fa35cee965664155fe572de
             ;;
         "$QWEN4_35B_SHARD2_FILE")
             expected_bytes=21760487616
@@ -627,22 +627,21 @@ verify_download() {
 
 qwen4_ple_store() {
     [ "$2" = "$QWEN4_35B_SHARD2_REMOTE" ] || return 1
-    src="$OUT_DIR/$QWEN4_35B_Q6_SHARD2_FILE"
-    [ ! -L "$src" ] && [ -f "$src" ] || return 1
     [ ! -e "$3.part" ] || return 1
     command -v python3 >/dev/null 2>&1 || return 1
     [ -f "$ROOT/tools/managed_assets.py" ] || return 1
     artifact_identity "$2" || return 1
-    python3 - "$ROOT/tools" "$1" "$src" "$3" "$expected_bytes" "$expected_sha" <<'PY'
+    python3 - "$ROOT/tools" "$1" "$3" "$expected_bytes" "$expected_sha" \
+        "$QWEN4_35B_Q8_SHARD2_FILE" "$QWEN4_35B_Q6_SHARD2_FILE" <<'PY'
 from pathlib import Path
 import sys
 
-tools, action, source, destination, size, digest = sys.argv[1:]
+tools, action, destination, size, digest, *reusable = sys.argv[1:]
 sys.path.insert(0, tools)
 from managed_assets import Artifact, PinnedStore, Problem
 
-source, destination = Path(source), Path(destination)
-artifact = Artifact(destination.name, "", int(size), digest, (source.name,))
+destination = Path(destination)
+artifact = Artifact(destination.name, "", int(size), digest, tuple(reusable))
 store = PinnedStore(destination.parent)
 try:
     if action == "disk-bytes":
@@ -971,7 +970,7 @@ if [ "$MODEL" = qwen38-27b-vision ]; then
     printf '  ./ds4 -m gguf/Qwen3.8-27B-UD-Q4_K_S.gguf --vision "%s/%s"\n' "$OUT_DIR" "$QWEN38_27B_VISION_FILE"
 fi
 if [ "$MODEL" = qwen4-q8 ] || [ "$MODEL" = qwen4-35b ]; then
-    echo "Run Qwen4-35B-A3B Q8_0 with:"
+    echo "Run Qwen4-35B-A3B UD-Q8_K_XL with:"
     printf '  DS4_MODEL_PROFILE=qwen4-35b ./start-ds4-server.sh --manual\n'
 fi
 if [ "$MODEL" = qwen4-vision ] || [ "$MODEL" = qwen4-35b-vision ]; then

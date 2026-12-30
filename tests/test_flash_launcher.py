@@ -62,6 +62,15 @@ class ServerLauncherTests(unittest.TestCase):
         self.assertNotIn("DS4_CUDA_QWEN4_MTP_RESIDENT", env)
         self.assertNotIn("DS4_CUDA_QWEN4_PREFILL_AHEAD", env)
 
+    def test_qwen4_35b_evaluates_missing_experts_on_the_cpu(self):
+        args, env = self.flash_command(DS4_MODEL_PROFILE="qwen4-35b")
+        self.assertEqual(env["DS4_CUDA_QWEN4_DIRECT_VRAM_FILL"], "0")
+        self.assertEqual(env["DS4_CUDA_QWEN4_HYBRID_MOE"], "1")
+        self.assertEqual(env["DS4_CUDA_QWEN4_PCIE_FRAC"], "0")
+        self.assertEqual(env["DS4_CUDA_QWEN4_HYBRID_PREFILL"], "0")
+        self.assertIn("--no-mtp", args)
+        self.assertFalse([key for key in env if "MAMBA" in key])
+
     def test_default_is_the_qualified_profile(self):
         self.assertEqual(self.flash_command(None), self.flash_command("standard"))
 
@@ -379,7 +388,7 @@ class ServerLauncherTests(unittest.TestCase):
                     )
                     self.assertEqual(
                         args[args.index("-m") + 1],
-                        str(model_dir / "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"),
+                        str(model_dir / "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"),
                     )
                     self.assertEqual(args[args.index("--vision") + 1], str(vision))
                     self.assertEqual(args[args.index("--ctx") + 1], "65536")
@@ -422,7 +431,7 @@ class ServerLauncherTests(unittest.TestCase):
     def test_qwen4_35b_missing_second_shard_fails_before_building(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            shard1 = root / "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
+            shard1 = root / "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"
             shard1.touch()
             result = subprocess.run(
                 ["bash", str(ROOT / "start-ds4-server.sh"), "--manual"],
@@ -438,7 +447,7 @@ class ServerLauncherTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 2)
             self.assertIn("Model shard not found:", result.stderr)
-            self.assertIn("Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf", result.stderr)
+            self.assertIn("Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf", result.stderr)
             self.assertNotIn("Checking", result.stdout)
 
     def test_manual_kv_disk_dir_namespace_and_overrides(self):
@@ -450,7 +459,7 @@ class ServerLauncherTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     args[args.index("--kv-disk-dir") + 1],
-                    f"{fake_home}/.ds4/server-kv/qwen4-q8",
+                    f"{fake_home}/.ds4/server-kv/qwen4-ud-q8-k-xl",
                 )
                 self.assertEqual(args[args.index("--kv-disk-space-mb") + 1], "8192")
 

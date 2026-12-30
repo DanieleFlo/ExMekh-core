@@ -175,27 +175,24 @@ class ManagedMemoryTests(unittest.TestCase):
         host = {**self.cuda_host(), "ram_available_bytes": 24 * GIB}
         shards = ModelCatalog.model_files("qwen4-35b")
         self.assertEqual(len(shards), 2)
-        self.assertEqual(ModelCatalog.model_name("qwen4-35b"), "Qwen4-35B-A3B Q8_0")
+        self.assertEqual(ModelCatalog.model_name("qwen4-35b"), "Qwen4-35B-A3B UD-Q8_K_XL")
         self.assertEqual(
             [shard.path for shard in shards],
             [
-                "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
-                "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+                "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+                "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf",
             ],
         )
         self.assertEqual(
             shards[1].reuse_paths,
-            ("Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",),
+            ("Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf", "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"),
         )
         self.assertEqual(
-            ModelCatalog.model_size("qwen4-35b"), 38232743776 + 21760487616
+            ModelCatalog.model_size("qwen4-35b"), 41651081312 + 21760487616
         )
-        # Measured Q8_0 vram_dense_fixed (2,600,234,496 B) + planner staging
-        # (320,864,256 B) + min active experts (26,738,688 B) must stay below
-        # the conservative tiered dense reserve.
-        self.assertEqual(QWEN4_35B_DENSE_RESERVE, 13 * GIB // 4)
-        self.assertGreater(
-            QWEN4_35B_DENSE_RESERVE, 2600234496 + 320864256 + 26738688
+        # Account for the pinned variant's dense weights, staging and active experts.
+        self.assertEqual(
+            QWEN4_35B_DENSE_RESERVE, 4_679_062_016 + 320_864_256 + 26_738_688 + GIB // 2
         )
         option = next(
             item for item in modes("qwen4-35b", host) if item["mode_id"] == "tiered"

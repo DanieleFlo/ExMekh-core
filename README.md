@@ -163,7 +163,7 @@ Read the [agentic contract](docs/agentic/agent-api.md) and [frontend integration
 | --- | --- |
 | **Qwen3.8-27B UD-Q4_K_S** (`qwen35`) | Pinned GGUF and external MTP sidecar; local CUDA validation of model-specific inference, tool/API constraints, checkpointing and a matching vision path |
 | **Qwen3.8 Flash Next** (`qwen4exp`) | Separate architecture and protocol, with locally tested CUDA paths and specialized expert/weight/KV handling; resource and performance characteristics differ substantially from 27B |
-| **Qwen4-35B-A3B** | Unsloth `Q8_0` only (`qwen4-q8` / `qwen4-35b`), with two GGUF shards and an optional F16 vision projector; reuses a verified local legacy Q6 PLE shard when present. CUDA on RTX 3090 runs tiered memory with the `stable` expert policy and passes Q8_0 loader, numerical, vision, SDK/suite and checkpoint gates at 65,536-token allocated context (historical `UD-Q6_K_XL` records remain archived for comparison). MTP defaults to off. |
+| **Qwen4-35B-A3B** | Unsloth `UD-Q8_K_XL` Dynamic v3.5 (`qwen4-q8` / `qwen4-35b`) with two GGUF shards and an optional F16 vision projector. CUDA uses tiered memory with the `stable` expert policy. MTP defaults to off. |
 | **DeepSeek V4/V4.1, GLM 5.2/5.3 and other DS4 families** | Upstream-derived implementations are integrated; successful compilation does **not** certify local full-model inference |
 | **Qwen-Image-2.1-Turbo / EmbeddingGemma-2** | Native CUDA/Metal paths; bounded M5 Pro image and embedding numerical gates pass with declared independent reference devices. Extended quality and release qualification remain separate |
 | **Metal, ROCm, distributed and multi-GPU** | Qwen27/Flash Metal streaming profiles pass locally; other model/backend/topology combinations require their own qualification |
@@ -189,20 +189,21 @@ See [Qwen3.8 compatibility and artifact hashes](docs/architecture/qwen38-compati
 DS4_MODEL_PROFILE=qwen4-35b ./start-ds4-server.sh --manual
 ```
 
-The two pinned `Q8_0` shards occupy about 60.0 GB (55.87 GiB) on disk. When a
-verified legacy `UD-Q6_K_XL` shard 2 (Engram PLE) is already present locally,
-both the downloader and managed Core reuse it safely into an independent file.
+The two pinned `UD-Q8_K_XL` Dynamic v3.5 shards occupy about 63.4 GB on disk.
+The downloader and managed Core can reuse a verified Engram from a local
+`Q8_0` or `UD-Q6_K_XL` installation.
 The CUDA launcher defaults to a 65,536-token allocated context, `stable` expert
 placement (`DS4_CUDA_QWEN4_EXPERT_POLICY=stable`), automatic prefill chunk
 sizing, and a dedicated manual KV cache directory at
-`~/.ds4/server-kv/qwen4-q8`. Operator overrides include
+`~/.ds4/server-kv/qwen4-ud-q8-k-xl`. Operator overrides include
 `DS4_CUDA_QWEN4_EXPERT_POLICY=recent128`, `DS4_KV_DISK_DIR` (set empty to
 disable disk KV caching), `DS4_VRAM_BUDGET`, `DS4_RAM_BUDGET`,
 `DS4_MEMORY_MODE`, `DS4_SSD_STREAMING` and `DS4_VISION_MODEL`. Managed Core
 keeps its flat `~/.ds4/managed/kv` checkpoint store. Keep MTP disabled for the
 production profile.
 
-See the [Q8_0 CUDA baseline and qualification report](docs/performance/qwen4-35b/q8-cuda-20261209.md),
+See the [UD-Q8_K_XL CUDA and Mamba review](docs/performance/qwen4-35b/ud-q8-audit-mamba-20261229.md),
+the [original Q8_0 CUDA baseline](docs/performance/qwen4-35b/q8-cuda-20261209.md),
 [Qwen4 Q8_0 roadmap](docs/roadmaps/qwen4-35b-q8-integration-20261209.md),
 [Q8_0 migration audit](docs/diagnostics/qwen4-35b-q8-migration.md),
 [Qwen4 compatibility and artifact manifest](docs/architecture/qwen4-35b-compatibility.md),
@@ -247,7 +248,7 @@ Open **http://127.0.0.1:8000**. Choose a chat model, a memory mode supported by 
 Core accepts a profile change when there are no active inference requests. Use **Stop active requests** on the Server overview or profile review to cancel work and wait for the worker to become idle. The same Core address serves the new model once it is ready.
 
 The downloader and both managed and manual launchers use `gguf/` for Qwen27,
-Flash Next Q2, the two Qwen4-35B-A3B `Q8_0` shards, and their vision
+Flash Next Q2, the two Qwen4-35B-A3B `UD-Q8_K_XL` shards, and their vision
 encoders. Set `DS4_GGUF_DIR` to use a shared alternative. A relative value is
 resolved from the checkout root.
 

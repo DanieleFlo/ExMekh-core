@@ -117,7 +117,7 @@ case "$profile" in
         fi
         ;;
     qwen4-35b)
-        model="${DS4_MODEL:-$gguf_dir/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf}"
+        model="${DS4_MODEL:-$gguf_dir/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf}"
         vision_model="${DS4_VISION_MODEL-}"
         context="${DS4_CTX:-512}"
         prefill_args=(--prefill-chunk "${DS4_PREFILL_CHUNK:-64}")
@@ -163,7 +163,7 @@ fi
 kv_args=()
 default_kv_dir="${HOME}/.ds4/server-kv"
 if [[ "$profile" == qwen4-35b ]]; then
-    default_kv_dir="${default_kv_dir}/qwen4-q8"
+    default_kv_dir="${default_kv_dir}/qwen4-ud-q8-k-xl"
 fi
 kv_dir="${DS4_KV_DISK_DIR-$default_kv_dir}"
 if [[ -n "$kv_dir" ]]; then

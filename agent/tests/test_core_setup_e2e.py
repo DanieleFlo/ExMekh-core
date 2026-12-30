@@ -712,11 +712,11 @@ async def test_qwen4_35b_setup_exposes_disabled_mtp_reason_and_keeps_mtp_off(
     catalog["models"] = [
         {
             "id": "qwen4-35b",
-            "name": "Qwen4-35B-A3B Q8_0",
-            "filename": "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+            "name": "Qwen4-35B-A3B UD-Q8_K_XL",
+            "filename": "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
             "files": [
-                "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
-                "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+                "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+                "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf",
             ],
             "size_bytes": 59993231392,
             "installed": False,
@@ -754,7 +754,7 @@ async def test_qwen4_35b_setup_exposes_disabled_mtp_reason_and_keeps_mtp_off(
                 page = await browser.new_page()
                 await page.goto(f"{agent_url.rstrip('/')}/setup/model")
                 await expect(
-                    page.get_by_text("Qwen4-35B-A3B Q8_0", exact=True)
+                    page.get_by_text("Qwen4-35B-A3B UD-Q8_K_XL", exact=True)
                 ).to_be_visible()
                 await page.get_by_role(
                     "button", name="Configure memory and context"

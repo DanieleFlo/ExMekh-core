@@ -18,13 +18,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LOCK = ROOT / "docs/architecture/qwen4-35b-sources.json"
-Q8_MANIFEST = ROOT / "docs/diagnostics/qwen4-35b-q8-manifest.json"
 CORPUS = Path(__file__).with_name("qwen4_35b_cases.json")
 BF16 = "Qwen/Qwen4-35B-A3B"
 FP8 = f"{BF16}-FP8"
 GGUF = "unsloth/Qwen4-35B-A3B-GGUF"
-GGUF_QUANT = "Q8_0"
-GGUF_QUANTS = (GGUF_QUANT, "UD-Q6_K_XL")
+GGUF_QUANT = "UD-Q8_K_XL"
+GGUF_MANIFESTS = {
+    "Q8_0": ROOT / "docs/diagnostics/qwen4-35b-q8-manifest.json",
+    "UD-Q8_K_XL": ROOT / "docs/diagnostics/qwen4-35b-ud-q8-k-xl-manifest.json",
+}
+GGUF_QUANTS = (*GGUF_MANIFESTS, "UD-Q6_K_XL")
 GGUF_MEDIA_MARKER = re.compile(r"<__media_[A-Za-z0-9]+__>")
 ENGINES = {
     "tokenizer": ("huggingface/transformers", BF16),
@@ -49,6 +52,14 @@ def verify_files(model, root, paths):
     for path in paths:
         entry = entries[path]
         file = root / path
+        # A Hub snapshot keeps quant subdirectories. The managed and manual
+        # installers flatten the shards and qualify the projector's name.
+        # Preserve the canonical manifest path and the same size/digest checks.
+        if not file.exists():
+            if path == "mmproj-F16.gguf":
+                file = root / "mmproj-Qwen4-35B-A3B-F16.gguf"
+            elif file.name.startswith("Qwen4-35B-A3B-") and file.suffix == ".gguf":
+                file = root / file.name
         if file.stat().st_size != entry["size_bytes"]:
             raise ValueError(f"{file}: incorrect size")
         with file.open("rb") as stream:
@@ -387,8 +398,8 @@ def main():
 
     repo = args.repo if args.engine == "verify" else ENGINES[args.engine][1]
     quant = getattr(args, "quant", None)
-    if repo == GGUF and quant == GGUF_QUANT:
-        model = json.loads(Q8_MANIFEST.read_bytes())
+    if repo == GGUF and quant in GGUF_MANIFESTS:
+        model = json.loads(GGUF_MANIFESTS[quant].read_bytes())
     else:
         model = lock["models"][repo]
 

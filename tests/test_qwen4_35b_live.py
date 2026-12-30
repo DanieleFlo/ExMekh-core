@@ -1,16 +1,17 @@
-"""Check Qwen4 Q8 against independently captured llama.cpp token IDs."""
+"""Check Qwen4-35B against independently captured llama.cpp token IDs."""
 
 import argparse
 import json
 import math
 import os
+import re
 import subprocess
 import tempfile
 from array import array
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REFERENCE = ROOT / "docs/diagnostics/qwen4-35b-llamacpp-q8.json"
+REFERENCE = ROOT / "docs/diagnostics/qwen4-35b-llamacpp-ud-q8-k-xl.json"
 VOCAB_SIZE = 248_320
 
 
@@ -42,12 +43,33 @@ def check_loader_rejections(ds4, model, directory, retired_model):
         (incomplete, "cannot read Qwen4 PLE shard"),
     ]
     if retired_model:
-        cases.append((retired_model, "requires the Unsloth Q8_0 GGUF"))
+        cases.append((retired_model, "requires Q8_0 routed experts"))
     for path, error in cases:
         result = subprocess.run(
             [str(ds4), "-m", str(path), "--inspect"], capture_output=True, text=True, check=False
         )
         assert result.returncode and error in result.stderr, (path, result.stderr)
+
+
+def check_ud_nextn(ds4, model, directory):
+    result = subprocess.run(
+        [str(ds4), "--cuda", "-m", str(model), "--qwen4-35b-mtp-experimental",
+         "--ctx", "4096", "--prefill-chunk", "32", "-p", "OK", "-n", "1"],
+        env={**os.environ, "DS4_LOCK_FILE": str(directory / "nextn.lock")},
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "BF16 embedded NextN active" in result.stderr, result.stderr
+
+
+def check_ud_placement(log):
+    # The pinned 40-layer trunk has uniform Q8_0 triplets. Including the
+    # inactive BF16 draft would increase the dense total and halve the lower bound.
+    cache = re.search(r"Qwen VRAM cache [^\n]*fixed_weights=([\d.]+) GiB [^\n]*"
+                      r"complete_expert_capacity=(\d+)\.\.(\d+)", log)
+    assert cache, log
+    assert cache[1] == f"{4_679_062_016 / 2**30:.2f}", cache[0]
+    assert cache[2] == cache[3], cache[0]
 
 
 def capture(ds4, model, prompt_path, context, chunk, runtime, *, options):
@@ -120,13 +142,16 @@ def main():
         ds4 = args.ds4.resolve()
         model = args.model.resolve()
         check_tokenization(ds4, model, folder)
-        if quant == "Q8_0":
-            check_loader_rejections(ds4, model, folder, args.retired_model)
+        check_loader_rejections(ds4, model, folder, args.retired_model)
+        if quant == "UD-Q8_K_XL":
+            check_ud_nextn(ds4, model, folder)
         prompt = write_prompt(ds4, model, short, folder)
         compare_storage(ds4, model, prompt, short, folder, 32, all_modes=True)
 
         greedy = capture(ds4, model, prompt, 4096, 32, {}, options=["-n", "2"])
         assert "Qwen VRAM cache ctx=4096 prefill=32 " in greedy.stderr
+        if quant == "UD-Q8_K_XL":
+            check_ud_placement(greedy.stderr)
         assert greedy.stdout.strip() == short["generated"].strip()
 
         output = folder / "decode.json"

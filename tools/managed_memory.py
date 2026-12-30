@@ -20,9 +20,12 @@ PREFILL_ROWS = {
 }
 CUDA_MODES = frozenset({"vram", "tiered"})
 FLASH_DENSE_RESERVE = 21 * GIB // 4  # Pinned Flash Q2 has 5.14 GiB fixed CUDA weights.
-# Qwen4-35B-A3B Q8_0: 2.42 GiB fixed CUDA dense weights + 0.30 GiB planner staging
-# + 0.025 GiB active experts + ~0.50 GiB headroom (staging is outside graph_bytes).
-QWEN4_35B_DENSE_RESERVE = 13 * GIB // 4
+# Pinned UD-Q8_K_XL trunk only. NextN is disabled for this profile.
+# One Q8_0 projection, double-buffered staging and one active top-8 layer.
+_QWEN4_35B_PROJECTION = 2048 * 512 // 32 * 34
+QWEN4_35B_DENSE_RESERVE = (
+    4_679_062_016 + (2 * (128 + 8 * 2) + 8 * 3) * _QWEN4_35B_PROJECTION + GIB // 2
+)
 
 
 def qwen27_graph_bytes(tokens, rows, mtp=False):
