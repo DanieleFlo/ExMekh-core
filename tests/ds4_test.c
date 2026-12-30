@@ -135,6 +135,7 @@ static ds4_engine *test_open_engine(bool quality) {
         .prefill_chunk = test_env_u32("DS4_TEST_MTP_PREFILL_CHUNK"),
         .mtp_path = (mtp && mtp[0] && !quality) ? mtp : NULL,
         .mtp_draft_tokens = (mtp && mtp[0] && !quality) ? 2 : 0,
+        .qwen4_35b_mtp_experimental = test_env_bool("DS4_TEST_QWEN4_35B_MTP"),
         .qwen4_mtp_auto = test_env_bool("DS4_TEST_QWEN4_MTP_AUTO"),
         .glm_mtp = test_env_bool("DS4_TEST_GLM_MTP") && !test_env_bool("DS4_TEST_QWEN4_MTP_AUTO"),
         .dspark_exact_sampling = test_env_bool("DS4_TEST_MTP_EXACT") && !test_env_bool("DS4_TEST_QWEN4_MTP_AUTO"),
@@ -205,6 +206,73 @@ static void test_prompt_prefix_qwen_turn_close(void) {
     }
     ds4_tokens_free(&tokens);
 }
+
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+uint32_t ds4_test_qwen4_depth_cycles(const ds4_session *s);
+
+static void test_qwen4_sampled_draws(void) {
+    if (!test_env_bool("DS4_TEST_QWEN4_35B_MTP")) {
+        puts("sampled NextN requires DS4_TEST_QWEN4_35B_MTP=1, skipped");
+        return;
+    }
+    ds4_engine *e = test_get_engine(false);
+    if (!e) return;
+    ds4_tokens prompt = {0};
+    ds4_chat_begin(e, &prompt);
+    ds4_chat_append_message(e, &prompt, "user", "Write the numbers from one to one hundred.");
+    ds4_chat_append_assistant_prefix(e, &prompt, DS4_THINK_NONE);
+    char err[256] = {0};
+    for (int mode = 0; mode < 2; mode++) {
+        const int k = mode ? 0 : 20;
+        enum { count = 32 };
+        int expected[count];
+        uint64_t draws[count];
+        ds4_session *s = NULL;
+        TEST_ASSERT(ds4_session_create(&s, e, 512) == 0);
+        if (!s) break;
+        TEST_ASSERT(ds4_session_sync(s, &prompt, err, sizeof(err)) == 0);
+        uint64_t rng = 919279u;
+        for (int i = 0; i < count; i++) {
+            expected[i] = ds4_session_sample(s, 0.85f, k, 0.95f, 0.01f, &rng);
+            draws[i] = rng;
+            TEST_ASSERT(ds4_session_eval(s, expected[i], err, sizeof(err)) == 0);
+        }
+        ds4_session_free(s);
+        s = NULL;
+        TEST_ASSERT(ds4_session_create(&s, e, 512) == 0);
+        if (!s) break;
+        TEST_ASSERT(ds4_session_sync(s, &prompt, err, sizeof(err)) == 0);
+        rng = 919279u;
+        int n = 0, pairs = 0;
+        while (n < count) {
+            int tokens[2];
+            const int first = ds4_session_sample(s, 0.85f, k, 0.95f, 0.01f, &rng);
+            const int got = ds4_session_eval_speculative(s, first, count - n,
+                ds4_token_eos(e), 0.85f, k, 0.95f, 0.01f, &rng, tokens, 2, err, sizeof(err));
+            TEST_ASSERT(got > 0 && got <= 2 && n + got <= count);
+            if (got <= 0 || got > 2 || n + got > count) break;
+            for (int i = 0; i < got; i++) TEST_ASSERT(tokens[i] == expected[n+i]);
+            n += got;
+            pairs += got == 2;
+            TEST_ASSERT(rng == draws[n-1]);
+        }
+        const uint32_t cycles = ds4_test_qwen4_depth_cycles(s);
+        printf("NextN top_k=%d tokens=%d verified=%u accepted=%d rng=%" PRIu64 "\n",
+               k, n, cycles, pairs, rng);
+        TEST_ASSERT(n == count && pairs > 0 && cycles > (unsigned)pairs);
+        ds4_tokens replay = {0};
+        ds4_kvstore_tokens_copy_prefix(&replay, ds4_session_tokens(s), ds4_session_pos(s));
+        TEST_ASSERT(ds4_session_sync(s, &replay, err, sizeof(err)) == 0);
+        TEST_ASSERT(ds4_test_qwen4_depth_cycles(s) == cycles);
+        ds4_tokens_push(&replay, ds4_session_argmax(s));
+        TEST_ASSERT(ds4_session_sync(s, &replay, err, sizeof(err)) == 0);
+        TEST_ASSERT(ds4_test_qwen4_depth_cycles(s) == 0);
+        ds4_tokens_free(&replay);
+        ds4_session_free(s);
+    }
+    ds4_tokens_free(&prompt);
+}
+#endif
 
 /* Qwen3.8 rewind: one token back restores the verify snapshot, anything else
  * resets the recurrent state and replays the kept tokens on the next eval;
@@ -7587,6 +7655,9 @@ static const ds4_test_entry test_entries[] = {
     {"--qwen4-prefill-checkpoints", "qwen4-prefill-checkpoints", "Qwen chunk checkpoints restore matching logits and state", test_qwen_prefill_checkpoints},
     {"--qwen4-restore-reuse", "qwen4-restore-reuse", "Qwen restore discards old verifier state and rejects truncated payloads", test_qwen_restore_reused_session},
     {"--session-snapshot", "session-snapshot", "session snapshot and recurrent-state round trip", test_session_snapshot_roundtrip},
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    {"--qwen4-sampled-draws", "qwen4-sampled-draws", "Qwen4-35B NextN target token and RNG replay", test_qwen4_sampled_draws},
+#endif
     {"--prompt-prefix-qwen", "prompt-prefix-qwen", "Qwen prefix and visible turn delimiters", test_prompt_prefix_qwen_turn_close},
     {"--session-rewind", "session-rewind", "Qwen3.8 rewind by snapshot restore and by replay", test_session_rewind_replay},
     {"--session-rewind-resample", "session-rewind-resample", "exact-sampling tool-boundary resample rewind restores the block-start state", test_session_rewind_resample_boundary},

@@ -893,7 +893,8 @@ int ds4_session_eval_speculative_argmax_ignoring_eos(
 /* Evaluate one already-sampled target token and speculatively extend it.
  * Positive-temperature DSpark normally commits greedily verified draft
  * tokens; dspark_exact_sampling selects exact stochastic p/q acceptance for
- * DSpark or an internal GLM MTP block. */
+ * DSpark or an internal GLM MTP block. Experimental Qwen4-35B exact
+ * sampling advances the caller's RNG only for committed target draws. */
 int ds4_session_eval_speculative(ds4_session *s, int first_token,
                                  int max_tokens, int eos_token,
                                  float temperature, int top_k,

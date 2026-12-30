@@ -80297,7 +80297,8 @@ void ds4_session_free(ds4_session *s) {
 #ifdef DS4_HAS_QWEN4_GPU
         if (ds4_session_is_qwen4(s)) {
             if (s->engine && s->engine->glm_mtp_timing && s->qwen4_spec_cycles) {
-                fprintf(stderr, "ds4: Qwen3.8 mtp: %" PRIu64 " verify cycles, %" PRIu64 " drafts accepted (%.1f%%)\n",
+                fprintf(stderr, "ds4: %s mtp: %" PRIu64 " verify cycles, %" PRIu64 " drafts accepted (%.1f%%)\n",
+                        s->engine->qwen4_35b_mtp_experimental ? "Qwen4-35B" : "Qwen3.8",
                         s->qwen4_spec_cycles, s->qwen4_spec_accepted,
                         100.0 * (double)s->qwen4_spec_accepted / (double)s->qwen4_spec_cycles);
             }
@@ -81073,6 +81074,12 @@ static void qwen4_session_draft(ds4_session *s, uint32_t row, int parent, uint32
     }
 }
 
+#ifdef DS4_TEST_HOOKS
+uint32_t ds4_test_qwen4_depth_cycles(const ds4_session *s) {
+    return s->qwen4_depth_cycles;
+}
+#endif
+
 /* Draft depth policy for the Qwen3.8 cycle: DS4_QWEN4_MTP_DEPTH=2 or =3
  * forces a fixed depth (read per cycle so the A/B harnesses can switch it
  * per step); 0/auto, the default, drafts two tokens while the rolling
@@ -81135,15 +81142,22 @@ static void qwen4_spec_note_first_draft(ds4_session *s, bool accepted_first) {
     if (accepted_first) s->qwen4_depth_accepted++;
 }
 
-/* One Qwen3.8 MTP cycle: evaluate first_token, or verify [first_token, draft]
- * — plus a second chained draft when the depth policy engages it — in one
- * 2- or 3-row pass.  Greedy and opportunistic sampling accept a draft when
- * it is the target argmax; exact sampling treats it as a point-mass proposal
- * (accept with p(draft), else replay a residual sample) and always runs at
- * depth 2. */
+/* Qwen4-35B exact sampling compares a point draft to the ordinary target
+ * draw. Flash retains its residual replay. Both sample at depth two. */
 static int qwen4_spec_argmax(const float *logits, uint32_t vocab, int excluded_id) {
     return excluded_id < 0 ? sample_argmax(logits, vocab) :
         argmax_f32_excluding_unrolled8(logits, vocab, excluded_id);
+}
+
+/* A preview conditions NextN only. The next cycle checks the actual
+ * parent before it can use this draft. */
+static int qwen4_spec_parent(ds4_session *s, uint32_t vocab, int excluded_id,
+                              const uint64_t *rng, float temperature, int top_k,
+                              float top_p, float min_p) {
+    if (!rng) return qwen4_spec_argmax(s->logits, vocab, excluded_id);
+    uint64_t peek = *rng;
+    return sample_top_p_min_p(s->logits, vocab, temperature, top_k, top_p, min_p,
+                              &peek, s->sample_probs);
 }
 
 typedef struct {
@@ -81296,6 +81310,8 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
     if (stages) stages->replay = now_sec() - stage_started;
     const uint32_t pos = g->pos;
     const uint32_t V = DS4_N_VOCAB;
+    const bool match_sample = e->qwen4_35b_mtp_experimental && !sampler &&
+        exact_sampling && temperature > 0.0f && rng;
     const bool depth_two = sampler || (exact_sampling && temperature > 0.0f) ||
         getenv("DS4_QWEN4_NO_MTP_BATCH") != NULL;
     bool adaptive_prefix = false;
@@ -81342,7 +81358,8 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
 #endif
         if (stages) stages->target = now_sec() - stage_started;
         if (rc != 0) return -1;
-        const int parent = qwen4_spec_argmax(s->logits, V, excluded_id);
+        const int parent = qwen4_spec_parent(s, V, excluded_id, match_sample ? rng : NULL,
+                                              temperature, top_k, top_p, min_p);
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
         if (adaptive_prefix && stages->prefix_sample && !stages->trial.chosen && !sampler &&
             (g->mamba->prefix_mode == Q4_PREFIX_GUARDED ||
@@ -81424,12 +81441,13 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
     token_vec_push(&s->checkpoint, first_token);
     s->checkpoint_valid = true;
     s->mtp_draft_valid = false;
-    bool accept = qwen4_spec_argmax(rows, V, excluded_id) == d || qwen4_spec_force_accept();
+    bool accept = !match_sample &&
+        (qwen4_spec_argmax(rows, V, excluded_id) == d || qwen4_spec_force_accept());
     bool accept2 = false;
     if (deep) {
         accept2 = accept && (qwen4_spec_argmax(rows + V, V, excluded_id) == d2 || qwen4_spec_force_accept());
     }
-    int replacement = -1;
+    int replacement = -1, next_parent = -1;
     if (sampler) {
         const uint64_t saved_rng = *rng;
         const int chosen = sampler->sample(sampler->user, rows, (int)V, toks, 1, rng);
@@ -81440,6 +81458,15 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
             accept = chosen == d;
             if (!accept && sampler->next) *sampler->next = chosen;
         }
+    } else if (match_sample) {
+        /* Only committed tokens consume draws. On a miss, the caller can
+         * still stop or change sampling parameters before its next draw. */
+        uint64_t after = *rng;
+        const int chosen = sample_top_p_min_p(rows, V, temperature, top_k, top_p,
+                                               min_p, &after, s->sample_probs);
+        accept = chosen == d;
+        if (accept) *rng = after;
+        else next_parent = chosen;
     } else if (exact_sampling && temperature > 0.0f) {
         if (!s->sample_probs) s->sample_probs = xmalloc((size_t)V * sizeof(s->sample_probs[0]));
         if (!rng || !sample_build_probabilities(rows, V, temperature, top_k, top_p, min_p, s->sample_probs)) {
@@ -81473,7 +81500,8 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
         if (g->mamba && g->mamba->reuse_enabled) qwen4_mamba_commit(g->mamba, pos, toks, T, T, false);
 #endif
         memcpy(s->logits, rows + (T - 1u) * V, (size_t)V * sizeof(float));
-        const int parent = qwen4_spec_argmax(s->logits, V, excluded_id);
+        const int parent = qwen4_spec_parent(s, V, excluded_id, match_sample ? rng : NULL,
+                                              temperature, top_k, top_p, min_p);
         bool have_next = false;
         if (stages) stage_started = now_sec();
         int draft = -1;
@@ -81575,7 +81603,8 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
     }
     memcpy(s->logits, rows, (size_t)V * sizeof(float));
     {
-        const int parent = qwen4_spec_argmax(s->logits, V, excluded_id);
+        const int parent = next_parent >= 0 ? next_parent :
+            qwen4_spec_argmax(s->logits, V, excluded_id);
         if (stages) stage_started = now_sec();
         int draft = -1;
         if (qwen4_graph_mtp_step(g, m, w, 0, parent, pos, true, NULL, &draft)) {
@@ -82769,15 +82798,22 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             s->checkpoint.len = 0;
             s->checkpoint_valid = false;
         }
-        if (start < prompt->len) {
-            memset(s->qwen4_cost_samples, 0, sizeof(s->qwen4_cost_samples));
-            s->qwen4_cost_probe_end = 0;
-        }
         for (int i = start; i < prompt->len; i++) {
             if (prompt->v[i] < 0 || prompt->v[i] >= (int)DS4_N_VOCAB) {
                 snprintf(err, errlen, "token id %d at position %d is outside the vocabulary", prompt->v[i], i);
                 return 1;
             }
+        }
+        if (start < prompt->len) {
+            /* The previous answer's acceptance history and measured costs
+             * cannot choose the initial draft depth for a new prompt. */
+            s->qwen4_depth_window = 0;
+            s->qwen4_depth_cycles = 0;
+            s->qwen4_depth_accepted = 0;
+            s->qwen4_reject2_streak = 0;
+            s->qwen4_depth3_engaged = false;
+            memset(s->qwen4_cost_samples, 0, sizeof(s->qwen4_cost_samples));
+            s->qwen4_cost_probe_end = 0;
         }
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
         const bool mamba_route_only = qwen4_mamba_route_only(e);
