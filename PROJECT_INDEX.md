@@ -1032,6 +1032,19 @@ l'interno. Ogni capitolo presuppone quelli precedenti.
   riprendere l'inferenza, evitando sovrapposizioni sul servizio nativo. Regressioni
   in `agent/tests/test_request_bugs.py`, `test_concurrent_requests_e2e.py` e
   `test_feature_updates_e2e.py`; server controllato `run_concurrent_requests_agent.py`.
+- `ds4_server_suggest.inc` — `POST /v1/suggestions`: prossimi token della bozza con la
+  loro probabilità (`instructions`, `input`, `text`, `max_tokens` 1-32,
+  `min_probability`). Una sessione ausiliaria da 1024 token, creata con
+  `ds4_session_create_auxiliary`, conserva in KV il prefisso delle istruzioni senza
+  toccare la frontiera delle conversazioni; una bozza nuova sostituisce quella in
+  coda, una conversazione annulla anche quella in corso e il server occupato
+  risponde 409.
+- `agent/src/exmekh_agent/exmekh_bridge/providers/input_suggestions.py` — scelta delle
+  parole complete sopra soglia; `ui/chat/input_suggestions.py` e
+  `ui/resources/js/input_suggestion.js` mostrano il testo grigio con il badge TAB.
+  Limiti in `config/resources/input_suggestions.json`; regressioni in
+  `agent/tests/test_input_suggestions.py` e `test_input_suggestions_e2e.py`
+  (server controllato `run_input_suggestions_agent.py`).
 - `agent/src/exmekh_agent/exmekh_bridge/agents/turn_request.py` — input tipizzato del turno, passato come valore unico al worker; il runner conserva il punto di ingresso pubblico compatibile.
 - `agent/src/exmekh_agent/config/execution.py`, `agent/src/exmekh_agent/config/resources/execution.json` — policy dei titoli: sampling, budget, normalizzazione e fallback tramite metodi del tipo di configurazione.
 - `agent/src/exmekh_agent/exmekh_bridge/providers/output_ids.py` — riserva atomica degli ID tokenizer tra processi. `state/chat_store.py` legge le chat salvate per inizializzare la sequenza; messaggi e checkpoint espongono i propri ID conservati.

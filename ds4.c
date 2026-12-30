@@ -60435,7 +60435,8 @@ static bool qwen4_graph_resize_scratch(ds4_qwen4_gpu_graph *g, uint32_t needed) 
 static bool qwen4_graph_alloc(ds4_qwen4_gpu_graph *g, const ds4_model *model, const ds4_weights *w, uint32_t ctx_cap, uint32_t cap_tokens,
                               bool adaptive_scratch, bool mtp, const ds4_qwen4_gpu_graph *shared,
                               ds4_gpu_tensor *const *state_pool,
-                              ds4_gpu_tensor *const *hist_pool, uint32_t slot) {
+                              ds4_gpu_tensor *const *hist_pool, uint32_t slot,
+                              bool prepare_weights) {
     memset(g, 0, sizeof(*g));
     if (!qwen4_graph_weights_supported(w)) return false;
     mtp = mtp && DS4_N_NEXTN_PREDICT != 0;
@@ -60544,7 +60545,7 @@ private_state:
         return false;
     }
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
-    if (qwen4_cuda_tiered_enabled() &&
+    if (prepare_weights && qwen4_cuda_tiered_enabled() &&
         !qwen4_prepare_cuda_weights(model, w, ctx_cap, cap_tokens, mtp)) {
         qwen4_graph_free(g);
         return false;
@@ -62267,7 +62268,7 @@ static int generate_qwen4_graph_argmax(
     const uint32_t ctx = (uint32_t)ctx_size;
     const uint32_t cap = qwen4_prefill_capacity(ctx, prefill_chunk);
     if (!qwen4_graph_alloc(g, model, weights, ctx, cap, adaptive_prefill_workspace,
-                          false, NULL, NULL, NULL, 0)) {
+                          false, NULL, NULL, NULL, 0, true)) {
         free(g);
         return 1;
     }
@@ -63841,6 +63842,7 @@ struct ds4_session {
     uint32_t prefill_cap;
     uint64_t skill_state_session_id;
     int ctx_size;
+    bool auxiliary; /* Never re-plans the weight cache. */
     bool checkpoint_valid;
     bool mtp_draft_valid;
     bool greedy_splitkv_anchor_valid;
@@ -73553,7 +73555,7 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
             return 1;
         }
         ds4_qwen4_gpu_graph *g = xcalloc(1, sizeof(*g));
-        if (!qwen4_graph_alloc(g, model, weights, 8192u, 128u, false, false, NULL, NULL, NULL, 0)) {
+        if (!qwen4_graph_alloc(g, model, weights, 8192u, 128u, false, false, NULL, NULL, NULL, 0, true)) {
             free(g);
             fclose(lf);
             return 1;
@@ -73691,7 +73693,7 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
             return 1;
         }
         ds4_qwen4_gpu_graph *g = xcalloc(1, sizeof(*g));
-        if (!qwen4_graph_alloc(g, model, weights, n_seq + 4u, chunk, false, draft != NULL, NULL, NULL, NULL, 0)) {
+        if (!qwen4_graph_alloc(g, model, weights, n_seq + 4u, chunk, false, draft != NULL, NULL, NULL, NULL, 0, true)) {
             free(g);
             return 1;
         }
@@ -79595,7 +79597,8 @@ static uint64_t ds4_skill_session_id_new(const ds4_session *s) {
     return id ? id : n;
 }
 
-static int ds4_session_create_internal(ds4_session **out, ds4_engine *e, int ctx_size) {
+static int ds4_session_create_internal(ds4_session **out, ds4_engine *e, int ctx_size,
+                                       bool auxiliary) {
     if (e->backend == DS4_BACKEND_CPU) {
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA ||
             DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN35) {
@@ -79615,6 +79618,7 @@ static int ds4_session_create_internal(ds4_session **out, ds4_engine *e, int ctx
         ds4_session *s = xcalloc(1, sizeof(*s));
         s->engine = e;
         s->ctx_size = ctx_size;
+        s->auxiliary = auxiliary;
         s->prefill_cap = ds4_prefill_cap_for_prompt(ctx_size,
                                                      e->prefill_chunk);
         kv_cache_init(&s->cpu_cache, (uint32_t)ctx_size, 0);
@@ -79646,6 +79650,7 @@ static int ds4_session_create_internal(ds4_session **out, ds4_engine *e, int ctx
     ds4_session *s = xcalloc(1, sizeof(*s));
     s->engine = e;
     s->ctx_size = ctx_size;
+    s->auxiliary = auxiliary;
     s->skill_state_session_id = ds4_skill_session_id_new(s);
     ds4_resource_owner_scope resource_owner __attribute__((cleanup(ds4_resource_owner_leave))) =
         ds4_resource_owner_enter((uint64_t)(uintptr_t)s);
@@ -79778,7 +79783,7 @@ static int ds4_session_create_internal(ds4_session **out, ds4_engine *e, int ctx
                                adaptive_scratch, e->glm_mtp, shared,
                                s->qwen4_slot >= 0 ? e->qwen4_lin_state_pool : NULL,
                                s->qwen4_slot >= 0 ? e->qwen4_lin_hist_pool : NULL,
-                               s->qwen4_slot >= 0 ? (uint32_t)s->qwen4_slot : 0u)) {
+                               s->qwen4_slot >= 0 ? (uint32_t)s->qwen4_slot : 0u, !s->auxiliary)) {
             if (s->qwen4_slot >= 0) e->qwen4_pool_used &= ~(UINT64_C(1) << s->qwen4_slot);
             free(s);
             return 1;
@@ -80123,11 +80128,12 @@ static int ds4_session_create_internal(ds4_session **out, ds4_engine *e, int ctx
 #endif
 }
 
-int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
+static int session_create(ds4_session **out, ds4_engine *e, int ctx_size, bool auxiliary) {
     if (!out) return 1;
     *out = NULL;
     if (!e || ctx_size <= 0) return 1;
     DS4_ENGINE_SCOPE(e, -1);
+    if (auxiliary && !e->sessions) return 1;
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN35 && (uint64_t)ctx_size > DS4_CONTEXT_LENGTH)
         return 1;
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
@@ -80139,9 +80145,17 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         if (!qwen_metal_stream_rebalance(e, graph.total_bytes)) return 1;
     }
 #endif
-    int rc = ds4_session_create_internal(out, e, ctx_size);
+    int rc = ds4_session_create_internal(out, e, ctx_size, auxiliary);
     if (!rc && out && *out) { (*out)->engine_next = e->sessions; e->sessions = *out; }
     return rc;
+}
+
+int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
+    return session_create(out, e, ctx_size, false);
+}
+
+int ds4_session_create_auxiliary(ds4_session **out, ds4_engine *e, int ctx_size) {
+    return session_create(out, e, ctx_size, true);
 }
 
 #if defined(DS4_TEST_HOOKS) && defined(DS4_HAS_QWEN4_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
@@ -82232,6 +82246,7 @@ static void ds4_session_note_prefill_progress(void *ud, const char *event, int c
 /* Vision runs under the caller's inference lock. Checkpoint every live 27B
  * session before destroying its graph; model weights stay resident. Resuming
  * preserves session identity/callbacks and never reuses a compact KV frontier. */
+static int session_create(ds4_session **out, ds4_engine *e, int ctx_size, bool auxiliary);
 #include "ds4_lifecycle.inc"
 
 #ifndef DS4_NO_GPU

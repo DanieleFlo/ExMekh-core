@@ -429,6 +429,8 @@ static void suite_worker(server *s, job *j) {
     suite_state *q = s->suite;
     suite_http *h = j->suite_request;
     suite_phase(j, "preparing");
+    /* Suggestions are rebuilt on demand; never checkpoint them for an adapter. */
+    suggestion_close(s);
     if (suite_recover(s)) { suite_status_error(s, j, DS4_STATUS_RESTORE); goto done; }
     suite_expire(q);
     if (suite_cancel(j)) { suite_status_error(s, j, DS4_STATUS_CANCELLED); goto done; }

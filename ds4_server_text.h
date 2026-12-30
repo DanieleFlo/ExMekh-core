@@ -294,6 +294,13 @@
 #define DS4_SERVER_TEXT_PREFILL_PROGRESS_LOG "ds4-server: %s ctx=%s%s%s %s chunk %d/%d (%.1f%%) chunk=%.2f t/s avg=%.2f t/s %.3fs"
 #define DS4_SERVER_DIAGNOSTIC_JSON_SCHEMA "json_schema"
 
+#define DS4_SERVER_TEXT_SUGGESTION_BUSY "suggestions are unavailable while the model is working"
+#define DS4_SERVER_TEXT_SUGGESTION_SUPERSEDED "suggestion superseded by a newer request"
+#define DS4_SERVER_TEXT_SUGGESTION_UNAVAILABLE "suggestions could not allocate their session"
+#define DS4_SERVER_TEXT_SUGGESTION_BATCHED "suggestions are not available with --batched-session"
+#define DS4_SERVER_TEXT_SUGGESTION_TOO_LONG "suggestion prompt is too long"
+#define DS4_SERVER_TEXT_SUGGESTION_INVALID "suggestions require instructions, input and text strings, integer max_tokens from 1 to 32 and min_probability from 0 to 1"
+
 #define DS4_SERVER_DIAGNOSTIC_PROTECTED "protected"
 #define DS4_SERVER_DIAGNOSTIC_STALE "stale"
 #define DS4_SERVER_DIAGNOSTIC_NONE "(none)"

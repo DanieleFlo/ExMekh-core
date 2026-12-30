@@ -322,7 +322,7 @@ static ds4_status lifecycle_checkpoint_restore(ds4_session *s, const ds4_session
     }
 #ifndef DS4_NO_GPU
     ds4_session *candidate = NULL;
-    if (ds4_session_create(&candidate, s->engine, s->ctx_size)) {
+    if (session_create(&candidate, s->engine, s->ctx_size, s->auxiliary)) {
         status = lifecycle_restore_failed(s, "candidate", DS4_STATUS_NOMEM, NULL);
     }
     char error[256] = {0};
@@ -472,7 +472,8 @@ static ds4_status lifecycle_resume(ds4_session *s) {
     if (ds4_session_is_qwen4(s)) {
         const bool adaptive_scratch = qwen4_adaptive_prefill_workspace(s->engine);
         if (!qwen4_graph_alloc(&s->qwen4_graph, &s->engine->model, &s->engine->weights, s->ctx_size,
-                               s->prefill_cap, adaptive_scratch, s->engine->glm_mtp, NULL, NULL, NULL, 0))
+                               s->prefill_cap, adaptive_scratch, s->engine->glm_mtp, NULL, NULL, NULL, 0,
+                               !s->auxiliary))
             return DS4_STATUS_NOMEM;
         qwen4_graph_reset(&s->qwen4_graph);
         if (!qwen4_graph_load_steering(&s->qwen4_graph, s->engine->directional_steering_file,

@@ -555,6 +555,10 @@ void ds4_engine_tp_unbind(ds4_engine *e);
 
 /* Creates one owned session. A non-NULL out is set to NULL on failure. */
 int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size);
+/* Small private session for work beside a live conversation. It keeps the
+ * weight cache plan and scheduler calibration chosen for the main context, so
+ * at least one regular session must already exist. */
+int ds4_session_create_auxiliary(ds4_session **out, ds4_engine *e, int ctx_size);
 void ds4_session_free(ds4_session *s);
 int ds4_session_power(ds4_session *s);
 int ds4_session_set_power(ds4_session *s, int power_percent);

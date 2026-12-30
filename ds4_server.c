@@ -14978,6 +14978,9 @@ typedef struct {
     size_t max_piece_bytes;
 } constraint_token_partition;
 
+typedef struct suggestion_state suggestion_state;
+typedef struct suggestion_request suggestion_request;
+
 struct server {
 #ifdef DS4_NATIVE_SUITE
     suite_state *suite;
@@ -15023,6 +15026,8 @@ struct server {
     pthread_cond_t clients_cv;
     job *head;
     job *tail;
+    job *active; /* Job owned by worker_main. Protected by mu. */
+    suggestion_state *suggestion;
     unsigned int priority_streak;
     bool stopping;
     int clients;
@@ -15685,6 +15690,7 @@ struct job {
 #ifdef DS4_NATIVE_SUITE
     suite_http *suite_request;
 #endif
+    suggestion_request *suggestion;
     int fd;
     uint8_t priority;
     request req;
@@ -24008,12 +24014,24 @@ static job *server_queue_pop_locked(server *s) {
     return best;
 }
 
+static void suggestions_supersede_locked(server *s, bool yield);
+
+/* Check admission under the same lock as insertion. A chat may start or
+ * enter the queue while the HTTP thread is preparing a draft. */
+static bool suggestion_allowed_locked(const server *s) {
+    if (s->active && !s->active->suggestion) return false;
+    for (const job *queued = s->head; queued; queued = queued->next)
+        if (!queued->suggestion) return false;
+    return true;
+}
+
 static bool enqueue(server *s, job *j) {
     pthread_mutex_lock(&s->mu);
-    if (s->stopping) {
+    if (s->stopping || (j->suggestion && !suggestion_allowed_locked(s))) {
         pthread_mutex_unlock(&s->mu);
         return false;
     }
+    suggestions_supersede_locked(s, !j->suggestion);
     server_queue_push_locked(s, j);
     if (s->batched_mode) {
         dispatch_jobs_locked(s);
@@ -24029,8 +24047,17 @@ static job *dequeue(server *s) {
     pthread_mutex_lock(&s->mu);
     while (!s->head && !s->stopping) pthread_cond_wait(&s->cv, &s->mu);
     job *j = server_queue_pop_locked(s);
+    s->active = j;
     pthread_mutex_unlock(&s->mu);
     return j;
+}
+
+/* The client thread owns the job and frees it once complete. */
+static void complete_active_job(server *s, job *j) {
+    pthread_mutex_lock(&s->mu);
+    s->active = NULL;
+    pthread_mutex_unlock(&s->mu);
+    job_complete(j);
 }
 
 #if defined(DS4_NATIVE_SUITE) || !defined(DS4_SERVER_TEST)
@@ -24042,6 +24069,10 @@ static bool managed_phase(int fd, const char *phase) {
     return result >= 0 && (size_t)result == length;
 }
 #endif
+
+static void set_client_socket_nonblocking(int fd);
+static void wait_for_job_or_disconnect(server *s, job *j);
+#include "ds4_server_suggest.inc"
 
 #ifdef DS4_NATIVE_SUITE
 #include "ds4_server_suite.inc"
@@ -24057,8 +24088,13 @@ static void *worker_main(void *arg) {
         else if (suite_prepare_chat(s)) suite_unavailable(s, j);
         else
 #endif
-        generate_job(s, &s->slots[0], j);
-        job_complete(j);
+        if (j->suggestion) {
+            suggestion_worker(s, j);
+            complete_active_job(s, j);
+            continue;
+        }
+        else generate_job(s, &s->slots[0], j);
+        complete_active_job(s, j);
         /* Mirror slot_worker_main: the checkpoint may have changed in any way
          * during the job, and the memory-text probe tier plus the staleness
          * tiers read the slot's rendered-text cache and activity stamp. */
@@ -24586,6 +24622,14 @@ static void *client_main(void *arg) {
         goto done;
     }
 
+    if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/suggestions")) {
+        suggestion_route(s, fd, hr.body);
+        http_request_free(&hr);
+        goto done;
+    }
+    /* Release the engine before parsing: rendering this prompt needs it. */
+    if (!strcmp(hr.method, "POST")) suggestions_yield(s);
+
     request req;
     char err[160];
     bool ok = false;
@@ -24814,6 +24858,7 @@ static void log_context_memory(ds4_backend backend, int ctx_size,
     }
 }
 static void server_close_resources(server *s) {
+    suggestion_close(s);
 #ifdef DS4_NATIVE_SUITE
     if (s->suite && !suite_close(s)) {
         /* Failed restore owns live callback contexts. Preserve the checkpoint
@@ -30235,6 +30280,74 @@ static void test_skill_return_reuses_only_the_original_caller_prefix(void) {
     req.prompt_text = "system: original history; caller tool result";
     frame.request_prefix = NULL;
     TEST_ASSERT(!skill_frame_matches_request(&frame, &req));
+}
+
+static void test_suggestions_yield_to_conversations(void) {
+    server s = {0};
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_cond_init(&s.cv, NULL);
+    suggestion_request r = {.max_tokens = 1};
+    job chat = {0}, first = {.suggestion = &r}, second = {.suggestion = &r};
+    job *jobs[] = {&chat, &first, &second};
+    for (size_t i = 0; i < 3; i++) {
+        pthread_mutex_init(&jobs[i]->mu, NULL);
+        pthread_cond_init(&jobs[i]->cv, NULL);
+    }
+
+    s.active = &chat;
+    TEST_ASSERT(!enqueue(&s, &first));
+    TEST_ASSERT(s.head == NULL && !job_cancelled(&chat));
+    if (s.head) server_queue_remove_locked(&s, &first);
+
+    s.active = NULL;
+    TEST_ASSERT(enqueue(&s, &chat));
+    TEST_ASSERT(!enqueue(&s, &first));
+    TEST_ASSERT(s.head == &chat && s.tail == &chat);
+    if (s.tail == &first) server_queue_remove_locked(&s, &first);
+    TEST_ASSERT(dequeue(&s) == &chat && s.active == &chat);
+
+    /* A newer draft waits for the running one; a conversation replaces both. */
+    s.active = &first;
+    TEST_ASSERT(enqueue(&s, &second));
+    TEST_ASSERT(!job_cancelled(&first) && !job_cancelled(&second));
+    chat.next = NULL;
+    TEST_ASSERT(enqueue(&s, &chat));
+    TEST_ASSERT(job_cancelled(&first) && job_cancelled(&second) && !job_cancelled(&chat));
+    /* A replaced draft must not hold its connection until the worker is free. */
+    TEST_ASSERT(second.done && !first.done && s.head == &chat && s.tail == &chat);
+
+    for (size_t i = 0; i < 3; i++) {
+        pthread_cond_destroy(&jobs[i]->cv);
+        pthread_mutex_destroy(&jobs[i]->mu);
+    }
+    pthread_cond_destroy(&s.cv);
+    pthread_mutex_destroy(&s.mu);
+}
+
+static void test_suggestion_token_limit_is_integral(void) {
+    suggestion_request r;
+    TEST_ASSERT(!suggestion_parse("{\"instructions\":\"a\",\"input\":\"b\","
+                                  "\"text\":\"c\",\"max_tokens\":1.5}", &r));
+    suggestion_request_free(&r);
+    TEST_ASSERT(suggestion_parse("{\"instructions\":\"a\",\"input\":\"b\","
+                                 "\"text\":\"c\",\"max_tokens\":32,\"min_probability\":0.5}", &r));
+    TEST_ASSERT(r.max_tokens == 32 && r.min_probability == 0.5);
+    suggestion_request_free(&r);
+}
+
+static void test_suggestion_pieces_keep_utf8_whole(void) {
+    buf body = {0}, piece = {0};
+    bool first = true;
+    buf_append(&piece, "\xc3", 1);
+    TEST_ASSERT(utf8_stream_safe_len(piece.ptr, 0, piece.len, false) != piece.len);
+    buf_append(&piece, "\xa8", 1);
+    TEST_ASSERT(utf8_stream_safe_len(piece.ptr, 0, piece.len, false) == piece.len);
+    suggestion_append_piece(&body, &first, &piece, 0.5);
+    suggestion_append_piece(&body, &first, &piece, 0.25);
+    TEST_ASSERT(!strcmp(body.ptr, "{\"text\":\"\xc3\xa8\",\"probability\":0.500000}"
+                                  ",{\"text\":\"\xc3\xa8\",\"probability\":0.250000}"));
+    buf_free(&piece);
+    buf_free(&body);
 }
 
 static void test_resident_system_frontier_matches_shared_prompt_only(void) {
@@ -36331,6 +36444,9 @@ void ds4_server_unit_tests_run(void) {
     test_tool_checkpoint_canonicalization_gate_exact_replay();
     test_skill_return_preserves_pending_sibling();
     test_skill_return_reuses_only_the_original_caller_prefix();
+    test_suggestions_yield_to_conversations();
+    test_suggestion_token_limit_is_integral();
+    test_suggestion_pieces_keep_utf8_whole();
     test_resident_system_frontier_matches_shared_prompt_only();
     test_resident_system_frontier_replaces_unrelated_live_state();
     test_resident_frontier_memory_stream_preserves_last_byte();
