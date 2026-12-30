@@ -898,7 +898,7 @@ endif
 ds4.o ds4_cpu.o ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o ds4_metal.o ds4_cuda.o ds4_rocm.o tests/test_qwen4_cuda.o tests/test_qwen4_kernels.o tests/test_qwen4_ngram_state.o: ds4_qwen4_vision.h
 ds4.o ds4_cpu.o ds4_server.o ds4_server_cpu.o ds4_server_test.o ds4_test.o ds4_tp.o ds4_cpu_test_hooks.o ds4_test_hooks.o ds4_cuda_test_hooks.o tests/test_server_agentic_payload.o tests/test_qwen4_cuda.o: ds4_qwen4_runtime.h ds4_linux_memory.h
 
-ds4_cuda.o: ds4_cuda.cu ds4_read_queue.h ds4_qwen4_expert_cache.h ds4_qwen4_cpu.h ds4_qwen4_hybrid.cuh ds4_qwen4_ring.cuh ds4_qwen4_transfer.cuh ds4_qwen4_profile.cuh ds4_qwen4_residency.cuh ds4_qwen4_kv.cuh ds4_qwen4_runtime.h ds4_qwen4_tuning.cuh ds4_qwen.h ds4_env.h ds4_gpu.h ds4_gpu_tp.h ds4_gpu_mgpu.h ds4_linux_memory.h ds4_deepseek41_gpu.h ds4_deepseek41_cuda.cuh ds4_glm53_vision_gpu.cuh ds4_deepseek4_vision_gpu.cuh ds4_qwen4_cuda.cuh ds4_image.h ds4_iq2_tables_cuda.inc cuda/mmq/ds4_mmq.h
+ds4_cuda.o: ds4_cuda.cu ds4_read_queue.h ds4_qwen4_expert_cache.h ds4_qwen4_cpu.h ds4_qwen4_hybrid.cuh ds4_qwen4_promote.cuh ds4_qwen4_ring.cuh ds4_qwen4_transfer.cuh ds4_qwen4_profile.cuh ds4_qwen4_residency.cuh ds4_qwen4_kv.cuh ds4_qwen4_runtime.h ds4_qwen4_tuning.cuh ds4_qwen.h ds4_env.h ds4_gpu.h ds4_gpu_tp.h ds4_gpu_mgpu.h ds4_linux_memory.h ds4_deepseek41_gpu.h ds4_deepseek41_cuda.cuh ds4_glm53_vision_gpu.cuh ds4_deepseek4_vision_gpu.cuh ds4_qwen4_cuda.cuh ds4_image.h ds4_iq2_tables_cuda.inc ds4_iq_ud_tables_cuda.inc ds4_runtime.h cuda/mmq/ds4_mmq.h cuda/mmq/ds4_repack.h
 	$(NVCC) $(NVCCFLAGS) -c -o $@ ds4_cuda.cu
 
 ds4_cuda.o: ds4_qwen4_ranks.cuh
@@ -1396,11 +1396,11 @@ clean:
 	rm -f tests/test_qwen_memory_lifetime
 	rm -f tests/test_server_memory_lifetime
 	rm -f tests/qwen_flash_quality_probe
-	rm -f tests/test_qwen4_tuning
+	rm -f tests/test_qwen4_tuning tests/test_qwen4_mamba_reuse
 	rm -f tests/test_qwen4_ranks tests/test_qwen4_cpu
 	rm -f tests/test_qwen35_mrope tests/test_qwen35_metal tests/test_qwen35_metal_graph tests/test_qwen35_metal_features tests/test_qwen_test_profile tests/test_metal_memory_policy tests/test_server_agentic_payload tests/test_qwen_mtp_callback tests/test_server_resident_frontier tests/test_agentic_checkpoint tests/qwen_numerics_probe tests/test_mmq_parity tests/test_sha256 tests/test_sha256_portable
 	rm -f tests/test_qwen4_ngrams tests/test_qwen4_reclaim_plan tests/test_qwen4_mtp_prefix tests/test_memory_policy_contracts
-	rm -f tests/test_qwen4_ngram_state
+	rm -f tests/test_qwen4_ngram_state tests/test_qwen4_reuse_gap
 	rm -f tests/test_web_recovery
 	rm -f tests/test_metal_ssd_experts
 	rm -f tests/test_metal_command_memory
@@ -1432,6 +1432,9 @@ clean:
 	rm -f tests/test_image_decode
 	rm -f tests/test_read_queue tests/test_file_reader tests/test_qwen4_expert_cache tests/test_qwen4_plan tests/test_qwen4_kernels tests/test_qwen4_cuda tests/test_qwen4_vision tests/test_qwen4_prefill tests/test_qwen4_verify_replay
 	rm -f speed-bench/session_concurrency_bench
+
+# Other headers and fragments included by ds4.c.
+ds4.o ds4_cpu.o ds4_cpu_test_hooks.o ds4_test_hooks.o ds4_cuda_test_hooks.o: ds4_qwen4_host_experts.inc ds4_qwen4_cpu.h ds4_gpu_mgpu.h ds4_image.h ds4_layer_pack.h ds4_streaming_hotlist.inc ds4_streaming_hotlist_glm52.inc ds4_tp.h
 
 # The active tokenizer includes generated Unicode classes.
 ds4.o ds4_cpu.o ds4_cpu_test_hooks.o: ds4_qwen4_unicode.inc
@@ -1471,7 +1474,12 @@ test-qwen4-mtp-prefix: tests/test_qwen4_mtp_prefix.c ds4_qwen4_mtp_prefix.h
 	$(CC) -O2 -std=c99 -Wall -Wextra -Werror -I. -o tests/test_qwen4_mtp_prefix $< -lm
 	./tests/test_qwen4_mtp_prefix
 
-test: test-qwen4-reclaim-plan test-qwen4-reuse-gap test-qwen4-mtp-prefix
+.PHONY: test-qwen4-mamba-reuse
+test-qwen4-mamba-reuse: tests/test_qwen4_mamba_reuse.c ds4_qwen4_mamba.o
+	$(CC) -O2 -std=c99 -Wall -Wextra -I. -o tests/test_qwen4_mamba_reuse $^ -lm
+	./tests/test_qwen4_mamba_reuse
+
+test: test-qwen4-reclaim-plan test-qwen4-reuse-gap test-qwen4-mtp-prefix test-qwen4-mamba-reuse
 
 test-qwen4-expert-cache: tests/test_qwen4_expert_cache
 	./tests/test_qwen4_expert_cache

@@ -514,20 +514,23 @@ static float *rand_vec(uint64_t n, float scale) {
 /* ---- hyper-connections ---- */
 
 static void test_hc(arena_t *a, uint32_t E, uint32_t rank, uint32_t T, uint32_t wtype) {
-    const bool f16 = wtype == 1u, q8 = wtype == 8u;
+    const bool f16 = wtype == 1u, q8 = wtype == 8u, bf16 = wtype == 30u;
     const uint32_t hc = 4, dim = E * hc, CH = DS4_QWEN4_HC_CHUNKS;
     const float eps = 1e-6f;
     double *g_gamma, *g_down, *g_up, *g_inj;
     const uint64_t gamma_off = arena_f32(a, dim, &g_gamma, 0.5f, 1.5f);
-    const uint64_t down_off = q8 ? arena_q8_0(a, rank, dim, &g_down, 0.05f)
+    const uint64_t down_off = bf16 ? arena_bf16(a, (uint64_t)rank * dim, &g_down, 0.05f)
+                             : q8 ? arena_q8_0(a, rank, dim, &g_down, 0.05f)
                             : f16 ? arena_f16(a, (uint64_t)rank * dim, &g_down, 0.05f)
                                   : arena_f32(a, (uint64_t)rank * dim, &g_down, -0.05f, 0.05f);
     /* q8 up rows need rank % 32; smaller ranks keep f16 like the converter does */
     const uint32_t up_type = q8 && (rank % 32) == 0 ? 8u : q8 ? 1u : wtype;
-    const uint64_t up_off = up_type == 8u ? arena_q8_0(a, dim, rank, &g_up, 0.2f)
+    const uint64_t up_off = bf16 ? arena_bf16(a, (uint64_t)dim * rank, &g_up, 0.2f)
+                          : up_type == 8u ? arena_q8_0(a, dim, rank, &g_up, 0.2f)
                           : up_type == 1u ? arena_f16(a, (uint64_t)dim * rank, &g_up, 0.2f)
                                           : arena_f32(a, (uint64_t)dim * rank, &g_up, -0.2f, 0.2f);
-    const uint64_t inj_off = q8 ? arena_q8_0(a, hc, dim, &g_inj, 0.05f)
+    const uint64_t inj_off = bf16 ? arena_bf16(a, (uint64_t)hc * dim, &g_inj, 0.05f)
+                            : q8 ? arena_q8_0(a, hc, dim, &g_inj, 0.05f)
                            : f16 ? arena_f16(a, (uint64_t)hc * dim, &g_inj, 0.05f)
                                  : arena_f32(a, (uint64_t)hc * dim, &g_inj, -0.05f, 0.05f);
     float *R = rand_vec((uint64_t)T * dim, 1.0f);
@@ -599,7 +602,7 @@ static void test_hc(arena_t *a, uint32_t E, uint32_t rank, uint32_t T, uint32_t 
                "hc gate mix");
     require_ok(ds4_gpu_qwen4_hc_combine_tensor(gR, gblk, ginj, T, E, hc), "hc combine");
     char name[96];
-    const char *tname = q8 ? "q8_0" : f16 ? "f16" : "f32";
+    const char *tname = bf16 ? "bf16" : q8 ? "q8_0" : f16 ? "f16" : "f32";
     snprintf(name, sizeof(name), "hc E=%u rank=%u T=%u %s: xn", E, rank, T, tname);
     check_tensor(name, gxn, xn, (uint64_t)T * dim, 1e-5);
     snprintf(name, sizeof(name), "hc E=%u rank=%u T=%u %s: lowrank", E, rank, T, tname);
@@ -1595,6 +1598,7 @@ static void test_attention_rows(arena_t *a) {
 
 static uint64_t arena_tier(arena_t *a, uint32_t wtype, uint64_t rows, uint64_t cols, double **shadow) {
     if (wtype == 39u) return arena_mxfp4(a, rows, cols, shadow);
+    if (wtype == 30u) return arena_bf16(a, rows * cols, shadow, 0.05f);
     return wtype == 12u ? arena_q4_K(a, rows, cols, shadow, 0.05f) :
            wtype == 10u ? arena_q2_K(a, rows, cols, shadow, 0.05f) :
            wtype == 16u ? arena_iq2_xxs(a, rows, cols, shadow, 0.05f) : arena_q8_0(a, rows, cols, shadow, 0.05f);
@@ -1709,14 +1713,16 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
     double *gate_w, *up_w, *down_w, *sg_w, *su_w, *sd_w;
     uint64_t gate_off, up_off, down_off, sg_off, su_off, sd_off;
     const bool q8 = wtype != 0u;
-    const char *tier_name = wtype == 12u ? "q4_K" : wtype == 10u ? "q2_K" : wtype == 16u ? "iq2_xxs" : wtype == 39u ? "mxfp4" : q8 ? "q8_0" : "f32";
+    const bool bf16 = wtype == 30u;
+    const char *tier_name = bf16 ? "bf16" : wtype == 12u ? "q4_K" : wtype == 10u ? "q2_K" : wtype == 16u ? "iq2_xxs" : wtype == 39u ? "mxfp4" : q8 ? "q8_0" : "f32";
     if (q8) {
         gate_off = arena_tier(a, wtype, (uint64_t)NE * F, E, &gate_w);
         up_off = arena_tier(a, wtype, (uint64_t)NE * F, E, &up_w);
         down_off = arena_tier(a, dtype, (uint64_t)NE * E, DF, &down_w);
-        sg_off = arena_q8_0(a, F, E, &sg_w, 0.05f);
-        su_off = arena_q8_0(a, F, E, &su_w, 0.05f);
-        sd_off = arena_q8_0(a, E, F, &sd_w, 0.05f);
+        const uint32_t stype = bf16 ? 30u : 8u;
+        sg_off = arena_tier(a, stype, F, E, &sg_w);
+        su_off = arena_tier(a, stype, F, E, &su_w);
+        sd_off = arena_tier(a, stype, E, F, &sd_w);
     } else {
         gate_off = arena_f32(a, (uint64_t)NE * F * E, &gate_w, -0.05f, 0.05f);
         up_off = arena_f32(a, (uint64_t)NE * F * E, &up_w, -0.05f, 0.05f);
@@ -1773,9 +1779,10 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
     ds4_gpu_tensor *gpart = upload(NULL, (uint64_t)T * n_out * E);
     ds4_gpu_tensor *gsg = upload(sgate, T);
     ds4_gpu_tensor *gout = upload(NULL, (uint64_t)T * E);
-    const uint32_t shared_type = q8 ? 8u : 0u;
+    const uint32_t shared_type = bf16 ? 30u : q8 ? 8u : 0u;
 #ifndef __APPLE__
-    if (getenv("DS4_TEST_QWEN4_HYBRID") && wtype == 16u && dtype == 10u) {
+    float *q8_hybrid = NULL;
+    if (getenv("DS4_TEST_QWEN4_HYBRID") && ((wtype == 16u && dtype == 10u) || (wtype == 8u && dtype == 8u && T <= 8u))) {
         const char *fractions[] = {"0", "0.5", "1", "0"};
         ds4_gpu_tensor *prior_sel = NULL, *prior_lists = NULL, *prior_counts = NULL;
         const uint32_t prior_rows = 37;
@@ -1815,6 +1822,13 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
             char label[128];
             snprintf(label, sizeof(label), "hybrid fraction=%s E=%u F=%u T=%u", fractions[mode], E, F, T);
             check_tensor(label, gpart, part, (uint64_t)T * n_out * E, T <= 8 ? 2e-5 : 3e-3);
+            if (wtype == 8u) {
+                const uint64_t np = (uint64_t)T * n_out * E;
+                float *mixed = malloc(np * sizeof(float));
+                require_ok(mixed && ds4_gpu_tensor_read(gpart, 0, mixed, np * sizeof(float)), "Q8 hybrid result");
+                if (!q8_hybrid) q8_hybrid = mixed;
+                else { check_exact_f32(label, mixed, q8_hybrid, np); free(mixed); }
+            }
         }
         if (T > 8 && getenv("DS4_TEST_QWEN4_COMPACT_LISTS")) {
             /* Duplicates within a token exceed the compact router bound.
@@ -1853,6 +1867,16 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
                                             sg_off, su_off, shared_type), "moe mid");
     require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart, gmid, gsel, a->base, a->size, down_off, dtype, NE, T, slots, F, E,
                                              sd_off, shared_type), "moe down");
+#ifndef __APPLE__
+    if (q8_hybrid) {
+        /* CPU placement must not change one bit of the ordinary GPU result. */
+        const uint64_t np = (uint64_t)T * n_out * E;
+        float *plain = malloc(np * sizeof(float));
+        require_ok(plain && ds4_gpu_tensor_read(gpart, 0, plain, np * sizeof(float)), "Q8 ordinary result");
+        check_exact_f32("Q8 CPU misses against the GPU kernels", q8_hybrid, plain, np);
+        free(plain); free(q8_hybrid);
+    }
+#endif
 #ifdef __APPLE__
     if(ds4_gpu_qwen4_stream_active()) {
         check_tensor("streamed MoE mid",gmid,mid,(uint64_t)T*n_out*F,2e-5);
@@ -1929,7 +1953,7 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
     ds4_gpu_tensor *gR = upload(R0, (uint64_t)T * 4 * E);
     ds4_gpu_tensor *ginj = upload(injv, (uint64_t)T * 4 * CH * 4);
     require_ok(ds4_gpu_qwen4_moe_reduce_tensor(gout, gpart, gw, gsg, NULL, gR, ginj, T, slots, n_out, E, 4), "moe reduce");
-    const char *dname = dtype == 10u ? "q2_K" : dtype == 39u ? "mxfp4" : q8 ? "q8_0" : "f32";
+    const char *dname = dtype == 30u ? "bf16" : dtype == 10u ? "q2_K" : dtype == 39u ? "mxfp4" : q8 ? "q8_0" : "f32";
     snprintf(name, sizeof(name), "moe %s E=%u F=%u slots=%u T=%u: reduce+combine", dname, E, F, slots, T);
     check_tensor(name, gR, R_ref, (uint64_t)T * 4 * E, 2e-5);
     ds4_gpu_tensor_free(ginj); ds4_gpu_tensor_free(gR); free(R_ref); free(injv); free(R0);
@@ -1939,7 +1963,7 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
     check_tensor(name, gpart, part, (uint64_t)T * n_out * E, 2e-5);
     snprintf(name, sizeof(name), "moe %s E=%u F=%u slots=%u T=%u: out", dname, E, F, slots, T);
     check_tensor(name, gout, out, (uint64_t)T * E, 2e-5);
-    if (q8 && (E % 64) == 0 && (F % 64) == 0) {
+    if (q8 && !bf16 && (E % 64) == 0 && (F % 64) == 0) {
         /* prefill path: lists + tiled GEMMs over routed slots only (f16 tiles) */
         ds4_gpu_tensor *glists = ds4_gpu_tensor_alloc((uint64_t)NE * T * 4);
         ds4_gpu_tensor *gcounts = ds4_gpu_tensor_alloc((uint64_t)NE * 4);
@@ -4439,6 +4463,8 @@ int main(void) {
 #endif
         setenv("DS4_CUDA_QWEN4_EXPERT_CACHE_MB", "4", 1);
         setenv("DS4_CUDA_QWEN4_CHECK_VICTIMS", "1", 1);
+        for (uint32_t rows = 1; rows <= 8u; rows = rows < 4u ? rows + 1u : rows * 2u)
+            test_moe_types(&arena, 16, 8, 2048, 512, rows, 8u, 8u);
         test_moe_types(&arena, 8, 6, 256, 256, 1, 16u, 10u);
         test_moe_types(&arena, 8, 6, 256, 672, 3, 16u, 10u);
         test_moe_types(&arena, 8, 6, 2560, 640, 2, 16u, 10u);
@@ -4563,6 +4589,10 @@ int main(void) {
     test_moe_grouped(&arena);
 #endif
     test_hc_mix_prefetch(&arena);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    test_hc(&arena, 2048, 256, 1, 30u);
+    test_hc(&arena, 2048, 256, 16, 30u);
+#endif
     test_hc(&arena, 2048, 256, 1, 8u);
     test_hc(&arena, 2048, 256, 16, 8u);
     test_hc(&arena, 2560, 320, 3, 1u);
@@ -4616,6 +4646,11 @@ int main(void) {
 #endif
     printf("routed experts\n");
     test_moe(&arena, 16, 10, 2560, 640, 2, 8u);
+#ifndef __APPLE__
+    /* The UD-Q8_K_XL NextN block keeps BF16 experts and runs one to three rows. */
+    for (uint32_t rows = 1; rows <= 3; rows++)
+        test_moe_types(&arena, 16, 8, 2048, 512, rows, 30u, 30u);
+#endif
     test_moe(&arena, 16, 10, 2560, 640, 1, 12u);
     test_moe(&arena, 16, 10, 2560, 640, 2, 12u);
     test_moe_types(&arena, 16, 10, 2560, 640, 2, 12u, 39u);

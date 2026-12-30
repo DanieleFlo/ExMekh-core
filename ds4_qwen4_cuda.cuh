@@ -2272,7 +2272,11 @@ static bool expert_cache_enabled(const void *map) {
            cuda_model_cache_limit_bytes() != UINT64_MAX;
 }
 
-static void expert_cache_next_epoch(void) {
+#include "ds4_qwen4_promote.cuh"
+
+/* A caller which reads the experts of one layer only waits for that layer. */
+static void expert_cache_next_epoch(unsigned layer = PROMOTION_ALL_LAYERS) {
+    promotion_wait(layer);
     expert_restored_payload.clear();
     if (++expert_epoch == 0) {
         expert_epoch = 1;
@@ -2454,6 +2458,7 @@ static bool expert_ram_can_admit(uint64_t bytes, uint64_t frequency) {
 static size_t expert_ram_slot(uint64_t off, uint64_t bytes, bool allow_victim = true) {
     auto hit = ram_slot_by_offset.find(off);
     if (hit != ram_slot_by_offset.end()) return hit->second;
+    if (!promotion_settle_all()) return SIZE_MAX;
     const uint64_t align = std::max<uint64_t>(g_model_direct_align, 1);
     const uint64_t capacity = expert_ram_slot_capacity(bytes);
     expert_ram_ensure_configured();
@@ -2572,6 +2577,7 @@ static int expert_ram_source(uint64_t off, uint64_t bytes, const char **ptr,
                              size_t *out_index = NULL, bool allow_ram_alloc = true) {
     *ptr = NULL;
     if (out_index) *out_index = SIZE_MAX;
+    if (!promotion_source_ready(off)) return 0;
     auto hit = ram_slot_by_offset.find(off);
     if (hit != ram_slot_by_offset.end()) {
         if (expert_read_active) for (auto &r : expert_read_requests) if (r.active && !r.uses_stage && r.offset == off) {
@@ -2631,6 +2637,7 @@ static int expert_transfer(const void *map, uint64_t off, uint64_t bytes,
     expert_account_h2d(off, bytes, expert_workload_is_decode());
     if (!tiered_cache(map)) return cuda_ok(cudaMemcpyAsync(dst, (const char *)map + off,
                                             bytes, cudaMemcpyHostToDevice, stream), "Qwen expert transfer");
+    if (promotion_active) return promotion_upload(off, bytes, dst, stream);
     /* Check async pinned-stage read first (used on direct VRAM fill, RAM=0 or RAM full). */
     if (expert_read_active) {
         for (auto &r : expert_read_requests) {
@@ -2683,6 +2690,7 @@ static int expert_transfer(const void *map, uint64_t off, uint64_t bytes,
 static int expert_demote(const void *map, const ds4_qwen4_expert_slot &slot,
                          uint64_t bytes, cudaStream_t stream) {
     if (!tiered_cache(map) || ram_slot_by_offset.find(slot.offset) != ram_slot_by_offset.end()) return 1;
+    if (promotion_active) return promotion_demote(slot.offset, bytes, stream);
     const size_t index = expert_ram_slot(slot.offset, bytes);
     if (index == SIZE_MAX) return 1; /* capacity pressure leaves the expert on disk */
     expert_demotions++;
@@ -4616,12 +4624,13 @@ extern "C" int ds4_gpu_qwen4_hc_norm_tensor(ds4_gpu_tensor *xn, ds4_gpu_tensor *
         (ni && !tensor(inj, (uint64_t)T * hc * 8 * ni * 4))) return 0;
     const char *gamma = weight(map, size, go, (uint64_t)E * hc * 4);
     const char *wi = ni ? weight(map, size, io, row_bytes(type, (uint64_t)E * hc) * ni) : gamma;
-    if (!gamma || !wi || (type != 0 && type != 1 && type != 8)) return 0;
+    if (!gamma || !wi || (type != 0 && type != 1 && type != 8 && type != 30)) return 0;
     if (T > 8) {
 #define QWEN_HC_NORM(TYPE) hc_norm_prefill<TYPE><<<dim3(hc,T),256,0,cuda_decode_stream()>>>((float *)xn->ptr, \
         ni ? (float *)inj->ptr : NULL,(const float *)R->ptr,(const float *)gamma,wi,E,hc,ni,eps)
         if (type == 0) { QWEN_HC_NORM(0); }
         else if (type == 1) { QWEN_HC_NORM(1); }
+        else if (type == 30) { QWEN_HC_NORM(30); }
         else { QWEN_HC_NORM(8); }
 #undef QWEN_HC_NORM
         return launched();
@@ -4638,11 +4647,12 @@ extern "C" int ds4_gpu_qwen4_hc_gate_mix_tensor(ds4_gpu_tensor *out,
     if (!T || !E || !hc || hc > 4 || !rank || !tensor(out, (uint64_t)T * E * 4) ||
         !tensor(xn, (uint64_t)T * E * hc * 4) || !tensor(lo, (uint64_t)T * rank * 4)) return 0;
     const char *w = weight(map, size, offset, row_bytes(type, rank) * E * hc);
-    if (!w || (type != 0 && type != 1 && type != 8)) return 0;
+    if (!w || (type != 0 && type != 1 && type != 8 && type != 30)) return 0;
 #define QWEN_HC(TYPE) hc_mix<TYPE><<<dim3((E + 3) / 4, T),128,0,cuda_decode_stream()>>>((float *)out->ptr, \
         (const float *)xn->ptr,(const float *)lo->ptr,w,E,hc,rank,row_bytes(TYPE,rank))
     if (type == 0) { QWEN_HC(0); }
     else if (type == 1) { QWEN_HC(1); }
+    else if (type == 30) { QWEN_HC(30); }
     else { QWEN_HC(8); }
 #undef QWEN_HC
     return launched();

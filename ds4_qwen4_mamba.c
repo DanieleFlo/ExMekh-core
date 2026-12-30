@@ -250,3 +250,36 @@ int ds4_qwen4_mamba_score(const float *weights, size_t weight_count, const uint8
     }
     return 1;
 }
+
+int ds4_qwen4_mamba_reuse(const float *weights, size_t weight_count, const uint8_t *routes,
+        const uint8_t *visible, float *scratch, float *output) {
+    if (!scratch || !output) return 0;
+    unsigned horizons[HORIZON];
+    for (unsigned i = 0; i < HORIZON; ++i) horizons[i] = i + 1u;
+    /* No MTP row is visible. encode_patches reads features only at positive depth. */
+    const uint8_t depth[CYCLES] = {0};
+    const float unused = 0;
+    if (!ds4_qwen4_mamba_score(weights, weight_count, routes, visible, &unused, depth,
+                               horizons, HORIZON, scratch)) return 0;
+    /* Discount the first predicted use. The independent draws approximate
+     * occupancy only and never replace the model's actual top-k routing. */
+    enum { BLOCK = 8, BLOCKS = HORIZON / BLOCK };
+    for (unsigned b = BLOCKS; b-- > 0;) {
+        float *value = output + b * LOGITS;
+        memset(value, 0, LOGITS * sizeof(float));
+        for (unsigned t = 0; t < BLOCK; ++t) {
+            float *row = scratch + (b * BLOCK + t) * LOGITS;
+            for (unsigned l = 0; l < LAYERS; ++l) softmax(row + l * EXPERTS, EXPERTS);
+            for (unsigned i = 0; i < LOGITS; ++i) {
+                if (!isfinite(row[i])) return 0;
+                value[i] += log1pf(-fminf(row[i], 1.0f - 1e-6f));
+            }
+        }
+        for (unsigned i = 0; i < LOGITS; ++i) {
+            const float survive = expf(ROUTED * value[i]);
+            const float later = b + 1u < BLOCKS ? value[LOGITS + i] : 0;
+            value[i] = (1.0f - survive) + 0.875f * survive * later;
+        }
+    }
+    return 1;
+}

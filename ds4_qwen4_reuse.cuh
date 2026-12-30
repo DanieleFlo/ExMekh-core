@@ -3,7 +3,8 @@
 static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
                                unsigned count, unsigned experts, cudaStream_t copy,
                                unsigned *managed_layer = NULL,
-                               const uint64_t *staged_bytes = NULL) {
+                               const uint64_t *staged_bytes = NULL,
+                               bool background = false) {
     if (!reuse_scores || !tiered_cache(map) || experts != DS4_QWEN4_REUSE_EXPERTS)
         return true;
     const auto found = stable_layer_by_gate.find(gate);
@@ -32,7 +33,7 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
     unsigned incoming[DS4_QWEN4_REUSE_EXPERTS], incoming_count = 0;
     for (unsigned e = 0; e < experts; ++e) {
         // The staging copy serves this demand without another H2D transfer.
-        if (!demanded[e] || (staged_bytes && staged_bytes[e])) continue;
+        if (!demanded[e] || (staged_bytes && staged_bytes[e]) || promotion_involves(layer_id, e)) continue;
         bool available = true;
         for (unsigned w = 0; w < 3; ++w) {
             const uint64_t off = base[w] + e*sizes[w];
@@ -60,7 +61,7 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
     reuse_victim outgoing[DS4_QWEN4_REUSE_EXPERTS];
     unsigned outgoing_count = 0;
     for (unsigned e = 0; e < experts; ++e) {
-        if (demanded[e] || protected_id[e]) continue;
+        if (demanded[e] || protected_id[e] || promotion_involves(layer_id, e)) continue;
         size_t slots[3];
         bool complete = true, ram_copy = true;
         for (unsigned w = 0; w < 3; ++w) {
@@ -102,6 +103,11 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
         const unsigned e = incoming[i];
         const auto &victim = outgoing[i];
         if (score[e] <= victim.cost * 1.10f + 0.05f) break;
+        if (background) {
+            if (!promotion_start(layer_id, e, victim.expert, base, sizes, victim.slots)) break;
+            ++admitted;
+            continue;
+        }
         for (unsigned w = 0; w < 3; ++w) {
             const uint64_t in = base[w] + e*sizes[w];
             const char *ptr = NULL;

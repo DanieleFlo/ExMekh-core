@@ -53,6 +53,12 @@ static bool expert_cache_get(const void *, uint64_t offset, uint64_t bytes, cuda
     return true;
 }
 
+static bool promotion_involves(unsigned, unsigned) { return false; }
+static bool promotion_start(unsigned, unsigned, unsigned, const uint64_t *, const uint64_t *, const size_t *) {
+    assert(!"foreground promotions must not start a background job");
+    return false;
+}
+
 #include "ds4_qwen4_reuse.cuh"
 
 static void demand(unsigned position, int expert) {

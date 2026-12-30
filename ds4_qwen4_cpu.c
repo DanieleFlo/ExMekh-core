@@ -99,3 +99,89 @@ void ds4_qwen4_cpu_down_rows_run(const uint8_t *down, unsigned type,
         for (unsigned r = 0; r < rows; ++r) out[r][d] = values[r];
     }
 }
+
+float ds4_qwen4_cpu_silu_run(float x) { return ds4_qwen4_cpu_silu(x); }
+
+/* CUDA dot<8> gives warp lane i elements i, i + 32, ... and fuses
+ * (scale * q) * x into the sum of the lane, then folds lanes 16, 8, 4, 2, 1. */
+void ds4_qwen4_cpu_q8_rows_run(const uint8_t *w, const float *const *x, unsigned rows,
+        unsigned n, unsigned first, unsigned last, float *const *out) {
+    if (!rows || rows > 4u || n % 32u) return;
+    const uint64_t bytes = ds4_qwen4_cpu_row_bytes(8, n);
+    for (unsigned m = first; m < last; ++m) {
+        const uint8_t *row = w + m * bytes;
+        float acc[4][32] = {{0}};
+#if defined(__AVX2__) && defined(__FMA__)
+        __m256 sum[4][4];
+        for (unsigned r = 0; r < rows; ++r)
+            for (unsigned s = 0; s < 4u; ++s) sum[r][s] = _mm256_setzero_ps();
+        for (unsigned b = 0; b < n / 32u; ++b, row += 34) {
+            uint16_t half;
+            memcpy(&half, row, sizeof(half));
+            _mm_prefetch((const char *)row + 1024, _MM_HINT_T0);
+            const __m256 scale = _mm256_set1_ps(ds4_qwen4_cpu_half(half));
+            for (unsigned s = 0; s < 4u; ++s) {
+                const __m256 q = _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+                    _mm_loadl_epi64((const __m128i *)(row + 2 + s * 8u)))));
+                for (unsigned r = 0; r < rows; ++r)
+                    sum[r][s] = _mm256_fmadd_ps(q, _mm256_loadu_ps(x[r] + b * 32u + s * 8u), sum[r][s]);
+            }
+        }
+        for (unsigned r = 0; r < rows; ++r)
+            for (unsigned s = 0; s < 4u; ++s) _mm256_storeu_ps(acc[r] + s * 8u, sum[r][s]);
+#else
+        for (unsigned b = 0; b < n / 32u; ++b, row += 34) {
+            uint16_t half;
+            memcpy(&half, row, sizeof(half));
+            const float scale = ds4_qwen4_cpu_half(half);
+            for (unsigned i = 0; i < 32u; ++i) {
+                const float q = scale * (float)(int8_t)row[2 + i];
+                for (unsigned r = 0; r < rows; ++r) acc[r][i] = fmaf(q, x[r][b * 32u + i], acc[r][i]);
+            }
+        }
+#endif
+        for (unsigned r = 0; r < rows; ++r) {
+            for (unsigned d = 16; d; d >>= 1)
+                for (unsigned lane = 0; lane < d; ++lane) acc[r][lane] += acc[r][lane + d];
+            out[r][m] = acc[r][0];
+        }
+    }
+}
+
+static float bf16_value(uint16_t bits) {
+    const uint32_t wide = (uint32_t)bits << 16;
+    float value;
+    memcpy(&value, &wide, sizeof(value));
+    return value;
+}
+
+void ds4_qwen4_cpu_bf16_dot(const uint16_t *a, const uint16_t *b,
+        const float *x, unsigned n, float *ra, float *rb) {
+    float sa = 0, sb = 0;
+    unsigned i = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+#define BF16_LOAD(p) _mm256_castsi256_ps(_mm256_slli_epi32( \
+        _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(p))), 16))
+    __m256 va[4], vb[4];
+    for (unsigned k = 0; k < 4u; ++k) va[k] = vb[k] = _mm256_setzero_ps();
+    for (; i + 32u <= n; i += 32u) {
+        for (unsigned k = 0; k < 4u; ++k) {
+            const __m256 xv = _mm256_loadu_ps(x + i + k * 8u);
+            va[k] = _mm256_fmadd_ps(BF16_LOAD(a + i + k * 8u), xv, va[k]);
+            if (b) vb[k] = _mm256_fmadd_ps(BF16_LOAD(b + i + k * 8u), xv, vb[k]);
+        }
+    }
+#undef BF16_LOAD
+    float lanes[8];
+    _mm256_storeu_ps(lanes, _mm256_add_ps(_mm256_add_ps(va[0], va[1]), _mm256_add_ps(va[2], va[3])));
+    for (unsigned k = 0; k < 8u; ++k) sa += lanes[k];
+    _mm256_storeu_ps(lanes, _mm256_add_ps(_mm256_add_ps(vb[0], vb[1]), _mm256_add_ps(vb[2], vb[3])));
+    for (unsigned k = 0; k < 8u; ++k) sb += lanes[k];
+#endif
+    for (; i < n; ++i) {
+        sa += bf16_value(a[i]) * x[i];
+        if (b) sb += bf16_value(b[i]) * x[i];
+    }
+    *ra = sa;
+    if (b) *rb = sb;
+}

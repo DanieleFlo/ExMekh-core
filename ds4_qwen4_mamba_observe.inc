@@ -34,6 +34,7 @@ typedef struct {
     uint64_t hint_budget;
     double submitted, elapsed_ms;
     float reuse[Q4_REUSE_FLOATS];
+    float *cpu_scratch;
     float *prefix;
     char gpu_socket[sizeof(((struct sockaddr_un *)0)->sun_path)];
     bool ranked, classic, buffered_advice, valid, reuse_policy;
@@ -70,6 +71,7 @@ typedef struct {
     bool adaptive_stride;
     uint64_t history_epoch;
     float *reuse;
+    float *cpu_scratch;
     float *prefill_scores;
     float *prefix, *prefix_work;
     unsigned prefix_origin;
@@ -118,6 +120,7 @@ static void qwen4_mamba_free(qwen4_mamba_observer *mamba) {
     free(mamba->prefix);
     free(mamba->prefix_work);
     free(mamba->reuse);
+    free(mamba->cpu_scratch);
     free(mamba->prefill_scores);
     if (mamba->route_tap_layers || mamba->route_fallback_layers)
         fprintf(stderr, "ds4: Mamba routes reused=%" PRIu64 " fallback=%" PRIu64 " mismatches=%" PRIu64 "\n",
@@ -129,20 +132,26 @@ static void qwen4_mamba_free(qwen4_mamba_observer *mamba) {
     free(mamba);
 }
 
-static qwen4_mamba_observer *qwen4_mamba_open(const char *path) {
+static qwen4_mamba_observer *qwen4_mamba_open(const char *path, bool route_only) {
     const uint64_t route_bytes = (uint64_t)Q4_HINT_HISTORY * Q4_HINT_ROUTES * sizeof(int32_t);
     const uint64_t hidden_bytes = (uint64_t)Q4_HINT_EMBED * sizeof(float);
     const uint64_t weights_bytes = (uint64_t)MAMBA_FLOATS * sizeof(float);
-    const bool reuse = ds4_env_flag_enabled("DS4_QWEN4_MAMBA_REUSE", 0);
+    const bool cpu_reuse = route_only && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_CPU_REUSE", 0);
+    const bool reuse = cpu_reuse || ds4_env_flag_enabled("DS4_QWEN4_MAMBA_REUSE", 0);
     const bool tap = reuse && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_ROUTE_TAP", 1);
     const char *head = getenv("DS4_QWEN4_MAMBA_PREFILL_HORIZON");
     const unsigned horizon = !head ? 0u : !strcmp(head, "512") ? 512u :
         !strcmp(head, "1024") ? 1024u : 0u;
+    if (cpu_reuse && (horizon || ds4_env_flag_enabled("DS4_QWEN4_MAMBA_CLASSIC", 0))) {
+        fprintf(stderr, "ds4: Mamba CPU reuse requires route history without prefill heads or classic mode\n");
+        return NULL;
+    }
     const char *fixed = getenv("DS4_QWEN4_MTP_DEPTH");
     const int depth = fixed ? atoi(fixed) : 0;
     const q4_prefix_mode mode = depth == 2 || depth == 3 ? Q4_PREFIX_OFF :
         q4_prefix_parse(getenv("DS4_QWEN4_MTP_PREFIX"));
-    const uint64_t host_scratch = sizeof(qwen4_mamba_work) +
+    const size_t cpu_bytes = cpu_reuse ? sizeof(float) * DS4_QWEN4_MAMBA_REUSE_SCRATCH : 0;
+    const uint64_t host_scratch = sizeof(qwen4_mamba_work) + cpu_bytes +
         Q4_HINT_MAX_QUERIES * (uint64_t)Q4_HINT_LOGITS * sizeof(float) + route_bytes +
         (reuse ? sizeof(float) * Q4_REUSE_FLOATS : 0) + (tap ? route_bytes : 0) +
         (reuse && horizon ? sizeof(float) * Q4_PREFILL_FLOATS : 0);
@@ -199,13 +208,14 @@ static qwen4_mamba_observer *qwen4_mamba_open(const char *path) {
     }
     mamba->classic = (mamba->reuse_enabled || ds4_env_flag_enabled("DS4_QWEN4_MAMBA_TIERED", 0)) &&
         ds4_env_flag_enabled("DS4_QWEN4_MAMBA_CLASSIC", 0);
-    mamba->use_mtp_features = !mamba->classic &&
+    mamba->use_mtp_features = !route_only && !mamba->classic &&
         (!mamba->reuse_enabled || ds4_env_flag_enabled("DS4_QWEN4_MAMBA_MTP_FEATURES", 1));
     if (mamba->reuse_enabled) {
         const char *path = getenv("DS4_QWEN4_MAMBA_GPU_SOCKET");
         if (path && path[0] == '/' && strlen(path) < sizeof(mamba->gpu_socket))
             memcpy(mamba->gpu_socket, path, strlen(path) + 1);
         mamba->reuse = malloc(sizeof(float) * Q4_REUSE_FLOATS);
+        if (cpu_reuse) mamba->cpu_scratch = malloc(cpu_bytes);
         mamba->classic_prefill = !mamba->classic &&
             ds4_env_flag_enabled("DS4_QWEN4_MAMBA_CLASSIC_PREFILL", 0);
         mamba->prefill_horizon = (mamba->classic || mamba->classic_prefill) ? 0 : horizon;
@@ -218,7 +228,7 @@ static qwen4_mamba_observer *qwen4_mamba_open(const char *path) {
                 mamba->prefill_retention = Q4_PREFILL_RETAIN_COMBINED;
         }
         if (!mamba->reuse || (mamba->prefill_horizon && !mamba->prefill_scores) ||
-            (!mamba->classic && !mamba->gpu_socket[0])) {
+            (cpu_reuse ? !mamba->cpu_scratch : (!mamba->classic && !mamba->gpu_socket[0]))) {
             qwen4_mamba_free(mamba);
             return NULL;
         }
@@ -602,16 +612,26 @@ static void qwen4_mamba_predict(void *unused, unsigned worker, void *payload) {
     if (work->classic) {
         qwen4_mamba_score_classic(work);
         work->valid = true;
+    } else if (work->cpu_scratch) {
+        work->valid = ds4_qwen4_mamba_reuse(work->weights, MAMBA_FLOATS, &work->routes[0][0],
+                work->visible, work->cpu_scratch, work->reuse);
     } else {
         work->valid = work->reuse_policy ? qwen4_mamba_score_gpu(work) : qwen4_mamba_score_network(work);
     }
     work->elapsed_ms = (now_sec() - started) * 1000.0;
 }
 
+static const char *qwen4_mamba_policy(const qwen4_mamba_work *work) {
+    if (work->classic) return "classic";
+    if (work->cpu_scratch) return "mamba-cpu";
+    return work->reuse_policy ? "mamba-gpu" : "mamba";
+}
+
 static void qwen4_mamba_use(qwen4_mamba_observer *mamba, unsigned layer, bool asynchronous) {
     const qwen4_mamba_work *work = mamba->work;
     if (!work->valid) {
-        if (work->reuse_policy) fprintf(stderr, "ds4: Mamba GPU skipped=worker-unavailable pos=%u\n", work->start);
+        if (work->cpu_scratch) fprintf(stderr, "ds4: Mamba CPU skipped=invalid-forecast pos=%u\n", work->start);
+        else if (work->reuse_policy) fprintf(stderr, "ds4: Mamba GPU skipped=worker-unavailable pos=%u\n", work->start);
         return;
     }
     if (work->prefill_count) {
@@ -632,11 +652,11 @@ static void qwen4_mamba_use(qwen4_mamba_observer *mamba, unsigned layer, bool as
     }
     mamba->ranked = work->ranked;
     mamba->remaining_hint_bytes = work->buffered_advice ? work->hint_budget : 0;
-    memcpy(mamba->picks, work->picks, sizeof(mamba->picks));
+    if (!work->reuse_policy) memcpy(mamba->picks, work->picks, sizeof(mamba->picks));
     if (work->ranked) memcpy(mamba->ranks, work->ranks, sizeof(mamba->ranks));
     fprintf(stderr, "ds4: Mamba prefill start=%u rows=%u window=%u route_history=%u mtp_cycles=%u predict_ms=%.3f hint_bytes_cap=%" PRIu64 " policy=%s async=%u ready_layer=%u elapsed_ms=%.3f\n",
             work->start, work->chunk, work->window, work->route_rows, work->mtp_rows,
-            work->elapsed_ms, work->hint_budget, work->classic ? "classic" : work->reuse_policy ? "mamba-gpu" : "mamba", asynchronous,
+            work->elapsed_ms, work->hint_budget, qwen4_mamba_policy(work), asynchronous,
             layer, (now_sec()-work->submitted)*1000.0);
 }
 
@@ -689,6 +709,7 @@ static void qwen4_mamba_select(qwen4_mamba_observer *mamba, const ds4_model *mod
     qwen4_mamba_work *work = mamba->work;
     if (!work) return;
     work->weights = mamba->weights;
+    work->cpu_scratch = mamba->cpu_scratch;
     work->reuse_policy = mamba->reuse_enabled;
     memcpy(work->gpu_socket, mamba->gpu_socket, sizeof(work->gpu_socket));
     work->start = start;

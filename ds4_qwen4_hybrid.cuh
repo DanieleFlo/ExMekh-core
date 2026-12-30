@@ -5,7 +5,7 @@ struct hybrid_state {
     ds4_read_queue pool;
     ds4_read_task tasks[DS4_READ_QUEUE_WORKERS];
     unsigned workers, T, NS, E, F, gu_type, down_type, group_experts, list_cap;
-    uint64_t capacity;
+    uint64_t capacity, triplet_bytes;
     int *ids, *mask[3], *cpu_pairs;
     const char **pointers[3];
     float *x, *output, *raw_gu, *cpu_mid;
@@ -37,10 +37,37 @@ static uint64_t hybrid_gpu_hits, hybrid_cpu_pairs, hybrid_pcie_pairs, hybrid_win
 static uint64_t hybrid_cpu_h2d_bytes, hybrid_activation_d2h_bytes;
 static double hybrid_cpu_seconds;
 
+/* Decode has one or two misses per layer. Every worker takes a slice of the
+ * rows of each expert instead of leaving most workers idle. */
+static void hybrid_q8_rows(hybrid_state &h, unsigned stripe) {
+    const unsigned M = h.cpu_phase ? h.E : h.F;
+    const unsigned first_row = M * stripe / h.workers, last_row = M * (stripe + 1u) / h.workers;
+    for (unsigned group = 0; group + 1u < h.cpu_groups.size(); group++)
+        for (unsigned j = h.cpu_groups[group]; j < h.cpu_groups[group + 1u]; j += 4u) {
+            const unsigned rows = std::min(4u, h.cpu_groups[group + 1u] - j);
+            const unsigned first = (unsigned)h.cpu_pairs[j];
+            const float *inputs[4]; float *a[4], *b[4];
+            for (unsigned r = 0; r < rows; r++) {
+                const uint64_t row = j + r;
+                inputs[r] = h.cpu_phase ? h.cpu_mid + row * h.F :
+                    h.x + (uint64_t)((unsigned)h.cpu_pairs[row] / h.NS) * h.E;
+                a[r] = h.cpu_phase ? h.output + row * h.E : h.raw_gu + row * h.F;
+                b[r] = h.raw_gu + (h.capacity + row) * h.F;
+            }
+            if (h.cpu_phase) {
+                ds4_qwen4_cpu_q8_rows_run((const uint8_t *)h.cpu_down[first], inputs, rows, h.F, first_row, last_row, a);
+            } else {
+                ds4_qwen4_cpu_q8_rows_run((const uint8_t *)h.cpu_gate[first], inputs, rows, h.E, first_row, last_row, a);
+                ds4_qwen4_cpu_q8_rows_run((const uint8_t *)h.cpu_up[first], inputs, rows, h.E, first_row, last_row, b);
+            }
+        }
+}
+
 static void hybrid_worker(void *context, unsigned worker, void *payload) {
     hybrid_state &h = *(hybrid_state *)context;
     (void)worker;
     const unsigned stripe = (unsigned)(uintptr_t)payload;
+    if (h.gu_type == 8u) { hybrid_q8_rows(h, stripe); return; }
     for (unsigned group = stripe; group + 1u < h.cpu_groups.size(); group += h.workers) {
         for (unsigned j = h.cpu_groups[group]; j < h.cpu_groups[group + 1u]; j += 4u) {
             const unsigned rows = std::min(4u, h.cpu_groups[group + 1u] - j);
@@ -96,6 +123,7 @@ static void hybrid_reset(void) {
                 (unsigned long long)hybrid_windows, (unsigned long long)hybrid_gpu_hits,
                 (unsigned long long)hybrid_cpu_pairs, (unsigned long long)hybrid_pcie_pairs,
                 (unsigned long long)hybrid_cpu_h2d_bytes, (unsigned long long)hybrid_activation_d2h_bytes, hybrid_cpu_seconds * 1000);
+    promotion_stop();
     for (auto &state : hybrid_states) { hybrid_active = &state; hybrid_reset_state(); }
     hybrid_active = &hybrid_states[DS4_QWEN4_WORKLOAD_DECODE];
     hybrid_gpu_hits = hybrid_cpu_pairs = hybrid_pcie_pairs = hybrid_windows = 0;
@@ -123,19 +151,20 @@ static int hybrid_finish_prefill(void) {
     return 1;
 }
 
-static int hybrid_prepare(unsigned T, unsigned NS, unsigned NE, unsigned E, unsigned F) {
+static int hybrid_prepare(unsigned T, unsigned NS, unsigned NE, unsigned E, unsigned F, uint64_t triplet_bytes) {
     hybrid_active = &hybrid_states[tuning_phase(T)];
     const uint64_t pairs = (uint64_t)std::max(T, 8u) * NS;
     const bool compact_lists = ds4_env_flag_enabled("DS4_CUDA_QWEN4_COMPACT_LISTS", 0);
     float fraction = 1; unsigned workers = 4;
     const bool cpu_buffers = tuning_config(T, &fraction, &workers) > 0 && fraction < 1;
     if (hybrid.capacity >= pairs && (!cpu_buffers || hybrid.cpu_buffers) && hybrid.E == E && hybrid.F == F && hybrid.NS == NS &&
+        hybrid.triplet_bytes == triplet_bytes &&
         hybrid.uses.size() == NE && hybrid.workers == hybrid_worker_count(T) && hybrid.compact_lists == compact_lists) {
-        if (!hybrid.staging) hybrid.staging = ds4_gpu_tensor_alloc(2ull * hybrid.group_experts *
-            (2u * ds4_qwen4_cpu_row_bytes(16, E) * F + ds4_qwen4_cpu_row_bytes(10, F) * E));
+        if (!hybrid.staging) hybrid.staging = ds4_gpu_tensor_alloc(2ull * hybrid.group_experts * triplet_bytes);
         return hybrid.staging != NULL;
     }
     hybrid_reset_state();
+    hybrid.triplet_bytes = triplet_bytes;
     hybrid.NS = NS; hybrid.E = E; hybrid.F = F; hybrid.workers = hybrid_worker_count(T);
     hybrid.cpu_buffers = cpu_buffers;
     hybrid.compact_lists = compact_lists;
@@ -146,6 +175,8 @@ static int hybrid_prepare(unsigned T, unsigned NS, unsigned NE, unsigned E, unsi
     /* Large chunks amortize wide staging. Short prompts keep the smaller
      * group rather than withholding another 144 MiB from resident experts. */
     hybrid.group_experts = std::min(T >= 1024u ? 64u : 16u, NE);
+    /* Q8 triplets are 3.2 MiB and only overflow the CPU path under RAM pressure. */
+    if (triplet_bytes > (2u << 20)) hybrid.group_experts = std::min(hybrid.group_experts, 4u);
     if (!hybrid.workers) { fprintf(stderr, "ds4: invalid Qwen CPU worker count\n"); return 0; }
     const uint64_t pointers = std::max(pairs, (uint64_t)NE) * 3u;
     if (!cuda_ok(cudaMallocHost((void **)&hybrid.ids, pairs * sizeof(int)), "Qwen hybrid routing") ||
@@ -170,8 +201,7 @@ static int hybrid_prepare(unsigned T, unsigned NS, unsigned NE, unsigned E, unsi
         hybrid.d_raw_gu = ds4_gpu_tensor_alloc(2u * pairs * F * sizeof(float));
         hybrid.d_cpu_mid = ds4_gpu_tensor_alloc(pairs * F * sizeof(float));
     }
-    hybrid.staging = ds4_gpu_tensor_alloc(2ull * hybrid.group_experts *
-        (2u * ds4_qwen4_cpu_row_bytes(16, E) * F + ds4_qwen4_cpu_row_bytes(10, F) * E));
+    hybrid.staging = ds4_gpu_tensor_alloc(2ull * hybrid.group_experts * triplet_bytes);
     if (!hybrid.lists || !hybrid.counts || !hybrid.d_cpu_pairs ||
         (cpu_buffers && (!hybrid.d_output || !hybrid.d_raw_gu || !hybrid.d_cpu_mid)) || !hybrid.staging || !transfer_prepare()) goto fail;
     if (!cuda_ok(cudaStreamCreateWithFlags(&hybrid.copy_stream, cudaStreamNonBlocking), "Qwen hybrid copy stream")) goto fail;
@@ -280,7 +310,7 @@ extern "C" int ds4_gpu_qwen4_moe_hybrid_tensor(ds4_gpu_tensor *mid, ds4_gpu_tens
         uint64_t sgo, uint64_t suo, uint64_t sdo, unsigned st) {
     using namespace qwen4_cuda;
     if (!tiered_cache(map) || !ds4_env_flag_enabled("DS4_CUDA_QWEN4_HYBRID_MOE", 0) ||
-        gu_type != 16 || down_type != 10 || T > 8192) return -1;
+        !hybrid_supports(gu_type, down_type, T)) return -1;
     float fraction; unsigned workers;
     const int configured = tuning_config(T, &fraction, &workers);
     if (configured <= 0) return configured < 0 ? 0 : -1;
@@ -291,15 +321,17 @@ extern "C" int ds4_gpu_qwen4_moe_hybrid_tensor(ds4_gpu_tensor *mid, ds4_gpu_tens
         !tensor(x, (uint64_t)T * E * 4u) || !tensor(selected, (uint64_t)n * 4u) ||
         !tensor(mid, (uint64_t)T * NO * F * 4u) || !tensor(part, (uint64_t)T * NO * E * 4u) ||
         go > size || gb * NE > size - go || uo > size || gb * NE > size - uo ||
-        d > size || db * NE > size - d || !hybrid_prepare(T, NS, NE, E, F)) return 0;
+        d > size || db * NE > size - d || !hybrid_prepare(T, NS, NE, E, F, gb * 2u + db)) return 0;
     hybrid_state &h = hybrid; h.T = T; h.gu_type = gu_type; h.down_type = down_type; h.n_cpu = 0;
     transfer_workload_rows = T;
     h.row_kernels = row_kernels;
     const cudaStream_t stream = cuda_decode_stream();
     if (!cuda_ok(cudaMemcpyAsync(h.ids, selected->ptr, n * sizeof(int), cudaMemcpyDeviceToHost, stream), "Qwen hybrid selected IDs") ||
         !cuda_ok(cudaStreamSynchronize(stream), "Qwen hybrid router ready")) return 0;
+    expert_routes_capture((const int *)selected->ptr, T, NS, h.ids);
     profile_observe(go, T, NS, h.ids);
-    expert_cache_next_epoch();
+    const unsigned layer = expert_layers.layer_for_offset(go);
+    expert_cache_next_epoch(layer < DS4_QWEN4_REUSE_LAYERS ? layer : PROMOTION_ALL_LAYERS);
     expert_cache_observe(go, gb, NE, T, NS, h.ids); expert_cache_observe(uo, gb, NE, T, NS, h.ids);
     expert_cache_observe(d, db, NE, T, NS, h.ids);
     std::fill(h.uses.begin(), h.uses.end(), 0u); h.misses.clear();
@@ -358,8 +390,13 @@ extern "C" int ds4_gpu_qwen4_moe_hybrid_tensor(ds4_gpu_tensor *mid, ds4_gpu_tens
     std::sort(h.misses.begin(), h.misses.end(), [&](unsigned a, unsigned b) {
         return h.uses[a] != h.uses[b] ? h.uses[a] > h.uses[b] : a < b;
     });
-    if (T > 8u) hybrid_reads_begin(h, go, uo, d, gb, db);
-    hybrid_reads_scope reads(T > 8u);
+    /* A short batch usually finds its misses in RAM and needs no read queue. */
+    const bool cold = T > 8u || std::any_of(h.misses.begin(), h.misses.end(), [&](unsigned e) {
+        return !ram_slot_by_offset.count(go + e * gb) || !ram_slot_by_offset.count(uo + e * gb) ||
+               !ram_slot_by_offset.count(d + e * db);
+    });
+    if (cold) hybrid_reads_begin(h, go, uo, d, gb, db);
+    hybrid_reads_scope reads(cold);
     const unsigned pcie = (unsigned)floorf(fraction * h.misses.size() + 0.5f);
     h.cpu_groups.clear();
     for (unsigned j = pcie; j < h.misses.size(); j++) {
@@ -487,6 +524,13 @@ extern "C" int ds4_gpu_qwen4_moe_hybrid_tensor(ds4_gpu_tensor *mid, ds4_gpu_tens
                 (const float *)h.d_output->ptr, (const int *)h.d_cpu_pairs->ptr, h.n_cpu, NS, NO, E);
             ok = launched();
         }
+    }
+    /* This forward already has every contribution. A forecast may now replace
+     * a resident expert, and only later forwards of this layer depend on it. */
+    if (ok && layer < DS4_QWEN4_REUSE_LAYERS && expert_ram_is_pageable()) {
+        ok = promotion_advance(map, layer, copy);
+        if (ok && reuse_scores && !h.misses.empty() && promotion_prepare(gb * 2u + db))
+            ok = expert_reuse_apply(map, go, h.ids, n, NE, copy, NULL, NULL, true);
     }
     hybrid_cpu_pairs += h.n_cpu; hybrid_windows++;
     if (!ok) (void)cudaStreamSynchronize(copy);

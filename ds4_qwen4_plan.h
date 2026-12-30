@@ -370,14 +370,6 @@ static inline uint64_t ds4_qwen4_plan_staging_bytes(const ds4_qwen4_model_footpr
     return ds4_qwen4_plan_add_sat(decode_stage, prefill_stage);
 }
 
-/* Total workspace bytes for a single session (graph scratch + shared staging). */
-static inline uint64_t ds4_qwen4_plan_workspace_bytes(const ds4_qwen4_model_footprint *fp,
-        uint32_t ctx_cap, uint32_t prefill_cap, bool mtp_enabled) {
-    return ds4_qwen4_plan_add_sat(
-        ds4_qwen4_plan_graph_scratch_bytes(fp, ctx_cap, prefill_cap, mtp_enabled),
-        ds4_qwen4_plan_staging_bytes(fp));
-}
-
 static inline uint64_t ds4_qwen4_plan_mtp_scratch_bytes(const ds4_qwen4_model_footprint *fp,
         bool mtp_enabled) {
     if (!fp || !mtp_enabled) return 0;

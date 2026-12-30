@@ -13,4 +13,10 @@ int ds4_qwen4_mamba_score(const float *weights, size_t weight_count, const uint8
         const uint8_t *visible, const float *features, const uint8_t *depth,
         const unsigned *horizons, size_t queries, float *output);
 
+/* Route-only equivalent of Predictor.forward in qwen4_mamba_gpu_worker.py.
+ * The caller budgets the scratch buffer in floats. Output is [15][40][256]. */
+enum { DS4_QWEN4_MAMBA_REUSE_SCRATCH = 120 * 40 * 256 };
+int ds4_qwen4_mamba_reuse(const float *weights, size_t weight_count, const uint8_t *routes,
+        const uint8_t *visible, float *scratch, float *output);
+
 #endif

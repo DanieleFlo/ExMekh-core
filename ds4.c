@@ -3338,7 +3338,7 @@ static void model_open_with_ple(ds4_model *m, const char *path, const char *ple_
             enum { QWEN4_GGUF_MOSTLY_Q8_0 = 7 };
             uint32_t file_type = 0;
             if (!model_get_u32(m, "general.file_type", &file_type) || file_type != QWEN4_GGUF_MOSTLY_Q8_0)
-                ds4_die("Qwen4-35B-A3B requires the Unsloth Q8_0 GGUF");
+                ds4_die("Qwen4-35B-A3B requires Q8_0 routed experts (use Unsloth UD-Q8_K_XL)");
             model_validate_qwen4_storage(m);
             model_open_qwen4_35b_ple(m, path, ple_path);
             prefetch_cpu = false;
@@ -5271,6 +5271,9 @@ typedef struct {
     ds4_tensor *nextn_hc_head_norm;
     ds4_tensor *nextn_hc_head_down;
     ds4_tensor *nextn_hc_head_up;
+    /* Optional host copy of BF16 experts: gate, up and down planes, each with
+     * the routed experts followed by the shared expert. Owned here. */
+    uint16_t *host_experts;
 } ds4_layer_weights;
 
 typedef struct {
@@ -6126,11 +6129,11 @@ static void tensor_expect_qwen4_dense_layout(
 }
 
 static void tensor_expect_qwen4_expert_layout(
-        const ds4_tensor *t, uint64_t d0, uint64_t d1, uint64_t d2) {
+        const ds4_tensor *t, uint64_t d0, uint64_t d1, uint64_t d2, bool bf16_nextn) {
     if (!t) ds4_die("internal error: missing tensor while validating layout");
     if (!tensor_is_routed_expert_type(t->type) &&
         t->type != DS4_TENSOR_F16 && t->type != DS4_TENSOR_F32 &&
-        t->type != DS4_TENSOR_Q4_0) {
+        t->type != DS4_TENSOR_Q4_0 && !(bf16_nextn && t->type == DS4_TENSOR_BF16)) {
         fprintf(stderr, "ds4: routed expert tensor %.*s has unsupported type %u\n",
                 (int)t->name.len, t->name.ptr, t->type);
         exit(1);
@@ -6239,20 +6242,24 @@ static void weights_validate_qwen4_layout(
                                  2, DS4_N_PLE_CONV, hc_dim, 0);
         }
         tensor_expect_layout(l->ffn_gate_inp, DS4_TENSOR_F32, 2, DS4_N_EMBD, DS4_N_EXPERT, 0);
-        tensor_expect_qwen4_expert_layout(l->ffn_gate_exps, DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT);
-        tensor_expect_qwen4_expert_layout(l->ffn_up_exps,   DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT);
+        const bool bf16_nextn = ds4_model_is_qwen4_35b() && ds4_qwen4_layer_is_nextn(il) &&
+                               l->ffn_gate_exps->type == DS4_TENSOR_BF16;
+        tensor_expect_qwen4_expert_layout(l->ffn_gate_exps, DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT, bf16_nextn);
+        tensor_expect_qwen4_expert_layout(l->ffn_up_exps,   DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT, bf16_nextn);
         /* Q2_K down rows store 640 logical inputs in three 256-value blocks.
          * Activations remain 640 wide; only the weight row stride is padded. */
         const uint32_t down_width = l->ffn_down_exps->type == DS4_TENSOR_Q2_K ?
             (DS4_N_FF_EXP + 255u) / 256u * 256u : DS4_N_FF_EXP;
-        tensor_expect_qwen4_expert_layout(l->ffn_down_exps, down_width, DS4_N_EMBD, DS4_N_EXPERT);
+        tensor_expect_qwen4_expert_layout(l->ffn_down_exps, down_width, DS4_N_EMBD, DS4_N_EXPERT, bf16_nextn);
         if (l->ffn_gate_exps->type != l->ffn_up_exps->type) {
             fprintf(stderr, "ds4: routed gate/up experts use different quant types in layer %u\n", il);
             exit(1);
         }
         if (ds4_model_is_qwen4_35b()) {
-            if (l->ffn_gate_exps->type != DS4_TENSOR_Q8_0 || l->ffn_down_exps->type != DS4_TENSOR_Q8_0) {
-                fprintf(stderr, "ds4: layer %u requires Q8_0 routed expert tensors\n", il);
+            const uint32_t expected_type = bf16_nextn ? DS4_TENSOR_BF16 : DS4_TENSOR_Q8_0;
+            if (l->ffn_gate_exps->type != expected_type || l->ffn_down_exps->type != expected_type) {
+                fprintf(stderr, "ds4: layer %u requires %s routed expert tensors\n",
+                        il, tensor_type_name(expected_type));
                 exit(1);
             }
         }
@@ -10216,6 +10223,7 @@ static void dspark_weights_bind_optional(
 }
 
 static void weights_free(ds4_weights *w) {
+    for (uint32_t il = 0; il < DS4_MAX_LAYER; il++) free(w->layer[il].host_experts);
     memset(w, 0, sizeof(*w));
 }
 
@@ -59682,6 +59690,11 @@ static void qwen4_ple_submit(qwen4_ple_prefetch *p, const ds4_model *m,
 }
 #endif
 
+#if defined(__linux__) && !defined(DS4_NO_GPU) && !defined(DS4_ROCM_BUILD)
+#define QWEN4_HOST_EXPERTS 1
+#include "ds4_qwen4_cpu.h"
+#endif
+
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
 #include "ds4_qwen4_mamba.h"
 #include "ds4_qwen4_mamba_weights.h"
@@ -59815,7 +59828,14 @@ static bool qwen4_graph_expert_ok(const ds4_tensor *t) {
                   (t->dim[0] % 256u) == 0));
 }
 
-/* The Metal graph runs a subset of what the loader accepts. */
+static bool qwen4_graph_fused_hc_ok(const ds4_tensor *t) {
+    if (!t) return false;
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    if (t->type == DS4_TENSOR_BF16) return true;
+#endif
+    return t->type == DS4_TENSOR_F16 || t->type == DS4_TENSOR_F32 || t->type == DS4_TENSOR_Q8_0;
+}
+
 static bool qwen4_graph_weights_supported(const ds4_weights *w) {
     if (!qwen4_graph_dense_ok(w->token_embd) || !qwen4_graph_dense_ok(w->output) ||
         !qwen4_graph_dense_ok(w->output_hc_down) || !qwen4_graph_dense_ok(w->output_hc_up)) {
@@ -59832,8 +59852,7 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
         const ds4_layer_weights *l = &w->layer[DS4_N_LAYER - 1u];
         const bool head_ok = l->nextn_hc_head_down && l->nextn_hc_head_up &&
             qwen4_graph_dense_ok(l->nextn_hc_head_down) &&
-            (l->nextn_hc_head_up->type == DS4_TENSOR_F16 || l->nextn_hc_head_up->type == DS4_TENSOR_F32 ||
-             l->nextn_hc_head_up->type == DS4_TENSOR_Q8_0);
+            qwen4_graph_fused_hc_ok(l->nextn_hc_head_up);
         if (!qwen4_graph_dense_ok(l->nextn_eh_proj) || !head_ok) {
             fprintf(stderr, "ds4: Qwen3.8 GPU graph: unsupported nextn weight types\n");
             return false;
@@ -59843,9 +59862,8 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
         const ds4_layer_weights *l = &w->layer[il];
         const ds4_tensor *hc[4] = { l->hc_attn_up, &l->hc_attn_inject, l->hc_ffn_up, &l->hc_ffn_inject };
         for (int i = 0; i < 4; i++) {
-            if (!hc[i] || (hc[i]->type != DS4_TENSOR_F16 && hc[i]->type != DS4_TENSOR_F32 &&
-                           hc[i]->type != DS4_TENSOR_Q8_0)) {
-                fprintf(stderr, "ds4: Qwen3.8 GPU graph needs F16/F32/Q8_0 hc up/inject weights (layer %u)\n", il);
+            if (!qwen4_graph_fused_hc_ok(hc[i])) {
+                fprintf(stderr, "ds4: Qwen GPU graph: unsupported HC up/inject weight type (layer %u)\n", il);
                 return false;
             }
         }
@@ -60042,10 +60060,23 @@ static ds4_gpu_tensor *qwen4_graph_alloc_f32(uint64_t n) {
 }
 
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+/* Use the same layer set for placement, staging and expert cache layouts. */
+static uint32_t qwen4_cuda_active_layers(bool mtp) {
+    return !mtp && ds4_model_is_qwen4_35b() ? DS4_N_LAYER - DS4_N_NEXTN_PREDICT : DS4_N_LAYER;
+}
+
+/* Layers whose routed experts compete for the GPU cache. A drafter hosted on
+ * the CPU keeps its dense tensors on the GPU but takes no expert slots. */
+static uint32_t qwen4_cuda_expert_layers(const ds4_weights *w, uint32_t active_layers) {
+    while (active_layers && w->layer[active_layers - 1u].host_experts) active_layers--;
+    return active_layers;
+}
+
 /* Single authoritative classification of Qwen4 non-routed fixed GPU weights
  * (excluding CPU embeddings, disk-only Engram n-grams, and routed experts).
  * Both the placement planner and cache preparation use this exact walk. */
 static void qwen4_collect_dense_ranges(const ds4_model *model, const ds4_weights *w,
+                                       uint32_t active_layers,
                                        uint64_t *offsets, uint64_t *sizes,
                                        uint32_t *out_count, uint64_t *out_total_bytes) {
     uint32_t count = 0;
@@ -60053,8 +60084,10 @@ static void qwen4_collect_dense_ranges(const ds4_model *model, const ds4_weights
     for (uint64_t i = 0; i < model->n_tensors; i++) {
         const ds4_tensor *t = &model->tensors[i];
         if (!t->bytes || t == model->ngram_tensor || t == w->token_embd) continue;
+        if (active_layers < DS4_N_LAYER && qwen4_35b_weight_class(model, t) == QWEN4_WEIGHT_MTP)
+            continue;
         bool separate = false;
-        for (uint32_t il = 0; il < DS4_N_LAYER && !separate; il++) {
+        for (uint32_t il = 0; il < active_layers && !separate; il++) {
             const ds4_layer_weights *l = &w->layer[il];
             separate = t == l->ffn_gate_exps || t == l->ffn_up_exps || t == l->ffn_down_exps ||
                        t == l->lin_qkv_gate || t == l->lin_beta_alpha ||
@@ -60068,7 +60101,7 @@ static void qwen4_collect_dense_ranges(const ds4_model *model, const ds4_weights
         count++;
         total += t->bytes;
     }
-    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+    for (uint32_t il = 0; il < active_layers; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         const ds4_tensor *ranges[] = {
             l->lin_qkv_gate ? &l->lin_qkv : NULL, l->lin_qkv_gate ? &l->lin_gate : NULL,
@@ -60108,7 +60141,7 @@ static bool qwen4_cuda_kv_resident_rows(uint32_t min_rows, uint32_t *out_rows) {
 }
 
 static void qwen4_build_model_footprint(const ds4_model *model, const ds4_weights *w,
-                                        ds4_qwen4_model_footprint *fp) {
+                                        uint32_t active_layers, ds4_qwen4_model_footprint *fp) {
     memset(fp, 0, sizeof(*fp));
     const uint32_t n_mtp = DS4_N_NEXTN_PREDICT;
     const uint32_t n_trunk = DS4_N_LAYER > n_mtp ? DS4_N_LAYER - n_mtp : DS4_N_LAYER;
@@ -60140,18 +60173,20 @@ static void qwen4_build_model_footprint(const ds4_model *model, const ds4_weight
     fp->engram_bytes = model->ngram_tensor ? model->ngram_tensor->bytes : 0;
 
     uint64_t expert_min = UINT64_MAX, expert_max = 0;
+    const uint32_t expert_layers = qwen4_cuda_expert_layers(w, active_layers);
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         const uint64_t routed = l->ffn_gate_exps->bytes + l->ffn_up_exps->bytes + l->ffn_down_exps->bytes;
         if (il < n_trunk) fp->routed_total_bytes += routed;
-        else fp->mtp_routed_bytes += routed;
+        else if (!l->host_experts) fp->mtp_routed_bytes += routed;
+        if (il >= expert_layers) continue;
         const uint64_t expert = routed / DS4_N_EXPERT;
         if (expert < expert_min) expert_min = expert;
         if (expert > expert_max) expert_max = expert;
     }
     fp->expert_min_bytes = expert_min == UINT64_MAX ? 0 : expert_min;
     fp->expert_max_bytes = expert_max;
-    qwen4_collect_dense_ranges(model, w, NULL, NULL, NULL, &fp->dense_fixed_bytes);
+    qwen4_collect_dense_ranges(model, w, active_layers, NULL, NULL, NULL, &fp->dense_fixed_bytes);
 }
 
 static bool qwen4_cuda_plan_needed(const ds4_engine *e) {
@@ -60174,15 +60209,14 @@ static bool qwen4_cuda_plan_admit(ds4_engine *e, uint32_t ctx_cap, uint32_t cap_
         return true;
     }
 
-    ds4_qwen4_model_footprint fp;
-    qwen4_build_model_footprint(&e->model, &e->weights, &fp);
-
     ds4_qwen4_plan_request req;
     memset(&req, 0, sizeof(req));
     req.ctx_cap = ctx_cap;
     req.prefill_cap = cap_tokens;
     req.sessions = sessions;
     req.mtp_enabled = e->glm_mtp && DS4_N_NEXTN_PREDICT != 0;
+    ds4_qwen4_model_footprint fp;
+    qwen4_build_model_footprint(&e->model, &e->weights, qwen4_cuda_active_layers(req.mtp_enabled), &fp);
     req.share_workspace = false; /* CUDA Qwen4 sessions currently allocate private graph scratch. */
 
     char opt_err[256] = {0};
@@ -60243,41 +60277,33 @@ static bool qwen4_cuda_plan_admit(ds4_engine *e, uint32_t ctx_cap, uint32_t cap_
 
 static bool qwen4_prepare_cuda_weights(const ds4_model *model, const ds4_weights *w,
                                        uint32_t ctx_cap, uint32_t cap_tokens, bool mtp) {
-    /* Count the original GGUF bytes, rather than guessing a dense quota.
-     * Embeddings are gathered on the CPU; n-grams stay on disk. Keep the
-     * embedded MTP dense weights reserved even before their first use. */
-    uint64_t expert_min = UINT64_MAX, expert_max = 0;
-    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        const ds4_layer_weights *l = &w->layer[il];
-        const uint64_t routed = l->ffn_gate_exps->bytes + l->ffn_up_exps->bytes + l->ffn_down_exps->bytes;
-        const uint64_t expert = routed / DS4_N_EXPERT;
-        if (expert < expert_min) expert_min = expert;
-        if (expert > expert_max) expert_max = expert;
-    }
+    const uint32_t active_layers = qwen4_cuda_active_layers(mtp);
+    ds4_qwen4_model_footprint fp;
+    qwen4_build_model_footprint(model, w, active_layers, &fp);
     const size_t max_ranges = model->n_tensors + 8u * DS4_N_LAYER;
     uint64_t *offsets = xmalloc(max_ranges * sizeof(*offsets));
     uint64_t *sizes = xmalloc(max_ranges * sizeof(*sizes));
     uint32_t count = 0;
-    qwen4_collect_dense_ranges(model, w, offsets, sizes, &count, NULL);
+    qwen4_collect_dense_ranges(model, w, active_layers, offsets, sizes, &count, NULL);
     /* Make every fixed weight resident before experts compete for VRAM.
      * Lazy BLAS/staging workspaces can otherwise spend the spare memory
      * while the final dense projections are still waiting to be loaded. */
     const int ready = ds4_gpu_qwen4_cache_prepare(ctx_cap, cap_tokens,
-            model->map, model->size, offsets, sizes, count, expert_min, expert_max);
+            model->map, model->size, offsets, sizes, count, fp.expert_min_bytes, fp.expert_max_bytes);
     free(offsets); free(sizes);
     if (!ready) return false;
-    uint32_t active_layers = DS4_N_LAYER;
-    if (!mtp && ds4_model_is_qwen4_35b()) active_layers -= DS4_N_NEXTN_PREDICT;
     ds4_gpu_qwen4_expert_layout layouts[DS4_MAX_LAYER] = {{0}};
-    for (uint32_t il = 0; il < active_layers; il++) {
+    const uint32_t expert_layers = qwen4_cuda_expert_layers(w, active_layers);
+    for (uint32_t il = 0; il < expert_layers; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         layouts[il] = (ds4_gpu_qwen4_expert_layout){l->ffn_gate_exps->abs_offset,
             l->ffn_up_exps->abs_offset, l->ffn_down_exps->abs_offset,
             l->ffn_gate_exps->type, l->ffn_down_exps->type,
             DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_FF_EXP};
     }
-    return ds4_gpu_qwen4_runtime_prepare(model->map, model->size, layouts, active_layers,
-                                          cap_tokens, mtp ? DS4_N_NEXTN_PREDICT : 0u) != 0;
+    return ds4_gpu_qwen4_runtime_prepare(model->map, model->size, layouts, expert_layers,
+                                          cap_tokens, mtp && expert_layers == active_layers ?
+                                          DS4_N_NEXTN_PREDICT : 0u) != 0;
 }
 #endif
 
@@ -61162,6 +61188,10 @@ static bool qwen4_graph_router(ds4_qwen4_gpu_graph *g, const ds4_model *m,
             DS4_N_EMBD, g->sh_gate_logit, T, DS4_N_EXPERT, DS4_N_EXPERT_USED);
 }
 
+#ifdef QWEN4_HOST_EXPERTS
+#include "ds4_qwen4_host_experts.inc"
+#endif
+
 static bool qwen4_graph_moe_routed(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                   const ds4_layer_weights *l, uint32_t T, bool router_ready) {
     const bool profile = T > 8u && getenv("DS4_QWEN4_MOE_PROFILE") != NULL;
@@ -61169,6 +61199,9 @@ static bool qwen4_graph_moe_routed(ds4_qwen4_gpu_graph *g, const ds4_model *m,
     if (!qwen4_moe_profile_boundary(profile, &last, &elapsed[0])) return false;
     bool ok = (router_ready || qwen4_graph_router(g, m, l, T)) &&
               qwen4_moe_profile_boundary(profile, &last, &elapsed[0]);
+#ifdef QWEN4_HOST_EXPERTS
+    if (l->host_experts) return ok && qwen4_graph_host_moe(g, l, T);
+#endif
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     if (ok && ds4_env_flag_enabled("DS4_CUDA_QWEN4_HYBRID_MOE", 0)) {
         const int hybrid = ds4_gpu_qwen4_moe_hybrid_tensor(g->mid, g->part, g->mixed, g->selected,
@@ -63712,6 +63745,7 @@ struct ds4_session {
     bool qwen4_depth3_engaged;
     double qwen4_cost_ms[2], qwen4_cost_commits[2];
     unsigned qwen4_cost_samples[2], qwen4_cost_probe_end;
+    bool qwen4_mamba_unavailable;
     bool glm_mtp_rollback_valid;
     uint32_t glm_mtp_rollback_pos;
     uint32_t glm_mtp_rollback_dense_len;
@@ -76798,7 +76832,6 @@ static int ds4_engine_open_internal(ds4_engine **out,
         e->glm_mtp = true;
         e->glm_mtp_timing = true;
         e->dspark_exact_sampling = true;
-        fprintf(stderr, "ds4: experimental Qwen4-35B Q8 embedded NextN active\n");
     }
     const char *mtp_path = opt->mtp_path;
     if (opt->mtp_auto && DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN35) {
@@ -77078,6 +77111,18 @@ static int ds4_engine_open_internal(ds4_engine **out,
                  load_layer_end,
                  load_output,
                  load_output_optional);
+    if (e->qwen4_35b_mtp_experimental) {
+        /* The tiled expert path excludes BF16, so the drafter uses the row
+         * kernels or, when the host has room, the CPU. */
+        ds4_layer_weights *nextn = &e->weights.layer[DS4_N_LAYER - 1u];
+        const bool bf16 = nextn->ffn_gate_exps->type == DS4_TENSOR_BF16;
+        fprintf(stderr, "ds4: experimental Qwen4-35B %s embedded NextN active\n", bf16 ? "BF16" : "Q8");
+#ifdef QWEN4_HOST_EXPERTS
+        if (bf16 && !opt->inspect_only && e->backend == DS4_BACKEND_CUDA && qwen4_cuda_tiered_enabled() &&
+            ds4_env_flag_enabled("DS4_QWEN4_MTP_CPU_EXPERTS", 1))
+            (void)qwen4_host_experts_load(&e->model, nextn);
+#endif
+    }
     if (DS4_MODEL_VARIANT == DS4_VARIANT_QWEN38_27B &&
         !opt->inspect_only &&
         !qwen38_cuda_quant_kernels_ready(&e->model)) {
@@ -82643,6 +82688,17 @@ int ds4_session_sync_multimodal(
     return rc;
 }
 
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+/* The native predictor reads committed routes only, so it serves both plain
+ * decode and accepted MTP rows. The GPU worker needs an explicit option to
+ * run without the MTP features. */
+static bool qwen4_mamba_route_only(const ds4_engine *e) {
+    if (!ds4_model_is_qwen4_35b()) return false;
+    if (ds4_env_flag_enabled("DS4_QWEN4_MAMBA_CPU_REUSE", 0)) return true;
+    return !e->glm_mtp && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_ROUTE_ONLY", 0);
+}
+#endif
+
 static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen) {
     if (!ds4_session_prepare_execution(s, err, errlen)) return 1;
     if (!s || !prompt) {
@@ -82709,8 +82765,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             }
         }
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
-        const bool mamba_route_only = ds4_model_is_qwen4_35b() && !e->glm_mtp &&
-            ds4_env_flag_enabled("DS4_QWEN4_MAMBA_ROUTE_ONLY", 0);
+        const bool mamba_route_only = qwen4_mamba_route_only(e);
         const char *mamba_pack = e->qwen4_35b_mtp_experimental || mamba_route_only
             ? getenv("DS4_QWEN4_MAMBA_PACK") : NULL;
         const bool mamba_prefetch = getenv("DS4_CUDA_NO_DIRECT_IO") &&
@@ -82722,11 +82777,12 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             s->qwen4_graph.mamba = NULL;
         }
         if (mamba_streamed && start < prompt->len && !s->sync_image_count &&
-            !s->qwen4_graph.mamba) {
-            s->qwen4_graph.mamba = qwen4_mamba_open(mamba_pack);
+            !s->qwen4_graph.mamba && !s->qwen4_mamba_unavailable) {
+            s->qwen4_graph.mamba = qwen4_mamba_open(mamba_pack, mamba_route_only);
             if (!s->qwen4_graph.mamba) {
-                snprintf(err, errlen, "experimental Qwen4 Mamba pack could not be loaded");
-                return 1;
+                /* The forecast only orders transfers. Generation does not need it. */
+                s->qwen4_mamba_unavailable = true;
+                fprintf(stderr, "ds4: Qwen4 Mamba pack could not be loaded; continuing without expert forecasts\n");
             }
         }
         qwen4_mamba_observer *mamba = s->sync_image_count ? NULL : s->qwen4_graph.mamba;

@@ -96,6 +96,21 @@ static void ring_ahead_reset(void) {
 }
 } // namespace qwen4_cuda
 
+namespace qwen4_cuda {
+static int tuning_config(unsigned T, float *fraction, unsigned *workers);
+/* IQ2_XXS + Q2_K experts at any batch, Q8_0 experts for decode rows only. */
+static bool hybrid_supports(unsigned gu_type, unsigned down_type, unsigned T) {
+    return (gu_type == 16u && down_type == 10u && T <= 8192u) ||
+           (gu_type == 8u && down_type == 8u && T <= 8u);
+}
+/* The CPU/GPU scheduler places this batch, so the ring must not load it too. */
+static bool hybrid_serves(unsigned gu_type, unsigned down_type, unsigned T) {
+    float fraction; unsigned workers;
+    return ds4_env_flag_enabled("DS4_CUDA_QWEN4_HYBRID_MOE", 0) &&
+           hybrid_supports(gu_type, down_type, T) && tuning_config(T, &fraction, &workers) > 0;
+}
+}
+
 extern "C" int ds4_gpu_qwen4_moe_prefill_ahead(const void *map, uint64_t size,
         uint64_t go, uint64_t uo, uint64_t doff, uint32_t gu_type, uint32_t down_type,
         uint32_t NE, uint32_t T, uint32_t E, uint32_t F) {
@@ -103,8 +118,7 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ahead(const void *map, uint64_t size,
     if (!ring_ahead_clear()) return 0;
     if (!ds4_env_flag_enabled("DS4_CUDA_QWEN4_PREFILL_AHEAD", 0) ||
         !ring_enabled(map) ||
-        (ds4_env_flag_enabled("DS4_CUDA_QWEN4_HYBRID_MOE", 0) &&
-         ds4_env_flag_enabled("DS4_CUDA_QWEN4_HYBRID_PREFILL", 1))) return 1;
+        hybrid_serves(gu_type, down_type, T)) return 1;
     unsigned minimum = 1024u;
     const char *env = getenv("DS4_CUDA_QWEN4_PREFILL_AHEAD_MIN");
     if (env && *env) {
@@ -183,8 +197,7 @@ extern "C" int ds4_gpu_qwen4_moe_prefill_ranked(const void *map, uint64_t size,
     if (!ring_ahead_clear()) return 0;
     if (!ring_enabled(map) || NE != DS4_QWEN4_REUSE_EXPERTS || T <= 8u || !ranks ||
         rank_count < DS4_QWEN4_MAMBA_TOP || rank_count > NE ||
-        (ds4_env_flag_enabled("DS4_CUDA_QWEN4_HYBRID_MOE", 0) &&
-         ds4_env_flag_enabled("DS4_CUDA_QWEN4_HYBRID_PREFILL", 1))) return 1;
+        hybrid_serves(gu_type, down_type, T)) return 1;
     const uint64_t gb = expert_row_bytes(gu_type, E)*F, db = expert_row_bytes(down_type, F)*E;
     const uint64_t offsets[] = {go, uo, down}, bytes[] = {gb, gb, db};
     for (unsigned w = 0; w < 3; ++w)
