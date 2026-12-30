@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="logo.svg" alt="DwarfStar (DS4) logo, retained from upstream" width="160">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="logo-exmekh-dark.png">
+    <img src="logo-exmekh.png" alt="ExMekh logo: a monolith raised by two wooden cranes" width="480">
+  </picture>
 </p>
 
 # ExMekh Core
