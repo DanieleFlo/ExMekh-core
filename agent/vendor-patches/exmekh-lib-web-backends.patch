@@ -1,0 +1,87 @@
+diff --git a/src/exmekh_lib/config/tool_errors.py b/src/exmekh_lib/config/tool_errors.py
+index e71f632..0741efe 100644
+--- a/src/exmekh_lib/config/tool_errors.py
++++ b/src/exmekh_lib/config/tool_errors.py
+@@ -82,7 +82,12 @@ ERROR_HINTS: Mapping[str, str] = MappingProxyType(
+         "redirect_limit_exceeded": "Choose a direct public destination URL; do not repeat the redirect loop.",
+         "browser_unavailable": "Follow the reported browser installation instruction in this environment before retrying.",
+         "browser_cleanup_failed": "Check browser resources and current page state before retrying; page actions may have completed even though cleanup failed.",
+-        "search_failed": "Try another public source or retry later after checking provider availability; do not claim that no matching information exists.",
++        "search_failed": (
++            "The search failed. No results were verified. Never invent titles, URLs or screenshots. "
++            f"Do not call {DEFAULT_CAPABILITIES.generate_image} as a substitute for search. "
++            "If the user requested a single attempt, report the failure and stop searching. "
++            "Otherwise try another public source or retry later. The information may still exist."
++        ),
+         "crawl_failed": "Check the URL and reported browser cause, or choose another source. If actions were requested, verify page state before repeating them.",
+         "crawl_timeout": "Check the URL or increase timeout_seconds within its allowed range. If actions were requested, inspect current page state before repeating them; some may have completed.",
+         "invalid_actions": "Correct the indexed action and its required fields before submitting the sequence again.",
+diff --git a/src/exmekh_lib/config/web.py b/src/exmekh_lib/config/web.py
+index cda49e0..9dddb50 100644
+--- a/src/exmekh_lib/config/web.py
++++ b/src/exmekh_lib/config/web.py
+@@ -15,7 +15,7 @@ class WebNavigationSettings:
+     default_search_results: int = 5
+     max_search_results: int = 10
+     search_candidate_limit: int = 50
+-    search_backends: str = "duckduckgo,yahoo,bing,brave,mojeek,startpage,wikipedia"
++    search_backends: str = "duckduckgo,yahoo,brave,mojeek,startpage,wikipedia"
+     max_main_frame_navigations: int = 5
+     max_markdown_chars: int = 24_000
+     cache_ttl_seconds: int = 900
+diff --git a/tests/core/web_navigation/test_search_extended.py b/tests/core/web_navigation/test_search_extended.py
+index 4f0db50..d9e6dc8 100644
+--- a/tests/core/web_navigation/test_search_extended.py
++++ b/tests/core/web_navigation/test_search_extended.py
+@@ -3,9 +3,19 @@
+ from types import SimpleNamespace
+ 
+ import pytest
++from ddgs.engines import ENGINES
+ 
+ from exmekh_lib.core.web_navigation import search
+ from exmekh_lib.core.web_navigation.errors import WebNavigationError
++from exmekh_lib.core.web_navigation.tool_output import navigation_error
++
++
++def test_text_search_does_not_trigger_ddgs_automatic_fallback() -> None:
++    # DDGS silently switches an unknown backend to a second, automatic search.
++    configured = search.SEARCH_BACKENDS.split(",")
++    assert configured
++    assert not set(configured).difference(ENGINES["text"])
++    assert len(configured) == len(set(configured))
+ 
+ 
+ @pytest.mark.parametrize(
+@@ -124,6 +134,11 @@ def test_provider_failure_becomes_stable_search_error(
+         search._retrieve_candidates("topic", timeout_seconds=1)
+     assert failure.value.kind == "search_failed"
+     assert isinstance(failure.value.__cause__, TimeoutError)
++    result = navigation_error(failure.value)
++    assert result["ok"] is False
++    assert result["error_code"] == "search_failed"
++    assert "generate-image" in str(result["hint"])
++    assert "URLs" in str(result["hint"])
+ 
+ 
+ def test_candidates_interleave_providers_in_configured_order(
+@@ -168,7 +183,7 @@ def test_search_discards_unsafe_or_unusable_links(url: str) -> None:
+ 
+ def test_search_ignores_nonobject_candidates_and_stops_at_limit() -> None:
+     assert search._normalize_result("not a provider result") is None
+-    candidates = [
++    candidates: list[dict[str, object]] = [
+         {"title": "A", "url": "https://example.org/a"},
+         {"title": "B", "url": "https://example.org/b"},
+     ]
+@@ -176,7 +191,9 @@ def test_search_ignores_nonobject_candidates_and_stops_at_limit() -> None:
+ 
+ 
+ def test_search_payload_includes_visual_candidate_provenance() -> None:
+-    candidates = [{"title": "A", "url": "https://example.org/a", "snippet": "a"}]
++    candidates: list[dict[str, object]] = [
++        {"title": "A", "url": "https://example.org/a", "snippet": "a"}
++    ]
+     payload = search._build_search_payload(
+         query="topic",
+         candidates=candidates,

@@ -1,6 +1,28 @@
 # ExMekh Lib patches in the bundled wheel
 
-The current wheel is built from ExMekh Lib revision
+## 2026-12-30 · Search backends
+
+The [web backend patch](exmekh-lib-web-backends.patch) removes Bing from
+the default text search list. DDGS 9.16.0 treats an unrecognized backend as
+an automatic search, duplicating requests to other engines. The regression
+test checks the configured list against the installed text engine registry.
+The `search_failed` hint also tells the model to report a failed single attempt
+and to avoid inventing links or generating an image to stand in for results.
+
+The patch is the [SDK fix merged into main](https://github.com/DanieleFlo/ExMekh-lib/commit/82566d1cc8ed0191326576e43ce043b02a93379f)
+relative to SDK revision `7c780c30ef3e53b07322c7fc15ca6e0239da0af5`.
+The bundled wheel at DS4 revision `1c7ad9a5437ce05654fd9669af2bb971af669c9f`
+already includes [other Agent changes](../../docs/diagnostics/clean-code-review-20261219.md).
+To preserve those changes, the update replaces only `exmekh_lib/config/web.py`,
+`exmekh_lib/config/tool_errors.py` and their checksums and lengths in `RECORD`,
+keeping the original ZIP entry metadata.
+All 304 recorded hashes and sizes were verified. The wheel SHA-256 changed from
+`767eabe2d708be1901e85149f76b33288bb42eb75d88ac6b69eb2db46e5e4953` to
+`923929ab3c626b84f659184ab4635bedac2fe9d5a089a0471d4309f6fa3ff4df`.
+
+## Earlier builds
+
+The December 11 wheel was built from ExMekh Lib revision
 `36f462d4b954e3f376549a50f8f5c80f150e74f0` plus
 [`exmekh-lib-agent-overlay-36f462d.patch`](exmekh-lib-agent-overlay-36f462d.patch),
 [`exmekh-lib-readable-text.patch`](exmekh-lib-readable-text.patch),
@@ -12,7 +34,7 @@ The SDK revision provides deep-skill restoration. The overlay records the
 Agent's replay, compaction, tool-result and usage behavior. The wheel contains
 353 entries under `exmekh_lib/`.
 
-The wheel SHA-256 recorded in `agent/uv.lock` is
+The wheel SHA-256 recorded in `agent/uv.lock` at that time was
 `1a661107e462fb3d0d019bfc83e9791b6a4e6be34fc68ad95fd5050570529da5`.
 From the repository root, prepare a clean `exmekh_lib/` checkout at the pinned
 revision, apply the patches, and build with the pinned backend.
