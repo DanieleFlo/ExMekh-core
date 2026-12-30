@@ -3,6 +3,65 @@
 .chat-page-layout { width: 100%; min-width: 0; flex-wrap: nowrap; overflow: hidden; }
 .chat-page-layout > .nicegui-column { min-width: 0; }
 .chat-composer { flex-shrink: 0; }
+.chat-composer-controls {
+    flex-wrap: nowrap;
+    max-height: min(65dvh, calc(100dvh - var(--app-header-height) - 7rem));
+    overflow-y: auto;
+}
+.chat-composer-controls .exmekh-chat-input-box,
+.chat-composer-controls .exmekh-approval-box { flex-shrink: 0; }
+.chat-input-textarea { min-width: 0; }
+.chat-input-textarea textarea.q-field__native { overflow-y: auto !important; }
+@supports (field-sizing: content) {
+    /* Reflow existing drafts on rotation even when Quasar has set a fixed height. */
+    .chat-input-textarea textarea.q-field__native:not(:placeholder-shown) {
+        field-sizing: content;
+        height: auto !important;
+    }
+}
+.exmekh-attachments-bar {
+    min-height: 3.5rem;
+    max-height: min(28dvh, 18rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    align-content: flex-start;
+}
+.chat-composer-controls .exmekh-queue-box {
+    flex-wrap: nowrap;
+    min-height: min(4.5rem, 18dvh);
+    overflow-y: auto;
+}
+.chat-composer-controls .exmekh-approval-command { max-height: min(12dvh, 8rem); }
+@media (max-height: 650px) {
+    .chat-input-textarea .q-field__native {
+        padding-block: 2px !important;
+        max-height: 64px !important;
+    }
+    .chat-composer-controls:has(.exmekh-approval-box:not(.hidden)) .input-progress-container,
+    .exmekh-approval-caption { display: none; }
+}
+@media (min-width: 560px) and (max-height: 540px) {
+    /* A pending command and its decision buttons must fit next to the input. */
+    .chat-composer-controls:has(.exmekh-approval-box:not(.hidden)) {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        grid-template-rows: minmax(0, auto) auto;
+        max-height: calc(100dvh - var(--app-header-height) - 5rem);
+        align-items: stretch;
+    }
+    .chat-composer-controls .exmekh-approval-box {
+        grid-area: 2 / 1;
+        margin-bottom: 0;
+        border-radius: 12px;
+        border-bottom-width: 1px;
+    }
+    .chat-composer-controls .exmekh-chat-input-box { grid-area: 2 / 2; }
+    .chat-composer-controls .exmekh-queue-box,
+    .chat-composer-controls .exmekh-attachments-bar { min-height: 0; }
+    .exmekh-chat-input-box { padding: 5px !important; }
+    .chat-input-textarea { padding: 0; }
+    .input-bar-context-info { min-width: 0; flex: 1; font-size: 10px; gap: 4px; }
+}
 .chat-scroll-container, .graph-view-container, .raw-history-container { min-width: 0; }
 .chat-message-row, .msg-assistant { min-width: 0; max-width: 100%; }
 .raw-history-toolbar { flex-wrap: wrap; gap: 10px; }
@@ -24,7 +83,7 @@
     .chat-scroll-container { padding: 12px 8px; gap: 16px; }
     .msg-user { padding: 10px 12px; }
     .chat-composer { width: calc(100% - 12px); }
-    .chat-input-textarea { min-width: 0; padding: 2px 4px; }
+    .chat-input-textarea { padding: 2px 4px; }
     .exmekh-chat-input-box { padding: 8px !important; }
     .input-bar-context-info { min-width: 0; flex: 1; font-size: 10px; gap: 4px; }
     .input-bar-model-name { flex: 1 1 100%; max-width: 100% !important; }
@@ -44,6 +103,10 @@
     .graph-node { min-width: 32px !important; min-height: 32px !important; }
     .q-dialog__inner:not(.q-dialog__inner--maximized) > .q-card { max-width: calc(100vw - 24px) !important; max-height: 92dvh; overflow-y: auto; }
     .user-copy-btn, .user-edit-btn { opacity: 1 !important; pointer-events: auto !important; }
+}
+@media (max-width: 355px) {
+    .lm-header > .nicegui-row > .q-icon,
+    .lm-header .header-subtitle { display: none; }
 }
 @media (hover: none) {
     .user-copy-btn, .user-edit-btn { opacity: 1 !important; pointer-events: auto !important; }

@@ -6,7 +6,7 @@
   "build.classes.text_zinc_400_hover_text_zinc_200": "text-zinc-400 hover:text-zinc-200",
   "build.classes.gap_0": "gap-0",
   "build.classes.font_bold_text_base_tracking_wider_text_zinc_": "font-bold text-base tracking-wider text-zinc-100",
-  "build.classes.text_10px_text_zinc_400_font_mono": "text-[10px] text-zinc-400 font-mono",
+  "build.classes.text_10px_text_zinc_400_font_mono": "header-subtitle text-[10px] text-zinc-400 font-mono",
   "build.props.flat_round_dense_aria_label_open_projects_men": "flat round dense aria-label='Open projects menu'",
   "build.size.sm": "sm",
   "build.props.flat_round_dense": "flat round dense",

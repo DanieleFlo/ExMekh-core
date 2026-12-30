@@ -18,6 +18,9 @@ from exmekh_agent.config.approvals import (
 )
 from exmekh_agent.config.catalogs import message as app_text
 from exmekh_agent.config.environment import ENVIRONMENT_FIELDS, PERSISTED_FIELDS
+from exmekh_agent.config.input_suggestions import DEFAULTS as SUGGESTION_DEFAULTS
+from exmekh_agent.config.input_suggestions import LIMITS as SUGGESTION_LIMITS
+from exmekh_agent.config.input_suggestions import validate_limit
 from exmekh_agent.config.paths import DEFAULT_DATA_DIR, DEFAULT_ENV_PATH
 from exmekh_agent.config.provider import (
     DEFAULT_QWEN_IMAGE_MAX_TOKENS,
@@ -98,6 +101,41 @@ class AppConfig:
         )
     )
 
+    # Words suggested while a message is typed
+    input_suggestions_enabled: bool = field(
+        default_factory=lambda: (
+            os.getenv(
+                ENVIRONMENT_FIELDS["input_suggestions_enabled"],
+                str(SUGGESTION_DEFAULTS["enabled"]).lower(),
+            ).lower()
+            in {"1", "true", "yes"}
+        )
+    )
+    input_suggestions_min_confidence_percent: int = field(
+        default_factory=lambda: int(
+            os.getenv(
+                ENVIRONMENT_FIELDS["input_suggestions_min_confidence_percent"],
+                str(SUGGESTION_DEFAULTS["min_confidence_percent"]),
+            )
+        )
+    )
+    input_suggestions_max_words: int = field(
+        default_factory=lambda: int(
+            os.getenv(
+                ENVIRONMENT_FIELDS["input_suggestions_max_words"],
+                str(SUGGESTION_DEFAULTS["max_words"]),
+            )
+        )
+    )
+    input_suggestions_max_tokens: int = field(
+        default_factory=lambda: int(
+            os.getenv(
+                ENVIRONMENT_FIELDS["input_suggestions_max_tokens"],
+                str(SUGGESTION_DEFAULTS["max_tokens"]),
+            )
+        )
+    )
+
     # Agent settings
     name_hds: str = AGENT_DEFAULTS["name_hds"]
     capabilities_path: str = field(
@@ -136,6 +174,8 @@ class AppConfig:
 
     def __post_init__(self) -> None:
         self._validate_compaction_threshold(self.auto_compaction_threshold_percent)
+        for name in SUGGESTION_LIMITS:
+            validate_limit(name, getattr(self, name))
 
     @staticmethod
     def _validate_compaction_threshold(value: object) -> None:
@@ -269,10 +309,15 @@ class AppConfig:
             self._model_endpoint_key(model, base_url), DEFAULT_QWEN_IMAGE_MAX_TOKENS
         )
 
-    def uses_ds4_qwen_prompt(self, model: str, base_url: str) -> bool:
+    def is_ds4_model(self, model: str, base_url: str) -> bool:
         return (
             self.model_owners.get(self._model_endpoint_key(model, base_url))
             == PROVIDER_DEFAULTS["ds4_owner"]
+        )
+
+    def uses_ds4_qwen_prompt(self, model: str, base_url: str) -> bool:
+        return (
+            self.is_ds4_model(model, base_url)
             and PROVIDER_DEFAULTS["qwen_name_fragment"] in model.lower()
         )
 
@@ -303,6 +348,8 @@ class AppConfig:
             "auto_compaction_threshold_percent", self.auto_compaction_threshold_percent
         )
         self._validate_compaction_threshold(threshold)
+        for name in SUGGESTION_LIMITS.keys() & values.keys():
+            validate_limit(name, values[name])
         allowed_fields = {item.name for item in fields(self) if item.init}
         for name, value in values.items():
             if name in allowed_fields:

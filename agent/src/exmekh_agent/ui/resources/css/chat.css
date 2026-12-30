@@ -398,6 +398,32 @@
     border: 1px solid var(--border-strong);
 }
 
+.exmekh-input-suggestion {
+    position: absolute;
+    visibility: hidden;
+    overflow: hidden;
+    box-sizing: border-box;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    color: var(--text-dim);
+    pointer-events: none;
+}
+
+.exmekh-suggestion-draft { visibility: hidden; }
+.exmekh-input-suggestion.exmekh-active .exmekh-suggestion-words { visibility: visible; }
+.exmekh-suggestion-tab {
+    display: none;
+    margin-inline-start: 6px;
+    vertical-align: -2px;
+    cursor: pointer;
+}
+.exmekh-active > .exmekh-suggestion-tab {
+    display: inline-block;
+    visibility: visible;
+    pointer-events: auto;
+}
+.exmekh-suggestion-tab text { font: 700 9px var(--font-sans, sans-serif); letter-spacing: 0.05em; }
+
 .exmekh-drop-overlay {
     position: absolute;
     inset: 0;
@@ -555,8 +581,19 @@
 }
 
 .generated-image-slot { position: relative; width: min(320px, 100%); overflow: hidden; border: 1px solid var(--border-active); border-radius: 12px; background: var(--bg-elevated); gap: 0; margin: 0; padding: 0; }
-.generated-image-slot:has(.generated-image-loading, .generated-image-unavailable) { width: min(160px, 50%); }
-.generated-image-slot .exmekh-image-thumbnail { width: 100%; height: auto; border: 0; border-radius: 0; }
+.generated-image-slot:has(.generated-image-loading, .generated-image-unavailable) {
+    width: min(160px, 50%);
+    min-height: 3rem;
+    max-height: min(32dvh, 16rem);
+}
+.generated-image-slot .exmekh-image-thumbnail {
+    width: 100%;
+    height: auto;
+    min-height: 3rem;
+    max-height: min(38dvh, 26rem);
+    border: 0;
+    border-radius: 0;
+}
 .generated-image-attach { margin: 4px 6px; }
 .generated-image-loading, .generated-image-unavailable { position: absolute; inset: 0; background: var(--bg-raised); }
 .generated-image-loading::after { content: ""; position: absolute; inset: 0; background: linear-gradient(110deg, transparent 20%, color-mix(in srgb, var(--theme-contrast) 9.41176%, transparent) 50%, transparent 80%); animation: image-shimmer 1.8s ease-in-out infinite; }

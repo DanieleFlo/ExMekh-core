@@ -73,6 +73,8 @@
   "props.outlined": "outlined",
   "props.outlined_dense": "outlined dense",
   "props.positive_integer": "outlined type=number min=1 step=1",
+  "classes.suggestion_limits": "core-suggestion-limits w-full max-w-lg",
+  "props.suggestion_limit": "outlined type=number min={low} max={high} step=1",
   "props.compaction_threshold": "outlined type=number min=1 max=99 step=1 suffix=%",
   "props.search_input": "outlined dense clearable debounce=150",
   "props.mode_radio": "type=radio name=core-memory-mode",

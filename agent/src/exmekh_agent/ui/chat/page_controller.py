@@ -210,6 +210,8 @@ class ChatPageController:
                 on_return_to_main_chat=self.return_to_main_chat,
             )
             self.input_bar.build()
+            self._client.on_disconnect(self._disconnect_input)
+            self._client.on_connect(self.input_bar.restore_draft_attachments)
             self._client.on_delete(self._stash_input)
             self._client.on_delete(
                 self.sessions.track_draft_attachments(self.input_bar.staged_drafts)
@@ -445,12 +447,13 @@ class ChatPageController:
         )
         ui.navigate.to(route("/settings/server", destination))
 
+    def _disconnect_input(self) -> None:
+        if not self._client.has_socket_connection:
+            self._stash_input()
+
     def _stash_input(self) -> None:
         if self.input_bar:
-            for session_id, attachments in self.input_bar.staged_drafts(
-                include_sending=False
-            ).items():
-                self.sessions.stash_draft_attachments(session_id, attachments)
+            self.input_bar.release_draft_attachments()
 
     def follow_core(self, profile: ActiveProfile | None) -> None:
         model = (config.base_url, config.default_model, config.get_context_length())

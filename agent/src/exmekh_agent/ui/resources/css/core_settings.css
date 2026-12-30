@@ -575,3 +575,6 @@
 .core-file-filters { width: 100%; gap: 12px; }
 .core-file-filters > .q-input { flex: 1 1 11rem; min-width: 0; }
 .core-file-filters > .q-select { flex: 1 1 9rem; min-width: 0; }
+
+.core-console .core-suggestion-limits { gap: 12px; margin-block-start: 8px; }
+.core-console .core-suggestion-limits > * { flex: 1 1 150px; min-width: 0; }

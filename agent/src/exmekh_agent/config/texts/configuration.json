@@ -1,4 +1,5 @@
 {
+  "invalid_input_suggestion_limit": "{name} must be an integer between {low} and {high}.",
   "invalid_compaction_threshold": "Automatic compaction threshold must be an integer between 1 and 99.",
   "invalid_shell_denylist": "The Bash denylist must be a JSON array of single-line strings.",
   "read_error": "Could not read existing settings from %s: %s",

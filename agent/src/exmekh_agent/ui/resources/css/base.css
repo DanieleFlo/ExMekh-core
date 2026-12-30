@@ -106,7 +106,8 @@ body {
 }
 
 .chat-input-textarea .q-field__native {
-    min-height: 40px !important;
+    /* A suggestion can need one more line than the draft. */
+    min-height: max(40px, var(--suggestion-height, 0px)) !important;
     max-height: 10rem !important;
     line-height: 20px !important;
     padding-top: 10px !important;

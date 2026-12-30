@@ -1,6 +1,7 @@
 (event) => {
     const textarea = event.target;
     if (!(textarea instanceof HTMLTextAreaElement) || textarea.readOnly || event.isComposing) return;
+    if (window.__exmekhInputSuggestion?.handleKey(event)) return;
 
     if (event.key === 'Enter' && !event.shiftKey) {
         event.preventDefault();

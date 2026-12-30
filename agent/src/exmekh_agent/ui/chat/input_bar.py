@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from functools import partial
 
 from nicegui import ui
 from nicegui.client import Client
-from nicegui.events import ValueChangeEventArguments
+from nicegui.events import GenericEventArguments, ValueChangeEventArguments
 
 from exmekh_agent.config import config
 from exmekh_agent.config.approvals import (
@@ -24,8 +25,10 @@ from exmekh_agent.exmekh_bridge.history.pasted_input import (
     stage_pasted_text,
 )
 from exmekh_agent.exmekh_bridge.models import ContextUsageSummary, QueuedMessage
+from exmekh_agent.state.input_drafts import ComposerDraft
 from exmekh_agent.state.temp_storage import TempStorage
 from exmekh_agent.ui.chat.image_attachment import render_image_attachment
+from exmekh_agent.ui.chat.input_suggestions import InputSuggestionOverlay
 from exmekh_agent.ui.resources import presentation_config, render_html, ui_text
 from exmekh_agent.ui.shared.file_icons import get_file_icon
 from exmekh_agent.ui.shared.image_preview import render_image_thumbnail
@@ -43,12 +46,6 @@ PASTE_JS_HANDLER = render_html(
     paste_char_threshold=ATTACHMENT_DEFAULTS["paste_char_threshold"],
 )
 KEYDOWN_JS_HANDLER = render_html("shared/composer_keydown.js")
-
-
-@dataclass
-class _InputDraft:
-    text: str = ""
-    attachments: list[StagedAttachment] = field(default_factory=list)
 
 
 class InputBarComponent:
@@ -90,6 +87,7 @@ class InputBarComponent:
         self.stash_staged_draft = stash_staged_draft
         self.on_return_to_main_chat = on_return_to_main_chat
         self._sending: dict[str | None, list[StagedAttachment]] = {}
+        self._uploads: Counter[str | None] = Counter()
         self._pending_response = False
         self._read_only = False
         self._controls: ui.column | None = None
@@ -109,7 +107,7 @@ class InputBarComponent:
         self.drop_overlay: ui.element | None = None
         self.input_container: ui.column | None = None
         self.session_id: str | None = None
-        self._drafts: dict[str, _InputDraft] = {}
+        self._drafts: dict[str, ComposerDraft] = {}
         self._restoring_draft = False
 
         self.approval_mode: str = DEFAULT_TOOL_APPROVAL_MODE
@@ -122,6 +120,9 @@ class InputBarComponent:
         self._current_approval_decline_cb: Callable[[], None] | None = None
 
         self.textarea: ui.textarea | None = None
+        self.suggestions = InputSuggestionOverlay(
+            can_suggest=lambda: not self.is_busy and not self._read_only
+        )
         self.send_button: ui.button | None = None
         self.send_tooltip: ui.tooltip | None = None
         self.stop_button: ui.button | None = None
@@ -141,6 +142,7 @@ class InputBarComponent:
         self.context_length: int = config.get_context_length(config.default_model)
 
     def build(self) -> ui.column:
+        ui.on("exmekh_upload_started", self._upload_started)
         ui.on("exmekh_files_dropped", self._handle_files_dropped)
         ui.on("exmekh_files_dropped_error", self._handle_files_dropped_error)
 
@@ -246,6 +248,7 @@ class InputBarComponent:
                 ]
             ) as input_container:
                 self.input_container = input_container
+                self.suggestions.build()
                 with ui.element("div").classes(
                     UI_PRESENTATION["build.classes.exmekh_drop_overlay"]
                 ) as drop_overlay:
@@ -1187,23 +1190,25 @@ class InputBarComponent:
             self._update_draft_text(self.session_id, event.value or "")
 
     def _update_draft_text(self, session_id: str, text: str) -> None:
-        self._drafts.setdefault(session_id, _InputDraft()).text = text
+        self._drafts.setdefault(session_id, ComposerDraft()).text = text
         if self.on_draft_changed:
             self.on_draft_changed(session_id, text)
 
     def set_session_id(self, session_id: str) -> None:
         if self.session_id != session_id:
+            self.suggestions.cancel()
             self._remember_current_draft()
             draft = self._draft_for_session(session_id)
             self.session_id = session_id
             self._clear_context_info()
             self._restore_draft(draft)
+            self._sync_upload_button()
         if self.input_container:
             self.input_container.props(f"data-session-id={session_id}")
 
     def _remember_current_draft(self) -> None:
         if self.session_id is not None:
-            self._drafts[self.session_id] = _InputDraft(
+            self._drafts[self.session_id] = ComposerDraft(
                 text=self.textarea.value or "" if self.textarea else "",
                 attachments=list(self.staged_attachments),
             )
@@ -1215,20 +1220,38 @@ class InputBarComponent:
         staged = {}
         for session_id, draft in self._drafts.items():
             sending = () if include_sending else self._sending.get(session_id, ())
-            attachments = [
-                attachment
-                for attachment in draft.attachments
-                if attachment not in sending
-            ]
+            attachments = draft.excluding(sending)
             if attachments:
                 staged[session_id] = attachments
         return staged
 
-    def _draft_for_session(self, session_id: str) -> _InputDraft:
+    def release_draft_attachments(self) -> None:
+        """Move unsent files to shared storage once, even on a delayed page deletion."""
+        if not self.stash_staged_draft:
+            return
+        for session_id, attachments in self.staged_drafts(
+            include_sending=False
+        ).items():
+            self.stash_staged_draft(session_id, attachments)
+            draft = self._drafts[session_id]
+            draft.attachments = draft.excluding(attachments)
+            if session_id == self.session_id:
+                self.staged_attachments = draft.attachments
+
+    def restore_draft_attachments(self) -> None:
+        """A new page can be built before the previous socket disconnects."""
+        if self.session_id and self.take_staged_draft:
+            self._remember_current_draft()
+            draft = self._drafts[self.session_id]
+            draft.restore_attachments(self.take_staged_draft(self.session_id))
+            self.staged_attachments = draft.attachments
+            self.render_attachments()
+
+    def _draft_for_session(self, session_id: str) -> ComposerDraft:
         draft = self._drafts.get(session_id)
         if draft is None:
             initial_text = self.textarea.value or "" if self.textarea else ""
-            draft = _InputDraft(
+            draft = ComposerDraft(
                 text=initial_text if self.session_id is None else "",
                 attachments=list(self.staged_attachments)
                 if self.session_id is None
@@ -1236,17 +1259,12 @@ class InputBarComponent:
             )
             self._drafts[session_id] = draft
         if self.take_staged_draft:
-            existing = {attachment.id for attachment in draft.attachments}
-            draft.attachments.extend(
-                attachment
-                for attachment in self.take_staged_draft(session_id)
-                if attachment.id not in existing
-            )
+            draft.restore_attachments(self.take_staged_draft(session_id))
         if self.draft_text_getter:
             draft.text = self.draft_text_getter(session_id)
         return draft
 
-    def _restore_draft(self, draft: _InputDraft) -> None:
+    def _restore_draft(self, draft: ComposerDraft) -> None:
         # Loading a draft is a read: another window may own a newer edit.
         self._restoring_draft = True
         try:
@@ -1273,9 +1291,10 @@ class InputBarComponent:
                             attachment_pdf_pages=attachment.pdf_pages,
                         ),
                         type="warning",
+                        position="top",
                     )
         elif session_id is not None:
-            self._drafts.setdefault(session_id, _InputDraft()).attachments.extend(
+            self._drafts.setdefault(session_id, ComposerDraft()).restore_attachments(
                 attachments
             )
 
@@ -1293,8 +1312,35 @@ class InputBarComponent:
                 session_id, "\n\n".join(filter(None, (text, draft.text)))
             )
 
-    async def _handle_files_dropped(self, e: object) -> None:
-        args = getattr(e, "args", None)
+    def _sync_upload_button(self) -> None:
+        if self.send_button:
+            loading = UI_PRESENTATION["upload.props.loading"]
+            if self._uploads[self.session_id]:
+                self.send_button.props(loading)
+            else:
+                self.send_button.props(remove=loading)
+
+    def _upload_started(self, event: GenericEventArguments) -> None:
+        self._uploads[event.args["session_id"]] += 1
+        self._sync_upload_button()
+
+    def _upload_finished(self, args: object) -> None:
+        if isinstance(args, dict) and (session_id := args.get("session_id")):
+            self._uploads[session_id] -= 1
+            if self._uploads[session_id] <= 0:
+                del self._uploads[session_id]
+            self._sync_upload_button()
+
+    async def _handle_files_dropped(self, e: GenericEventArguments) -> None:
+        client = ui.context.client
+        try:
+            await self._stage_dropped_files(e.args)
+        finally:
+            if not client.is_deleted:
+                with client:
+                    self._upload_finished(e.args)
+
+    async def _stage_dropped_files(self, args: object) -> None:
         session_id = self.session_id
         if isinstance(args, list):
             items = args
@@ -1349,10 +1395,12 @@ class InputBarComponent:
                         s_if_added_count_1_else="s" if added_count != 1 else "",
                     ),
                     type="positive",
+                    position="top",
                 )
 
     def _handle_files_dropped_error(self, e: object) -> None:
         args = getattr(e, "args", {}) if hasattr(e, "args") else {}
+        self._upload_finished(args)
         err_msg = (
             args.get("error", app_text("chat.input_bar.file_upload_failed"))
             if isinstance(args, dict)
@@ -1452,6 +1500,9 @@ class InputBarComponent:
     def _trigger_send(self) -> None:
         if self._read_only or not self.textarea or self.session_id in self._sending:
             return
+        if self._uploads[self.session_id]:
+            ui.notify(ui_text("chat.input_bar.upload_pending"), type="info")
+            return
 
         original_text = self.textarea.value or ""
         text = original_text.strip()
@@ -1491,33 +1542,35 @@ class InputBarComponent:
         visible = self.session_id == session_id and self.textarea is not None
         if visible:
             self._remember_current_draft()
-        draft = self._drafts.get(session_id, _InputDraft())
-        current_text = draft.text
+        draft = self._drafts.get(session_id, ComposerDraft())
         if (
             session_id is not None
             and self.draft_text_getter
             and (not visible or client.is_deleted)
         ):
-            current_text = self.draft_text_getter(session_id)
-        target_text = current_text
-        if saved:
-            draft.attachments = [
-                att for att in draft.attachments if att not in attachments
-            ]
-            if current_text == original_text:
-                target_text = ""
-        elif original_text and original_text not in current_text:
-            target_text = "\n\n".join(filter(None, (original_text, current_text)))
+            draft.text = self.draft_text_getter(session_id)
+        current_text = draft.text
+        draft.finish_send(original_text, attachments, saved=saved)
 
         if not client.is_deleted and visible:
             with client:
-                if target_text != draft.text:
-                    self.set_text(target_text)
+                if draft.text != current_text:
+                    # A second window can have saved a newer draft while this
+                    # page still displayed the message that just finished sending.
+                    if (
+                        saved
+                        and session_id is not None
+                        and self.draft_text_getter
+                        and self.draft_text_getter(session_id) != original_text
+                    ):
+                        self._restore_draft(draft)
+                        return
+                    self.set_text(draft.text)
                 self.staged_attachments = draft.attachments
                 self.render_attachments()
         elif session_id is not None:
-            if target_text != current_text:
-                self._update_draft_text(session_id, target_text)
+            if draft.text != current_text:
+                self._update_draft_text(session_id, draft.text)
             if client.is_deleted and not saved and self.stash_staged_draft:
                 self.stash_staged_draft(session_id, attachments)
 
@@ -1570,7 +1623,9 @@ class InputBarComponent:
 
     def set_busy(self, busy: bool) -> None:
         self.is_busy = busy
-        if not busy:
+        if busy:
+            self.suggestions.cancel()
+        else:
             self.hide_approval_prompt()
             self.set_steering_enabled(False)
         if self.progress_container:

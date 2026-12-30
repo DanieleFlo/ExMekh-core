@@ -4,8 +4,23 @@ import asyncio
 from pathlib import Path
 from unittest.mock import patch
 
-from exmekh_agent.state.input_drafts import InputDraftStore
+from exmekh_agent.state.input_drafts import ComposerDraft, InputDraftStore
 from exmekh_agent.state.session_manager import SessionManager
+
+
+def test_successful_send_keeps_text_typed_while_waiting_for_confirmation():
+    draft = ComposerDraft(text="next question")
+    draft.finish_send("first question", [], saved=True)
+    assert draft.text == "next question"
+
+
+def test_failed_send_restores_short_message_even_when_it_occurs_inside_another_word():
+    draft = ComposerDraft(text="book a table")
+    draft.finish_send("ok", [], saved=False)
+    assert draft.text == "ok\n\nbook a table"
+
+    draft.finish_send("ok", [], saved=False)
+    assert draft.text == "ok\n\nbook a table"
 
 
 async def test_text_drafts_survive_restart_and_empty_text_removes_saved_draft(tmp_path):

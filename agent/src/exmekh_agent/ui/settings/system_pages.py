@@ -11,6 +11,7 @@ from exmekh_agent.config.execution import (
     parse_reasoning_effort,
     reasoning_effort_options,
 )
+from exmekh_agent.config.input_suggestions import LIMITS as SUGGESTION_LIMITS
 from exmekh_agent.config.provider import DEFAULTS as PROVIDER_DEFAULTS
 from exmekh_agent.exmekh_bridge.capabilities.capability_repository import (
     CapabilityRepository,
@@ -58,6 +59,11 @@ from exmekh_agent.ui.settings.core_views import (
 from exmekh_agent.ui.settings.temporary_files_page import temporary_files_page
 
 COMPACTION_PRESETS = (60, 75, 85)
+SUGGESTION_LIMIT_LABELS = {
+    "input_suggestions_min_confidence_percent": "input_suggestions_min_confidence",
+    "input_suggestions_max_words": "input_suggestions_max_words",
+    "input_suggestions_max_tokens": "input_suggestions_max_tokens",
+}
 
 
 def settings_connection(
@@ -339,15 +345,49 @@ def client_preferences(destination: str, *, startup_job: str | None) -> None:
                     ui_text("system_settings.reuse_coding_history_description")
                 ).classes(STYLES["classes.item_detail"])
 
+            with ui.column().classes(STYLES["classes.w_full_gap_1"]):
+                suggestions = ui.switch(
+                    ui_text("system_settings.input_suggestions"),
+                    value=config.input_suggestions_enabled,
+                )
+                ui.label(
+                    ui_text("system_settings.input_suggestions_description")
+                ).classes(STYLES["classes.item_detail"])
+                with ui.row().classes(STYLES["classes.suggestion_limits"]):
+                    suggestion_limits = {
+                        name: ui.input(
+                            ui_text(f"system_settings.{label}"),
+                            value=str(getattr(config, name)),
+                        )
+                        .props(
+                            STYLES["props.suggestion_limit"].format(
+                                low=SUGGESTION_LIMITS[name][0],
+                                high=SUGGESTION_LIMITS[name][1],
+                            )
+                        )
+                        .bind_enabled_from(suggestions, "value")
+                        for name, label in SUGGESTION_LIMIT_LABELS.items()
+                    }
+                ui.label(
+                    ui_text("system_settings.input_suggestions_limits_description")
+                ).classes(STYLES["classes.item_detail"])
+
             dirty = DirtyTracker(
                 lambda: (
                     str(reasoning.value or ""),
                     str(threshold.value or "").strip(),
                     bool(images.value),
                     bool(history.value),
+                    bool(suggestions.value),
+                    *(
+                        str(limit.value or "").strip()
+                        for limit in suggestion_limits.values()
+                    ),
                 )
             )
-            dirty.bind(reasoning, images, history)
+            dirty.bind(
+                reasoning, images, history, suggestions, *suggestion_limits.values()
+            )
 
             def sync_preset_states() -> None:
                 parsed = whole_number(threshold.value)
@@ -392,9 +432,28 @@ def client_preferences(destination: str, *, startup_job: str | None) -> None:
                         )
                     )
                     return
+                limits: dict[str, int] = {}
+                for name, label in SUGGESTION_LIMIT_LABELS.items():
+                    low, high = SUGGESTION_LIMITS[name]
+                    limit = whole_number(suggestion_limits[name].value)
+                    if limit is None or not low <= limit <= high:
+                        notify_error(
+                            ValueError(
+                                ui_text(
+                                    "system_settings.invalid_input_suggestion_limit",
+                                    label=ui_text(f"system_settings.{label}"),
+                                    low=low,
+                                    high=high,
+                                )
+                            )
+                        )
+                        return
+                    limits[name] = limit
                 save_button.disable()
                 try:
                     saved = await config.update_async(
+                        **limits,
+                        input_suggestions_enabled=suggestions.value,
                         reasoning_effort=reasoning.value,
                         auto_compaction_threshold_percent=value,
                         include_generated_images_in_context=images.value,

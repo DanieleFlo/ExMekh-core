@@ -88,6 +88,7 @@ def test_format_user_input_file_xml() -> None:
     xml = format_user_input_file_xml("tmp/input_123.md")
     assert '<user_input_file path="tmp/input_123.md">' in xml
     assert "This file was attached from user input." in xml
+    assert "workspace root (.)" in xml
     assert "Path: tmp/input_123.md" in xml
     assert "</user_input_file>" in xml
 
@@ -1117,6 +1118,22 @@ async def test_chat_drafts_preserve_text_and_slow_uploads(
             "code.py",
             "late.txt",
         ]
+
+
+def test_reconnecting_keeps_one_copy_per_attachment_id(ui_context: Client):
+    first = StagedAttachment(id="one", content="a", preview="a", token_count=1)
+    other = StagedAttachment(id="two", content="a", preview="a", token_count=1)
+    take = MagicMock(side_effect=[[], [first, other], [other]])
+    with ui_context:
+        bar = InputBarComponent(
+            on_send=lambda _: None, on_stop=lambda: None, take_staged_draft=take
+        )
+        bar.build()
+        bar.set_session_id("one")
+        bar.restore_queued_draft("one", "draft", [first])
+        bar.restore_draft_attachments()
+        bar.restore_draft_attachments()
+        assert bar.staged_drafts() == {"one": [first, other]}
 
 
 def test_get_temp_storage_stats(tmp_path: Path) -> None:

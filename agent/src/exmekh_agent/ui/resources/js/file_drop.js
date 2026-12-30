@@ -51,12 +51,13 @@
         if (!dropZone || dropZone.closest('[inert]')) return;
         const formData = new FormData();
         const sessionId = dropZone.dataset.sessionId;
-        if (!sessionId) return;
+        if (!sessionId || typeof emitEvent !== 'function') return;
         formData.append('session_id', sessionId);
         for (let i = 0; i < files.length; i++) {
             formData.append('files', files[i]);
         }
 
+        emitEvent('exmekh_upload_started', { session_id: sessionId });
         try {
             const response = await fetch('/_exmekh/upload', {
                 method: 'POST',
@@ -67,14 +68,10 @@
                 throw new Error(error.error || 'Upload failed with status ' + response.status);
             }
             const result = await response.json();
-            if (typeof emitEvent === 'function') {
-                emitEvent('exmekh_files_dropped', { session_id: sessionId, files: result });
-            }
+            emitEvent('exmekh_files_dropped', { session_id: sessionId, files: result });
         } catch (err) {
             console.error('File drop upload error:', err);
-            if (typeof emitEvent === 'function') {
-                emitEvent('exmekh_files_dropped_error', { error: String(err) });
-            }
+            emitEvent('exmekh_files_dropped_error', { session_id: sessionId, error: String(err) });
         }
     };
 

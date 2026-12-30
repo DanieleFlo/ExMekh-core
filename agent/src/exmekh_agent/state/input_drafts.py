@@ -1,9 +1,10 @@
-"""Persist unsent text independently of potentially large conversation histories."""
+"""Manage live composer drafts and persist unsent text separately from chat history."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
@@ -17,6 +18,38 @@ if TYPE_CHECKING:
 
 
 AttachmentSource = Callable[[], dict[str, list["StagedAttachment"]]]
+
+
+@dataclass
+class ComposerDraft:
+    """Unsent input for a single conversation on one page."""
+
+    text: str = ""
+    attachments: list[StagedAttachment] = field(default_factory=list)
+
+    def restore_attachments(self, incoming: Iterable[StagedAttachment]) -> None:
+        """A reconnect may return files already visible in this window."""
+        by_id = {item.id: item for item in self.attachments}
+        for item in incoming:
+            by_id.setdefault(item.id, item)
+        self.attachments = list(by_id.values())
+
+    def excluding(
+        self, submitted: Iterable[StagedAttachment]
+    ) -> list[StagedAttachment]:
+        submitted_ids = {item.id for item in submitted}
+        return [item for item in self.attachments if item.id not in submitted_ids]
+
+    def finish_send(
+        self, original: str, submitted: list[StagedAttachment], *, saved: bool
+    ) -> None:
+        """Reconcile a send without discarding changes made while it was pending."""
+        if saved:
+            self.attachments = self.excluding(submitted)
+            if self.text == original:
+                self.text = ""
+        elif original and not self.text.startswith(original):
+            self.text = "\n\n".join(filter(None, (original, self.text)))
 
 
 class InputDraft(BaseModel):

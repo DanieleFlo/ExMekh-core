@@ -1,0 +1,15 @@
+{
+  "enabled": true,
+  "min_confidence_percent": 50,
+  "max_words": 3,
+  "max_tokens": 8,
+  "debounce_ms": 40,
+  "timeout_seconds": 5.0,
+  "max_draft_characters": 1200,
+  "draft_window_step_characters": 400,
+  "limits": {
+    "input_suggestions_min_confidence_percent": [1, 100],
+    "input_suggestions_max_words": [1, 10],
+    "input_suggestions_max_tokens": [1, 32]
+  }
+}
