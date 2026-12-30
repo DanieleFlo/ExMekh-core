@@ -61,3 +61,228 @@ Rimangono separati i nuovi modelli Mistral, il TP multi-host, i percorsi
 Metal e ROCm e le ottimizzazioni Q4_K. Non c'è evidenza locale che valgano
 per UD-Q8_K_XL. Il caricamento vision all'avvio di `0c0d8f8a` contrasta con
 la politica locale di caricamento su richiesta.
+
+## Risultato sul fork
+
+I commit sono applicabili in ordine da `79e5a917`. Questa è una selezione
+di modifiche. Un merge Git che dichiarasse assorbita tutta la storia
+impedirebbe di distinguere gli interventi rinviati.
+
+- `043fe727` corregge i confini. La chiave visibile deve coincidere interamente
+  prima di ricostruire il suffisso. Si riaggiunge soltanto la parte mancante
+  della chiusura. Un ragionamento fatto di soli spazi non occupa il turno.
+- `7d359722` conserva la sequenza di estrazioni del target sul 35B con
+  NextN integrato. La proposta per il passo successivo usa una copia dello
+  stato casuale. Il rifiuto lascia al chiamante la scelta del prossimo token.
+  Una sincronizzazione senza nuovi token conserva la finestra di profondità.
+- `5369fc66` emette gli argomenti delle chiamate DeepSeek DSML in Responses,
+  anche con caratteri UTF-8 ed escape divisi fra frammenti. Verifica gli
+  identificatori a chiusura della chiamata. Il protocollo interattivo locale
+  conserva il buffering per evitare conflitti con gli ID che assegna.
+  Corretti gli eventi terminali e il motivo del limite di output, con
+  keepalive nei periodi inattivi. Il timeout di lettura è 60 s per inattività,
+  quello di invio resta 10 s. Un upload interrotto per timeout restituisce
+  408, i dati malformati 400.
+- `b87a8d4e` porta anche `67f2ca91`. Il campo `architecture` in
+  `/v1/models` deriva le modalità dall'engine attivo, senza caricare pesi
+  accessori. Restano disponibili i limiti immagine specifici di Qwen.
+- Per l'agente si riusa `get_execution_history(query="...")`. La ricerca
+  letterale, senza distinzione di maiuscole, segue il ramo attivo del nodo
+  e le sue sostituzioni archiviate, anche dopo il ripristino. Restituisce
+  estratti di 240 caratteri al massimo, nomi, ID e anteprime bash fino a
+  120 caratteri. Esclude prompt di sistema, ragionamento, allegati, risultati
+  dei tool e rami non raggiungibili. Senza query resta la vista di esecuzione.
+  La ricerca non aggiunge una seconda copia persistente della conversazione.
+- A soglia automatica, quando esistono scambi precedenti comprimibili, il
+  blocco più recente di chiamate parallele e risposte rimane intero. La
+  riserva anticipata è il margine di risposta più due volte il maggiore
+  messaggio dell'assistente con chiamate nel turno corrente, fino al 25%
+  del contesto. Il limite rigido e la compattazione esplicita mantengono
+  precedenza. Il riassunto privilegia obiettivo, evidenze e passo successivo.
+  Non è stato importato il riavvio a metà di una chiamata incompleta del
+  loop C. Il runtime del fork conserva le proprie regole di esecuzione.
+
+## Verifica su CUDA
+
+WSL Ubuntu 24.04, RTX 3090 24 GiB, sm_86, driver 617.42, compilatore CUDA
+12.4. Qwen4-35B-A3B UD-Q8_K_XL. Manifest locale `.verified.json` dei due
+shard, con dimensione in byte e SHA-256 già verificati sul disco locale.
+
+```text
+41651081312  2a199b175fe27557ead317ce53982960ea8c9d507fa35cee965664155fe572de
+21760487616  537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e
+```
+
+```bash
+set -a
+source <(tr -d '\r' <config/qwen4-35b-cuda-standard.env)
+set +a
+export DS4_TEST_MODEL=gguf/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf
+make -j4 ds4 ds4-server ds4_test
+DS4_TEST_QWEN4_35B_MTP=1 ./ds4_test --qwen4-sampled-draws --prompt-prefix-qwen --session-rewind-resample
+```
+
+Confronto fra sessioni sullo stesso input, temperatura 0,85, top-p 0,95,
+min-p 0,01, seed 919279. Risultati del test `qwen4-sampled-draws`.
+
+| top-k | token confrontati | verifiche | accettati | rifiutati | RNG finale |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 20 | 32 | 16 | 15 | 1 | 8671275529815323314 |
+| 0 | 32 | 16 | 15 | 1 | 8671275529815323314 |
+
+Coincidono tutti i token e lo stato RNG a ogni avanzamento. Passati anche
+il controllo di azzeramento delle statistiche, il prefisso Qwen e il test
+di rewind e ricampionamento, quest'ultimo con 3 cicli e 1 proposta accettata.
+
+Prova CLI indipendente in processi successivi. Per isolare `ds4.c`, il
+controllo precedente è stato costruito da `git show 79e5a917:ds4.c` con
+`cc -O3 -ffast-math -g -march=native -Wall -Wextra -std=c99 -D_GNU_SOURCE -fno-finite-math-only -I.`
+e collegato agli stessi oggetti della CLI con nvcc, senza file di prefisso.
+
+```bash
+./ds4 --cuda -m "$DS4_TEST_MODEL" --ctx 512 -n 64 --nothink --seed 919279 \
+  --temp 0.85 --top-p 0.95 --min-p 0.01 --qwen4-35b-mtp-experimental \
+  -p 'Write the numbers from one to one hundred.'
+# Per il target sostituire --qwen4-35b-mtp-experimental con --no-mtp.
+```
+
+| Variante | Prefill, token/s | Generazione, token/s | Accettati / cicli | stdout |
+| --- | ---: | ---: | ---: | --- |
+| Solo target | 8,96 | 14,42 | — | A |
+| NextN prima | 8,54 | 16,97 | 31 / 31 | B |
+| NextN dopo | 8,83 | 17,03 | 31 / 32 | A |
+
+31 token di input e 64 di output. La prima differenza osservabile era lo
+spazio dopo `10,` al posto del ritorno a capo. Ora `cmp` conferma l'uguaglianza
+byte per byte con il target. Una sola esecuzione per modalità, con percorsi
+di campionamento diversi. Questi tempi sono descrittivi e non dimostrano
+un guadagno di velocità. Nessuna modifica ai default.
+
+```text
+SHA-256
+A             44e4e5de41c19e93a7517f53a4ee3a5c7c862b31e23a3b6f91d52b03ec747f9a
+B             d16964aa62407eae02aa4717e248eebb21d2cbc79609c7b267ad1dfdf5302cec
+ds4 prima     b3cef39a9d88a5e1d83505bb1fd95a7ad9b606ed4504384335ed691f8b923aa6
+ds4 dopo      0f1ba44019d9b646ce4eaebba7ba2c259de1e6ef68d1f792d0b69d73c6dfc60f
+ds4_test      d66f563b09b370544db25b02a09a7f833768b7c7965dd4ec570e9e13b4eb2b3d
+profilo CUDA  3aba45639fbc5c6ad28e2ab10960009cb05811fab67bdbcb612b1a796d1c1729
+```
+
+### Server, protocolli e contratti
+
+```bash
+media=performance-results/native-suite-t13-t14-20261021/dependencies-replay
+make -j4 SUITE_MEDIA_PREFIX="$media" ds4_server_test test-server-interactive \
+  test-suite-http test-server-resident-frontier test-server-sampling-matrix-static
+./ds4_server_test
+./tests/test_prompt_prefix
+make -j3 test-memory-policy-contracts test-memory-policy-matrix \
+  test-qwen4-reclaim-plan test-qwen-image-cache-budget test-product-text \
+  test-qwen4-mtp-prefix test-qwen4-mamba-reuse
+nvidia=$PWD/agent/.venv/lib/python3.13/site-packages/nvidia
+make -j4 SUITE_MEDIA_PREFIX="$media" SUITE_CUDA_LIBDIR="$nvidia/cu13/lib" \
+  CUDNN_HOME="$nvidia/cudnn" ds4-server-suite
+ldd ds4-server-suite
+./ds4-server-suite --help
+```
+
+- CUDA, prefisso residente. 180 token valutati su 180 senza replay. Logits
+  identici bit per bit al ripristino di sistema e skill e dopo rollback.
+  Il test di rifiuto del nome del tool ha verificato tutti i 248320 logits.
+  Passati anche il rifiuto del checkpoint corrotto e lo scarto del nome
+  incompleto senza alterare KV e logits già confermati.
+- Su `./ds4-server --cuda -m "$DS4_TEST_MODEL" --ctx 1024` con indirizzo
+  loopback, porta temporanea e cache KV dedicata, `GET /v1/models` ha
+  restituito `qwen4-35b-a3b` con testo in ingresso e uscita. Due POST a
+  `/v1/responses` con lo stesso input della CLI, temperatura zero e
+  `max_output_tokens=4` hanno riportato 31 token di input e 4 di output,
+  stato `incomplete` e motivo `max_output_tokens`. Con `stream=true` l'ultimo
+  evento è stato `response.incomplete`. I test dei frammenti DSML usano
+  stream controllati e socket locali.
+- CPU e verifiche statiche. Passati server, HTTP multipart con rimozione
+  dello spool su 408, runtime interattivo, matrice sampling (5), prefissi,
+  contratti di memoria, matrice di memoria (7), reclaim, budget immagini,
+  testi di prodotto (5), MTP prefix e 120 orizzonti di riuso Mamba.
+- Il link iniziale della suite non trovava le librerie nel toolkit 12.4.
+  I percorsi espliciti sopra usano le copie locali CUDA 13 e cuDNN 9,
+  lasciando invariato il Makefile per gli altri ambienti. `ldd` risolve
+  tutte le dipendenze, inclusi i runtime 12 e 13. Verificato `--help`.
+- GroundControl. `.venv/bin/spec` con `bootstrap`, `coverage`, `audit`,
+  `wiki compile`, `wiki lint` e `run` ha verificato lo snapshot
+  `0e155ed84617`. Coperti 11 simboli su 11 nell'ambito gestito, risolti 13
+  binding su 13. R009, 44 test superati, Lean e conformità superati.
+  Digest `049ada883032992e8c0146b662593f6ef02b60ecf9aeb0712af27524bfd6e91f`.
+  La wiki generata è stata verificata temporaneamente. Gli aggiornamenti
+  estranei del generatore sono stati esclusi dal ramo.
+
+```text
+SHA-256
+ds4-server        08fcbce72ffc8232baf03784320286936478e421c8ccdab9461a387763bbc882
+ds4-server-suite  fbc03dd9a1ab2b52a988911b7a5441710d59e7263fc08bef7460b204f009982c
+```
+
+`NOT_VERIFIED_ON_HARDWARE` per altri modelli e acceleratori, le modalità
+vision e media e lo streaming DSML con un modello DeepSeek reale.
+La verifica sul 35B riguarda il drafter integrato. Non qualifica sidecar
+separati o l'intero insieme di modelli e quantizzazioni supportati.
+
+### Agente e dipendenza distribuita
+
+La [patch sorgente](../../agent/vendor-patches/exmekh-lib-conversation.patch)
+modifica otto file Python nella wheel fornita dal fork. Il checkout separato
+di ExMekh-lib resta a `82566d1cc8ed0191326576e43ce043b02a93379f`.
+Il nuovo hash è registrato in `agent/uv.lock`.
+
+```text
+SHA-256
+wheel di partenza  923929ab3c626b84f659184ab4635bedac2fe9d5a089a0471d4309f6fa3ff4df
+patch sorgente     33052ca1c8c1261ead6b1c3e4ed3702c8f19938f84164088e067829a92ef68bc
+wheel distribuita  00b1524ddaac3b701c500948a0e52cd4336caa1deaf4e02d7417550b6f9b247b
+```
+
+```bash
+d=$PWD/.test-tmp/upstream-18495dcc
+mkdir -p "$d"
+python3 agent/vendor-patches/rebuild_conversation.py "$d/verify.whl"
+cmp "$d/verify.whl" agent/wheels/exmekh_lib-0.1.0-py3-none-any.whl
+cd agent
+uv sync --offline --locked --reinstall-package exmekh-lib
+.venv/bin/ruff check src tests vendor-patches/rebuild_conversation.py
+COVERAGE_FILE="$d/.coverage" uv run --offline --locked pytest -n 8 -q
+```
+
+`e89fdf66`. La ricostruzione verifica 304 file e produce una wheel identica
+byte per byte. Ruff ha superato il lint e il controllo del formato dei sette
+file Python toccati. Una verifica di formato estesa a tutto `src` e `tests`
+segnala 12 file preesistenti fuori ambito, lasciati invariati.
+
+- Primo giro, 1729 test superati e 59 saltati in 294,84 s. Mancavano due
+  rami per la copertura obbligatoria. Aggiunti test per il contesto iniziale,
+  per un nodo esterno e per la visibilità dell'ultimo scambio al modello.
+  I due moduli mirati hanno superato 94 test.
+- Secondo giro, 1729 superati, 59 saltati e 2 timeout Playwright in 378,10 s.
+  Copertura dell'applicazione 100%, 10898 istruzioni e 3536 rami. I due
+  scenari Ctrl+Z di `test_board_undo_sequences_e2e.py` non hanno trovato la
+  prima opzione del menu di connessione entro 5000 ms.
+- Ripetuto l'intero modulo con
+  `COVERAGE_FILE="$d/.coverage" uv run --offline --locked pytest -n 0 -q --cov-append tests/test_board_undo_sequences_e2e.py`.
+  Tutti e 6 superati in 83,38 s senza cambiare timeout o codice dell'editor.
+  Nel complesso i 1731 casi abilitati sono passati, compresi ricerca dopo
+  ripristino, isolamento dei nodi, conservazione dei gruppi paralleli,
+  compattazione e prove browser. La causa dei timeout in parallelo non è
+  accertata. I 59 test opzionali con provider live restano esclusi.
+
+## Criterio di consegna
+
+Importare la serie locale in ordine dalla base indicata in apertura.
+Il confronto della serie esportata usa `git format-patch --stdout --binary`,
+`git mailsplit`, `git mailinfo` e `git apply --cached` con un indice temporaneo
+inizializzato alla base. Ogni albero deve risultare identico al commit
+corrispondente. Non occorre applicare la serie una seconda volta sul ramo
+`codex/port-antirez-18495dcc`.
+
+Lo spazio di prova dedicato `.test-tmp/upstream-18495dcc` contiene le copie
+della wheel, il controllo CLI precedente, gli oggetti temporanei, la cache
+KV e i log raccolti per il confronto. Dopo la verifica della serie si può
+eliminare per intero. Restano il rapporto, la patch applicabile e i normali
+eseguibili di lavoro. Nessun nuovo modello o checkpoint da conservare.
