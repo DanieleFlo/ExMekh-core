@@ -898,8 +898,16 @@ def test_sync_runner_closes_steering_when_the_run_exits(fails: bool) -> None:
             raise ValueError("Failed turn")
         return agent.run.return_value
 
+    def wait_for_background_images(*_):
+        assert not control.available
+        assert not control.send(QueuedMessage(text="Too late"))
+
     agent.run.side_effect = run
     with (
+        patch(
+            "exmekh_agent.exmekh_bridge.agents.agent_runner.ToolFeedback.wait_for_images",
+            side_effect=wait_for_background_images,
+        ) as wait,
         patch(
             "exmekh_agent.exmekh_bridge.agents.agent_runner.LocalProvider",
             return_value=SteeringProbeProvider(),
@@ -927,8 +935,10 @@ def test_sync_runner_closes_steering_when_the_run_exits(fails: bool) -> None:
         if fails:
             with pytest.raises(ValueError, match="Failed turn"):
                 execute_agent_turn_sync(**arguments)
+            wait.assert_not_called()
         else:
             assert execute_agent_turn_sync(**arguments) == "Done"
+            wait.assert_called_once()
     assert not control.available
     agent.steer.assert_called_once_with("Guidance")
 

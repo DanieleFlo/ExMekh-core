@@ -252,11 +252,7 @@ class ChatMessage(MessageAttachments):
 
     def display_tool(self, event: ToolEvent) -> ToolEvent:
         return next(
-            (
-                tool
-                for tool in self.tool_events
-                if tool.invocation_key == event.invocation_key
-            ),
+            (tool for tool in self.tool_events if tool.same_invocation(event)),
             event,
         )
 
@@ -293,21 +289,32 @@ class ChatMessage(MessageAttachments):
 
     def image_gallery(self) -> list[str]:
         """Keep tool order and include retained images without an invocation."""
-        return [
-            url for tool in self.tool_events for url in self.images_for_tool(tool)
-        ] + self.unplaced_images()
+        return self.image_gallery_for_tool(None)[0]
+
+    def image_gallery_for_tool(self, event: ToolEvent | None) -> tuple[list[str], int]:
+        """Return the gallery and the start of this batch, or of unplaced images."""
+        recorded = RecordedHistory(
+            self.raw_history, self.skill_history_tree
+        ).images_by_call()
+        gallery: list[str] = []
+        assigned: set[str] = set()
+        offset = 0
+        for tool in self.tool_events:
+            if event is not None and tool.same_invocation(event):
+                offset = len(gallery)
+            previews = recorded.get(tool.tool_call_id, []) if tool.tool_call_id else []
+            gallery.extend(tool.image_urls or previews)
+            # Retained model previews may differ from the originals shown in chat.
+            assigned.update(previews)
+            assigned.update(tool.image_urls)
+        if event is None:
+            offset = len(gallery)
+        gallery.extend(url for url in self.image_urls if url not in assigned)
+        return gallery, offset
 
     def unplaced_images(self) -> list[str]:
-        history = RecordedHistory(self.raw_history, self.skill_history_tree)
-        assigned = {
-            url
-            for tool in self.tool_events
-            for url in [
-                *self.images_for_tool(tool),
-                *history.images_for_call(tool.tool_call_id),
-            ]
-        }
-        return [url for url in self.image_urls if url not in assigned]
+        gallery, offset = self.image_gallery_for_tool(None)
+        return gallery[offset:]
 
     def skill_prompt_for_call(self, call_id: str | None) -> str | None:
         """Expose the recorded opening instructions for one exact skill invocation."""
@@ -892,7 +899,9 @@ class SubAgentConversation(BaseModel):
     ) -> None:
         message = self._active_assistant()
         message.complete_content(response, timestamp=timestamp)
-        self.set_raw_history(raw_history, skill_history_tree, model_context=model_context)
+        self.set_raw_history(
+            raw_history, skill_history_tree, model_context=model_context
+        )
         message.finish("completed", now=timestamp)
         self.status = "completed"
 

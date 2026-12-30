@@ -234,6 +234,9 @@ async def test_assistant_tool_image_preview_is_visible_and_persistent():
                 await wait_turn_completion(page)
                 state = await (await page.request.get(url + "/test/media-state")).json()
                 edited = state["session"]["messages"][-2]
+                keys = state["image_request_keys"]
+                assert len(keys) == len(set(keys)) == 3
+                assert all(key and key != "None" for key in keys)
                 assert edited["id"] == message["id"]
                 assert edited["attachment_paths"] == message["attachment_paths"]
                 assert len(edited["image_references"]) == 1

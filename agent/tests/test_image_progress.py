@@ -136,6 +136,29 @@ def test_image_status_covers_service_and_preview_outcomes(fields, has_preview, t
     assert image_progress.image_status_text(event, has_preview=has_preview) == text
 
 
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        (None, None),
+        ("None", None),
+        (" null ", None),
+        (" ", None),
+        ("none-01", "none-01"),
+    ],
+)
+def test_image_tool_leaves_placeholder_keys_to_the_native_client(
+    tmp_path, key, expected
+):
+    hook = ImageArguments(False, ToolFeedback())
+    arguments = {"prompt": "Cactus", "idempotency_key": key}
+    for call_id, images in (("create", []), ("edit", ["original.png"])):
+        request = {**arguments, "images": images}
+        decision = hook.handle(ToolContext(request, tmp_path, (), call_id))
+        assert decision.arguments.get("idempotency_key") == expected
+        assert request["idempotency_key"] == key
+        assert decision.arguments["images"] == images
+
+
 def test_image_tool_respects_attachment_routes_and_edit_support(tmp_path):
     def routes():
         return {"llm.png": False, "reference.png": True}

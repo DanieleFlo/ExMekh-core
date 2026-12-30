@@ -13,6 +13,7 @@ from exmekh_lib.config.runtime import RUNTIME
 from exmekh_lib.interfaces.operation_progress import OperationProgress
 from pydantic import BaseModel, Field
 
+from exmekh_agent.exmekh_bridge.history.recorded_output import RecordedToolOutput
 from exmekh_agent.utils.execution_clock import execution_timestamp
 
 TerminalStatus = Literal["completed", "error"]
@@ -71,6 +72,24 @@ class ToolEvent(BaseModel):
         ):
             return "running"
         return self.status
+
+    def outcome(
+        self, output: str | None
+    ) -> Literal["running", "failed", "negative_result", "completed"]:
+        """Distinguish a failed execution from a tool returning a negative answer."""
+        if self.is_running:
+            return "running"
+        if self.execution_status == "error":
+            return "failed"
+        if RecordedToolOutput.reports_failure(output):
+            return "negative_result"
+        return "completed"
+
+    def same_invocation(self, other: ToolEvent) -> bool:
+        """Saved events without a provider call ID still have a local identity."""
+        if self.tool_call_id is None or other.tool_call_id is None:
+            return self.id == other.id
+        return self.invocation_key == other.invocation_key
 
     def matches_call(self, incoming: ToolEvent) -> bool:
         """Use invocation IDs when available; otherwise match the execution scope."""
@@ -191,7 +210,9 @@ class ToolEvent(BaseModel):
     @property
     def has_timing(self) -> bool:
         return (
-            self.is_running or self.duration_seconds is not None or self.end_time is not None
+            self.is_running
+            or self.duration_seconds is not None
+            or self.end_time is not None
         )
 
     def elapsed_seconds(self, now: float | None = None) -> float:

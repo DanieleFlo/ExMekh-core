@@ -20,6 +20,38 @@ def output_for_call(root, tree, call_id):
     ).output_for_call(call_id)
 
 
+@pytest.mark.parametrize(
+    ("body", "failed"),
+    [
+        (None, False),
+        ("plain text: false", False),
+        ('{"ok": false, "error_code": "file_not_found"}', True),
+        ('{"results": [{"ok": false}]}', False),
+        ('{"ok": "false"}', False),
+        ('{"ok": false', False),
+        ('<tool-result><ok type="boolean">false</ok></tool-result>', True),
+        ('<tool-result><ok type="boolean">\n  false\n</ok></tool-result>', True),
+        ('<tool-result><ok type="string">false</ok></tool-result>', False),
+        (
+            '<tool-result><items><ok type="boolean">false</ok></items></tool-result>',
+            False,
+        ),
+        ('<tool-result><ok type="boolean">false', False),
+        (
+            '<header><id>one</id></header>\n<tool-result type="object"><ok type="boolean">false</ok></tool-result>',
+            True,
+        ),
+    ],
+)
+def test_tool_warning_requires_explicit_negative_result(body, failed):
+    event = ToolEvent(tool_name="inspect-file")
+    assert event.outcome(body) == ("negative_result" if failed else "completed")
+    failed_event = ToolEvent(tool_name="inspect-file", status="error")
+    assert failed_event.outcome(body) == "failed"
+    running = ToolEvent(tool_name="inspect-file", status="running")
+    assert running.outcome(body) == "running"
+
+
 def test_outputs_correlate_ids_in_root_nested_and_empty_results():
     root = [
         {"role": "assistant", "tool_call_id": "wrong", "content": "Not output"},

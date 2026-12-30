@@ -35,6 +35,7 @@ from exmekh_agent.state.session_manager import session_manager
 from tests.mock_client import MockProvider
 
 generated_calls = []
+image_request_keys = []
 edit_requests = []
 uploaded_images = {}
 provider_calls = []
@@ -47,6 +48,7 @@ def image_response(request):
     global generating
     generating = True
     body = json.loads(request.content)
+    image_request_keys.append(request.headers.get("Idempotency-Key"))
     generated_calls.append(config.include_generated_images_in_context)
     try:
         if os.getenv("EXMEKH_AGENT_TEST_HOLD_IMAGES") == "1":
@@ -166,6 +168,8 @@ class PreviewProvider(MockProvider):
             return ProviderResponse(AssistantMessage("Attachment received"))
         if self._step_counter == 1:
             count = 2 if "two" in str(last.get_message()).lower() else 1
+            width = int(os.getenv("EXMEKH_AGENT_TEST_IMAGE_WIDTH", "640"))
+            height = int(os.getenv("EXMEKH_AGENT_TEST_IMAGE_HEIGHT", "320"))
             return ProviderResponse(
                 AssistantMessage(
                     None,
@@ -181,8 +185,10 @@ class PreviewProvider(MockProvider):
                                     "n": 1
                                     if "multiple" in str(last.get_message())
                                     else count,
-                                    "width": 640,
-                                    "height": 320,
+                                    "width": width,
+                                    "height": height,
+                                    # Reproduce Qwen's literal placeholder in each turn.
+                                    "idempotency_key": "None",
                                 },
                             ),
                         )
@@ -247,6 +253,7 @@ def media_state():
         "saved_image_preference": config.env_path.is_file()
         and "INCLUDE_GENERATED_IMAGES_IN_CONTEXT=false" in config.env_path.read_text(),
         "generated_calls": generated_calls,
+        "image_request_keys": image_request_keys,
         "edit_requests": edit_requests,
         "provider_calls": provider_calls,
         "user_image_counts": user_image_counts,

@@ -95,12 +95,18 @@ class RecordedHistory:
         """Resolve image attachments using the same legacy correlation as outputs."""
         if call_id is None:
             return []
-        return [
-            url
-            for message in self._tool_messages()
-            if message.get("tool_call_id") == call_id
-            for url in tool_attachment_image_urls(message.get("attachments"))
-        ]
+        return self.images_by_call().get(call_id, [])
+
+    def images_by_call(self) -> dict[str, list[str]]:
+        """Correlate the transcript once when rendering several image batches."""
+        images: dict[str, list[str]] = {}
+        for message in self._tool_messages():
+            call_id = message.get("tool_call_id")
+            if isinstance(call_id, str):
+                images.setdefault(call_id, []).extend(
+                    tool_attachment_image_urls(message.get("attachments"))
+                )
+        return images
 
     def _tool_messages(self) -> Iterator[dict[str, Any]]:
         for scope in self.scopes():

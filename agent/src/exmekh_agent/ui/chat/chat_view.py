@@ -1056,13 +1056,15 @@ class ChatViewComponent:
                             self._render_sub_agent_slot(slot, session, msg)
                         else:
                             self._render_turn_activity(msg)
-                    for index, url in enumerate(msg.unplaced_images()):
-                        with ui.column().classes(
-                            UI_PRESENTATION["image_generation.classes.slot"]
-                        ):
-                            self._render_generated_image(
-                                url, index, msg.image_gallery()
-                            )
+                    if msg.image_urls:
+                        gallery, offset = msg.image_gallery_for_tool(None)
+                        for index in range(offset, len(gallery)):
+                            with ui.column().classes(
+                                UI_PRESENTATION["image_generation.classes.slot"]
+                            ):
+                                self._render_generated_image(
+                                    gallery[index], index, gallery
+                                )
 
                     if msg.unsegmented_content and not (
                         self._rendering_child_conversation is not None
@@ -1543,7 +1545,9 @@ class ChatViewComponent:
                 self._render_scoped_text(
                     ui_text("chat.chat_view.sub_agent_output"),
                     f"sub-agent-output:{message.id}",
-                    output if output is not None else (message.error or message.content),
+                    output
+                    if output is not None
+                    else (message.error or message.content),
                 )
                 Disclosure(
                     header,
@@ -1608,7 +1612,7 @@ class ChatViewComponent:
                 ),
             )
             .props(UI_PRESENTATION["render_skill_node.props.dense"])
-            .classes(UI_PRESENTATION["render_skill_node.classes.output_expansion"])
+            .classes(UI_PRESENTATION["render_skill_node.classes.output_expansion"]),
         ):
             self._render_invocation_panel(text, "skill-output-panel")
 
@@ -1728,17 +1732,15 @@ class ChatViewComponent:
                         )
                     ).tooltip(app_text(f"chat.chat_view.approval_{ev.approval_state}"))
                 if not is_running:
+                    outcome = ev.outcome(output)
+                    status_label = app_text(f"chat.chat_view.{outcome}")
                     ui.icon(
-                        "error" if ev.execution_status == "error" else "check_circle",
+                        UI_PRESENTATION[f"render_tool_event.icon.{outcome}"],
                         size=UI_PRESENTATION["execution_row.icon_size"],
                     ).classes(
-                        UI_PRESENTATION["render_tool_event.state_classes"]
-                        if ev.execution_status == "error"
-                        else UI_PRESENTATION["render_tool_event.state_classes_2"]
-                    ).tooltip(
-                        app_text("chat.chat_view.failed")
-                        if ev.execution_status == "error"
-                        else app_text("chat.chat_view.completed")
+                        UI_PRESENTATION[f"render_tool_event.classes.{outcome}"]
+                    ).props(f'role="img" aria-label="{status_label}"').tooltip(
+                        status_label
                     )
                 ui.label(ui_text("chat.chat_view.depth", depth=ev.depth))
                 ui.label(ui_text("chat.chat_view.path", ev_skill_path=ev.skill_path))
@@ -1782,7 +1784,9 @@ class ChatViewComponent:
         width, height = arguments.get("width", 2048), arguments.get("height", 2048)
         width = width if type(width) is int and 32 <= width <= 2048 else 2048
         height = height if type(height) is int and 32 <= height <= 2048 else 2048
-        gallery = message.image_gallery() if message else urls
+        gallery, offset = (
+            message.image_gallery_for_tool(event) if message else (urls, 0)
+        )
         generating = event.is_generating_image
         if event.tool_name == AGENT_DEFAULTS["image_tool"]:
             label = (
@@ -1798,7 +1802,9 @@ class ChatViewComponent:
                     UI_PRESENTATION["image_generation.classes.slot"]
                 ) as slot:
                     if urls:
-                        self._render_generated_image(urls[index], index, gallery)
+                        self._render_generated_image(
+                            urls[index], offset + index, gallery
+                        )
                     else:
                         slot.style(f"aspect-ratio: {width} / {height}")
                         ui.element("div").classes(
@@ -1817,6 +1823,7 @@ class ChatViewComponent:
             url,
             app_text("chat.chat_view.attached_image_value_1", value_1=index + 1),
             gallery=gallery,
+            gallery_index=index,
         )
         if self.on_attach_image:
             label = ui_text("chat.chat_view.attach_generated_image")
@@ -2112,9 +2119,7 @@ class ChatViewComponent:
             tool.is_running_sub_agent for tool in self.streaming_tools
         )
         preparing = (
-            timing is not None
-            and timing.preparing_tool
-            and not has_active_sub_agent
+            timing is not None and timing.preparing_tool and not has_active_sub_agent
         )
         if (
             self._preparing_tool_call
@@ -2196,7 +2201,9 @@ class ChatViewComponent:
                 self.current_live_reasoning_block.content
             )
 
-    def _register_activity_timer(self, activity: SkillNode | ToolEvent, label: ui.label) -> None:
+    def _register_activity_timer(
+        self, activity: SkillNode | ToolEvent, label: ui.label
+    ) -> None:
         if self._rendering_sub_agent_slot is not None:
             self._rendering_sub_agent_slot.register_timer(activity, label)
         elif isinstance(activity, SkillNode):
@@ -2210,7 +2217,9 @@ class ChatViewComponent:
         else:
             self.live_content_elements[block_id] = element
 
-    def _register_live_compaction(self, activity_id: str, view: CompactionProgressView) -> None:
+    def _register_live_compaction(
+        self, activity_id: str, view: CompactionProgressView
+    ) -> None:
         if self._rendering_sub_agent_slot is not None:
             self._rendering_sub_agent_slot.register_compaction(activity_id, view)
         else:

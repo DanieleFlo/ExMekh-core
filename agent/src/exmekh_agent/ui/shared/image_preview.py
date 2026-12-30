@@ -53,12 +53,14 @@ def _enable_mouse_pan(viewport: ui.element) -> None:
 
 
 def show_image_preview(
-    url: str, label: str, *, gallery: list[str] | None = None
+    url: str, label: str, *, gallery: list[str] | None = None, gallery_index: int = 0
 ) -> None:
     urls = list(gallery or [url])
-    if url not in urls:
-        urls.append(url)
-    index = urls.index(url)
+    index = gallery_index
+    if not (0 <= index < len(urls) and urls[index] == url):
+        if url not in urls:
+            urls.append(url)
+        index = urls.index(url)
     client = ui.context.client
     zoom = FIT_ZOOM
 
@@ -227,7 +229,7 @@ def show_image_preview(
 
 
 def render_image_thumbnail(
-    url: str, label: str, *, gallery: list[str] | None = None
+    url: str, label: str, *, gallery: list[str] | None = None, gallery_index: int = 0
 ) -> None:
     ui.image(url).props(
         UI_PRESENTATION["render_image_thumbnail.props.fit_contain_no_spinner"]
@@ -235,6 +237,9 @@ def render_image_thumbnail(
         UI_PRESENTATION[
             "render_image_thumbnail.classes.exmekh_image_thumbnail_rounded_border_border_"
         ]
-    ).on("click", lambda: show_image_preview(url, label, gallery=gallery)).tooltip(
-        label
-    )
+    ).on(
+        "click",
+        lambda: show_image_preview(
+            url, label, gallery=gallery, gallery_index=gallery_index
+        ),
+    ).tooltip(label)

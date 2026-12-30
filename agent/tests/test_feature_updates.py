@@ -18,6 +18,9 @@ from exmekh_agent.exmekh_bridge.agents.sub_agents import (
     SubAgentEvent,
     SubAgentEventRouter,
 )
+from exmekh_agent.exmekh_bridge.history.tool_attachments import (
+    tool_attachment_image_urls,
+)
 from exmekh_agent.exmekh_bridge.models import (
     ChatMessage,
     SkillNode,
@@ -169,7 +172,15 @@ def test_unplaced_legacy_images_are_preserved_and_tool_images_stay_in_order():
         ToolEvent(tool_name="generate-image", tool_call_id="last", image_urls=["last"]),
     ]
     message = ChatMessage(
-        role="assistant", tool_events=tools, image_urls=["first", "orphan", "last"]
+        role="assistant",
+        tool_events=tools,
+        image_urls=["first", "orphan", "last"],
+        raw_history=[
+            {
+                "role": "tool",
+                "attachments": [{"type": "image_url", "image_url": {"url": "orphan"}}],
+            }
+        ],
     )
     assert message.image_gallery() == ["first", "last", "orphan"]
     assert message.unplaced_images() == ["orphan"]
@@ -178,6 +189,103 @@ def test_unplaced_legacy_images_are_preserved_and_tool_images_stay_in_order():
     assert ChatMessage(role="assistant", image_urls=["old"]).unplaced_images() == [
         "old"
     ]
+
+
+def test_legacy_image_batches_without_call_ids_keep_their_own_position():
+    first = ToolEvent(tool_name="generate-image", image_urls=["first"])
+    second = ToolEvent(tool_name="generate-image", image_urls=["second"])
+    message = ChatMessage(role="assistant", tool_events=[first, second])
+    assert message.images_for_tool(second.model_copy()) == ["second"]
+    assert message.image_gallery_for_tool(first) == (["first", "second"], 0)
+    assert message.image_gallery_for_tool(second) == (["first", "second"], 1)
+
+
+def test_identical_images_open_at_the_clicked_position_across_batches():
+    client = Client(page("/repeated-images"))
+    url = "data:image/png;base64,YWJj"
+    first = ToolEvent(tool_name="generate-image", tool_call_id="one", image_urls=[url])
+    second = ToolEvent(
+        tool_name="generate-image", tool_call_id="two", image_urls=[url, url]
+    )
+    try:
+        with (
+            client,
+            patch("exmekh_agent.ui.shared.image_preview.ui.download") as download,
+        ):
+            view = ChatViewComponent(lambda _: None)
+            view._rendering_message = ChatMessage(
+                role="assistant", tool_events=[first, second]
+            )
+            view._render_tool_images(second)
+            last = [
+                el
+                for el in client.elements.values()
+                if "exmekh-image-thumbnail" in el.classes
+            ][-1]
+            next(
+                listener.handler
+                for listener in last._event_listeners.values()
+                if listener.type == "click"
+            )()
+            button = next(
+                el
+                for el in client.elements.values()
+                if el._props.get("aria-label") == "Download image"
+            )
+            next(
+                listener.handler
+                for listener in button._event_listeners.values()
+                if listener.type == "click"
+            )(None)
+            download.content.assert_called_once_with(b"abc", "image-3.png", "image/png")
+    finally:
+        client.delete()
+
+
+def test_terminal_background_image_without_preview_does_not_keep_waiting():
+    feedback = ToolFeedback()
+    events = []
+    feedback.publish(
+        ToolEvent(
+            tool_name="generate-image", tool_call_id="empty", event_type="tool_start"
+        ),
+        events.append,
+    )
+    owner = MagicMock(spec=Node)
+    owner.control_tool_execution.side_effect = [
+        {"status": "running"},
+        {"status": "completed"},
+        AssertionError("Polled an already finished image"),
+    ]
+    feedback.wait_for_images(None, [owner])
+    assert owner.control_tool_execution.call_count == 2
+    assert events[-1].image_state == "unavailable"
+
+
+@pytest.mark.parametrize("images", [None, 42, [{"path": "invalid\x00name"}]])
+def test_malformed_image_result_keeps_the_tool_output_and_closes_preview(
+    tmp_path, images
+):
+    feedback = ToolFeedback()
+    events = []
+    feedback.publish(
+        ToolEvent(
+            tool_name="generate-image", tool_call_id="preview", event_type="tool_start"
+        ),
+        events.append,
+    )
+    result = {"images": images}
+    context = ToolContext({}, tmp_path, (), "preview")
+    assert ImagePreviews(feedback).handle(context, result) is result
+    assert events[-1].image_state == "unavailable"
+
+
+def test_mixed_history_only_returns_usable_image_parts():
+    content = [
+        {"type": "image_url", "image_url": item}
+        for item in (None, {}, {"url": 5}, {"url": ""}, {"url": "saved"})
+    ]
+    assert tool_attachment_image_urls(content) == ["saved"]
 
 
 def test_images_remain_visible_when_their_skill_is_collapsed():
@@ -290,7 +398,10 @@ def test_removed_generated_original_does_not_fail_a_successful_tool(tmp_path, ca
 @pytest.mark.parametrize(
     ("copied", "deleted"), [(True, False), (False, False), (False, True)]
 )
-async def test_gallery_controls_copy_failure_and_download_types(copied, deleted):
+@pytest.mark.parametrize("already_listed", [False, True])
+async def test_gallery_controls_copy_failure_and_download_types(
+    copied, deleted, already_listed
+):
     client = Client(page("/gallery-controls"))
     deferred = []
 
@@ -311,11 +422,11 @@ async def test_gallery_controls_copy_failure_and_download_types(copied, deleted)
                 side_effect=lambda awaitable, **kwargs: deferred.append(awaitable),
             ),
         ):
-            show_image_preview(
-                "data:image/png;base64,YWJj",
-                "Image",
-                gallery=["https://example.test/image.png"],
-            )
+            image = "data:image/png;base64,YWJj"
+            gallery = ["https://example.test/image.png"]
+            if already_listed:
+                gallery.append(image)
+            show_image_preview(image, "Image", gallery=gallery)
             buttons = {
                 element._props.get("aria-label"): element
                 for element in client.elements.values()

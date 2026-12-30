@@ -43,6 +43,34 @@ class _InvocationFeedback:
     images_in_context: bool | None = None
     image_progress: OperationProgress | None = None
 
+    @classmethod
+    def from_event(cls, event: ToolEvent) -> _InvocationFeedback:
+        return cls(
+            approval_state=event.approval_state,
+            image_state=event.image_state,
+            images_in_context=event.images_in_context,
+            image_progress=event.image_progress,
+        )
+
+    def observe(self, event: ToolEvent) -> None:
+        if event.tool_name == AGENT_DEFAULTS["image_tool"] and event.is_running:
+            self.image_state = self.image_state or "running"
+        if event.execution_status == "error":
+            self.settle_image("failed")
+            if self.approval_state == "pending":
+                self.approval_state = None
+
+    def settle_image(self, status: str) -> bool:
+        """A terminal worker must preserve an original already delivered by the hook."""
+        if self.image_state != "running" or status not in {
+            "completed",
+            "failed",
+            "cancelled",
+        }:
+            return False
+        self.image_state = "unavailable" if status == "completed" else "error"
+        return True
+
     def advance_progress(self, progress: OperationProgress) -> bool:
         if not progress.follows(self.image_progress):
             return False
@@ -74,26 +102,9 @@ class ToolFeedback:
         with self._lock:
             if event.tool_call_id:
                 state = self._updates.setdefault(
-                    event.tool_call_id,
-                    _InvocationFeedback(
-                        approval_state=event.approval_state,
-                        image_state=event.image_state,
-                        images_in_context=event.images_in_context,
-                        image_progress=event.image_progress,
-                    ),
+                    event.tool_call_id, _InvocationFeedback.from_event(event)
                 )
-                # Observe the launch before its worker starts, including background calls.
-                if (
-                    event.tool_name == AGENT_DEFAULTS["image_tool"]
-                    and event.is_running
-                    and state.image_state is None
-                ):
-                    state.image_state = "running"
-                if event.execution_status == "error":
-                    if state.image_state == "running":
-                        state.image_state = "error"
-                    if state.approval_state == "pending":
-                        state.approval_state = None
+                state.observe(event)
                 event = state.apply_to(event)
                 self._calls[event.tool_call_id] = (event, callback)
             self._notifications.append((event.model_copy(deep=True), callback))
@@ -179,18 +190,25 @@ class ToolFeedback:
             if cancellation is not None:
                 raise_if_cancelled(cancellation)
             for call_id in pending:
-                for node in nodes:
-                    try:
-                        state = node.control_tool_execution(call_id, wait_seconds=0.1)
-                    except ToolInputError as error:
-                        if error.code != "unknown_tool_call_id":
-                            raise
-                        continue
-                    if state["status"] in {"failed", "cancelled"}:
-                        self.update(call_id, image_state="error")
-                    break
+                self._poll_image(call_id, nodes)
             with self._lock:
                 self._lock.wait(timeout=0.1)
+
+    def _poll_image(self, call_id: str, nodes: Iterable[Node]) -> None:
+        for node in nodes:
+            try:
+                state = node.control_tool_execution(call_id, wait_seconds=0.1)
+            except ToolInputError as error:
+                if error.code != "unknown_tool_call_id":
+                    raise
+                continue
+            with self._lock:
+                feedback = self._updates[call_id]
+                if not feedback.settle_image(state["status"]):
+                    return
+                self._queue_update(call_id, feedback)
+            self._notify_observers()
+            return
 
     def approval(self, call_id: str, state: ApprovalState) -> None:
         self.update(call_id, approval_state=state)
@@ -223,6 +241,11 @@ class ImageArguments(BeforeTool):
             **context.arguments,
             "include_image_in_result": self.include_in_context,
         }
+        # Some models serialize an omitted key as the literal "None". Using
+        # that shared value makes a later edit conflict with the generation.
+        key = arguments.get("idempotency_key")
+        if isinstance(key, str) and key.strip().casefold() in {"", "none", "null"}:
+            arguments.pop("idempotency_key")
         self._apply_attachment_routes(context.work_root, arguments)
         self.feedback.update(
             context.call_id,
@@ -278,24 +301,25 @@ class ImagePreviews(AfterTool):
 
     def handle(self, context: ToolContext, result: Any) -> Any:
         urls = []
-        if isinstance(result, dict):
-            for item in result.get("images", []):
+        images = result.get("images") if isinstance(result, dict) else None
+        if isinstance(images, list):
+            root = context.work_root.resolve()
+            for item in images:
                 if not isinstance(item, dict) or not isinstance(item.get("path"), str):
                     continue
-                path = (context.work_root / item["path"]).resolve()
-                if path.is_relative_to(context.work_root.resolve()):
-                    try:
+                try:
+                    path = (root / item["path"]).resolve()
+                    if path.is_relative_to(root):
                         urls.append(
                             "data:image/png;base64,"
                             + base64.b64encode(path.read_bytes()).decode("ascii")
                         )
-                    except OSError as error:
-                        # A deleted original must not turn a successful generation
-                        # into a failed tool call and trigger another generation.
-                        logger.warning(
-                            app_text("errors_tools.tool_feedback.preview_unavailable"),
-                            error,
-                        )
+                except (OSError, ValueError) as error:
+                    # Preserve the tool result and other originals in this batch.
+                    logger.warning(
+                        app_text("errors_tools.tool_feedback.preview_unavailable"),
+                        error,
+                    )
         self.feedback.update(
             context.call_id,
             image_urls=urls,

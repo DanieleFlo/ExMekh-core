@@ -48,9 +48,21 @@ def _conversation_records(view: Client) -> None:
     quick_label = ui_text("system_settings.temporary_files_quick")
     limit = RECORDS_PER_PAGE
     timezone: tzinfo = UTC
+    details: list[tuple[ChatSession, ui.label]] = []
 
     def location_name(session: ChatSession) -> str:
         return projects.get(session.project_id or "") or quick_label
+
+    def detail_text(session: ChatSession) -> str:
+        updated = datetime.fromtimestamp(session.updated_at, timezone)
+        return ui_text(
+            "system_settings.chat_history_detail",
+            location=location_name(session),
+            messages=session.message_count,
+            updated=updated.strftime("%d %b %Y, %H:%M"),
+            checkpoints=session.saved_context_count(),
+            children=session.subagent_count,
+        )
 
     async def download(session: ChatSession) -> None:
         try:
@@ -74,6 +86,7 @@ def _conversation_records(view: Client) -> None:
         filter_records()
 
     def render() -> None:
+        details.clear()
         rows.clear()
         term = (search.value or "").strip().casefold() if search else ""
         selected_location = location_filter.value if location_filter else ALL_LOCATIONS
@@ -116,22 +129,13 @@ def _conversation_records(view: Client) -> None:
                         clear_filters,
                     )
             for session in shown_items:
-                updated = datetime.fromtimestamp(session.updated_at, timezone).strftime(
-                    "%d %b %Y, %H:%M"
-                )
                 with ui.row().classes(STYLES["classes.file_row"]):
                     with ui.column().classes(STYLES["classes.gap_0"]):
                         ui.label(session.title).classes(STYLES["classes.item_title"])
-                        ui.label(
-                            ui_text(
-                                "system_settings.chat_history_detail",
-                                location=location_name(session),
-                                messages=session.message_count,
-                                updated=updated,
-                                checkpoints=session.saved_context_count(),
-                                children=session.subagent_count,
-                            )
-                        ).classes(STYLES["classes.item_detail"])
+                        detail = ui.label(detail_text(session)).classes(
+                            STYLES["classes.item_detail"]
+                        )
+                        details.append((session, detail))
                     with ui.row().classes(STYLES["classes.gap_2"]):
                         action_link(
                             ui_text("system_settings.open_chat"),
@@ -159,7 +163,9 @@ def _conversation_records(view: Client) -> None:
         timezone = await browser_timezone()
         if not view.is_deleted:
             with view:
-                render()
+                # Keep the original controls alive while a click is in flight.
+                for session, label in details:
+                    label.set_text(detail_text(session))
 
     with ui.column().classes(STYLES["classes.section_surface"]):
         path_row(str(session_manager.storage_dir))

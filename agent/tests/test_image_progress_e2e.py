@@ -11,6 +11,51 @@ from tests.browser_support import (
 )
 
 
+@pytest.mark.parametrize(("width", "height"), [(1024, 128), (128, 1024)])
+async def test_extreme_image_sizes_keep_progress_and_controls_reachable(
+    tmp_path, width, height
+):
+    with BrowserTestServer(
+        tmp_path / "state",
+        module="tests.run_native_media_preview_agent",
+        environment={
+            "EXMEKH_AGENT_TEST_HOLD_IMAGES": "1",
+            "EXMEKH_AGENT_TEST_IMAGE_WIDTH": str(width),
+            "EXMEKH_AGENT_TEST_IMAGE_HEIGHT": str(height),
+        },
+    ) as url:
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(
+                executable_path=get_edge_executable(), headless=True
+            )
+            try:
+                page = await browser.new_page(viewport={"width": 1024, "height": 768})
+                await page.goto(url, wait_until="networkidle")
+                await send_command(page, "Generate two images")
+                labels = page.locator(".image-generation-progress-label")
+                try:
+                    await expect(labels).to_have_count(2)
+                    await expect(labels.last).to_be_in_viewport(ratio=1)
+                    assert await labels.last.evaluate(
+                        "el => el.closest('.generated-image-slot').clientHeight >= el.clientHeight + 8"
+                    )
+                finally:
+                    await page.request.post(url + "/test/release-images")
+                await wait_turn_completion(page)
+                await page.set_viewport_size({"width": 360, "height": 720})
+                slots = page.locator(".generated-image-slot")
+                await expect(slots.locator(".generated-image-attach")).to_have_count(2)
+                await page.wait_for_function(
+                    "(w) => [...document.querySelectorAll('.generated-image-slot img')].filter(el => el.naturalWidth === w).length >= 2",
+                    arg=width,
+                    timeout=6000,
+                )
+                await slots.last.scroll_into_view_if_needed()
+                await expect(slots.last).to_be_in_viewport(ratio=1)
+            finally:
+                await browser.close()
+
+
 @pytest.mark.parametrize("post_image_error", [False, True])
 async def test_progress_refresh_batch_and_final_pixels(tmp_path, post_image_error):
     with BrowserTestServer(

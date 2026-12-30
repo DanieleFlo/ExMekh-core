@@ -1,7 +1,7 @@
 import asyncio
 import inspect
 from contextlib import nullcontext
-from datetime import UTC
+from datetime import UTC, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -112,7 +112,9 @@ async def test_chat_history_handles_empty_filtered_and_paginated_results(
     manager.get_project.return_value = project
     monkeypatch.setattr(chat_history_page, "session_manager", manager)
     monkeypatch.setattr(
-        chat_history_page, "browser_timezone", AsyncMock(return_value=UTC)
+        chat_history_page,
+        "browser_timezone",
+        AsyncMock(return_value=timezone(timedelta(hours=2))),
     )
     await settings.invoke(
         lambda: chat_history_page.chat_history_page("/", startup_job=None)
@@ -145,6 +147,11 @@ async def test_chat_history_handles_empty_filtered_and_paginated_results(
     assert not settings.shows("Conversation 13")
 
     download = settings.action("system_settings.download_record")
+    # The browser can return its timezone between pointerdown and click.
+    assert settings.shows("00:00")
+    await settings.invoke(settings.timers[0])
+    assert settings.shows("02:00")
+    assert settings.action("system_settings.download_record") is download
     manager.read_conversation_record.side_effect = OSError("record unavailable")
     errors = Mock()
     monkeypatch.setattr(chat_history_page, "notify_error", errors)
@@ -205,7 +212,9 @@ async def _open_checkpoints(settings, core, storage):
 
 
 @pytest.mark.parametrize("status", [404, 503])
-async def test_checkpoint_loading_reports_core_errors(settings, checkpoint_core, status):
+async def test_checkpoint_loading_reports_core_errors(
+    settings, checkpoint_core, status
+):
     checkpoint_core.checkpoint_storage.side_effect = CoreProblem(
         "Core unavailable", status
     )

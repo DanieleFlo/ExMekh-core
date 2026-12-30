@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
@@ -19,6 +20,24 @@ class RecordedToolOutput:
     used_tools: tuple[ToolOutputReference, ...] | None
     thinking: str = ""
     summary_mode: str | None = None
+
+    @classmethod
+    def reports_failure(cls, text: str | None) -> bool:
+        """Only an explicit top-level boolean can mark a tool result as negative."""
+        if not text or "false" not in text:
+            return False
+        _, body = cls.split_header(text) or ("", text)
+        body = body.lstrip()
+        try:
+            if body.startswith("{"):
+                return json.loads(body).get("ok") is False
+            if body.startswith("<tool-result"):
+                result = ET.fromstring(body)
+                ok = result.findtext("ok[@type='boolean']") or ""
+                return result.tag == "tool-result" and ok.strip() == "false"
+        except (ValueError, ET.ParseError, RecursionError):
+            pass
+        return False
 
     @staticmethod
     def cancelled_before_execution(text: str) -> bool:

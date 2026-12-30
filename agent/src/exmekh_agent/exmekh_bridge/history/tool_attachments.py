@@ -15,6 +15,9 @@ def tool_attachment_image_urls(content: Any) -> list[str]:
     for part in content:
         if not isinstance(part, dict):
             continue
-        if part.get("type") == "image_url":
-            urls.append(part["image_url"]["url"])
+        image = part.get("image_url")
+        if part.get("type") == "image_url" and isinstance(image, dict):
+            url = image.get("url")
+            if isinstance(url, str) and url:
+                urls.append(url)
     return urls

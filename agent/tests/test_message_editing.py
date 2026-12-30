@@ -550,14 +550,26 @@ async def test_stop_and_send_are_scoped_to_the_selected_session():
         client.delete()
 
 
-@pytest.mark.parametrize("status", ["running", "completed", "error"])
-def test_tool_card_uses_the_model_execution_status(status: str):
+@pytest.mark.parametrize(
+    ("status", "output", "expected"),
+    [
+        ("running", None, []),
+        ("completed", None, ["check_circle"]),
+        ("completed", '{"ok": false}', ["warning"]),
+        ("error", None, ["error"]),
+        ("error", '{"ok": false}', ["error"]),
+    ],
+)
+def test_tool_card_uses_the_model_execution_status(status, output, expected):
     client = Client(page("/tool-status"))
     with client:
         view = ChatViewComponent(lambda _: None)
         view.build()
         from_event = ToolEvent(tool_name="bash", status=status)
-        with view.chat_container:
+        with (
+            view.chat_container,
+            patch.object(view, "_output_for_call", return_value=output),
+        ):
             view._render_tool_event(from_event)
     try:
         icons = [
@@ -565,14 +577,7 @@ def test_tool_card_uses_the_model_execution_status(status: str):
             for element in view.chat_container.descendants()
             if "tool-event-status" in element._classes
         ]
-        assert (
-            icons
-            == (
-                {"running": [], "completed": ["check_circle"], "error": ["error"]}[
-                    status
-                ]
-            )
-        )
+        assert icons == expected
     finally:
         client.delete()
 

@@ -511,26 +511,31 @@ def _run_agent_with_provider(
                     break
 
     try:
-        if request.steering is not None and request.agent_mode == "deep_agent":
-            # Restored messages follow one system message and precede the
-            # initial user message. Skill compaction preserves that prefix.
-            prefix_slice = (
-                prior_raw[: request.resume.base_prefix_count]
-                if request.resume is not None
-                else prior_raw
-            )
-            archived_prefix = archive.expand(prefix_slice)
-            request.steering.bind(agent.steer, history_start=len(archived_prefix) + 2)
-        response = agent.run(user_message=content)
+        try:
+            if request.steering is not None and request.agent_mode == "deep_agent":
+                # Restored messages follow one system message and precede the
+                # initial user message. Skill compaction preserves that prefix.
+                prefix_slice = (
+                    prior_raw[: request.resume.base_prefix_count]
+                    if request.resume is not None
+                    else prior_raw
+                )
+                archived_prefix = archive.expand(prefix_slice)
+                request.steering.bind(
+                    agent.steer, history_start=len(archived_prefix) + 2
+                )
+            response = agent.run(user_message=content)
+        finally:
+            # The root node stops accepting guidance when run() returns, even
+            # if background image operations still have work to do.
+            if request.steering is not None:
+                request.steering.close()
         feedback.wait_for_images(request.cancellation_event, agent.capabilities_by_node)
     except BaseException:
         event_handler.finish("error")
         raise
     else:
         event_handler.finish()
-    finally:
-        if request.steering is not None:
-            request.steering.close()
 
     if request.on_raw_history or request.on_model_context:
         publish_multimodal_history(
