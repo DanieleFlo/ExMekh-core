@@ -179,7 +179,7 @@ int main(void) {
     buf_append(&wire, h.body, h.length);
     assert(send_all(sockets[0], wire.ptr, wire.len));
     http_request parsed = {0};
-    assert(read_http_request(sockets[1], &parsed) && parsed.spool && parsed.body_len == h.length);
+    assert(read_http_request(sockets[1], &parsed) == 0 && parsed.spool && parsed.body_len == h.length);
     assert(!memcmp(parsed.body, h.body, h.length));
     http_request_free(&parsed); buf_free(&wire); close(sockets[0]); close(sockets[1]);
     suite_state q = {.quota = SUITE_RECEIPT_MAX};

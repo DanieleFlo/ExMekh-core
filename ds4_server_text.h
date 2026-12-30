@@ -237,6 +237,9 @@
     "slot %d: request reuses nothing; evicting checkpoint " \
     "(%d tokens, idle %lld s, %s)"
 #define DS4_SERVER_TEXT_BAD_HTTP_REQUEST "bad HTTP request"
+#define DS4_SERVER_TEXT_REQUEST_TIMEOUT "Request Timeout"
+#define DS4_SERVER_TEXT_REQUEST_TIMED_OUT "request timed out"
+#define DS4_SERVER_TEXT_INVALID_STREAMED_TOOL_CALL "invalid streamed tool call"
 #define DS4_SERVER_TEXT_UNKNOWN_ENDPOINT "unknown endpoint"
 #define DS4_SERVER_TEXT_SERVER_SHUTTING_DOWN "server shutting down"
 #define DS4_SERVER_TEXT_INVALID_VALUE_FOR_S_S "ds4-server: invalid value for %s: %s"

@@ -681,17 +681,17 @@ static void interactive_terminal(server *s, interactive_entry *e,
         buf_free(&prefix);
     }
     buf_puts(&b, ",\"output\":[");
-    responses_tool_item *items = NULL;
-    responses_tool_items_build(&items, &calls, 0);
     for (int i = 0; i < calls.len; i++) {
+        responses_tool_item item;
+        responses_tool_item_init(&item, &calls.v[i], i);
         if (i) buf_putc(&b, ',');
-        responses_append_function_call_item(&b, &calls.v[i], &items[i], "completed", true, &r->tool_orders);
+        responses_append_function_call_item(&b, &calls.v[i], &item, "completed", true, &r->tool_orders);
     }
     buf_puts(&b, "],\"usage\":");
     append_responses_usage_json(&b, r, e->prompt_tokens, e->generated);
     buf_putc(&b, '}');
     bool rollback = status == INTERACTIVE_CANCELLED && calls.len == 0;
-    free(items); tool_calls_free(&calls); free(content); free(reasoning);
+    tool_calls_free(&calls); free(content); free(reasoning);
     pthread_mutex_lock(&s->tool_mu);
     interactive_record_response_locked(r, b.ptr);
     if (rollback) interactive_publish_rollback_locked(s, e);
