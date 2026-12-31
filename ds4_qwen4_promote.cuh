@@ -245,6 +245,15 @@ static int promotion_exchange(promotion_job &job, const void *map, cudaStream_t 
     promotion_unread[job.layer][job.out] = false;
     promotion_unread[job.layer][job.in] = true;
     promotion_exchanged++;
+    if (ds4_env_flag_enabled("DS4_QWEN4_MAMBA_REUSE_TRACE", 0)) {
+        uint64_t upload = 0, download = 0;
+        for (unsigned w = 0; w < 3; ++w) {
+            upload += job.bytes[w];
+            if (job.store[w]) download += job.bytes[w];
+        }
+        fprintf(stderr, "ds4: Qwen exchange layer=%u admit=%u victim=%u h2d=%llu d2h=%llu\n",
+                job.layer, job.in, job.out, (unsigned long long)upload, (unsigned long long)download);
+    }
     return 1;
 }
 

@@ -37,6 +37,7 @@ typedef struct {
     float *cpu_scratch;
     ds4_qwen4_mamba_history *cpu_history;
     unsigned reuse_blocks;
+    bool consensus;
     float *prefix;
     char gpu_socket[sizeof(((struct sockaddr_un *)0)->sun_path)];
     bool ranked, classic, buffered_advice, valid, reuse_policy;
@@ -76,6 +77,7 @@ typedef struct {
     float *cpu_scratch;
     ds4_qwen4_mamba_history *cpu_history;
     unsigned reuse_blocks;
+    bool consensus;
     float *prefill_scores;
     float *prefix, *prefix_work;
     unsigned prefix_origin;
@@ -156,7 +158,9 @@ static qwen4_mamba_observer *qwen4_mamba_open(const char *path, bool route_only)
     const q4_prefix_mode mode = depth == 2 || depth == 3 ? Q4_PREFIX_OFF :
         q4_prefix_parse(getenv("DS4_QWEN4_MTP_PREFIX"));
     unsigned blocks = DS4_QWEN4_REUSE_BLOCKS;
-    const char *limit = cpu_reuse ? getenv("DS4_QWEN4_MAMBA_DECODE_BLOCKS") : NULL;
+    const bool classic = reuse && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_CLASSIC", 0);
+    const bool consensus = cpu_reuse && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_CONSENSUS", 0);
+    const char *limit = (cpu_reuse || classic) ? getenv("DS4_QWEN4_MAMBA_DECODE_BLOCKS") : NULL;
     if (limit) {
         char *end = NULL;
         const unsigned long n = strtoul(limit, &end, 10);
@@ -165,6 +169,14 @@ static qwen4_mamba_observer *qwen4_mamba_open(const char *path, bool route_only)
             return NULL;
         }
         blocks = (unsigned)n;
+    }
+    if (consensus) {
+        if ((limit && blocks != 2u) || ds4_env_flag_enabled("DS4_QWEN4_MAMBA_DIRECT", 0) ||
+            ds4_env_flag_enabled("DS4_QWEN4_MAMBA_AHEAD", 0)) {
+            fprintf(stderr, "ds4: consensus requires two blocks and filtered demand-only admission\n");
+            return NULL;
+        }
+        blocks = 2;
     }
     const size_t cpu_bytes = cpu_reuse ? sizeof(float) * blocks * 8u * Q4_HINT_LOGITS : 0;
     /* Use the savings from shorter forecasts to cache normalized route rows. */
@@ -217,6 +229,7 @@ static qwen4_mamba_observer *qwen4_mamba_open(const char *path, bool route_only)
     }
     mamba->weights = weights;
     mamba->reuse_blocks = blocks;
+    mamba->consensus = consensus;
     mamba->reuse_enabled = reuse;
     mamba->route_tap = tap;
     mamba->route_audit = tap && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_ROUTE_AUDIT", 0);
@@ -254,7 +267,7 @@ static qwen4_mamba_observer *qwen4_mamba_open(const char *path, bool route_only)
             qwen4_mamba_free(mamba);
             return NULL;
         }
-        mamba->decode_stride = 16;
+        mamba->decode_stride = consensus ? 8 : 16;
         const char *stride = getenv("DS4_QWEN4_MAMBA_DECODE_STRIDE");
         if (stride && !strcmp(stride, "auto")) {
             mamba->adaptive_stride = true;
@@ -501,7 +514,7 @@ static void qwen4_mamba_score_classic(qwen4_mamba_work *work) {
                 scores[l][work->routes[j][l*8u+k]] += weight;
     }
     for (unsigned l = 0; l < 40; ++l) {
-        qwen4_mamba_order(work, l, scores[l]);
+        if (!work->consensus) qwen4_mamba_order(work, l, scores[l]);
         if (!work->reuse_policy) continue;
         float sum = 0;
         for (unsigned e = 0; e < 256; ++e) sum += scores[l][e];
@@ -509,7 +522,14 @@ static void qwen4_mamba_score_classic(qwen4_mamba_work *work) {
             const float p = fminf(0.999f, scores[l][e] / sum);
             const float survive = expf(64.0f * log1pf(-p));
             float value = 0;
-            for (unsigned block = DS4_QWEN4_REUSE_BLOCKS; block-- > 0;) {
+            if (work->consensus) {
+                /* SSD-L already wrote P(use in +9..16) into plane 1. Replace
+                 * its discounted plane 0 with classic P(use) for those same
+                 * eight positions. Both predictors see only committed rows. */
+                work->reuse[l*256 + e] = 1 - survive;
+                continue;
+            }
+            for (unsigned block = work->reuse_blocks; block-- > 0;) {
                 value = (1 - survive) + 0.875f * survive * value;
                 work->reuse[(block*40 + l)*256 + e] = value;
             }
@@ -638,6 +658,7 @@ static void qwen4_mamba_predict(void *unused, unsigned worker, void *payload) {
         work->valid = ds4_qwen4_mamba_reuse_window(work->weights, MAMBA_FLOATS,
                 &work->routes[0][0], work->visible, work->cpu_scratch, work->reuse,
                 work->reuse_blocks, work->cpu_history, work->start);
+        if (work->valid && work->consensus) qwen4_mamba_score_classic(work);
     } else {
         work->valid = work->reuse_policy ? qwen4_mamba_score_gpu(work) : qwen4_mamba_score_network(work);
     }
@@ -646,6 +667,7 @@ static void qwen4_mamba_predict(void *unused, unsigned worker, void *payload) {
 
 static const char *qwen4_mamba_policy(const qwen4_mamba_work *work) {
     if (work->classic) return "classic";
+    if (work->consensus) return "consensus";
     if (work->cpu_scratch) return "mamba-cpu";
     return work->reuse_policy ? "mamba-gpu" : "mamba";
 }
@@ -744,6 +766,7 @@ static void qwen4_mamba_select(qwen4_mamba_observer *mamba, const ds4_model *mod
     work->cpu_scratch = mamba->cpu_scratch;
     work->cpu_history = mamba->cpu_history;
     work->reuse_blocks = mamba->reuse_blocks;
+    work->consensus = mamba->consensus;
     work->reuse_policy = mamba->reuse_enabled;
     memcpy(work->gpu_socket, mamba->gpu_socket, sizeof(work->gpu_socket));
     work->start = start;
@@ -837,6 +860,16 @@ static void qwen4_mamba_reuse_scope(qwen4_mamba_observer *mamba, uint32_t pos,
         origin = mamba->reuse_origin;
         const uint64_t age = pos - mamba->reuse_origin;
         const uint64_t end = age + rows;
+        if (mamba->consensus) {
+            /* Stop before any position in the predicted block has been consumed. */
+            if (rows && end <= 8u) {
+                ds4_gpu_qwen4_reuse_consensus_set(mamba->reuse, mamba->reuse + Q4_HINT_LOGITS,
+                                                  mamba->history_epoch, origin, pos);
+            } else {
+                ds4_gpu_qwen4_reuse_set(NULL, 0, 0, 0, false);
+            }
+            return;
+        }
         const uint64_t block = mamba->reuse_after_batch ? (end + 7u) / 8u : age / 8u;
         if (block < mamba->reuse_blocks) {
             scores = mamba->reuse + block * Q4_HINT_LOGITS;

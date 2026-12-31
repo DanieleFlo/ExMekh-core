@@ -2957,11 +2957,18 @@ extern "C" int ds4_gpu_qwen4_prefix_cost(const float *prob, const uint8_t *previ
 extern "C" void ds4_gpu_qwen4_reuse_set(const float *scores, uint64_t history_epoch,
                                          uint32_t origin, uint32_t position, bool retain_ranked) {
     qwen4_cuda::reuse_scores = scores;
+    qwen4_cuda::reuse_classic = NULL;
     qwen4_cuda::reuse_retain_ranked = retain_ranked;
     qwen4_cuda::reuse_history_epoch = history_epoch;
     qwen4_cuda::reuse_origin = origin;
     qwen4_cuda::reuse_position = position;
     qwen4_cuda::reuse_managed_layer = UINT_MAX;
+}
+
+extern "C" void ds4_gpu_qwen4_reuse_consensus_set(const float *classic, const float *forecast,
+                                                   uint64_t history_epoch, uint32_t origin, uint32_t position) {
+    ds4_gpu_qwen4_reuse_set(forecast, history_epoch, origin, position, false);
+    qwen4_cuda::reuse_classic = classic;
 }
 
 extern "C" void ds4_gpu_qwen4_routes_tap(const ds4_gpu_tensor *selected, uint32_t rows,

@@ -7,6 +7,8 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
                                bool background = false, bool ahead = false) {
     if (!reuse_scores || !tiered_cache(map) || experts != DS4_QWEN4_REUSE_EXPERTS)
         return true;
+    // Consensus applies only to actual CPU misses in hybrid decode.
+    if (reuse_classic && (!background || managed_layer || ahead || reuse_direct)) return true;
     const auto found = stable_layer_by_gate.find(gate);
     if (found == stable_layer_by_gate.end() || found->second >= DS4_QWEN4_REUSE_LAYERS)
         return true;
@@ -25,7 +27,11 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
     const uint64_t gb = expert_row_bytes(p.gu_type, p.embd) * p.ff;
     const uint64_t db = expert_row_bytes(p.down_type, p.ff) * p.embd;
     const uint64_t base[] = {p.gate, p.up, p.down}, sizes[] = {gb, gb, db};
-    const float *score = reuse_scores + layer_id * experts;
+    const float *forecast = reuse_scores + layer_id * experts;
+    const float *classic = reuse_classic ? reuse_classic + layer_id * experts : NULL;
+    const auto benefit = [forecast, classic](unsigned e) {
+        return classic ? std::min(forecast[e], classic[e]) : forecast[e];
+    };
 
     bool demanded[DS4_QWEN4_REUSE_EXPERTS] = {};
     for (unsigned i = 0; i < count; ++i)
@@ -37,7 +43,7 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
     unsigned incoming[DS4_QWEN4_REUSE_EXPERTS], incoming_count = 0;
     for (unsigned e = 0; e < experts; ++e) {
         // The staging copy serves this demand without another H2D transfer.
-        if (anticipate ? score[e] <= best : !demanded[e]) continue;
+        if (anticipate ? benefit(e) <= best : !demanded[e]) continue;
         if ((staged_bytes && staged_bytes[e]) || promotion_involves(layer_id, e)) continue;
         bool available = true;
         for (unsigned w = 0; w < 3; ++w) {
@@ -49,7 +55,7 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
         }
         if (available) {
             if (anticipate) {
-                best = score[e];
+                best = benefit(e);
                 incoming_count = 0;
             }
             incoming[incoming_count++] = e;
@@ -91,11 +97,13 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
             }
             ram_copy = ram_copy && ram_slot_by_offset.count(off);
         }
-        const float cost = score[e] * (ram_copy ? 1.0f : 1.25f);
+        // Protect a resident if either estimator expects it to be reused.
+        const float risk = classic ? std::max(forecast[e], classic[e]) : forecast[e];
+        const float cost = risk * (ram_copy ? 1.0f : 1.25f);
         if (complete) outgoing[outgoing_count++] = {e, cost, {slots[0], slots[1], slots[2]}};
     }
-    const auto more_valuable = [score](unsigned a, unsigned b) {
-        return score[a] != score[b] ? score[a] > score[b] : a < b;
+    const auto more_valuable = [benefit](unsigned a, unsigned b) {
+        return benefit(a) != benefit(b) ? benefit(a) > benefit(b) : a < b;
     };
     const auto cheaper = [](const reuse_victim &a, const reuse_victim &b) {
         return a.cost != b.cost ? a.cost < b.cost : a.expert < b.expert;
@@ -113,15 +121,20 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
     for (unsigned i = 0; i < limit; ++i) {
         const unsigned e = incoming[i];
         const auto &victim = outgoing[i];
-        // Direct mode still ranks candidates and obeys the full residency
-        // contract. Only the predicted benefit margin is under test.
-        if (!reuse_direct && score[e] <= victim.cost * 1.10f + 0.05f) {
+        // Compare both estimates against uniform demand, using the same
+        // survival model as classic (8 rows x 8 choices in the future block).
+        constexpr float uniform_slot = 1.0f / DS4_QWEN4_REUSE_EXPERTS;
+        if ((classic && !(benefit(e) > 1.0f - powf(1.0f - uniform_slot, 64.0f))) ||
+            (!reuse_direct && benefit(e) <= victim.cost * 1.10f + 0.05f)) {
             reuse_filtered += limit - i;
             break;
         }
         if (background) {
             if (!promotion_start(layer_id, e, victim.expert, base, sizes, victim.slots, anticipate)) break;
             if (!demanded[e]) ++reuse_anticipated;
+            if (ds4_env_flag_enabled("DS4_QWEN4_MAMBA_REUSE_TRACE", 0))
+                fprintf(stderr, "ds4: Qwen admit origin=%u layer=%u admit=%u victim=%u benefit=%.6f cost=%.6f\n",
+                        reuse_origin, layer_id, e, victim.expert, benefit(e), victim.cost);
             ++admitted;
             continue;
         }
@@ -135,7 +148,7 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
         ++admitted;
         if (ds4_env_flag_enabled("DS4_QWEN4_MAMBA_REUSE_TRACE", 0))
             fprintf(stderr, "ds4: Qwen reuse pos=%u layer=%u admit=%u victim=%u value=%.4f victim_cost=%.4f\n",
-                reuse_origin, layer_id, e, victim.expert, score[e], victim.cost);
+                reuse_origin, layer_id, e, victim.expert, benefit(e), victim.cost);
     }
     if (!admitted) ++reuse_bypasses;
     else {

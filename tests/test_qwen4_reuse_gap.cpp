@@ -40,6 +40,7 @@ static uint64_t reuse_filtered, reuse_anticipated;
 static unsigned scheduled, candidate, displaced;
 static float values[256];
 static float *reuse_scores = values;
+static const float *reuse_classic;
 
 static bool tiered_cache(const void *) { return true; }
 static uint64_t expert_row_bytes(unsigned, unsigned) { return 1; }
@@ -59,7 +60,7 @@ static bool expert_cache_get(const void *, uint64_t offset, uint64_t bytes, cuda
 static bool promotion_involves(unsigned, unsigned) { return false; }
 static bool promotion_start(unsigned, unsigned in, unsigned out, const uint64_t *, const uint64_t *,
                             const size_t *, bool ahead) {
-    assert(ahead);
+    assert(ahead || reuse_classic);
     ++scheduled;
     candidate = in;
     displaced = out;
@@ -113,6 +114,33 @@ int main() {
     background(true);
     assert(scheduled == 2 && candidate == 251 && displaced == 3);
     ram_slot_by_offset[down + 250] = true;
+    // With identical misses both estimates must support an exchange. In
+    // particular, a cheap victim alone cannot justify uploading a triplet.
+    ++reuse_history_epoch;
+    float classic[256] = {};
+    reuse_classic = classic;
+    int missing[] = {250, 251};
+    auto consensus = [&]() {
+        assert(expert_reuse_apply(NULL, gate, missing, 2, 256, NULL, NULL, NULL, true));
+    };
+    classic[250] = 0.20f;
+    classic[251] = 0.95f;
+    values[251] = 0.21f;
+    consensus();
+    assert(scheduled == 2 && !reuse_admitted[0]);
+    classic[250] = 0.72f;
+    classic[3] = 0.65f;
+    consensus(); // A hot resident according to either estimator must survive.
+    assert(scheduled == 2 && !reuse_admitted[0]);
+    classic[3] = 0.04f;
+    values[251] = 0.81f;
+    classic[251] = 0.66f;
+    consensus(); // Strongest lower bound wins even if SSD-L alone prefers 251.
+    assert(scheduled == 3 && candidate == 250 && displaced == 3 && reuse_admitted[0] == 1);
+    consensus();
+    assert(scheduled == 3);
+    reuse_classic = NULL;
+    values[251] = 0.55f;
     reuse_evaluations = reuse_promotions = reuse_bypasses = reuse_filtered = 0;
     demand(1, 250);
     assert(resident(250) && !resident(3));

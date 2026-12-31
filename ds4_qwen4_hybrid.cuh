@@ -375,6 +375,8 @@ extern "C" int ds4_gpu_qwen4_moe_hybrid_tensor(ds4_gpu_tensor *mid, ds4_gpu_tens
         if (layer < DS4_QWEN4_REUSE_LAYERS && e < DS4_QWEN4_REUSE_EXPERTS && promotion_unread[layer][e]) {
             promotion_unread[layer][e] = false;
             promotion_used++;
+            if (ds4_env_flag_enabled("DS4_QWEN4_MAMBA_REUSE_TRACE", 0))
+                fprintf(stderr, "ds4: Qwen first use layer=%u expert=%u\n", layer, e);
         }
         for (unsigned j = h.pair_offsets[e]; j < h.pair_offsets[e + 1u]; j++) {
             const unsigned p = h.pair_ids[j];
