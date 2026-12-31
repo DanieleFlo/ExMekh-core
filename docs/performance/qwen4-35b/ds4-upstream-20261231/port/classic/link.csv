@@ -1,0 +1,4 @@
+timestamp, pcie.link.gen.current, pcie.link.width.current, pcie.link.width.max, utilization.gpu [%], pcie.link.gen.max
+2026/12/31 10:44:37.085, 4, 2, 16, 27 %, 4
+2026/12/31 14:31:32.961, 4, 2, 16, 93 %, 4
+2026/12/31 14:32:23.755, 4, 2, 16, 92 %, 4

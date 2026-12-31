@@ -679,3 +679,71 @@ Sul prompt QSA originale il confronto finale dell'intero JSON di logits
 con la baseline passa di nuovo. Le [impronte dei binari](../performance/qwen4-35b/ds4-upstream-20261231/port/builds.txt)
 e il [manifest delle misure](../performance/qwen4-35b/ds4-upstream-20261231/port/SHA256SUMS)
 permettono di distinguere gli eseguibili delle diverse prove.
+
+### Confronto diretto fra classico e Mamba durante il decode
+
+Riesame del 31 dicembre su `75f0c546eb67fa19884fcf38fdc4010f8f0cf6ba`,
+eseguibile `0434afdd7a09c0d30bdb7673e54c80ad3ea34142241df0e17f928eaa9790ea28`
+e pack SSD-L con l'impronta indicata sopra. Nessun cambio a kernel,
+dispatch o configurazione. Il confronto precedente usava una baseline
+con residenza stabile e senza promozioni predittive. I due bracci
+`direct` ed `evaluated` usavano entrambi Mamba.
+
+Per isolare il predittore, ripetere gli argomenti di
+`tools/bench_qwen4_mamba_admission.py:run` per `code` e `ita` con MTP,
+profilo standard, le cinque varianti CUDA sopra, `DS4_QWEN4_MTP_PREFILL=1`
+e `DS4_QWEN4_MTP_ADAPTIVE_VOCAB=1`. I prompt entrano in un solo chunk.
+La prima previsione arriva dopo il prompt, a posizione 53 o 47, anche se
+il log comune ai due percorsi la etichetta come «Mamba prefill».
+Conservare il filtro di utilità, lo stride 8 e la quota massima di quattro
+promozioni per layer e finestra. Applicare le variabili sotto direttamente
+alla CLI, perché lo script originale forza il predittore nativo.
+
+| Variabile | Classico | Mamba CPU |
+| --- | ---: | ---: |
+| `DS4_QWEN4_MAMBA_REUSE` | 1 | 1 |
+| `DS4_QWEN4_MAMBA_CLASSIC` | 1 | 0 |
+| `DS4_QWEN4_MAMBA_CPU_REUSE` | 0 | 1 |
+| `DS4_QWEN4_MAMBA_DIRECT` | 0 | 0 |
+
+Il [registro delle esecuzioni](../performance/qwen4-35b/ds4-upstream-20261231/port/classic/runs.csv)
+riporta l'ordine e gli hash. Nei giri 0 e 1 si vede una variazione
+anche senza predittore, da 10,55 a 23,54 t/s sul codice. La mediana dei
+[tempi di previsione](../performance/qwen4-35b/ds4-upstream-20261231/port/classic/events.csv)
+è 0,425 ms per il classico e 51,012 ms per Mamba in questi primi giri.
+I giri 2 e 3 confrontano direttamente le due policy in ordine invertito.
+
+| Giri 2 e 3, media per richiesta | Decode t/s | Coppie CPU | Attesa CPU ms | Promozioni usate / pubblicate | H2D esperti GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Codice, classico | 22,805 | 4612 | 600,16 | 356 / 539 | 1,678 |
+| Codice, Mamba | 23,705 | 4690 | 621,24 | 359 / 570 | 1,774 |
+| Italiano, classico | 19,325 | 5890 | 818,79 | 565 / 717 | 2,232 |
+| Italiano, Mamba | 19,155 | 5426,5 | 818,82 | 618 / 778 | 2,422 |
+
+Tutti i 20 stdout coincidono con gli hash precedenti per prompt. Stessi
+cicli e accettazioni. Nei giri 2 e 3 il tempo mediano del worker è
+0,3585 ms per il classico (48 eventi) e 35,431 ms per Mamba (47 eventi).
+Il layer mediano di pubblicazione è rispettivamente 1 e 18. Il tempo del
+worker è sovrapposto alla generazione, quindi non va sommato alla latenza.
+
+In `ds4_qwen4_mamba_observe.inc:qwen4_mamba_score_classic` il classico
+pesa frequenza e recenza. In `ds4_qwen4_mamba.c:ds4_qwen4_mamba_reuse`
+il percorso CPU esegue quattro blocchi SSD, valuta 120 orizzonti per 40
+layer e 256 esperti e aggrega probabilità in 15 intervalli. Usa soltanto
+le route confermate. La [recall offline a 32](../performance/qwen4-35b/mamba-ssd-orizzonti-20261224.md#nuova-misura-a-origine-fissa)
+sui primi 120 passi è 64,553% per M0 e 55,289% per il classico.
+La metrica misura la copertura di una lista fissa. Nel sistema ibrido
+`ds4_qwen4_hybrid.cuh` avvia gli scambi dopo il contributo CPU e
+`ds4_qwen4_reuse.cuh:expert_reuse_apply` valuta solo candidati già richiesti.
+L'eventuale guadagno comincia agli accessi successivi. La copia delle
+tre matrici pesa 3342336 byte per esperto. Anche lo scambio inverso può
+richiedere una copia. `ds4_qwen4_promote.cuh:promotion_wait` ordina le
+letture successive contro l'evento CUDA del layer.
+
+Campioni di `nvidia-smi --query-gpu=timestamp,pcie.link.gen.current,pcie.link.width.current,pcie.link.width.max,utilization.gpu,pcie.link.gen.max --format=csv`
+confermano [Gen4 ×2](../performance/qwen4-35b/ds4-upstream-20261231/port/classic/link.csv)
+anche al 92–93% di utilizzo GPU. Le misure non isolano la quota di copie
+esposta al decode né la contesa sul processore. Il confronto non mostra
+un vincitore stabile fra classico e Mamba. `NEED_MORE_DATA` per un cambio
+di default. I [checksum](../performance/qwen4-35b/ds4-upstream-20261231/port/classic/SHA256SUMS)
+coprono i CSV con terminatori LF.
