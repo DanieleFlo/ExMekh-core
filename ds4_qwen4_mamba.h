@@ -19,4 +19,18 @@ enum { DS4_QWEN4_MAMBA_REUSE_SCRATCH = 120 * 40 * 256 };
 int ds4_qwen4_mamba_reuse(const float *weights, size_t weight_count, const uint8_t *routes,
         const uint8_t *visible, float *scratch, float *output);
 
+/* Zero-initialize once per immutable pack. Owned by one prediction worker.
+ * A ring slot is reusable only when the complete ordered route row matches. */
+typedef struct {
+    uint8_t routes[201][40 * 8], valid[201];
+    float normalized[201][40 * 64];
+} ds4_qwen4_mamba_history;
+
+/* blocks in [1,15]. Scratch has blocks*8*40*256 floats, output blocks*40*256.
+ * The discount stops at the last requested block. History is optional.
+ * origin is the position immediately following the last input token. */
+int ds4_qwen4_mamba_reuse_window(const float *weights, size_t weight_count, const uint8_t *routes,
+        const uint8_t *visible, float *scratch, float *output, unsigned blocks,
+        ds4_qwen4_mamba_history *history, uint32_t origin);
+
 #endif
