@@ -286,3 +286,66 @@ della wheel, il controllo CLI precedente, gli oggetti temporanei, la cache
 KV e i log raccolti per il confronto. Dopo la verifica della serie si può
 eliminare per intero. Restano il rapporto, la patch applicabile e i normali
 eseguibili di lavoro. Nessun nuovo modello o checkpoint da conservare.
+
+## Secondo port da 18495dcc, 31 dicembre 2026
+
+Il [secondo audit](../performance/qwen4-35b/ds4-upstream-opportunities-20261231.md)
+fissa i riferimenti, le differenze osservate e le prove iniziali alla base
+`7b3c3c4a`. La [roadmap CUDA](../roadmaps/qwen4-35b-cuda-strata-20261209.md)
+mantiene i criteri di qualifica. Procedere nell'ordine seguente.
+
+1. **T06, NextN.** Eliminare le righe residue di K/V, IK e blocchi aggregati
+   durante reset, append, ripresa e verifica. Proteggere i checkpoint.
+   Verificare indipendenza dalla storia, token e RNG, poi valutare il
+   prefill del predittore e la politica di vocabolario adattiva.
+2. **T03, prefill.** Convoluzione a tile di 64 con riserva dinamica e
+   percorso seriale per snapshot o memoria insufficiente. Confrontare
+   DeltaNet a due e quattro righe mantenendo ordine di riduzione e stato.
+3. **T04 e T05, proiezioni e attenzione.** Omettere IQ solo su chunk del
+   target interamente densi senza MTP. Separare le capture CUDA dense e
+   sparse. Misurare BF16 a ordine invariato e selezione radix stabile,
+   preservando le specializzazioni del fork. Riesaminare Q8 dense e Q4_K
+   solo su tensori compatibili.
+4. **SDK e agente.** Rilevare round identici senza bloccare polling e job
+   attivi, gestire lo streaming ripetitivo, attraversare la cronologia in
+   modo incrementale. Separare inattività di rete e budget logico. Riservare
+   spazio e riprendere chiamate lunghe da ricevute confermate senza duplicare
+   effetti. Controllare ragionamento già escluso dal payload e PNG troncati.
+   Ricostruire la wheel dal repository SDK e provarla in `agent/`.
+5. **Verifica congiunta.** Confrontare la primitiva e il modello con gli
+   input congelati, profilo, benchmark e test del bridge. Abilitare in
+   produzione solo le varianti qualificate.
+6. **Ultima fase, MTP con Mamba.** Ripetere la previsione degli esperti
+   dopo le modifiche, con e senza valutazione dell'utilità della previsione.
+   Incrociare target e NextN con predittore spento, diretto e filtrato.
+   Separare i miss CPU dal percorso SSD e controllare che le previsioni
+   raggiungano il consumer. Misurare token confermati/s, latenza, I/O,
+   hit utili, scarti, costo del predittore, accettazione e rollback.
+   Richiedere parità con il target prima di proporre un nuovo default.
+
+### Diagnosi prima del codice
+
+- `ds4.c:qwen4_graph_reset`, `ds4_session_sync_internal`,
+  `qwen4_graph_mtp_steps_inner` e `qwen4_session_load_payload` partono con
+  un cursore indipendente. L'audit ha riprodotto 28/28 righe precedenti.
+  In antirez `92f57fc4` e `cd1c5507` il prefisso è contiguo. Strata
+  `233fe3b3d56092434d36943ce7128b102cda3534:engine/src/core/mtp.cpp`
+  alla riga 1833 distingue la scrittura K/V dalla proposta completa.
+  Non assume il layout HC né i blocchi di quattro del fork. llama.cpp
+  `3234c400b5191de9bab75da54f77ef7c700f6f34:src/models/qwen4exp.cpp`
+  separa graph_mtp e mantiene la coda in ordine causale. Transformers
+  `ade58b2e77395ce98de234af58736bef63c0245b:src/transformers/models/qwen4_moe/modeling_qwen4_moe.py`
+  ignora i pesi mtp e costruisce la maschera da top-k. Per lo stato NextN
+  confrontare un replay indipendente, oltre all'oracolo del target.
+- Profilo iniziale `DS4_QWEN4_TIMING=2`, RTX 3090, UD-Q8_K_XL, 2856
+  token di qsa-over-budget, contesto 65536. A T=2048 GDN 396,1 ms,
+  attenzione 224,3 ms e MoE 8503,3 ms. A T=808 rispettivamente 167,6,
+  164,3 e 2731,0 ms. Il trasferimento e gli esperti dominano. La prova
+  isolata a 2048 dell'audit predice al massimo circa 26 ms recuperabili
+  nelle trenta convoluzioni a parità di tempi di lancio.
+- Le fonti per convoluzione, GDN, BF16 e selezione sono riportate nel
+  secondo audit con revisioni e percorsi. In aggiunta,
+  `docs/research/guides/problem-to-source.md`, `platforms/llama-cpp.md`,
+  `forks/club-3090.md` e `forks/syv-ai-qwen38-27b-rtx3090.md` distinguono
+  riuso KV/GDN, riduzioni e vincoli di cattura. Non trasferire throughput
+  di altri modelli o GPU. Il fork ha già vie specifiche per Ampere.

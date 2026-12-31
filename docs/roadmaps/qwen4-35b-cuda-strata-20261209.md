@@ -490,3 +490,12 @@ Il ciclo del 10 dicembre ha qualificato la scrittura diretta T02.1 e abilitato l
 - **T06.** La revisione Unsloth installata include l'aggiornamento ufficiale del 7 dicembre. Sei tensori di controllo del blocco embedded coincidono con l'ufficiale dopo le trasformazioni documentate. Il benchmark precedente resta una misura dell'embedded. Per il sidecar rimangono il loader separato, l'identità di layout e la qualifica di sampling e ripresa.
 
 [Report con audit, campioni grezzi, gate e decisioni](../performance/qwen4-35b/cuda-prefill-decode-20261212.md)
+
+## Port selettivo del 31 dicembre 2026
+
+Il [piano unico di integrazione](../diagnostics/upstream-18495dcc.md#secondo-port-da-18495dcc-31-dicembre-2026)
+estende T06 con il prefisso NextN e la selezione del vocabolario, T03
+con convoluzione parallela e DeltaNet, T04 con BF16, T05 con IQ e radix,
+T08 con i contratti di agente e SDK. Dopo la qualifica del bundle,
+l'ultima fase ripete MTP con previsione Mamba degli esperti diretta e
+con valutazione di utilità, contro target e MTP senza predittore.
