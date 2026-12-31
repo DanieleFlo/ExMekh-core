@@ -1,0 +1,11 @@
+__pycache__/
+.ipynb_checkpoints/
+.venv/
+risultati/**/*.pt
+risultati/**/*.tmp
+risultati/**/*.log
+risultati/**/split.json
+grafici/**/*.png
+/Laboratorio-q6_01.zip
+/Laboratorio-q6_02.zip
+/risultati/*.log

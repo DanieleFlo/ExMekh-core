@@ -61539,10 +61539,10 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
         QWEN4_PROF(4);
         if (ok) ok = qwen4_graph_moe_routed(g, m, l, T, decode_islands); /* reduce folds combine in */
         if (ok && g->mep_routes) {
-            const uint64_t bytes = DS4_N_EXPERT_USED * sizeof(int32_t);
-            ok = T == 1u && ds4_gpu_tensor_copy(g->mep_routes, il * bytes, g->selected, 0, bytes);
+            const uint64_t bytes = (uint64_t)T * DS4_N_EXPERT_USED * sizeof(int32_t);
+            ok = ds4_gpu_tensor_copy(g->mep_routes, il * bytes, g->selected, 0, bytes);
             if (ok && g->mep_route_weights) {
-                const uint64_t weight_bytes = DS4_N_EXPERT_USED * sizeof(float);
+                const uint64_t weight_bytes = (uint64_t)T * DS4_N_EXPERT_USED * sizeof(float);
                 ok = ds4_gpu_tensor_copy(g->mep_route_weights, il * weight_bytes,
                                          g->weights, 0, weight_bytes) != 0;
             }
@@ -73587,6 +73587,7 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
 
 #ifdef DS4_HAS_QWEN4_GPU
 #include "ds4_qwen4_mep.inc"
+#include "ds4_qwen4_bulk.inc"
 #endif
 
 int ds4_engine_first_token_test(ds4_engine *e, const ds4_tokens *prompt) {
@@ -73594,6 +73595,8 @@ int ds4_engine_first_token_test(ds4_engine *e, const ds4_tokens *prompt) {
     if (!engine_legacy_graph_test_supported(e)) return 1;
 #ifdef DS4_HAS_QWEN4_GPU
     const char *mep_input = getenv("DS4_QWEN4_MEP_INPUT");
+    if (mep_input && *mep_input && ds4_env_flag_enabled("DS4_QWEN4_MEP_BULK", 0))
+        return qwen4_collect_bulk(e, mep_input);
     if (mep_input && *mep_input) return qwen4_collect_mep(e, mep_input);
 #endif
     if (!prompt || prompt->len <= 0) {
