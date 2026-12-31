@@ -885,6 +885,34 @@ static void test_idx_select(uint32_t T, uint32_t n, uint32_t k, uint32_t visible
 }
 
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+static void test_bf16_unroll(arena_t *a) {
+    const char *flag = "DS4_CUDA_QWEN4_BF16_UNROLL";
+    const unsigned M = 37; /* last block has inactive warps */
+    for (unsigned K = 2048; K <= 8192; K *= 2) {
+        double *shadow;
+        const uint64_t off = arena_bf16(a, (uint64_t)M * K, &shadow, 0.05f);
+        free(shadow);
+        float *x = rand_vec(2*K, 1.0f);
+        ds4_gpu_tensor *gx = upload(x, 2*K);
+        free(x);
+        for (unsigned T = 1; T <= 2; T++) {
+            float *out[2];
+            for (unsigned i = 0; i < 2; i++) {
+                setenv(flag, i ? "1" : "0", 1);
+                ds4_gpu_tensor *go = upload(NULL, M*T);
+                require_ok(ds4_gpu_qwen4_dense_mm_tensor(go, gx, a->base, a->size, off, 30, T, K, M),
+                           "BF16 matvec");
+                out[i] = download(go, M*T);
+                ds4_gpu_tensor_free(go);
+            }
+            require_ok(!memcmp(out[0], out[1], M*T*sizeof(float)), "BF16 unroll parity");
+            free(out[0]); free(out[1]);
+        }
+        ds4_gpu_tensor_free(gx);
+    }
+    unsetenv(flag);
+}
+
 static void test_conv_tiles(arena_t *a) {
     enum { C = 259, T = 129, K = 4, H = (K-1)*C };
     double *shadow;
@@ -1402,6 +1430,22 @@ static void test_attention(arena_t *a, uint32_t H, uint32_t Hkv, uint32_t D, uin
         require_ok(ds4_gpu_qwen4_attn_prep_tensor(gq, ggate, gkc, gvc, giqo, gikc, vqg, vk, vv, viq, vik, gpos3,
                                                   a->base, a->size, gq_off, gk_off, giq_off,
                                                   1, H, Hkv, D, n_rot, Hi, Di, pos, cap, (float)base, (float)eps), "attn prep");
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+        if (pos == 0) {
+            /* The dense path must still populate every cache needed by later sparse rows. */
+            ds4_gpu_tensor *full[] = {gq, ggate, gkc, gvc, gikc}, *dense[5];
+            const unsigned sizes[] = {H*D, H*D, Hkv*D/2, Hkv*D/2, Di};
+            for (unsigned i = 0; i < 5; i++) dense[i] = upload(NULL, sizes[i]);
+            require_ok(ds4_gpu_qwen4_attn_prep_tensor(dense[0], dense[1], dense[2], dense[3], NULL,
+                dense[4], vqg, vk, vv, NULL, vik, gpos3, a->base, a->size, gq_off, gk_off, giq_off,
+                1, H, Hkv, D, n_rot, 0, Di, 0, 1, (float)base, (float)eps), "dense prep without IQ");
+            for (unsigned i = 0; i < 5; i++) {
+                float *ref = download(full[i], sizes[i]), *got = download(dense[i], sizes[i]);
+                require_ok(!memcmp(ref, got, sizes[i]*sizeof(float)), "dense prep parity");
+                free(ref); free(got); ds4_gpu_tensor_free(dense[i]);
+            }
+        }
+#endif
         const uint32_t n_blocks = (pos + 1) / ratio;
         if ((pos + 1) % ratio == 0) {
             require_ok(ds4_gpu_qwen4_idx_block_key_tensor(gbk, gikc, gpos3, a->base, a->size, gik_off, n_blocks - 1, 1,
@@ -4747,6 +4791,7 @@ int main(void) {
 #endif
     test_hc_norm_reuse(&arena);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    test_bf16_unroll(&arena);
     test_conv_tiles(&arena);
     test_idx_selection_parity("DS4_CUDA_QWEN4_RADIX_SCAN", 3, 513);
     test_idx_selection_parity("DS4_CUDA_QWEN4_RADIX_SCAN", 17, 8195);
