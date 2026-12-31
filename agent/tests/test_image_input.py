@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from io import BytesIO
 from unittest.mock import patch
@@ -628,3 +629,15 @@ def test_image_hashes_are_restored_in_nested_execution_snapshots():
         [{"role": "user", "content": parts}],
         [],
     )
+
+
+@pytest.mark.parametrize("kind", ["JPEG", "PNG"])
+def test_saved_images_reject_wrong_format_and_truncated_png(kind):
+    data = BytesIO()
+    Image.new("RGB", (4, 4)).save(data, format=kind)
+    raw = data.getvalue()
+    if kind == "PNG":
+        raw = raw[:-12]
+    url = "data:image/png;base64," + base64.b64encode(raw).decode()
+    with pytest.raises(OSError):
+        image_from_url(url)

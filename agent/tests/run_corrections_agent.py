@@ -47,8 +47,11 @@ class LiveOutputProvider(MessageEditProvider):
         if self.phase == 1:
             return self.tool("deep-thinking", "open")
         if self.phase == 2:
-            thought = (
-                "Verify the exact elapsed hours before accepting the answer. " * 250
+            # Exercise long, progressing reasoning. Repeating a fixed string
+            # indefinitely is a separate failure case covered by the SDK.
+            thought = "".join(
+                f"Verify elapsed hours for interval {index} before accepting the answer. "
+                for index in range(250)
             )
             request.execute_on_stream_event(
                 ProviderStreamEvent(ProviderStreamEventType.REASONING, thought)
@@ -96,9 +99,13 @@ class LiveOutputProvider(MessageEditProvider):
 
     def wait_stream(self, request, gate, chunk):
         deadline = time.monotonic() + 30
+        step = 0
         while not gate.wait(0.1):
+            step += 1
             request.execute_on_stream_event(
-                ProviderStreamEvent(ProviderStreamEventType.REASONING, chunk * 10)
+                ProviderStreamEvent(
+                    ProviderStreamEventType.REASONING, f"Step {step}. " + chunk * 10
+                )
             )
             if time.monotonic() >= deadline:
                 raise TimeoutError("Browser did not release inference gate")

@@ -44,7 +44,7 @@ def _entries(
     # Resolve only markers still on this branch. System prompts, reasoning,
     # attachments and tool output bodies are outside the conversation log.
     turn = 0
-    for message in archive.expand(list(_visible_messages(messages))):
+    for message in archive.iter_messages(_visible_messages(messages)):
         role = message.get("role")
         if role not in ("assistant", "user"):
             continue

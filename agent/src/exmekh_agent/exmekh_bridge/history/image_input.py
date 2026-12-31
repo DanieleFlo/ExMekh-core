@@ -59,7 +59,10 @@ def image_bytes_from_url(url: str) -> bytes:
 
 
 def image_from_url(url: str) -> Image.Image:
-    with Image.open(BytesIO(image_bytes_from_url(url))) as source:
+    raw = image_bytes_from_url(url)
+    with Image.open(BytesIO(raw), formats=["PNG"]) as source:
+        source.verify()
+    with Image.open(BytesIO(raw), formats=["PNG"]) as source:
         return source.copy()
 
 

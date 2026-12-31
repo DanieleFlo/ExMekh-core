@@ -3,7 +3,7 @@
 ## 2026-12-31 · Build from ExMekh-Lib
 
 The current wheel is built directly from ExMekh-Lib
-`724adbe066714b67b7c6e3efc1067cc0fb38e32d`. The source includes the
+`6aa8612ca531aa6dfadd09db4ac3b4f1fade48c6`. The source includes the
 conversation search hook, compaction, image handling, tool output rendering
 and usage accounting. The SDK also validates restored skills before updating
 the live conversation. The patches below document older releases and should
@@ -20,7 +20,7 @@ sha256sum agent/wheels/exmekh_lib-0.1.0-py3-none-any.whl
 ```
 
 The SHA-256 recorded in `agent/uv.lock` is
-`284ff53842d2bc899a6b2ee2fc0c737e0e080ff797c4db0dacb78e9aa29b8971`.
+`3aa16a19bbaa683b596ab86c58f09b82de182753b7615fb2bf93a2e5e70db708`.
 For future releases, update the SDK sources, rebuild, replace the bundled
 wheel and refresh its lock entry. Reinstall the local package if reusing the
 same version and test the frontend against the installed build.

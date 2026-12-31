@@ -1217,6 +1217,33 @@ def test_history_tool_finds_original_call_after_compaction_and_restore(probe, tm
     assert "execution-history" in answer.output_for_call("overview")
 
 
+def test_conversation_search_stops_at_lookahead_and_ignores_recursive_marker():
+    marker = tool_call("compact_history", {}, "saved")
+    archive = HistoryArchive(
+        ModelContextCheckpoint(
+            replacements={
+                "saved": [
+                    marker.message_dump(),
+                    {"role": "assistant", "content": "needle one"},
+                    {"role": "assistant", "content": "needle two"},
+                ]
+            }
+        )
+    )
+
+    class Unreachable(UserMessage):
+        def iter_content_parts(self):
+            raise AssertionError("search consumed a later page")
+
+    page = ET.fromstring(
+        search_conversation(
+            archive, [marker, Unreachable(["later"])], "needle", None, 1
+        ).content
+    )
+    assert page.findtext("match/excerpt") == "needle one"
+    assert page.findtext("next-position") == "2"
+
+
 def test_conversation_search_filters_private_content_and_pages_literal_matches():
     archive = HistoryArchive(
         ModelContextCheckpoint(

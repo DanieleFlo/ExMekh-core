@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any
@@ -77,19 +77,21 @@ class ModelContextCheckpoint(BaseModel):
 
     def expand(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Restore originals before their compaction marker, retaining both for inspection."""
-        expanded: list[dict[str, Any]] = []
+        return [deepcopy(message) for message in self.iter_messages(messages)]
 
-        def visit(scope: list[dict[str, Any]], active: frozenset[str]) -> None:
-            for message in scope:
-                calls = parse_tool_calls(message.get("tool_calls")) or []
-                if message.get("role") == "assistant" and len(calls) == 1:
-                    call_id = calls[0].get_id()
-                    if call_id in self.replacements and call_id not in active:
-                        visit(self.replacements[call_id], active | {call_id})
-                expanded.append(deepcopy(message))
-
-        visit(messages, frozenset())
-        return expanded
+    def iter_messages(
+        self, messages: Iterable[dict[str, Any]], active: frozenset[str] = frozenset()
+    ) -> Iterator[dict[str, Any]]:
+        """Yield borrowed messages in branch order, following active markers only."""
+        for message in messages:
+            calls = parse_tool_calls(message.get("tool_calls")) or []
+            if message.get("role") == "assistant" and len(calls) == 1:
+                call_id = calls[0].get_id()
+                if call_id in self.replacements and call_id not in active:
+                    yield from self.iter_messages(
+                        self.replacements[call_id], active | {call_id}
+                    )
+            yield message
 
     def _recorded_history(self) -> RecordedHistory:
         return RecordedHistory(self.expand(self.history))
@@ -249,6 +251,12 @@ class HistoryArchive:
         if not self._checkpoint.replacements:
             return None
         return self._checkpoint.model_copy(deep=True)
+
+    def iter_messages(
+        self, history: Iterable[dict[str, Any]]
+    ) -> Iterator[dict[str, Any]]:
+        """Stream read-only history without materializing the rest of the branch."""
+        return self._checkpoint.iter_messages(history)
 
     def expand(self, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return self._checkpoint.expand(history)
