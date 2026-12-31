@@ -1,5 +1,8 @@
 # Mamba nel decode ibrido di Qwen4, 31 dicembre 2026
 
+La [qualifica successiva sul profilo standard](mamba-qualify-b42df693.md)
+chiude la decisione sul default. Rimane attiva la residenza stabile.
+
 ## Ipotesi registrate prima degli interventi
 
 Base `f90b76ae2851136a1f18d34867ff1af24e27bcf9`. RTX 3090 sm_86

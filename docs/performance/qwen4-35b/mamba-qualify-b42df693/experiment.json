@@ -1,0 +1,10 @@
+{
+  "revision": "b42df69398b9cfaa1f56be4dc3510e49c3b72050",
+  "hypothesis": "SSD-L at two blocks and stride 8 with demand-only admissions improves decode without slowing total request latency on the standard hybrid CUDA profile.",
+  "workload": "Qwen4-35B-A3B UD-Q8_K_XL, RTX 3090, ctx 65536, batch 1, code and Italian prompts, stable vs short with and without embedded NextN, one warm-up and five measured runs. Teacher-forced QSA at 2048.",
+  "metrics": ["decode_tps", "prefill_tps", "first_token_ms", "request_s", "paired_delta", "output_parity"],
+  "baseline": "config/qwen4-35b-cuda-standard.env",
+  "candidate": "SSD-L CPU, two 8-token blocks, refresh 8, one filtered promotion per window and layer, ahead disabled",
+  "bench_sha256": "44ca2fab11b0f9c915b9a8f11a7feb9410fe12ad0a9d6839cd25bd7c5d33e9ee",
+  "pack_sha256": "d6aa9c7b8bf18dde86244e39fa03e39c7e168cdacd16230c8d3413eee0f6cb4f"
+}

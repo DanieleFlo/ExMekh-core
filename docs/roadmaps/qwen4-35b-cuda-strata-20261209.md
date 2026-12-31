@@ -527,3 +527,12 @@ Con NextN la mediana delle previsioni scende da 29,40 a 10,89 ms
 passando da 120 a 16 token. Provare nella suite lenta la versione a
 16 token su richiesta. L'anticipo trasferisce più dati e peggiora
 il decode nei due prompt. `NEED_MORE_DATA` per il default.
+
+### Decisione SSD-L dopo la qualifica sul profilo standard
+
+`3410d6bf` aggiunge il confronto a processo nuovo con prompt CLI identici.
+[Qualifica del 31 dicembre](../performance/qwen4-35b/mamba-qualify-b42df693.md)
+con 8 riscaldamenti e 20 coppie misurate, target e NextN. Output e
+logits invariati. In 18 coppie su 20 aumenta il tempo di inferenza.
+**REJECT per il default**. Mantenere la residenza stabile e SSD-L
+opzionale per il decode. Nessuna previsione CPU nel prefill.

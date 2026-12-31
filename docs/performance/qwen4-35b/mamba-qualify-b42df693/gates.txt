@@ -1,0 +1,86 @@
+Teacher forced 2048+64, CUDA ctx=65536, UD-Q8_K_XL
+93fc4fba6a168a83781b938e6bba3bb8d33fdd6b78ea7cce8e9d745732d2d6df  ds4
+44ca2fab11b0f9c915b9a8f11a7feb9410fe12ad0a9d6839cd25bd7c5d33e9ee  ds4-bench
+d6aa9c7b8bf18dde86244e39fa03e39c7e168cdacd16230c8d3413eee0f6cb4f  .test-tmp/qwen4-mamba/P2.dbIGpo/ssd-l.pack
+eac5dc5df168de914f501e15f46eee17fa33ec422a1fba91333743bdad0cd766  .test-tmp/q4-review-20261229/frozen-sparse.txt
+3aba45639fbc5c6ad28e2ab10960009cb05811fab67bdbcb612b1a796d1c1729  config/qwen4-35b-cuda-standard.env
+3aa16a19bbaa683b596ab86c58f09b82de182753b7615fb2bf93a2e5e70db708  agent/wheels/exmekh_lib-0.1.0-py3-none-any.whl
+67a5d7fcce8759e7bac57d937ab98ff1545e314e9c9c850da5e04f30df0d5739  off/frontier_002048.decode.json
+05de50fa767c3cbfd7aee07b90ef1d900b53013e1d62dc29c07bdcc9506ff353  off/frontier_002048.logits.json
+67a5d7fcce8759e7bac57d937ab98ff1545e314e9c9c850da5e04f30df0d5739  short/frontier_002048.decode.json
+05de50fa767c3cbfd7aee07b90ef1d900b53013e1d62dc29c07bdcc9506ff353  short/frontier_002048.logits.json
+ds4: Mamba routes reused=2600 fallback=0 mismatches=0
+ds4: Qwen reuse evaluated=113 promotions=53 bypasses=60
+ds4: Qwen reuse policy=evaluated filtered=60 anticipated=0
+ds4-bench: decode logits ctx=2048 completed=1 rows=1 sha256=ee40f13219857d513384ae1291fb1299770c18e1c86f92964fe7935fb2578efa
+ds4-bench: decode logits ctx=2048 completed=2 rows=1 sha256=a898deb7af41b63e393efc4ca4c87d6791db2d17015b8bd1b23f401d97e1abb2
+ds4-bench: decode logits ctx=2048 completed=3 rows=1 sha256=a5625851ef6a338c6bcb4af512d0cd0530ebaba08438a2d81ca9ec50c87b360c
+ds4-bench: decode logits ctx=2048 completed=4 rows=1 sha256=73a321b702104f159c570dd4bfd2916041cf4090844ed5f66515bb68be172668
+ds4-bench: decode logits ctx=2048 completed=5 rows=1 sha256=9d5972e075cbd30e7cb3ba7a255c90a6933df65efb7592b1527509e47358409c
+ds4-bench: decode logits ctx=2048 completed=6 rows=1 sha256=6ab78415a80f039c01557809354517a2145d020a808e9b740c23fc3790a86961
+ds4-bench: decode logits ctx=2048 completed=7 rows=1 sha256=63ba90d63fae5d5b4951fb1017235c0dfb466c0fd15840efba5ee20a06b5afbe
+ds4-bench: decode logits ctx=2048 completed=8 rows=1 sha256=1b62356b4f67ca36c865e4fc9de1ac72c86b87e318061f52fab86f32e3b8caa5
+ds4-bench: decode logits ctx=2048 completed=9 rows=1 sha256=52855e76bb25167ea9a73f85e14b543bb6206d89fccec9ca8c1d584597e4f694
+ds4-bench: decode logits ctx=2048 completed=10 rows=1 sha256=74772cf40c287fa105ee51d975dba4fc7357265eaf90b2010e8ca269ac67ada8
+ds4-bench: decode logits ctx=2048 completed=11 rows=1 sha256=87e2f8ea71e283c5a5249dedd4f587e511228def167b159ecaa65fdb8197b02a
+ds4-bench: decode logits ctx=2048 completed=12 rows=1 sha256=83744f1286bc298895fbb02d92ebc0d178d84b2e45297965789c68afd01b0dba
+ds4-bench: decode logits ctx=2048 completed=13 rows=1 sha256=ce0c5bba9beb69a1728fbba2f2c5c217d1ad145680497e9547b2990e53377b99
+ds4-bench: decode logits ctx=2048 completed=14 rows=1 sha256=b18e03c5808c35887e8de2cd754753bbf01a4268c367e7e218fc8b367d94209d
+ds4-bench: decode logits ctx=2048 completed=15 rows=1 sha256=17f5544fbd8b36e69c48e3609bd8af6adb2b1ad98a4f3f59d6dd5c2e903759e0
+ds4-bench: decode logits ctx=2048 completed=16 rows=1 sha256=8b90af86423bcd74d3cbf7f6706aa0b00899501c4394b18b81f82ed8fba5c28c
+ds4-bench: decode logits ctx=2048 completed=17 rows=1 sha256=858b68b9c47dece56483a22f6f273909472a9db4a468ca0217105c47d5e07b58
+ds4-bench: decode logits ctx=2048 completed=18 rows=1 sha256=97e54016757c35dfeb1c4ede44cdb08a61257ffaa55de5314fae75129e912765
+ds4-bench: decode logits ctx=2048 completed=19 rows=1 sha256=914607096b7752a5afda1196bb43d0fb92ed79ee3799fa32ff942824a5a48c0b
+ds4-bench: decode logits ctx=2048 completed=20 rows=1 sha256=e00a0052ee9015e1a737fe7ffb9f24c715e2b3ba8a3c72440c111c4391acb000
+ds4-bench: decode logits ctx=2048 completed=21 rows=1 sha256=451b10a79ebe96d08812c7e31fa086c7d5993123526824fc251d203af650bbee
+ds4-bench: decode logits ctx=2048 completed=22 rows=1 sha256=8e7a8abe1edd8f489ad6faf15b68c43f878f4a9489a8a4dbb14a1aab2f69d035
+ds4-bench: decode logits ctx=2048 completed=23 rows=1 sha256=d5b39595989a8298db1ec8e2ebcf5ca40a31c9933534c8fb6e80b02c53f2d1e0
+ds4-bench: decode logits ctx=2048 completed=24 rows=1 sha256=275b42130304d7b2435928159a11ac11219ac2f4ae67d47bb1c4f794a61d5dfe
+ds4-bench: decode logits ctx=2048 completed=25 rows=1 sha256=20867c0d5eaeaf125cfa0785bba851008209723ab5d1757554045f132a7d6c6e
+ds4-bench: decode logits ctx=2048 completed=26 rows=1 sha256=7d94eb5afbef4de33992fe80deb8cb94d0c8d25b066359e697aaac3068c092d3
+ds4-bench: decode logits ctx=2048 completed=27 rows=1 sha256=5ec1aa81ef090776ded00f87bf3a2d60c9cb57a47bd489ad9501421fddec2e8f
+ds4-bench: decode logits ctx=2048 completed=28 rows=1 sha256=8ed3dc302e0c0be76fdb33abafbe7a2c378d389def27a8a48a88a984a8f5f2a3
+ds4-bench: decode logits ctx=2048 completed=29 rows=1 sha256=4a7ef525eeab0f221c8ddf70dd3d428495071829e56945675d31c13af720180b
+ds4-bench: decode logits ctx=2048 completed=30 rows=1 sha256=ec6d13e2d5588bdf198a4cc4df07c9c49a304bb829a5635796b1fff632d80229
+ds4-bench: decode logits ctx=2048 completed=31 rows=1 sha256=735fe37615d298c89efc6b5f60e5f5cdb39a3e8a56888febc69fde9a47082176
+ds4-bench: decode logits ctx=2048 completed=32 rows=1 sha256=8ffc2ef86772a4b1dc04ae458fb47d09b44fda7da2fc61a51818fd4633179626
+ds4-bench: decode logits ctx=2048 completed=33 rows=1 sha256=4ad50d015ad9d0bf0aea171f9174fc5f7a095a0e28cc5907ecfc6b16118e45d2
+ds4-bench: decode logits ctx=2048 completed=34 rows=1 sha256=16c6900a44419663bcb17f488c1aaf5850ec329978ac2faeef9ccc2ce5691129
+ds4-bench: decode logits ctx=2048 completed=35 rows=1 sha256=424791f20a0891e08d987c2f084d868f1721e2e7b8d901f36f6c282248a098a7
+ds4-bench: decode logits ctx=2048 completed=36 rows=1 sha256=6da329b6d0cb436594c635650fad845321ba6ccaea71fff82f59ed6d3d934a3a
+ds4-bench: decode logits ctx=2048 completed=37 rows=1 sha256=86ee191259febecebe59d603ef1e41cd951ba75c30c13be598facd00489b780c
+ds4-bench: decode logits ctx=2048 completed=38 rows=1 sha256=277a6a5dc54864d77dce4a549e499071f086fd622be837ea10065479ee6be09a
+ds4-bench: decode logits ctx=2048 completed=39 rows=1 sha256=6f76d5e68cdf492ce72462c26ab8a1af22489717b781be94bf4e513ea6de5916
+ds4-bench: decode logits ctx=2048 completed=40 rows=1 sha256=e178313a0f8528a09dc075fb9751113b3cdd60337b75cec87252881d59233413
+ds4-bench: decode logits ctx=2048 completed=41 rows=1 sha256=18f50f504c88c84a7b89424ba7af40fc3a13c6a5afac5b9e92fde4878a1a81ad
+ds4-bench: decode logits ctx=2048 completed=42 rows=1 sha256=fb0b633b45733e8fd2fddd6e8ca4d4b5f6bb77f985ddb866eac153a7eaea40f2
+ds4-bench: decode logits ctx=2048 completed=43 rows=1 sha256=574743d485243d53a3234e87cea8e4e4a71288c2f61968c8f910e80bdc6dce97
+ds4-bench: decode logits ctx=2048 completed=44 rows=1 sha256=2cc22118d25df62300081b66c41eb526b0173f0c768112365dfe01b276fdc453
+ds4-bench: decode logits ctx=2048 completed=45 rows=1 sha256=5ef9ca621365aaaaabfae847453b587ff44bfa982cfc67239bcfc2d5c2c3001f
+ds4-bench: decode logits ctx=2048 completed=46 rows=1 sha256=4ce5187629192125ffbf72a4b9f79c7f473542469877ab4329f35b6cf7882a4c
+ds4-bench: decode logits ctx=2048 completed=47 rows=1 sha256=f86f090119a12692979b25b49ec900e4bec206068f98714871a0dd2a309e3f31
+ds4-bench: decode logits ctx=2048 completed=48 rows=1 sha256=6c5064b67dfc26a0a293ef95aa954a2dfd723d974335c6f9bced931a0137be5b
+ds4-bench: decode logits ctx=2048 completed=49 rows=1 sha256=400a0e06f7221205891d00fa68e90432bd2bb9d599db87157edc684e459684a1
+ds4-bench: decode logits ctx=2048 completed=50 rows=1 sha256=157d0f1bc156a67076e42fba6816b3567cdf93f84899828d4952dc1994f203cd
+ds4-bench: decode logits ctx=2048 completed=51 rows=1 sha256=3415076c37389064e7285b5d6b27ba8a5b4a23e78b188e1ba218002fb6a90cc2
+ds4-bench: decode logits ctx=2048 completed=52 rows=1 sha256=1f80323570b1998357ec9ca44b8b812b01596fad16ef0aeaa757005fb59b1bf2
+ds4-bench: decode logits ctx=2048 completed=53 rows=1 sha256=c2bc8ec49932d7fdce348a14724db8471a062cd01ed34ae2188956211a3bfd0a
+ds4-bench: decode logits ctx=2048 completed=54 rows=1 sha256=955896303b4909bcf974eb6747c4a7ea2cda8293f09219883c6a957ed17864fc
+ds4-bench: decode logits ctx=2048 completed=55 rows=1 sha256=f24b66f7472159f9454fdaae522f5f51f5042f2a838bc6346d8dc24160224c8b
+ds4-bench: decode logits ctx=2048 completed=56 rows=1 sha256=6c82e2f5bce628be1757e14b359eac405b79c00d8b03d958bfc46e8fedc9fc88
+ds4-bench: decode logits ctx=2048 completed=57 rows=1 sha256=d7b4afb7dfac02fa296e50bac4930aae7ccd3b328ff2433a1b940e6d5a63564c
+ds4-bench: decode logits ctx=2048 completed=58 rows=1 sha256=967f40869deed7b9a1cbafef262b2bad169b9218d8a9283b706d5e30cb5e1414
+ds4-bench: decode logits ctx=2048 completed=59 rows=1 sha256=ea2dd81d27b53b89689ed781af42b4f4cc6e9d2ecebb14175bcd1215d3f32093
+ds4-bench: decode logits ctx=2048 completed=60 rows=1 sha256=7e3fd746fa7cc3b09d899509678d5da2e829204735c24c60ead4e572b88c02f0
+ds4-bench: decode logits ctx=2048 completed=61 rows=1 sha256=c8546dcdcf8835dc9c88c8f0b63533ee8d3d68fd2487ab47d0a35c8e9f308d0a
+ds4-bench: decode logits ctx=2048 completed=62 rows=1 sha256=7d8531d143707d55901a24e0ee7122f595091552ad4edd651f767a5b726ca695
+ds4-bench: decode logits ctx=2048 completed=63 rows=1 sha256=de9136b4a0681b1797a7ceef1a0fa1277248bfc2182bac451713d3c4ea14bd08
+ds4-bench: decode logits ctx=2048 completed=64 rows=1 sha256=7a2710006540234c3d67a5c534aa726cba7d1709bab0698a5ba4fd501802e77f
+Memory policy contracts: PASS exhaustive family capabilities, lazy vision, and symmetric suite handoff
+Ran 7 tests in 0.025s
+OK
+Qwen4 reclaim plan: PASS adaptive geometric buckets, permanent exclusion, and fine shortfall
+Image cache budget: PASS byte limits, unified reserve, retry, hardware matrix, and 256k chat pressure
+Qwen4 MTP prefix tests passed
+Qwen4 native Mamba reuse: 120 horizons, discount and input guards passed.
+Qwen4 reuse: budgets, rewind, in-flight copies, and RAM-complete triplets passed.
