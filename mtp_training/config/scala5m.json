@@ -1,0 +1,37 @@
+{
+  "grid": {
+    "lr": [
+      0.0003,
+      0.0008,
+      0.001
+    ],
+    "dropout": [
+      0.2,
+      0.3
+    ],
+    "schedule": [
+      "cosine",
+      "onecycle"
+    ]
+  },
+  "eval_batch": 64,
+  "small": {
+    "seed": 35,
+    "batch": 256,
+    "epochs": 100,
+    "patience": 5,
+    "cycle_epochs": 20,
+    "weight_decay": 0.02,
+    "train_horizons": 2,
+    "defer_metrics": true
+  },
+  "large": {
+    "seed": 35,
+    "batch": 1024,
+    "val_batch": 512,
+    "eval_batch": 64,
+    "epochs": 200,
+    "patience": 5,
+    "cycle_epochs": 20
+  }
+}

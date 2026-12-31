@@ -59802,6 +59802,9 @@ typedef struct ds4_qwen4_gpu_graph {
     const int *ple_future;
     uint32_t ple_future_tokens;
 #endif
+    ds4_gpu_tensor *mep_routes;
+    ds4_gpu_tensor *mep_route_weights;
+    ds4_gpu_tensor *mep_feature;
 } ds4_qwen4_gpu_graph;
 
 static bool qwen4_graph_dense_ok(const ds4_tensor *t) {
@@ -61769,6 +61772,15 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
         }
         if (ok) qwen4_mamba_layer(g->mamba, g->selected, il, T);
 #endif
+        if (ok && g->mep_routes) {
+            const uint64_t bytes = (uint64_t)T * DS4_N_EXPERT_USED * sizeof(int32_t);
+            ok = ds4_gpu_tensor_copy(g->mep_routes, il * bytes, g->selected, 0, bytes);
+            if (ok && g->mep_route_weights) {
+                const uint64_t weight_bytes = (uint64_t)T * DS4_N_EXPERT_USED * sizeof(float);
+                ok = ds4_gpu_tensor_copy(g->mep_route_weights, il * weight_bytes,
+                                         g->weights, 0, weight_bytes) != 0;
+            }
+        }
         if (ok && g->dump_prompt_rows)
             metal_graph_debug_dump_tensor("qwen_router", g->router,
                                            (uint64_t)T * DS4_N_EXPERT, il, pos0);
@@ -62232,6 +62244,8 @@ static bool qwen4_graph_mtp_steps_inner(ds4_qwen4_gpu_graph *g, const ds4_model 
         observed = ok && g->mamba && g->mamba->use_mtp_features &&
             ds4_gpu_tensor_copy(g->mamba->hidden, 0, g->mixed, 0, emb_bytes);
 #endif
+        if (ok && g->mep_feature)
+            ok = ds4_gpu_tensor_copy(g->mep_feature, 0, g->mixed, 0, emb_bytes) != 0;
         ok = ok && (gathered ? ds4_gpu_qwen4_matmul_q8_0_weights_tensor(g->logits, g->draft_head, (uint32_t)w->output->dim[0],
                                                                   head_rows, g->mixed) != 0
                        : qwen4_gemv_rows(g->logits, m, w->output, g->mixed, 1, head_rows));
@@ -62353,6 +62367,7 @@ static bool qwen4_graph_mtp_chain_step_inner(ds4_qwen4_gpu_graph *g, const ds4_m
         last = ds4_gpu_tensor_view(g->mtp_R, 0, hc * emb_bytes);
         g->R = last;
         ok = last && qwen4_graph_hc_mix(g, m, l->nextn_hc_head_norm, l->nextn_hc_head_down, l->nextn_hc_head_up, NULL, 1) &&
+             (!g->mep_feature || ds4_gpu_tensor_copy(g->mep_feature, 0, g->mixed, 0, emb_bytes)) &&
              qwen4_gemv_rows(g->logits, m, w->output, g->mixed, 1, chain_head_rows);
     }
     g->R = R_save;
@@ -74037,9 +74052,20 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
     return 0;
 }
 
+#ifdef DS4_HAS_QWEN4_GPU
+#include "ds4_qwen4_mep.inc"
+#include "ds4_qwen4_bulk.inc"
+#endif
+
 int ds4_engine_first_token_test(ds4_engine *e, const ds4_tokens *prompt) {
     DS4_ENGINE_SCOPE(e, -1);
     if (!engine_legacy_graph_test_supported(e)) return 1;
+#ifdef DS4_HAS_QWEN4_GPU
+    const char *mep_input = getenv("DS4_QWEN4_MEP_INPUT");
+    if (mep_input && *mep_input && ds4_env_flag_enabled("DS4_QWEN4_MEP_BULK", 0))
+        return qwen4_collect_bulk(e, mep_input);
+    if (mep_input && *mep_input) return qwen4_collect_mep(e, mep_input);
+#endif
     if (!prompt || prompt->len <= 0) {
         fprintf(stderr, "ds4: first-token test requires a non-empty prompt\n");
         return 1;

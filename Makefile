@@ -590,7 +590,7 @@ docs-check: docs-index
 ds4_qwen4_mamba.o: ds4_qwen4_mamba.c ds4_qwen4_mamba.h ds4_qwen4_mamba_weights.h
 	$(CC) -O3 -march=native -g -Wall -Wextra -std=c99 -funsafe-math-optimizations -fno-finite-math-only -ffp-contract=off -c -o $@ $<
 
-ds4.o: ds4.c ds4_qwen4_reuse_cost.h ds4_qwen4_mamba.h ds4_qwen4_mamba_weights.h ds4_qwen4_mamba_observe.inc ds4_qwen4_mtp_prefix.h $(DS4_API_HEADERS) ds4_lifecycle.inc ds4_lifecycle_caps.h ds4_lifecycle_text.h ds4_checkpoint.h ds4_sha256.h ds4_resources.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_qwen.h ds4_env.h ds4_qwen4_runtime.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_linux_memory.h ds4_metal_memory.h ds4_engram.h ds4_read_queue.h
+ds4.o: ds4.c ds4_qwen4_mep.inc ds4_qwen4_bulk.inc ds4_qwen4_reuse_cost.h ds4_qwen4_mamba.h ds4_qwen4_mamba_weights.h ds4_qwen4_mamba_observe.inc ds4_qwen4_mtp_prefix.h $(DS4_API_HEADERS) ds4_lifecycle.inc ds4_lifecycle_caps.h ds4_lifecycle_text.h ds4_checkpoint.h ds4_sha256.h ds4_resources.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_qwen.h ds4_env.h ds4_qwen4_runtime.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_linux_memory.h ds4_metal_memory.h ds4_engram.h ds4_read_queue.h
 	$(CC) $(CFLAGS) -c -o $@ ds4.c
 
 ds4_image.o: ds4_image.c ds4_image.h third_party/iris/jpeg.h third_party/iris/png.h

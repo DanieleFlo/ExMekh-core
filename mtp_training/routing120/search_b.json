@@ -1,0 +1,88 @@
+{
+  "trials": 12,
+  "epochs": 40,
+  "warmup": 16,
+  "space": {
+    "lr": [
+      0.00001,
+      0.00003,
+      0.00005,
+      0.0001,
+      0.0002,
+      0.0003
+    ],
+    "dropout": [
+      0.1,
+      0.2,
+      0.3
+    ],
+    "wd": [
+      0.001,
+      0.01,
+      0.02,
+      0.05
+    ],
+    "batch": [
+      512,
+      1024,
+      2048
+    ]
+  },
+  "fixed": [
+    {
+      "lr": 0.0003,
+      "batch": 1024,
+      "dropout": 0.2,
+      "wd": 0.02,
+      "clip": 1,
+      "schedule": "cosine",
+      "weighted": false,
+      "block": 8
+    },
+    {
+      "lr": 0.00003,
+      "batch": 1024,
+      "dropout": 0.2,
+      "wd": 0.02,
+      "clip": 1,
+      "schedule": "cosine",
+      "weighted": false,
+      "block": 8
+    },
+    {
+      "lr": 0.0003,
+      "batch": 2048,
+      "dropout": 0.2,
+      "wd": 0.02,
+      "clip": 1,
+      "schedule": "cosine",
+      "weighted": false,
+      "block": 8
+    },
+    {
+      "lr": 0.00003,
+      "batch": 2048,
+      "dropout": 0.2,
+      "wd": 0.02,
+      "clip": 1,
+      "schedule": "cosine",
+      "weighted": false,
+      "block": 8
+    }
+  ],
+  "cover": [
+    {
+      "lr": 0.00001,
+      "batch": 512
+    },
+    {
+      "lr": 0.00005
+    },
+    {
+      "lr": 0.0001
+    },
+    {
+      "lr": 0.0002
+    }
+  ]
+}

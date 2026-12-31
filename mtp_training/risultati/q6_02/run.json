@@ -1,0 +1,704 @@
+{
+  "manifest": "ef5489d2c4389caf9002824f0b419e4c6aafc030e00005deddb892c0ea543fa3",
+  "config": {
+    "seed": 35,
+    "fraction": 0.1,
+    "epochs": 100,
+    "patience": 5,
+    "batch": 256,
+    "eval_batch": 64,
+    "weight_decay": 0.01,
+    "cycle_epochs": 20,
+    "train_horizons": 2,
+    "defer_metrics": true,
+    "top": 10,
+    "candidates": [
+      {
+        "name": "transformer_film_p16_c8",
+        "mixer": "transformer",
+        "head": "film",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "transformer_film_p16_c3",
+        "mixer": "transformer",
+        "head": "film",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0003,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "transformer_film_p16_o10",
+        "mixer": "transformer",
+        "head": "film",
+        "prior": 16,
+        "width": 192,
+        "rank": 48,
+        "dropout": 0.3,
+        "lr": 0.001,
+        "schedule": "onecycle",
+        "wd": 0.02
+      },
+      {
+        "name": "gru_sum_p16_c8",
+        "mixer": "gru",
+        "head": "sum",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "gru_sum_p16_c3",
+        "mixer": "gru",
+        "head": "sum",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0003,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "gru_sum_p16_o10",
+        "mixer": "gru",
+        "head": "sum",
+        "prior": 16,
+        "width": 192,
+        "rank": 48,
+        "dropout": 0.3,
+        "lr": 0.001,
+        "schedule": "onecycle",
+        "wd": 0.02
+      },
+      {
+        "name": "dense_sum_p16_c8",
+        "mixer": "dense",
+        "head": "sum",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "dense_sum_p16_c3",
+        "mixer": "dense",
+        "head": "sum",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0003,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "dense_sum_p16_o10",
+        "mixer": "dense",
+        "head": "sum",
+        "prior": 16,
+        "width": 192,
+        "rank": 48,
+        "dropout": 0.3,
+        "lr": 0.001,
+        "schedule": "onecycle",
+        "wd": 0.02
+      },
+      {
+        "name": "gate_sum_p0_c8",
+        "mixer": "gate",
+        "head": "sum",
+        "prior": 0,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "gate_sum_p0_c3",
+        "mixer": "gate",
+        "head": "sum",
+        "prior": 0,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0003,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "gate_sum_p0_o10",
+        "mixer": "gate",
+        "head": "sum",
+        "prior": 0,
+        "width": 192,
+        "rank": 48,
+        "dropout": 0.3,
+        "lr": 0.001,
+        "schedule": "onecycle",
+        "wd": 0.02
+      },
+      {
+        "name": "gate_sum_p0_f30",
+        "mixer": "gate",
+        "head": "sum",
+        "prior": 0,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.003,
+        "schedule": "fixed",
+        "wd": 0.01
+      },
+      {
+        "name": "gate_sum_p0_f8",
+        "mixer": "gate",
+        "head": "sum",
+        "prior": 0,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "fixed",
+        "wd": 0.01
+      },
+      {
+        "name": "mean_sum_p16_c8",
+        "mixer": "mean",
+        "head": "sum",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "mean_sum_p16_c3",
+        "mixer": "mean",
+        "head": "sum",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0003,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "mean_sum_p16_o10",
+        "mixer": "mean",
+        "head": "sum",
+        "prior": 16,
+        "width": 192,
+        "rank": 48,
+        "dropout": 0.3,
+        "lr": 0.001,
+        "schedule": "onecycle",
+        "wd": 0.02
+      },
+      {
+        "name": "glu_film_p16_c8",
+        "mixer": "glu",
+        "head": "film",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "glu_film_p16_c3",
+        "mixer": "glu",
+        "head": "film",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0003,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "glu_film_p16_o10",
+        "mixer": "glu",
+        "head": "film",
+        "prior": 16,
+        "width": 192,
+        "rank": 48,
+        "dropout": 0.3,
+        "lr": 0.001,
+        "schedule": "onecycle",
+        "wd": 0.02
+      },
+      {
+        "name": "cross_temporal_p16_c8",
+        "mixer": "cross",
+        "head": "temporal",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "cross_temporal_p16_c3",
+        "mixer": "cross",
+        "head": "temporal",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0003,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "cross_temporal_p16_o10",
+        "mixer": "cross",
+        "head": "temporal",
+        "prior": 16,
+        "width": 192,
+        "rank": 48,
+        "dropout": 0.3,
+        "lr": 0.001,
+        "schedule": "onecycle",
+        "wd": 0.02
+      },
+      {
+        "name": "history_residual_p16_c8",
+        "mixer": "history",
+        "head": "residual",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "history_residual_p16_c3",
+        "mixer": "history",
+        "head": "residual",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0003,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "history_residual_p16_o10",
+        "mixer": "history",
+        "head": "residual",
+        "prior": 16,
+        "width": 192,
+        "rank": 48,
+        "dropout": 0.3,
+        "lr": 0.001,
+        "schedule": "onecycle",
+        "wd": 0.02
+      },
+      {
+        "name": "first_sum_p16_c8",
+        "mixer": "first",
+        "head": "sum",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "first_sum_p16_c3",
+        "mixer": "first",
+        "head": "sum",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0003,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "first_sum_p16_o10",
+        "mixer": "first",
+        "head": "sum",
+        "prior": 16,
+        "width": 192,
+        "rank": 48,
+        "dropout": 0.3,
+        "lr": 0.001,
+        "schedule": "onecycle",
+        "wd": 0.02
+      },
+      {
+        "name": "linear_sum_p16_c8",
+        "mixer": "linear",
+        "head": "sum",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "linear_sum_p16_c3",
+        "mixer": "linear",
+        "head": "sum",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0003,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "linear_sum_p16_o10",
+        "mixer": "linear",
+        "head": "sum",
+        "prior": 16,
+        "width": 192,
+        "rank": 48,
+        "dropout": 0.3,
+        "lr": 0.001,
+        "schedule": "onecycle",
+        "wd": 0.02
+      },
+      {
+        "name": "transformer2_sum_p16_c8",
+        "mixer": "transformer2",
+        "head": "sum",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "transformer2_sum_p16_c3",
+        "mixer": "transformer2",
+        "head": "sum",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0003,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "transformer2_sum_p16_o10",
+        "mixer": "transformer2",
+        "head": "sum",
+        "prior": 16,
+        "width": 192,
+        "rank": 48,
+        "dropout": 0.3,
+        "lr": 0.001,
+        "schedule": "onecycle",
+        "wd": 0.02
+      },
+      {
+        "name": "gate_layer_attn_p16_c8",
+        "mixer": "gate",
+        "head": "layer_attn",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "gate_layer_attn_p16_c3",
+        "mixer": "gate",
+        "head": "layer_attn",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0003,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "gate_layer_attn_p16_o10",
+        "mixer": "gate",
+        "head": "layer_attn",
+        "prior": 16,
+        "width": 192,
+        "rank": 48,
+        "dropout": 0.3,
+        "lr": 0.001,
+        "schedule": "onecycle",
+        "wd": 0.02
+      },
+      {
+        "name": "gate_temporal_p16_c8",
+        "mixer": "gate",
+        "head": "temporal",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "gate_temporal_p16_c3",
+        "mixer": "gate",
+        "head": "temporal",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0003,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "gate_temporal_p16_o10",
+        "mixer": "gate",
+        "head": "temporal",
+        "prior": 16,
+        "width": 192,
+        "rank": 48,
+        "dropout": 0.3,
+        "lr": 0.001,
+        "schedule": "onecycle",
+        "wd": 0.02
+      },
+      {
+        "name": "dense_residual_p16_c8",
+        "mixer": "dense",
+        "head": "residual",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "dense_residual_p16_c3",
+        "mixer": "dense",
+        "head": "residual",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0003,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "dense_residual_p16_o10",
+        "mixer": "dense",
+        "head": "residual",
+        "prior": 16,
+        "width": 192,
+        "rank": 48,
+        "dropout": 0.3,
+        "lr": 0.001,
+        "schedule": "onecycle",
+        "wd": 0.02
+      },
+      {
+        "name": "gate_sum_p16_c8",
+        "mixer": "gate",
+        "head": "sum",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "gate_sum_p16_c3",
+        "mixer": "gate",
+        "head": "sum",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0003,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "gate_sum_p16_o10",
+        "mixer": "gate",
+        "head": "sum",
+        "prior": 16,
+        "width": 192,
+        "rank": 48,
+        "dropout": 0.3,
+        "lr": 0.001,
+        "schedule": "onecycle",
+        "wd": 0.02
+      },
+      {
+        "name": "gate_sum_p16_f30",
+        "mixer": "gate",
+        "head": "sum",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.003,
+        "schedule": "fixed",
+        "wd": 0.01
+      },
+      {
+        "name": "gate_sum_p16_f8",
+        "mixer": "gate",
+        "head": "sum",
+        "prior": 16,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "fixed",
+        "wd": 0.01
+      },
+      {
+        "name": "transformer_sum_p0_c8",
+        "mixer": "transformer",
+        "head": "sum",
+        "prior": 0,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0008,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "transformer_sum_p0_c3",
+        "mixer": "transformer",
+        "head": "sum",
+        "prior": 0,
+        "width": 128,
+        "rank": 32,
+        "dropout": 0.2,
+        "lr": 0.0003,
+        "schedule": "cosine",
+        "wd": 0.01
+      },
+      {
+        "name": "transformer_sum_p0_o10",
+        "mixer": "transformer",
+        "head": "sum",
+        "prior": 0,
+        "width": 192,
+        "rank": 48,
+        "dropout": 0.3,
+        "lr": 0.001,
+        "schedule": "onecycle",
+        "wd": 0.02
+      }
+    ]
+  },
+  "stats": {
+    "pilot": {
+      "train": {
+        "sequences": 58,
+        "origins": 8576,
+        "domains": {
+          "chat": 3552,
+          "code": 3264,
+          "math": 1760
+        }
+      },
+      "val": {
+        "sequences": 7,
+        "origins": 1027,
+        "domains": {
+          "chat": 414,
+          "code": 384,
+          "math": 229
+        }
+      },
+      "test": {
+        "sequences": 7,
+        "origins": 1238,
+        "domains": {
+          "chat": 576,
+          "code": 384,
+          "math": 278
+        }
+      }
+    },
+    "full": {
+      "train": {
+        "sequences": 728,
+        "origins": 114004,
+        "domains": {
+          "chat": 51171,
+          "code": 40743,
+          "math": 22090
+        }
+      },
+      "val": {
+        "sequences": 79,
+        "origins": 12639,
+        "domains": {
+          "math": 2024,
+          "chat": 6199,
+          "code": 4416
+        }
+      },
+      "test": {
+        "sequences": 85,
+        "origins": 13794,
+        "domains": {
+          "code": 4032,
+          "chat": 5789,
+          "math": 3973
+        }
+      }
+    }
+  },
+  "torch": "2.14.1+cu130",
+  "device": "NVIDIA GeForce RTX 3090"
+}

@@ -1,0 +1,112 @@
+{
+  "manifest": "ef5489d2c4389caf9002824f0b419e4c6aafc030e00005deddb892c0ea543fa3",
+  "stats": {
+    "pilot": {
+      "train": {
+        "sequences": 58,
+        "origins": 8576,
+        "domains": {
+          "chat": 3552,
+          "code": 3264,
+          "math": 1760
+        }
+      },
+      "val": {
+        "sequences": 7,
+        "origins": 1027,
+        "domains": {
+          "chat": 414,
+          "code": 384,
+          "math": 229
+        }
+      },
+      "test": {
+        "sequences": 7,
+        "origins": 1238,
+        "domains": {
+          "chat": 576,
+          "code": 384,
+          "math": 278
+        }
+      }
+    },
+    "full": {
+      "train": {
+        "sequences": 728,
+        "origins": 114004,
+        "domains": {
+          "chat": 51171,
+          "code": 40743,
+          "math": 22090
+        }
+      },
+      "val": {
+        "sequences": 79,
+        "origins": 12639,
+        "domains": {
+          "math": 2024,
+          "chat": 6199,
+          "code": 4416
+        }
+      },
+      "test": {
+        "sequences": 85,
+        "origins": 13794,
+        "domains": {
+          "code": 4032,
+          "chat": 5789,
+          "math": 3973
+        }
+      }
+    }
+  },
+  "config": {
+    "seed": 35,
+    "fraction": 0.1,
+    "epochs": 100,
+    "patience": 5,
+    "batch": 256,
+    "eval_batch": 64,
+    "weight_decay": 0.01,
+    "candidates": [
+      {
+        "name": "media32",
+        "mixer": "mean",
+        "width": 192,
+        "rank": 32,
+        "dropout": 0.1,
+        "lr": 0.003,
+        "history": true
+      },
+      {
+        "name": "gate32",
+        "mixer": "gate",
+        "width": 192,
+        "rank": 32,
+        "dropout": 0.1,
+        "lr": 0.003,
+        "history": true
+      },
+      {
+        "name": "gate64",
+        "mixer": "gate",
+        "width": 256,
+        "rank": 64,
+        "dropout": 0.2,
+        "lr": 0.002,
+        "history": true
+      },
+      {
+        "name": "media64",
+        "mixer": "mean",
+        "width": 256,
+        "rank": 64,
+        "dropout": 0.2,
+        "lr": 0.002,
+        "history": true
+      }
+    ]
+  },
+  "torch": "2.14.1+cu130",
+  "device": "NVIDIA GeForce RTX 3090"
+}

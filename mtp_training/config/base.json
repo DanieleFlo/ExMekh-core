@@ -1,0 +1,47 @@
+{
+  "seed": 35,
+  "fraction": 0.1,
+  "epochs": 100,
+  "patience": 5,
+  "batch": 256,
+  "eval_batch": 64,
+  "weight_decay": 0.01,
+  "candidates": [
+    {
+      "name": "media32",
+      "mixer": "mean",
+      "width": 192,
+      "rank": 32,
+      "dropout": 0.1,
+      "lr": 0.003,
+      "history": true
+    },
+    {
+      "name": "gate32",
+      "mixer": "gate",
+      "width": 192,
+      "rank": 32,
+      "dropout": 0.1,
+      "lr": 0.003,
+      "history": true
+    },
+    {
+      "name": "gate64",
+      "mixer": "gate",
+      "width": 256,
+      "rank": 64,
+      "dropout": 0.2,
+      "lr": 0.002,
+      "history": true
+    },
+    {
+      "name": "media64",
+      "mixer": "mean",
+      "width": 256,
+      "rank": 64,
+      "dropout": 0.2,
+      "lr": 0.002,
+      "history": true
+    }
+  ]
+}

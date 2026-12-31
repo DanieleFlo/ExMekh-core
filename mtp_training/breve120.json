@@ -1,0 +1,42 @@
+{
+  "revision": "2026-12-15-reduced-1",
+  "deadline": "2026-12-16T20:00:00+01:00",
+  "families": [
+    "seq2seq-L",
+    "ssd-L",
+    "ssd_attn-L"
+  ],
+  "reuse": "seq2seq-L/trial-00",
+  "epochs": 20,
+  "seeds": [
+    35,
+    137
+  ],
+  "shared": {
+    "block": 8,
+    "clip": 1,
+    "dropout": 0.1,
+    "wd": 0.01,
+    "weighted": false,
+    "schedule": "cosine"
+  },
+  "variants": [
+    {
+      "name": "A-base",
+      "lr": 0.0001,
+      "batch": 1024
+    },
+    {
+      "name": "B-lr",
+      "lr": 0.00003,
+      "batch": 1024
+    },
+    {
+      "name": "B-batch",
+      "lr": 0.0001,
+      "batch": 2048
+    }
+  ],
+  "selection": "Per family, choose stronger B on seed 35, confirm it and A on seed 137. Compare means of per-seed validation maxima. Ties to A. Deadline at completed epoch boundaries. If late, use only matched seeds and complete trials, else fall back to phase 1.",
+  "supersedes": "Remaining Optuna A trials and B budget only. Full training schedule and holdout unchanged."
+}
