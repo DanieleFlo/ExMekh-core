@@ -322,7 +322,7 @@ def server_observations(path):
         if match := re.search(r"^ds4: spec pos \d+ .* draft \d+ (accept|reject)", line):
             verified += 1
             accepted += match[1] == "accept"
-        if match := re.search(r"^ds4: Mamba prefill .* mtp_cycles=(\d+)", line):
+        if match := re.search(r"^ds4: Mamba (?:prefill|decode) .* mtp_cycles=(\d+)", line):
             observations += 1
             mtp_features += int(match[1])
             if ready := re.search(r"ready_layer=(\d+)", line):

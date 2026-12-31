@@ -26,6 +26,16 @@ class ExpertTrafficTest(unittest.TestCase):
             log.write_text(text)
             return server_observations(log)
 
+    def test_forecast_phases(self):
+        obs = self.observe(
+            "ds4: Mamba prefill start=256 rows=512 mtp_cycles=3 ready_layer=13\n"
+            "ds4: Mamba decode start=768 rows=2 mtp_cycles=0 ready_layer=5\n"
+            "ds4: Mamba decode start=784 rows=2 skipped=busy-worker\n"
+        )
+        self.assertEqual(obs["mamba_predictions"], 2)
+        self.assertEqual(obs["mamba_mtp_cycles_seen"], 3)
+        self.assertEqual(obs["prediction_ready_layers"], [13, 5])
+
     def test_missing_speculative_bytes_only_in_requests(self):
         obs = self.observe(PROMPT + "Qwen request tiers expert_H2D_bytes=70\n" + PHASES + TOTAL)
         self.assertEqual(obs["request_phases"][0]["prefill_start"], 1056)

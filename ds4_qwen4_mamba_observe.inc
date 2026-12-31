@@ -677,8 +677,9 @@ static void qwen4_mamba_use(qwen4_mamba_observer *mamba, unsigned layer, bool as
     mamba->remaining_hint_bytes = work->buffered_advice ? work->hint_budget : 0;
     if (!work->reuse_policy) memcpy(mamba->picks, work->picks, sizeof(mamba->picks));
     if (work->ranked) memcpy(mamba->ranks, work->ranks, sizeof(mamba->ranks));
-    fprintf(stderr, "ds4: Mamba prefill start=%u rows=%u window=%u route_history=%u mtp_cycles=%u predict_ms=%.3f hint_bytes_cap=%" PRIu64 " policy=%s async=%u ready_layer=%u elapsed_ms=%.3f\n",
-            work->start, work->chunk, work->window, work->route_rows, work->mtp_rows,
+    fprintf(stderr, "ds4: Mamba %s start=%u rows=%u window=%u route_history=%u mtp_cycles=%u predict_ms=%.3f hint_bytes_cap=%" PRIu64 " policy=%s async=%u ready_layer=%u elapsed_ms=%.3f\n",
+            mamba->submitted_prefill ? "prefill" : "decode", work->start, work->chunk,
+            work->window, work->route_rows, work->mtp_rows,
             work->elapsed_ms, work->hint_budget, qwen4_mamba_policy(work), asynchronous,
             layer, (now_sec()-work->submitted)*1000.0);
 }
@@ -704,7 +705,8 @@ static void qwen4_mamba_select(qwen4_mamba_observer *mamba, const ds4_model *mod
     }
     if (mamba->pending) {
         if (!ds4_read_queue_done(&mamba->prediction_queue, &mamba->work->task)) {
-            fprintf(stderr, "ds4: Mamba prefill start=%u rows=%u skipped=busy-worker\n", start, chunk);
+            fprintf(stderr, "ds4: Mamba %s start=%u rows=%u skipped=busy-worker\n",
+                    prompt ? "prefill" : "decode", start, chunk);
             return;
         }
         mamba->pending = false;
