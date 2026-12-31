@@ -10,6 +10,7 @@
 struct promotion_job {
     enum { FREE, STAGING, COPYING, STORING } state;
     unsigned layer, in, out;
+    bool ahead;
     uint64_t in_off[3], out_off[3], bytes[3];
     size_t slots[3];
     char *pinned[2]; /* incoming, outgoing */
@@ -203,7 +204,10 @@ static bool promotion_prepare(uint64_t bytes) {
 }
 
 static bool promotion_start(unsigned layer, unsigned in, unsigned out, const uint64_t base[3],
-                            const uint64_t sizes[3], const size_t slots[3]) {
+                            const uint64_t sizes[3], const size_t slots[3], bool ahead) {
+    // Spare staging workers may overlap a copy. Do not accumulate a queue
+    // of predictions behind the transfer stream when PCIe is saturated.
+    if (ahead && promotion_busy >= PROMOTION_WORKERS) return false;
     for (auto &job : promotion_jobs) {
         if (job.state != promotion_job::FREE) continue;
         job.layer = layer; job.in = in; job.out = out;
@@ -215,6 +219,7 @@ static bool promotion_start(unsigned layer, unsigned in, unsigned out, const uin
             job.source[w] = ram_slots[ram_slot_by_offset.at(job.in_off[w])].device_ptr;
             job.store[w] = NULL;
         }
+        job.ahead = ahead;
         job.state = promotion_job::STAGING;
         promotion_busy++;
         if (ds4_read_queue_submit(&promotion_queue, &job.task, &job)) return true;
@@ -248,13 +253,23 @@ static int promotion_exchange(promotion_job &job, const void *map, cudaStream_t 
 static int promotion_advance(const void *map, unsigned layer, cudaStream_t copy) {
     if (!promotion_busy) return 1;
     bool issued = false;
+    bool copying = false;
+    if (reuse_ahead) for (const auto &job : promotion_jobs)
+        if (job.state == promotion_job::COPYING) copying = true;
     for (auto &job : promotion_jobs) switch (job.state) {
         case promotion_job::FREE: break;
         case promotion_job::STAGING:
-            if (job.layer != layer || !ds4_read_queue_done(&promotion_queue, &job.task)) break;
+            /* A later hybrid router fence retires previous layer reads.
+             * Publish on the owner's event before its next reader, even
+             * when another layer provided the opportunity to issue. */
+            if (job.ahead ? copying : job.layer != layer) break;
+            if (!ds4_read_queue_done(&promotion_queue, &job.task)) break;
             if (!job.still_valid()) { promotion_cancelled++; promotion_free(job); break; }
             if (!promotion_exchange(job, map, copy)) return 0;
-            issued = true;
+            if (job.ahead) {
+                if (!promotion_record(job.layer, copy)) return 0;
+                copying = true;
+            } else issued = true;
             break;
         case promotion_job::COPYING: {
             const cudaError_t status = cudaEventQuery(job.copied);

@@ -533,8 +533,10 @@ extern "C" int ds4_gpu_qwen4_moe_hybrid_tensor(ds4_gpu_tensor *mid, ds4_gpu_tens
      * a resident expert, and only later forwards of this layer depend on it. */
     if (ok && layer < DS4_QWEN4_REUSE_LAYERS && expert_ram_is_pageable()) {
         ok = promotion_advance(map, layer, copy);
-        if (ok && reuse_scores && !h.misses.empty() && promotion_prepare(gb * 2u + db))
-            ok = expert_reuse_apply(map, go, h.ids, n, NE, copy, NULL, NULL, true);
+        const bool ahead = reuse_ahead && T <= 8u && !stable_prefill;
+        if (ok && reuse_scores && (ahead ? promotion_busy < PROMOTION_WORKERS : !h.misses.empty()) &&
+            promotion_prepare(gb * 2u + db))
+            ok = expert_reuse_apply(map, go, h.ids, n, NE, copy, NULL, NULL, true, ahead);
     }
     hybrid_cpu_pairs += h.n_cpu; hybrid_windows++;
     if (!ok) (void)cudaStreamSynchronize(copy);

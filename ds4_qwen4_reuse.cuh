@@ -4,7 +4,7 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
                                unsigned count, unsigned experts, cudaStream_t copy,
                                unsigned *managed_layer = NULL,
                                const uint64_t *staged_bytes = NULL,
-                               bool background = false) {
+                               bool background = false, bool ahead = false) {
     if (!reuse_scores || !tiered_cache(map) || experts != DS4_QWEN4_REUSE_EXPERTS)
         return true;
     const auto found = stable_layer_by_gate.find(gate);
@@ -30,10 +30,15 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
     bool demanded[DS4_QWEN4_REUSE_EXPERTS] = {};
     for (unsigned i = 0; i < count; ++i)
         if ((unsigned)ids[i] < experts) demanded[ids[i]] = true;
+    // Background decode admits at most one triplet. Keep the best complete
+    // RAM candidate found so far and avoid lookups for lower-scoring IDs.
+    const bool anticipate = background && ahead && !managed_layer;
+    float best = -1.0f;
     unsigned incoming[DS4_QWEN4_REUSE_EXPERTS], incoming_count = 0;
     for (unsigned e = 0; e < experts; ++e) {
         // The staging copy serves this demand without another H2D transfer.
-        if (!demanded[e] || (staged_bytes && staged_bytes[e]) || promotion_involves(layer_id, e)) continue;
+        if (anticipate ? score[e] <= best : !demanded[e]) continue;
+        if ((staged_bytes && staged_bytes[e]) || promotion_involves(layer_id, e)) continue;
         bool available = true;
         for (unsigned w = 0; w < 3; ++w) {
             const uint64_t off = base[w] + e*sizes[w];
@@ -42,7 +47,13 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
                 break;
             }
         }
-        if (available) incoming[incoming_count++] = e;
+        if (available) {
+            if (anticipate) {
+                best = score[e];
+                incoming_count = 0;
+            }
+            incoming[incoming_count++] = e;
+        }
     }
     if (!incoming_count) {
         ++reuse_bypasses;
@@ -109,7 +120,8 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
             break;
         }
         if (background) {
-            if (!promotion_start(layer_id, e, victim.expert, base, sizes, victim.slots)) break;
+            if (!promotion_start(layer_id, e, victim.expert, base, sizes, victim.slots, anticipate)) break;
+            if (!demanded[e]) ++reuse_anticipated;
             ++admitted;
             continue;
         }

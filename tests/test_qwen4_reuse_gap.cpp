@@ -36,7 +36,8 @@ static uint64_t reuse_history_epoch = 1, reuse_last_history_epoch;
 static unsigned reuse_admitted[40];
 static unsigned reuse_window_limit = 1;
 static bool reuse_direct;
-static uint64_t reuse_filtered;
+static uint64_t reuse_filtered, reuse_anticipated;
+static unsigned scheduled, candidate, displaced;
 static float values[256];
 static float *reuse_scores = values;
 
@@ -56,9 +57,13 @@ static bool expert_cache_get(const void *, uint64_t offset, uint64_t bytes, cuda
 }
 
 static bool promotion_involves(unsigned, unsigned) { return false; }
-static bool promotion_start(unsigned, unsigned, unsigned, const uint64_t *, const uint64_t *, const size_t *) {
-    assert(!"foreground promotions must not start a background job");
-    return false;
+static bool promotion_start(unsigned, unsigned in, unsigned out, const uint64_t *, const uint64_t *,
+                            const size_t *, bool ahead) {
+    assert(ahead);
+    ++scheduled;
+    candidate = in;
+    displaced = out;
+    return true;
 }
 
 #include "ds4_qwen4_reuse.cuh"
@@ -88,6 +93,27 @@ int main() {
     values[251] = 0.55f;
     values[2] = 0.62f;
     values[3] = 0.05f;
+    // All current routes are resident. Only anticipatory mode can schedule.
+    int hit = 0;
+    auto background = [&](bool ahead) {
+        assert(expert_reuse_apply(NULL, gate, &hit, 1, 256, NULL, NULL, NULL, true, ahead));
+    };
+    background(false);
+    assert(!scheduled);
+    background(true);
+    assert(scheduled == 1 && candidate == 250 && displaced == 3 && reuse_anticipated == 1);
+    background(true);
+    assert(scheduled == 1);
+    ++reuse_history_epoch;
+    ram_slot_by_offset.erase(down + 250);
+    expert_slots[expert_slot_by_offset.at(gate + 3)].pinned_epoch = expert_epoch;
+    background(true);
+    assert(scheduled == 1); // Incomplete 250, and 251 cannot beat victim 2.
+    expert_slots[expert_slot_by_offset.at(gate + 3)].pinned_epoch = 0;
+    background(true);
+    assert(scheduled == 2 && candidate == 251 && displaced == 3);
+    ram_slot_by_offset[down + 250] = true;
+    reuse_evaluations = reuse_promotions = reuse_bypasses = reuse_filtered = 0;
     demand(1, 250);
     assert(resident(250) && !resident(3));
     demand(2, 251);

@@ -19,7 +19,8 @@ static uint32_t reuse_origin, reuse_last_origin, reuse_position;
 static unsigned reuse_managed_layer = UINT_MAX;
 static unsigned reuse_admitted[DS4_QWEN4_REUSE_LAYERS];
 static unsigned reuse_window_limit = 1;
-static bool reuse_direct;
+static bool reuse_direct, reuse_ahead;
+static uint64_t reuse_anticipated;
 static uint64_t reuse_filtered;
 static uint64_t reuse_evaluations, reuse_promotions, reuse_bypasses;
 
@@ -37,8 +38,11 @@ static void stable_reset(void) {
             (unsigned long long)reuse_evaluations, (unsigned long long)reuse_promotions,
             (unsigned long long)reuse_bypasses);
     if (reuse_evaluations && ds4_env_flag_enabled("DS4_CUDA_QWEN4_CACHE_STATS", 0))
-        fprintf(stderr, "ds4: Qwen reuse policy=%s filtered=%llu\n",
-                reuse_direct ? "direct" : "evaluated", (unsigned long long)reuse_filtered);
+        fprintf(stderr, "ds4: Qwen reuse policy=%s filtered=%llu anticipated=%llu\n",
+                reuse_direct ? "direct" : "evaluated", (unsigned long long)reuse_filtered,
+                (unsigned long long)reuse_anticipated);
+    reuse_ahead = ds4_env_flag_enabled("DS4_QWEN4_MAMBA_AHEAD", 0);
+    reuse_anticipated = 0;
     reuse_direct = ds4_env_flag_enabled("DS4_QWEN4_MAMBA_DIRECT", 0);
     reuse_filtered = 0;
     reuse_scores = NULL;
