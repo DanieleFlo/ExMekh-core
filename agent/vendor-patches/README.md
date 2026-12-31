@@ -1,6 +1,31 @@
 # ExMekh Lib patches in the bundled wheel
 
-## 2026-12-30 · Conversation recall and tool-aware compaction
+## 2026-12-31 · Build from ExMekh-Lib
+
+The current wheel is built directly from ExMekh-Lib
+`724adbe066714b67b7c6e3efc1067cc0fb38e32d`. The source includes the
+conversation search hook, compaction, image handling, tool output rendering
+and usage accounting. The SDK also validates restored skills before updating
+the live conversation. The patches below document older releases and should
+not be applied on top of this checkout.
+
+With the separate repository at `exmekh_lib/`, run these commands from the
+DS4 root. Use uv 0.12.3 on Linux for a byte-for-byte comparison.
+
+```sh
+git -C exmekh_lib rev-parse HEAD
+(cd exmekh_lib && uv build --offline)
+cmp exmekh_lib/dist/exmekh_lib-0.1.0-py3-none-any.whl agent/wheels/exmekh_lib-0.1.0-py3-none-any.whl
+sha256sum agent/wheels/exmekh_lib-0.1.0-py3-none-any.whl
+```
+
+The SHA-256 recorded in `agent/uv.lock` is
+`284ff53842d2bc899a6b2ee2fc0c737e0e080ff797c4db0dacb78e9aa29b8971`.
+For future releases, update the SDK sources, rebuild, replace the bundled
+wheel and refresh its lock entry. Reinstall the local package if reusing the
+same version and test the frontend against the installed build.
+
+## Historical build from 2026-12-30 · Conversation recall and tool-aware compaction
 
 [The conversation patch](exmekh-lib-conversation.patch) adds a per-node search
 callback to `get_execution_history`, keeps the latest parallel tool batch at
@@ -17,12 +42,12 @@ all 304 payload entries against the wheel's RECORD.
 
 ```sh
 python3 agent/vendor-patches/rebuild_conversation.py /tmp/exmekh-rebuilt.whl
-cmp /tmp/exmekh-rebuilt.whl agent/wheels/exmekh_lib-0.1.0-py3-none-any.whl
+git show 0ec49dd3:agent/wheels/exmekh_lib-0.1.0-py3-none-any.whl | cmp /tmp/exmekh-rebuilt.whl -
 ```
 
-The packaged SHA-256 is
+The historical wheel SHA-256 was
 `00b1524ddaac3b701c500948a0e52cd4336caa1deaf4e02d7417550b6f9b247b`.
-The corresponding local wheel hash is pinned in `agent/uv.lock`.
+The corresponding lock entry is available at DS4 commit `0ec49dd3`.
 
 ## 2026-12-30 · Search backends
 
