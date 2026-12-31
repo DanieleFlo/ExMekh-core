@@ -40,7 +40,10 @@ static uint64_t reuse_filtered, reuse_anticipated;
 static unsigned scheduled, candidate, displaced;
 static float values[256];
 static float *reuse_scores = values;
+#include "ds4_qwen4_reuse_cost.h"
 static const float *reuse_classic;
+static bool reuse_cost;
+static double reuse_price;
 
 static bool tiered_cache(const void *) { return true; }
 static uint64_t expert_row_bytes(unsigned, unsigned) { return 1; }
@@ -139,6 +142,26 @@ int main() {
     assert(scheduled == 3 && candidate == 250 && displaced == 3 && reuse_admitted[0] == 1);
     consensus();
     assert(scheduled == 3);
+    // Same probabilities and CPU wait, different measured link speeds.
+    ++reuse_history_epoch;
+    reuse_cost = true;
+    classic[250] = values[250] = 2.0f;
+    reuse_price = q4_pair_price(1.0, 1.0, 1);
+    consensus();
+    assert(scheduled == 3 && !reuse_admitted[0]);
+    reuse_price = q4_pair_price(0.01, 1.0, 1);
+    consensus();
+    assert(scheduled == 4 && candidate == 250 && displaced == 3);
+    assert(q4_pair_price(0, 1, 1) == 0 && q4_pair_price(1, 0, 0) > 0);
+    float hot = 0.2f, cold = hot;
+    for (unsigned j = 0; j < 32; ++j) {
+        hot = q4_hot_update(hot, 1);
+        cold = q4_hot_update(cold, 0);
+    }
+    assert(std::fabs(q4_hot_count(0.2f) - 1) < 1e-5f);
+    assert(q4_hot_count(hot) > 1 && q4_hot_count(cold) < 1 && hot <= 1 && cold >= 0);
+    reuse_cost = false;
+    values[250] = 0.75f;
     reuse_classic = NULL;
     values[251] = 0.55f;
     reuse_evaluations = reuse_promotions = reuse_bypasses = reuse_filtered = 0;

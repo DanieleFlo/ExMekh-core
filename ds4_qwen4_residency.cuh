@@ -13,6 +13,11 @@ static std::unordered_map<uint64_t, bool> stable_offsets;
 static bool stable_prefill = true;
 /* The active scores are borrowed only during one layer of a graph forward. */
 static const float *reuse_scores, *reuse_classic;
+#include "ds4_qwen4_reuse_cost.h"
+static bool reuse_cost;
+static double reuse_price;
+struct reuse_cpu_sample { double wait, pairs; };
+static reuse_cpu_sample reuse_cpu[DS4_QWEN4_WORKLOAD_COUNT];
 static bool reuse_retain_ranked;
 static uint64_t reuse_history_epoch, reuse_last_history_epoch;
 static uint32_t reuse_origin, reuse_last_origin, reuse_position;
@@ -46,6 +51,9 @@ static void stable_reset(void) {
     reuse_direct = ds4_env_flag_enabled("DS4_QWEN4_MAMBA_DIRECT", 0);
     reuse_filtered = 0;
     reuse_scores = reuse_classic = NULL;
+    reuse_cost = false;
+    reuse_price = 0;
+    memset(reuse_cpu, 0, sizeof(reuse_cpu));
     reuse_history_epoch = reuse_last_history_epoch = 0;
     reuse_origin = reuse_last_origin = reuse_position = 0;
     reuse_managed_layer = UINT_MAX;

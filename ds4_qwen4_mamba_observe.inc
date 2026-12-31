@@ -1,5 +1,7 @@
 /* Experimental Qwen4 forecaster observation and bounded buffered read-ahead.
  * Included only by the Linux CUDA graph. The native router owns demand. */
+#include "ds4_qwen4_reuse_cost.h"
+
 enum { Q4_HINT_HISTORY = 201, Q4_HINT_CYCLES = 51, Q4_HINT_ROUTES = 40 * 8,
        Q4_HINT_EMBED = 2048, Q4_HINT_LOGITS = 40 * 256, Q4_HINT_MAX_QUERIES = 15,
        Q4_PREFILL_TOKENS = 1024, Q4_PREFILL_FLOATS = 2 * Q4_HINT_LOGITS };
@@ -37,7 +39,7 @@ typedef struct {
     float *cpu_scratch;
     ds4_qwen4_mamba_history *cpu_history;
     unsigned reuse_blocks;
-    bool consensus;
+    bool consensus, cost, hmm;
     float *prefix;
     char gpu_socket[sizeof(((struct sockaddr_un *)0)->sun_path)];
     bool ranked, classic, buffered_advice, valid, reuse_policy;
@@ -77,7 +79,7 @@ typedef struct {
     float *cpu_scratch;
     ds4_qwen4_mamba_history *cpu_history;
     unsigned reuse_blocks;
-    bool consensus;
+    bool consensus, cost, hmm;
     float *prefill_scores;
     float *prefix, *prefix_work;
     unsigned prefix_origin;
@@ -159,7 +161,9 @@ static qwen4_mamba_observer *qwen4_mamba_open(const char *path, bool route_only)
         q4_prefix_parse(getenv("DS4_QWEN4_MTP_PREFIX"));
     unsigned blocks = DS4_QWEN4_REUSE_BLOCKS;
     const bool classic = reuse && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_CLASSIC", 0);
-    const bool consensus = cpu_reuse && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_CONSENSUS", 0);
+    const bool hmm = cpu_reuse && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_HMM", 0);
+    const bool cost = hmm || (cpu_reuse && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_COST", 0));
+    const bool consensus = cost || (cpu_reuse && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_CONSENSUS", 0));
     const char *limit = (cpu_reuse || classic) ? getenv("DS4_QWEN4_MAMBA_DECODE_BLOCKS") : NULL;
     if (limit) {
         char *end = NULL;
@@ -171,12 +175,13 @@ static qwen4_mamba_observer *qwen4_mamba_open(const char *path, bool route_only)
         blocks = (unsigned)n;
     }
     if (consensus) {
-        if ((limit && blocks != 2u) || ds4_env_flag_enabled("DS4_QWEN4_MAMBA_DIRECT", 0) ||
+        const unsigned required = cost ? Q4_COST_BLOCKS : 2u;
+        if ((limit && blocks != required) || ds4_env_flag_enabled("DS4_QWEN4_MAMBA_DIRECT", 0) ||
             ds4_env_flag_enabled("DS4_QWEN4_MAMBA_AHEAD", 0)) {
-            fprintf(stderr, "ds4: consensus requires two blocks and filtered demand-only admission\n");
+            fprintf(stderr, "ds4: consensus requires %u blocks and filtered demand-only admission\n", required);
             return NULL;
         }
-        blocks = 2;
+        blocks = required;
     }
     const size_t cpu_bytes = cpu_reuse ? sizeof(float) * blocks * 8u * Q4_HINT_LOGITS : 0;
     /* Use the savings from shorter forecasts to cache normalized route rows. */
@@ -230,6 +235,8 @@ static qwen4_mamba_observer *qwen4_mamba_open(const char *path, bool route_only)
     mamba->weights = weights;
     mamba->reuse_blocks = blocks;
     mamba->consensus = consensus;
+    mamba->cost = cost;
+    mamba->hmm = hmm;
     mamba->reuse_enabled = reuse;
     mamba->route_tap = tap;
     mamba->route_audit = tap && ds4_env_flag_enabled("DS4_QWEN4_MAMBA_ROUTE_AUDIT", 0);
@@ -520,6 +527,10 @@ static void qwen4_mamba_score_classic(qwen4_mamba_work *work) {
         for (unsigned e = 0; e < 256; ++e) sum += scores[l][e];
         for (unsigned e = 0; e < 256; ++e) {
             const float p = fminf(0.999f, scores[l][e] / sum);
+            if (work->cost) {
+                work->reuse[l*256 + e] = Q4_COST_ROWS * fminf(1, 8*p);
+                continue;
+            }
             const float survive = expf(64.0f * log1pf(-p));
             float value = 0;
             if (work->consensus) {
@@ -646,6 +657,33 @@ static bool qwen4_mamba_score_gpu(qwen4_mamba_work *work) {
     return ok;
 }
 
+/* reuse_window leaves normalized per-choice probabilities in cpu_scratch.
+ * Sum capped expected counts, not the probability of at least one use. */
+static void qwen4_mamba_score_cost(qwen4_mamba_work *work) {
+    float *expected = work->reuse + Q4_HINT_LOGITS;
+    memset(expected, 0, Q4_HINT_LOGITS * sizeof(float));
+    for (unsigned t = Q4_COST_SKIP; t < Q4_COST_SKIP + Q4_COST_ROWS; ++t) {
+        const float *row = work->cpu_scratch + t * Q4_HINT_LOGITS;
+        for (unsigned i = 0; i < Q4_HINT_LOGITS; ++i)
+            expected[i] += fminf(1, 8 * row[i]);
+    }
+    if (!work->hmm) {
+        qwen4_mamba_score_classic(work);
+        return;
+    }
+    for (unsigned l = 0; l < 40; ++l) {
+        float hot[256];
+        for (unsigned e = 0; e < 256; ++e) hot[e] = 0.2f;
+        for (unsigned j = 0; j < Q4_HINT_HISTORY; ++j) {
+            if (!work->visible[j]) continue;
+            uint8_t hit[256] = {0};
+            for (unsigned k = 0; k < 8; ++k) hit[work->routes[j][8*l+k]] = 1;
+            for (unsigned e = 0; e < 256; ++e) hot[e] = q4_hot_update(hot[e], hit[e]);
+        }
+        for (unsigned e = 0; e < 256; ++e) work->reuse[l*256 + e] = q4_hot_count(hot[e]);
+    }
+}
+
 static void qwen4_mamba_predict(void *unused, unsigned worker, void *payload) {
     (void)unused;
     (void)worker;
@@ -658,7 +696,8 @@ static void qwen4_mamba_predict(void *unused, unsigned worker, void *payload) {
         work->valid = ds4_qwen4_mamba_reuse_window(work->weights, MAMBA_FLOATS,
                 &work->routes[0][0], work->visible, work->cpu_scratch, work->reuse,
                 work->reuse_blocks, work->cpu_history, work->start);
-        if (work->valid && work->consensus) qwen4_mamba_score_classic(work);
+        if (work->valid && work->cost) qwen4_mamba_score_cost(work);
+        else if (work->valid && work->consensus) qwen4_mamba_score_classic(work);
     } else {
         work->valid = work->reuse_policy ? qwen4_mamba_score_gpu(work) : qwen4_mamba_score_network(work);
     }
@@ -667,6 +706,7 @@ static void qwen4_mamba_predict(void *unused, unsigned worker, void *payload) {
 
 static const char *qwen4_mamba_policy(const qwen4_mamba_work *work) {
     if (work->classic) return "classic";
+    if (work->cost) return work->hmm ? "hmm" : "cost";
     if (work->consensus) return "consensus";
     if (work->cpu_scratch) return "mamba-cpu";
     return work->reuse_policy ? "mamba-gpu" : "mamba";
@@ -767,6 +807,8 @@ static void qwen4_mamba_select(qwen4_mamba_observer *mamba, const ds4_model *mod
     work->cpu_history = mamba->cpu_history;
     work->reuse_blocks = mamba->reuse_blocks;
     work->consensus = mamba->consensus;
+    work->cost = mamba->cost;
+    work->hmm = mamba->hmm;
     work->reuse_policy = mamba->reuse_enabled;
     memcpy(work->gpu_socket, mamba->gpu_socket, sizeof(work->gpu_socket));
     work->start = start;
@@ -861,10 +903,10 @@ static void qwen4_mamba_reuse_scope(qwen4_mamba_observer *mamba, uint32_t pos,
         const uint64_t age = pos - mamba->reuse_origin;
         const uint64_t end = age + rows;
         if (mamba->consensus) {
-            /* Stop before any position in the predicted block has been consumed. */
+            /* Only future positions contribute to both score planes. */
             if (rows && end <= 8u) {
                 ds4_gpu_qwen4_reuse_consensus_set(mamba->reuse, mamba->reuse + Q4_HINT_LOGITS,
-                                                  mamba->history_epoch, origin, pos);
+                                                  mamba->cost, mamba->history_epoch, origin, pos);
             } else {
                 ds4_gpu_qwen4_reuse_set(NULL, 0, 0, 0, false);
             }

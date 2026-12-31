@@ -44,6 +44,31 @@ static promotion_job *promotion_active; /* the job expert_cache_get is serving *
 static ds4_read_queue promotion_queue;
 static uint64_t promotion_job_bytes, promotion_cancelled, promotion_exchanged;
 static unsigned promotion_busy;
+/* At most one sample in flight. Query from the inference thread, never
+ * synchronize to price a miss. Include demotions on the same stream. */
+static struct {
+    cudaEvent_t start, stop;
+    uint64_t bytes;
+    double seconds_per_byte;
+    unsigned samples;
+} promotion_link;
+
+static int promotion_measure(void) {
+    auto &link = promotion_link;
+    if (!link.bytes) return 1;
+    const cudaError_t status = cudaEventQuery(link.stop);
+    if (status == cudaErrorNotReady) return 1;
+    float ms = 0;
+    if (!cuda_ok(status, "Qwen promotion timer") ||
+        !cuda_ok(cudaEventElapsedTime(&ms, link.start, link.stop), "Qwen promotion duration")) return 0;
+    if (ms > 0) {
+        const double value = ms * 0.001 / link.bytes;
+        link.seconds_per_byte = link.samples ? (7 * link.seconds_per_byte + value) / 8 : value;
+        ++link.samples;
+    }
+    link.bytes = 0;
+    return 1;
+}
 static bool promotion_unread[DS4_QWEN4_REUSE_LAYERS][DS4_QWEN4_REUSE_EXPERTS];
 static uint64_t promotion_used;
 /* A promoted slot is published at once, so the first later reader on the
@@ -181,6 +206,12 @@ static void promotion_stop(void) {
         if (copy.ready) (void)cudaEventDestroy(copy.ready);
         copy.ready = NULL; copy.pending = false;
     }
+    if (promotion_link.samples && ds4_env_flag_enabled("DS4_CUDA_QWEN4_CACHE_STATS", 0))
+        fprintf(stderr, "ds4: Qwen measured copies=%u link_GBs=%.4f\n",
+                promotion_link.samples, 1e-9 / promotion_link.seconds_per_byte);
+    if (promotion_link.start) (void)cudaEventDestroy(promotion_link.start);
+    if (promotion_link.stop) (void)cudaEventDestroy(promotion_link.stop);
+    promotion_link = {};
     promotion_active = NULL; promotion_busy = 0;
     if (promotion_exchanged && ds4_env_flag_enabled("DS4_CUDA_QWEN4_CACHE_STATS", 0))
         fprintf(stderr, "ds4: Qwen background first_hits=%llu\n", (unsigned long long)promotion_used);
@@ -232,6 +263,13 @@ static bool promotion_start(unsigned layer, unsigned in, unsigned out, const uin
 /* Queue both transfers and publish the incoming triplet as resident. */
 static int promotion_exchange(promotion_job &job, const void *map, cudaStream_t copy) {
     int ok = 1;
+    auto &link = promotion_link;
+    const bool sample = reuse_cost && !link.bytes;
+    if (sample) {
+        if (!link.start && !cuda_ok(cudaEventCreate(&link.start), "Qwen link timer start")) return 0;
+        if (!link.stop && !cuda_ok(cudaEventCreate(&link.stop), "Qwen link timer end")) return 0;
+        if (!cuda_ok(cudaEventRecord(link.start, copy), "Qwen promotion start")) return 0;
+    }
     promotion_active = &job;
     for (unsigned w = 0; w < 3 && ok; ++w) {
         const char *ptr = NULL;
@@ -242,6 +280,10 @@ static int promotion_exchange(promotion_job &job, const void *map, cudaStream_t 
     promotion_active = NULL;
     if (!ok || !cuda_ok(cudaEventRecord(job.copied, copy), "Qwen background promotion queued")) return 0;
     job.state = promotion_job::COPYING;
+    if (sample) {
+        if (!cuda_ok(cudaEventRecord(link.stop, copy), "Qwen promotion stop")) return 0;
+        for (unsigned w = 0; w < 3; ++w) link.bytes += job.bytes[w] * (job.store[w] ? 2 : 1);
+    }
     promotion_unread[job.layer][job.out] = false;
     promotion_unread[job.layer][job.in] = true;
     promotion_exchanged++;

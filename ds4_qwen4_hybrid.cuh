@@ -521,7 +521,13 @@ extern "C" int ds4_gpu_qwen4_moe_hybrid_tensor(ds4_gpu_tensor *mid, ds4_gpu_tens
                 if (submitted != h.workers) ok = false;
             }
         }
-        hybrid_cpu_seconds += cuda_wall_sec() - wait_start;
+        const double waited = cuda_wall_sec() - wait_start;
+        hybrid_cpu_seconds += waited;
+        if (reuse_cost) {
+            auto &cpu = reuse_cpu[tuning_phase(T)];
+            cpu.wait += waited;
+            cpu.pairs += h.n_cpu;
+        }
         if (ok) ok = cuda_ok(cudaMemcpyAsync(h.d_output->ptr, h.output, (uint64_t)h.n_cpu * E * 4u, cudaMemcpyHostToDevice, stream), "Qwen CPU expert results") &&
                      cuda_ok(cudaMemcpyAsync(h.d_cpu_pairs->ptr, h.cpu_pairs, h.n_cpu * sizeof(int), cudaMemcpyHostToDevice, stream), "Qwen CPU expert destinations");
         if (ok) {
@@ -534,7 +540,12 @@ extern "C" int ds4_gpu_qwen4_moe_hybrid_tensor(ds4_gpu_tensor *mid, ds4_gpu_tens
     /* This forward already has every contribution. A forecast may now replace
      * a resident expert, and only later forwards of this layer depend on it. */
     if (ok && layer < DS4_QWEN4_REUSE_LAYERS && expert_ram_is_pageable()) {
-        ok = promotion_advance(map, layer, copy);
+        if (reuse_cost) {
+            ok = promotion_measure();
+            const auto &cpu = reuse_cpu[tuning_phase(T)];
+            reuse_price = q4_pair_price(promotion_link.seconds_per_byte, cpu.wait, cpu.pairs);
+        }
+        if (ok) ok = promotion_advance(map, layer, copy);
         const bool ahead = reuse_ahead && T <= 8u && !stable_prefill;
         if (ok && reuse_scores && (ahead ? promotion_busy < PROMOTION_WORKERS : !h.misses.empty()) &&
             promotion_prepare(gb * 2u + db))

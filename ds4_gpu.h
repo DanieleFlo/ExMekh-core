@@ -3799,8 +3799,8 @@ int ds4_gpu_qwen4_prefix_cost(const float *prob, const uint8_t *previous,
                               double *h2d, double *file, double *overlap);
 void ds4_gpu_qwen4_reuse_set(const float *scores, uint64_t history_epoch,
                             uint32_t origin, uint32_t position, bool retain_ranked);
-/* Both borrowed score planes refer to the same future eight positions. */
-void ds4_gpu_qwen4_reuse_consensus_set(const float *classic, const float *forecast,
+/* Both borrowed score planes refer to the same future positions. */
+void ds4_gpu_qwen4_reuse_consensus_set(const float *classic, const float *forecast, bool cost,
                                       uint64_t history_epoch, uint32_t origin, uint32_t position);
 void ds4_gpu_qwen4_routes_tap(const ds4_gpu_tensor *selected, uint32_t rows,
                              uint32_t kept, int32_t *ids, bool *done);

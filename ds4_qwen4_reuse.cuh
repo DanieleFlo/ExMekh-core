@@ -80,7 +80,8 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
     for (unsigned e = 0; e < experts; ++e) {
         if (demanded[e] || protected_id[e] || promotion_involves(layer_id, e)) continue;
         size_t slots[3];
-        bool complete = true, ram_copy = true;
+        bool complete = true;
+        uint64_t demote = 0;
         for (unsigned w = 0; w < 3; ++w) {
             const uint64_t off = base[w] + e*sizes[w];
             const auto hit = expert_slot_by_offset.find(off);
@@ -95,11 +96,14 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
                 complete = false;
                 break;
             }
-            ram_copy = ram_copy && ram_slot_by_offset.count(off);
+            if (!ram_slot_by_offset.count(off)) demote += sizes[w];
         }
         // Protect a resident if either estimator expects it to be reused.
         const float risk = classic ? std::max(forecast[e], classic[e]) : forecast[e];
-        const float cost = risk * (ram_copy ? 1.0f : 1.25f);
+        // Express copies in equivalent CPU misses. A partial host replica
+        // only pays for the missing matrices on the way back.
+        const float cost = reuse_cost ? risk + (float)(reuse_price * (gb*2 + db + demote))
+                                      : risk * (demote ? 1.25f : 1.0f);
         if (complete) outgoing[outgoing_count++] = {e, cost, {slots[0], slots[1], slots[2]}};
     }
     const auto more_valuable = [benefit](unsigned a, unsigned b) {
@@ -124,7 +128,10 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
         // Compare both estimates against uniform demand, using the same
         // survival model as classic (8 rows x 8 choices in the future block).
         constexpr float uniform_slot = 1.0f / DS4_QWEN4_REUSE_EXPERTS;
-        if ((classic && !(benefit(e) > 1.0f - powf(1.0f - uniform_slot, 64.0f))) ||
+        // Cost scores count expected calls over 32 rows, not first use.
+        const float floor = reuse_cost ? Q4_COST_ROWS * 8 * uniform_slot :
+                                        1.0f - powf(1.0f - uniform_slot, 64.0f);
+        if ((classic && !(benefit(e) > floor)) ||
             (!reuse_direct && benefit(e) <= victim.cost * 1.10f + 0.05f)) {
             reuse_filtered += limit - i;
             break;
