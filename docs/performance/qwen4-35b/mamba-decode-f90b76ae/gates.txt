@@ -1,0 +1,60 @@
+[cuda]
+all qwen4 kernel tests passed
+[resume]
+ds4: Mamba routes reused=1320 fallback=0 mismatches=0
+ds4: Qwen4-35B mtp: 16 verify cycles, 15 drafts accepted (93.8%)
+ds4: Mamba routes reused=880 fallback=0 mismatches=0
+ds4: Mamba routes reused=1320 fallback=0 mismatches=0
+ds4: Qwen4-35B mtp: 16 verify cycles, 15 drafts accepted (93.8%)
+ds4: Mamba routes reused=880 fallback=0 mismatches=0
+ds4: Qwen background first_hits=54
+ds4: Qwen reuse policy=evaluated filtered=130 anticipated=22
+qwen4-sampled-draws: OK
+prompt-prefix-qwen: OK
+ds4: Mamba routes reused=120 fallback=0 mismatches=0
+ds4: Qwen4-35B mtp: 1 verify cycles, 1 drafts accepted (100.0%)
+ds4: Mamba routes reused=160 fallback=0 mismatches=0
+ds4: Qwen background first_hits=17
+ds4: Qwen reuse policy=evaluated filtered=2 anticipated=0
+session-rewind-resample: OK
+NextN top_k=20 tokens=32 verified=16 accepted=15 rng=8671275529815323314
+NextN top_k=0 tokens=32 verified=16 accepted=15 rng=8671275529815323314
+ds4 tests: ok
+[frozen]
+processing 2856 input tokens: 2048/2856 (71.7%)
+processing 2856 input tokens: 2856/2856 (100.0%)
+ds4: Mamba routes reused=80 fallback=0 mismatches=0
+[live]
+Qwen4 UD-Q8_K_XL CLI tokenization, greedy prefill/decode and storage parity passed.
+Qwen4 UD-Q8_K_XL sparse prefill matches the frozen greedy token.
+[audit]
+ds4: prefill: 10.75 t/s, generation: 26.27 t/s
+ds4: Qwen4-35B mtp: 38 verify cycles, 36 drafts accepted (94.7%)
+ds4: Mamba routes reused=1640 fallback=0 mismatches=0
+ds4: Qwen background first_hits=305
+ds4: Qwen reuse policy=evaluated filtered=10 anticipated=296
+[code-1-short-ahead-0]
+ds4: Mamba decode start=53 rows=1 window=1 route_history=53 mtp_cycles=0 predict_ms=11.198 hint_bytes_cap=130548592 policy=mamba-cpu async=1 ready_layer=5 elapsed_ms=12.210
+ds4: Mamba decode start=62 rows=2 window=2 route_history=62 mtp_cycles=0 predict_ms=10.641 hint_bytes_cap=126698112 policy=mamba-cpu async=1 ready_layer=6 elapsed_ms=11.530
+ds4: Mamba decode start=70 rows=2 window=2 route_history=70 mtp_cycles=0 predict_ms=11.036 hint_bytes_cap=124164592 policy=mamba-cpu async=1 ready_layer=13 elapsed_ms=13.387
+ds4: Mamba decode start=78 rows=3 window=3 route_history=78 mtp_cycles=0 predict_ms=10.454 hint_bytes_cap=121758496 policy=mamba-cpu async=1 ready_layer=5 elapsed_ms=10.935
+ds4: Mamba decode start=87 rows=3 window=3 route_history=87 mtp_cycles=0 predict_ms=10.907 hint_bytes_cap=120625504 policy=mamba-cpu async=1 ready_layer=3 elapsed_ms=11.211
+ds4: Mamba decode start=95 rows=3 window=3 route_history=95 mtp_cycles=0 predict_ms=10.703 hint_bytes_cap=118558176 policy=mamba-cpu async=1 ready_layer=3 elapsed_ms=11.760
+ds4: Mamba decode start=103 rows=3 window=3 route_history=103 mtp_cycles=0 predict_ms=10.850 hint_bytes_cap=116972512 policy=mamba-cpu async=1 ready_layer=5 elapsed_ms=14.137
+ds4: Mamba decode start=112 rows=3 window=3 route_history=112 mtp_cycles=0 predict_ms=11.629 hint_bytes_cap=115506880 policy=mamba-cpu async=1 ready_layer=5 elapsed_ms=13.740
+ds4: Mamba decode start=120 rows=3 window=3 route_history=120 mtp_cycles=0 predict_ms=11.279 hint_bytes_cap=113824784 policy=mamba-cpu async=1 ready_layer=11 elapsed_ms=11.777
+ds4: Mamba decode start=129 rows=3 window=3 route_history=129 mtp_cycles=0 predict_ms=12.203 hint_bytes_cap=113050832 policy=mamba-cpu async=1 ready_layer=4 elapsed_ms=15.107
+ds4: Mamba decode start=139 rows=3 window=3 route_history=139 mtp_cycles=0 predict_ms=12.448 hint_bytes_cap=110141744 policy=mamba-cpu async=1 ready_layer=9 elapsed_ms=12.639
+ds4: Mamba decode start=148 rows=1 window=1 route_history=148 mtp_cycles=0 predict_ms=13.033 hint_bytes_cap=109204560 policy=mamba-cpu async=1 ready_layer=20 elapsed_ms=13.723
+ds4: prefill: 10.62 t/s, generation: 25.52 t/s
+ds4: Qwen4-35B mtp: 38 verify cycles, 36 drafts accepted (94.7%)
+ds4: Mamba routes reused=1640 fallback=0 mismatches=0
+ds4: Qwen background first_hits=305
+ds4: Qwen reuse policy=evaluated filtered=10 anticipated=296
+[final]
+processing 2856 input tokens: 2048/2856 (71.7%)
+processing 2856 input tokens: 2856/2856 (100.0%)
+ds4: Mamba routes reused=80 fallback=0 mismatches=0
+63f0da82ce1af3d5ab4c9c41e32ce6c9d1ffac62d47bbd6029bfc0f00c6ff461  current.json
+63f0da82ce1af3d5ab4c9c41e32ce6c9d1ffac62d47bbd6029bfc0f00c6ff461  final.json
+ecbf5654a18482a005b39f6305d3de6142bad1c979ed173551dfe9f7cae5f450  audit.txt

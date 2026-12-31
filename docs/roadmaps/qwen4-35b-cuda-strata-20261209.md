@@ -515,3 +515,15 @@ Il [report dei sei punti](../diagnostics/upstream-18495dcc.md#esito-dei-sei-punt
 separa controlli CPU, prove CUDA e percorsi non qualificati. L'esperimento
 riguarda il NextN BF16 incorporato nel GGUF UD-Q8_K_XL. La qualifica del
 sidecar ufficiale resta distinta.
+
+### SSD-L nel decode ibrido del 31 dicembre
+
+`9a05b7d4`, `60370540` e `8b09084d` introducono il kernel CPU batched,
+il riuso delle righe normalizzate, la stima a orizzonte breve e una prova
+di anticipo su CUDA. Il prefill raccoglie la storia senza previsioni CPU.
+[Misure e gate](../performance/qwen4-35b/mamba-decode-f90b76ae.md)
+confermano 32 output conformi ai rispettivi riferimenti e logits QSA invariati.
+Con NextN la mediana delle previsioni scende da 29,40 a 10,89 ms
+passando da 120 a 16 token. Provare nella suite lenta la versione a
+16 token su richiesta. L'anticipo trasferisce più dati e peggiora
+il decode nei due prompt. `NEED_MORE_DATA` per il default.
