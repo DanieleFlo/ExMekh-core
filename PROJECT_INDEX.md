@@ -313,10 +313,11 @@ Le [guide upstream](docs/upstream/_INDEX.md) sono incluse nella wiki indicizzata
 Il [port selettivo del 31 dicembre](docs/diagnostics/upstream-18495dcc.md#esito-dei-sei-punti)
 documenta il prefisso NextN e i checkpoint, le cinque varianti CUDA,
 la ricerca incrementale dell'agente e la wheel di ExMekh-Lib.
-`tools/bench_qwen4_mamba_admission.py` confronta il target e MTP con
-previsione degli esperti spenta, filtrata o diretta. Le opzioni
-`--decode` e `--demand` misurano il [predittore SSD-L nel decode ibrido](docs/performance/qwen4-35b/mamba-decode-f90b76ae.md)
-con finestre diverse, scambi anticipati e a richiesta. Il
+`ds4_qwen4_residency.cuh`, `ds4_qwen4_reuse.cuh` e `ds4_qwen4_promote.cuh`
+scelgono gli esperti in VRAM dalle chiamate recenti con decadimento
+esponenziale e li scambiano in background durante il decode. Il
+[confronto con Mamba e HMM](docs/performance/qwen4-35b/recent-calls-ec6c05b0.md)
+spiega la scelta, il chunk di prefill e i gate. Il
 [registro CUDA](docs/roadmaps/qwen4-35b-cuda-strata-20261209.md#port-selettivo-del-31-dicembre-2026)
 riporta le decisioni sui valori predefiniti.
 

@@ -236,6 +236,9 @@ la seconda confronta anche il target da solo. Per una prova manuale di
 Mamba 16 su richiesta impostare `DS4_QWEN4_MAMBA_AHEAD=0` insieme alle
 opzioni CPU sotto. Con il solo profilo standard la previsione rimane spenta.
 
+Gli strumenti `tools/bench_qwen4_mamba_*` citati qui sono disponibili alla
+revisione `f7e09c34`. Misuravano modalità poi rimosse.
+
 ```bash
 d=$(mktemp -d "$PWD/.test-tmp/mamba-replay.XXXXXXXX")
 pack=.test-tmp/qwen4-mamba/P2.dbIGpo/ssd-l.pack

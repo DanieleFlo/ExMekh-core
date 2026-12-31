@@ -550,3 +550,11 @@ il tempo di una copia supera quello di cinque attese CPU medie nel decode.
 Mantenere la residenza stabile e i tre esperimenti su richiesta.
 Per valutare la generalizzazione servono altri testi, altri collegamenti
 e una misura della frazione di copia realmente nascosta dal calcolo.
+
+### Chiamate recenti al posto delle previsioni
+
+`ec6c05b0` ordina gli esperti per chiamate recenti con decadimento
+esponenziale, a fine prefill e durante il decode, con chunk 4096.
+[Misure e gate](../performance/qwen4-35b/recent-calls-ec6c05b0.md):
+prefill da 242 a 377 t/s e decode da 34,3 a 35,5 t/s a 128 Ki allocati, logits
+identici. `KEEP`, default. SSD-L opzionale, HMM e varianti di costo rimossi.

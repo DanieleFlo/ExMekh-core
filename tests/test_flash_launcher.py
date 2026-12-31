@@ -392,7 +392,7 @@ class ServerLauncherTests(unittest.TestCase):
                     )
                     self.assertEqual(args[args.index("--vision") + 1], str(vision))
                     self.assertEqual(args[args.index("--ctx") + 1], "65536")
-                    self.assertEqual(args[args.index("--prefill-chunk") + 1], "2048")
+                    self.assertEqual(args[args.index("--prefill-chunk") + 1], "4096")
                     self.assertIn("--no-mtp", args)
                     self.assertNotIn("--mtp", args)
                     self.assertEqual(env["DS4_CUDA_QWEN4_TIERED_CACHE"], "1")
@@ -409,10 +409,7 @@ class ServerLauncherTests(unittest.TestCase):
             self.assertEqual(env["DS4_CUDA_QWEN4_EXPERT_POLICY"], "recent128")
             self.assertIn("--no-mtp", args)
 
-        args, _ = self.qwen4_command(DS4_CTX="080000")
-        self.assertEqual(args[args.index("--prefill-chunk") + 1], "1024")
-
-        # Long-context auto prefill chunk scaling and explicit budget/MTP/SSD overrides.
+        # A long context keeps the profile chunk. Explicit budget/MTP/SSD overrides still apply.
         args_long, _ = self.qwen4_command(
             DS4_CTX="262144",
             DS4_MEMORY_MODE="hybrid",
@@ -421,7 +418,7 @@ class ServerLauncherTests(unittest.TestCase):
             DS4_SSD_STREAMING="1",
             DS4_MTP="1",
         )
-        self.assertEqual(args_long[args_long.index("--prefill-chunk") + 1], "512")
+        self.assertEqual(args_long[args_long.index("--prefill-chunk") + 1], "4096")
         self.assertEqual(args_long[args_long.index("--memory-mode") + 1], "hybrid")
         self.assertEqual(args_long[args_long.index("--vram-budget") + 1], "20GB")
         self.assertEqual(args_long[args_long.index("--ram-budget") + 1], "16GB")

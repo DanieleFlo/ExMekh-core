@@ -173,6 +173,9 @@ il profilo in shell, senza le opzioni sperimentali del port.
 I campi opzionali di telemetria di memoria sono presenti nel CSV
 pubblicato. Lo script di sintesi li salta se non sono stati rilevati.
 
+Gli strumenti `tools/bench_qwen4_mamba_*` citati qui sono disponibili alla
+revisione `f7e09c34`. Misuravano modalità poi rimosse.
+
 ```bash
 set -e
 d=$(mktemp -d "$PWD/.test-tmp/mamba-qualify.XXXXXXXX")

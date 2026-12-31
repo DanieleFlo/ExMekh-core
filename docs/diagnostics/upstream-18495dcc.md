@@ -540,7 +540,7 @@ Per i percorsi hardware non provati vale `NOT_VERIFIED_ON_HARDWARE`.
 CLI greedy senza MTP. Il primo tentativo senza sessione non attivava il
 consumer Mamba ed è stato scartato. Il controllo successivo senza forzare
 la sessione rileva 152 promozioni pubblicate, 83 usate. Lo
-[strumento](../../tools/bench_qwen4_mamba_admission.py) forza lo stesso
+strumento `tools/bench_qwen4_mamba_admission.py` di quella revisione forza lo stesso
 percorso per tutti i casi, misura il processo con orologio monotono,
 controlla la policy realmente attiva e richiede lo stesso hash del target.
 
@@ -596,6 +596,9 @@ La verifica finale usa `b3e609fb8d4e6edb7119848c454373889ab14277`.
 La sonda privata si compila come indicato nella
 [procedura iniziale](../performance/qwen4-35b/ds4-upstream-opportunities-20261231.md#riproduzione)
 con `DS4_QWEN4_MTP_PREFILL` posto a 0 e 1.
+
+Gli strumenti `tools/bench_qwen4_mamba_*` citati qui sono disponibili alla
+revisione `f7e09c34`. Misuravano modalità poi rimosse.
 
 ```bash
 ev="$PWD/docs/performance/qwen4-35b/ds4-upstream-20261231"

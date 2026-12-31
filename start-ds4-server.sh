@@ -132,13 +132,6 @@ case "$profile" in
             vision_model="${DS4_VISION_MODEL-$gguf_dir/mmproj-Qwen4-35B-A3B-F16.gguf}"
             context="${DS4_CTX:-65536}"
             load_cuda_env_file config/qwen4-35b-cuda-standard.env
-            if [[ -z "${DS4_PREFILL_CHUNK:-}" && "$context" =~ ^[0-9]+$ ]]; then
-                if (( 10#$context > 131072 )); then
-                    prefill_args=(--prefill-chunk 512)
-                elif (( 10#$context > 65536 )); then
-                    prefill_args=(--prefill-chunk 1024)
-                fi
-            fi
         fi
         ;;
     *) echo "Unknown DS4_MODEL_PROFILE: $profile (use qwen27, flash, or qwen4-35b)" >&2; exit 2 ;;
