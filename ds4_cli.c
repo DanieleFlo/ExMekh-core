@@ -1237,6 +1237,10 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
         if (cfg->engine.distributed.role == DS4_DISTRIBUTED_COORDINATOR ||
             cfg->engine.tp.role == DS4_TP_LEADER ||
             getenv("DS4_CLI_FORCE_SESSION") != NULL ||
+            /* Forecasts consume committed route history owned by a session. */
+            (getenv("DS4_QWEN4_MAMBA_PACK") &&
+             (ds4_env_flag_enabled("DS4_QWEN4_MAMBA_CPU_REUSE", 0) ||
+              ds4_env_flag_enabled("DS4_QWEN4_MAMBA_ROUTE_ONLY", 0))) ||
             cfg->gen.temperature > 0.0f ||
             ds4_engine_mtp_draft_tokens(engine) > 1) {
             /* TP leaders always drive the session path: the sync/eval

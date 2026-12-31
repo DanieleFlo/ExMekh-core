@@ -35,6 +35,8 @@ static uint64_t reuse_evaluations, reuse_bypasses, reuse_promotions;
 static uint64_t reuse_history_epoch = 1, reuse_last_history_epoch;
 static unsigned reuse_admitted[40];
 static unsigned reuse_window_limit = 1;
+static bool reuse_direct;
+static uint64_t reuse_filtered;
 static float values[256];
 static float *reuse_scores = values;
 
@@ -186,5 +188,14 @@ int main() {
     ram_slot_by_offset[down + 248] = true;
     assert(expert_reuse_apply(NULL, gate, pinned_group, 2, 256, NULL));
     assert(resident(248) && !resident(247) && reuse_admitted[0] == 1);
+    ++expert_epoch;
+    ++reuse_origin;
+    const auto filtered = reuse_filtered;
+    demand(reuse_origin, 247);
+    assert(!resident(247) && reuse_filtered == filtered + 1);
+    reuse_direct = true;
+    demand(reuse_origin, 247);
+    assert(resident(247) && reuse_admitted[0] == 1);
+    assert(resident(0) && resident(1));
     puts("Qwen4 reuse: budgets, rewind, in-flight copies, and RAM-complete triplets passed.");
 }

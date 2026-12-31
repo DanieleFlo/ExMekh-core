@@ -43,6 +43,8 @@ static promotion_job *promotion_active; /* the job expert_cache_get is serving *
 static ds4_read_queue promotion_queue;
 static uint64_t promotion_job_bytes, promotion_cancelled, promotion_exchanged;
 static unsigned promotion_busy;
+static bool promotion_unread[DS4_QWEN4_REUSE_LAYERS][DS4_QWEN4_REUSE_EXPERTS];
+static uint64_t promotion_used;
 /* A promoted slot is published at once, so the first later reader on the
  * decode stream has to wait for the copies of that layer. */
 static struct { cudaEvent_t ready; bool pending; } promotion_copies[DS4_QWEN4_REUSE_LAYERS];
@@ -179,6 +181,10 @@ static void promotion_stop(void) {
         copy.ready = NULL; copy.pending = false;
     }
     promotion_active = NULL; promotion_busy = 0;
+    if (promotion_exchanged && ds4_env_flag_enabled("DS4_CUDA_QWEN4_CACHE_STATS", 0))
+        fprintf(stderr, "ds4: Qwen background first_hits=%llu\n", (unsigned long long)promotion_used);
+    memset(promotion_unread, 0, sizeof(promotion_unread));
+    promotion_used = 0;
     promotion_job_bytes = promotion_cancelled = promotion_exchanged = 0;
 }
 
@@ -231,6 +237,8 @@ static int promotion_exchange(promotion_job &job, const void *map, cudaStream_t 
     promotion_active = NULL;
     if (!ok || !cuda_ok(cudaEventRecord(job.copied, copy), "Qwen background promotion queued")) return 0;
     job.state = promotion_job::COPYING;
+    promotion_unread[job.layer][job.out] = false;
+    promotion_unread[job.layer][job.in] = true;
     promotion_exchanged++;
     return 1;
 }

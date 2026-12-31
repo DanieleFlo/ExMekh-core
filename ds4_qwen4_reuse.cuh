@@ -102,7 +102,12 @@ static bool expert_reuse_apply(const void *map, uint64_t gate, const int *ids,
     for (unsigned i = 0; i < limit; ++i) {
         const unsigned e = incoming[i];
         const auto &victim = outgoing[i];
-        if (score[e] <= victim.cost * 1.10f + 0.05f) break;
+        // Direct mode still ranks candidates and obeys the full residency
+        // contract. Only the predicted benefit margin is under test.
+        if (!reuse_direct && score[e] <= victim.cost * 1.10f + 0.05f) {
+            reuse_filtered += limit - i;
+            break;
+        }
         if (background) {
             if (!promotion_start(layer_id, e, victim.expert, base, sizes, victim.slots)) break;
             ++admitted;

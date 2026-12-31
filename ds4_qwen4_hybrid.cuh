@@ -372,6 +372,10 @@ extern "C" int ds4_gpu_qwen4_moe_hybrid_tensor(ds4_gpu_tensor *mid, ds4_gpu_tens
         const auto u = expert_slot_by_offset.find(uo + (uint64_t)e * gb);
         const auto w = expert_slot_by_offset.find(d + (uint64_t)e * db);
         if (g == expert_slot_by_offset.end() || u == expert_slot_by_offset.end() || w == expert_slot_by_offset.end()) { h.misses.push_back(e); continue; }
+        if (layer < DS4_QWEN4_REUSE_LAYERS && e < DS4_QWEN4_REUSE_EXPERTS && promotion_unread[layer][e]) {
+            promotion_unread[layer][e] = false;
+            promotion_used++;
+        }
         for (unsigned j = h.pair_offsets[e]; j < h.pair_offsets[e + 1u]; j++) {
             const unsigned p = h.pair_ids[j];
             const unsigned q = row_kernels ? p : e; h.mask[0][p] = (int)e;

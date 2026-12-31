@@ -349,3 +349,35 @@ mantiene i criteri di qualifica. Procedere nell'ordine seguente.
   `forks/club-3090.md` e `forks/syv-ai-qwen38-27b-rtx3090.md` distinguono
   riuso KV/GDN, riduzioni e vincoli di cattura. Non trasferire throughput
   di altri modelli o GPU. Il fork ha già vie specifiche per Ampere.
+
+### Protocollo dell'ultima prova Mamba
+
+Dopo la verifica delle primitive e dei logits, ripetere sullo stesso GGUF
+il confronto di [cpu-misses-mtp-mamba-20261229](../performance/qwen4-35b/cpu-misses-mtp-mamba-20261229.md).
+A parità di forecast SSD-L e quota per finestra, separare il ranking dal
+test di convenienza in `ds4_qwen4_reuse.cuh:expert_reuse_apply`. La via
+diretta conserva i vincoli su richiedenti, pin, budget, copie in corso e
+triplette complete. La via valutata richiede il margine sul costo della
+vittima. Contare il primo accesso reale a una promozione pubblicata, non
+solo gli avvii. Strata `233fe3b3`, `routed_stream.hpp`, e llama.cpp
+`3234c400`, `llama-moe-cache.cpp`, limitano il lavoro in volo in modi
+diversi dalla nostra coppia di code RAM e GPU. Nessuna modifica alle route
+di Transformers o all'aritmetica degli esperti. Nel profilo ibrido
+le promozioni sono opportunistiche dopo il contributo CPU. La policy di
+valutazione della profondità MTP resta distinta da quella sugli esperti.
+
+### Decisione prima del confronto tra prefisso freddo e proiettato
+
+Il replay freddo su 2de40ef9 rende riproducibili tutti e sei i confronti,
+ma lascia a zero la storia. Confrontare anche il costo di prepararla.
+In antirez `18495dccf94a1f15c5e3442437dcfc01f1649859:ds4.c` le funzioni
+`qwen4_graph_attention_cache`, `qwen4_graph_mtp_cache_steps` e
+`qwen4_graph_mtp_boundary` separano il calcolo delle proiezioni dal
+verificatore. Adattare il percorso alla scratch ridimensionabile, ai tag
+locali e alla ripresa tramite payload. Conservare il residuo finale del
+prompt separato dai buffer di verifica. Usare il percorso in sessione
+solo su richiesta e limitare ogni lancio a tre righe. Le differenze di
+Strata, llama.cpp e Transformers riportate sopra valgono per la medesima
+operazione. Nessuna ipotesi di equivalenza tra stato azzerato e proiettato.
+Verificare logit e RNG del target, salvataggio, ripresa e append con
+lo stesso campione prima di valutare tempi e numero di proposte accettate.
