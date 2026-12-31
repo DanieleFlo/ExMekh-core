@@ -1,32 +1,42 @@
 /* Stable, complete expert placement. Inspired by Strata's per-layer cache
  * quotas and host complement; no kernels or quantization are changed. */
+struct expert_matrix { uint64_t offset, bytes; };
 struct stable_expert_layer {
     ds4_gpu_qwen4_expert_layout layout;
     unsigned quota;
     bool selected = false;
     std::vector<uint64_t> counts;
     std::vector<unsigned> order;
+    /* Decayed call counts of the committed prompt and answer rows. */
+    std::vector<double> recent;
+    double recent_weight = 0;
+
+    double rate(unsigned e) const { return recent_weight > 0 ? recent[e] / recent_weight : 0; }
+    std::array<expert_matrix, 3> matrices(unsigned e) const {
+        const uint64_t gb = expert_row_bytes(layout.gu_type, layout.embd) * layout.ff;
+        const uint64_t db = expert_row_bytes(layout.down_type, layout.ff) * layout.embd;
+        return {{{layout.gate + e * gb, gb}, {layout.up + e * gb, gb}, {layout.down + e * db, db}}};
+    }
 };
+/* An exchange costs one upload and returns the CPU misses it avoids. Demand
+ * this many more calls per token from the incoming expert: over 64 tokens it
+ * is 1.5 calls, the best replayed compromise for a PCIe 4.0 x2 link. */
+static const double STABLE_EXCHANGE_GAIN = 1.5 / 64;
+/* In rows. Replayed routes of mixed code, prose and JSON at a prompt frontier
+ * favor this over the last 128 rows and over windows above 512. */
+static const double STABLE_HALF_LIFE = 256;
 static std::vector<stable_expert_layer> stable_layers;
 static std::unordered_map<uint64_t, size_t> stable_layer_by_gate;
 static std::unordered_map<uint64_t, bool> stable_offsets;
 static bool stable_prefill = true;
 /* The active scores are borrowed only during one layer of a graph forward. */
-static const float *reuse_scores, *reuse_classic;
-#include "ds4_qwen4_reuse_cost.h"
-static bool reuse_cost;
-static double reuse_price;
-struct reuse_cpu_sample { double wait, pairs; };
-static reuse_cpu_sample reuse_cpu[DS4_QWEN4_WORKLOAD_COUNT];
+static const float *reuse_scores;
 static bool reuse_retain_ranked;
 static uint64_t reuse_history_epoch, reuse_last_history_epoch;
 static uint32_t reuse_origin, reuse_last_origin, reuse_position;
 static unsigned reuse_managed_layer = UINT_MAX;
 static unsigned reuse_admitted[DS4_QWEN4_REUSE_LAYERS];
 static unsigned reuse_window_limit = 1;
-static bool reuse_direct, reuse_ahead;
-static uint64_t reuse_anticipated;
-static uint64_t reuse_filtered;
 static uint64_t reuse_evaluations, reuse_promotions, reuse_bypasses;
 
 static unsigned mtp_resident_layers;
@@ -42,18 +52,7 @@ static void stable_reset(void) {
         fprintf(stderr, "ds4: Qwen reuse evaluated=%llu promotions=%llu bypasses=%llu\n",
             (unsigned long long)reuse_evaluations, (unsigned long long)reuse_promotions,
             (unsigned long long)reuse_bypasses);
-    if (reuse_evaluations && ds4_env_flag_enabled("DS4_CUDA_QWEN4_CACHE_STATS", 0))
-        fprintf(stderr, "ds4: Qwen reuse policy=%s filtered=%llu anticipated=%llu\n",
-                reuse_direct ? "direct" : "evaluated", (unsigned long long)reuse_filtered,
-                (unsigned long long)reuse_anticipated);
-    reuse_ahead = ds4_env_flag_enabled("DS4_QWEN4_MAMBA_AHEAD", 0);
-    reuse_anticipated = 0;
-    reuse_direct = ds4_env_flag_enabled("DS4_QWEN4_MAMBA_DIRECT", 0);
-    reuse_filtered = 0;
-    reuse_scores = reuse_classic = NULL;
-    reuse_cost = false;
-    reuse_price = 0;
-    memset(reuse_cpu, 0, sizeof(reuse_cpu));
+    reuse_scores = NULL;
     reuse_history_epoch = reuse_last_history_epoch = 0;
     reuse_origin = reuse_last_origin = reuse_position = 0;
     reuse_managed_layer = UINT_MAX;
@@ -65,11 +64,45 @@ static void stable_reset(void) {
     mtp_resident_layers = 0; mtp_resident_loaded = false;
 }
 
+/* A restored session replays its own routes. */
+static void stable_forget_routes(void) {
+    for (auto &layer : stable_layers) {
+        std::fill(layer.recent.begin(), layer.recent.end(), 0.0);
+        layer.recent_weight = 0;
+    }
+}
+
+static bool stable_resident(const stable_expert_layer &layer, unsigned e) {
+    for (const expert_matrix &m : layer.matrices(e))
+        if (!expert_slot_by_offset.count(m.offset)) return false;
+    return true;
+}
+
+struct stable_candidate { double rate; unsigned layer, expert; };
+
+/* Observed experts of all layers, most called first. */
+static void stable_rank(std::vector<stable_candidate> &residents, std::vector<stable_candidate> &absent) {
+    for (unsigned l = 0; l < stable_layers.size(); ++l) {
+        const auto &layer = stable_layers[l];
+        if (!(layer.recent_weight > 0) || l + mtp_resident_layers >= stable_layers.size()) continue;
+        for (unsigned e = 0; e < layer.layout.experts; ++e)
+            (stable_resident(layer, e) ? residents : absent).push_back({layer.rate(e), l, e});
+    }
+    const auto before = [](const stable_candidate &a, const stable_candidate &b) {
+        if (a.rate != b.rate) return a.rate > b.rate;
+        return a.layer != b.layer ? a.layer < b.layer : a.expert < b.expert;
+    };
+    std::sort(residents.begin(), residents.end(), before);
+    std::sort(absent.begin(), absent.end(), before);
+}
+
 static void stable_observe(uint64_t gate, unsigned NE, unsigned T, unsigned NS, const int *ids) {
     if (T) stable_prefill = tuning_phase(T) == DS4_QWEN4_WORKLOAD_PREFILL;
     const auto found = stable_layer_by_gate.find(gate);
     if (found == stable_layer_by_gate.end()) return;
     auto &layer = stable_layers[found->second];
+    if (NE == layer.layout.experts && T)
+        ds4_qwen4_expert_decay_observe(layer.recent.data(), &layer.recent_weight, NE, NS, T, ids, STABLE_HALF_LIFE);
     if (layer.selected || NE != layer.layout.experts) return;
     for (uint64_t i = 0; i < (uint64_t)T * NS; i++)
         if (ids[i] >= 0 && (unsigned)ids[i] < NE) layer.counts[ids[i]]++;
@@ -132,7 +165,7 @@ static void stable_prepare(const ds4_gpu_qwen4_expert_layout *layers, unsigned c
         const unsigned quota = l >= count - mtp_resident_layers ? p.experts : (unsigned)(fraction * p.experts);
         stable_expert_layer layer;
         layer.layout = p; layer.quota = quota;
-        layer.counts.assign(p.experts, 0); layer.order.resize(p.experts);
+        layer.counts.assign(p.experts, 0); layer.recent.assign(p.experts, 0); layer.order.resize(p.experts);
         for (unsigned e = 0; e < p.experts; e++) layer.order[e] = e;
         stable_layer_by_gate[p.gate] = l;
         stable_layers.push_back(std::move(layer));

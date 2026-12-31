@@ -95,7 +95,6 @@ static inline void ds4_qwen4_expert_decay_observe(double *scores, double *total_
     const double alpha = exp(-0.69314718055994530942 / half_life);
     unsigned cap = (unsigned)(half_life * 20.0 + 1.0);
     if (cap < 32u) cap = 32u;
-    if (cap > 512u) cap = 512u;
     const unsigned count = tokens > cap ? cap : tokens;
     const unsigned skip = tokens - count;
     const double decay = pow(alpha, (double)count);

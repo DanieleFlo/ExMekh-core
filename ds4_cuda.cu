@@ -29,6 +29,7 @@
 #include <unordered_map>
 #include <vector>
 #include <algorithm>
+#include <array>
 
 #include "ds4_env.h"
 

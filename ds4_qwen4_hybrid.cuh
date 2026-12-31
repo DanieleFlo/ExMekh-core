@@ -372,12 +372,6 @@ extern "C" int ds4_gpu_qwen4_moe_hybrid_tensor(ds4_gpu_tensor *mid, ds4_gpu_tens
         const auto u = expert_slot_by_offset.find(uo + (uint64_t)e * gb);
         const auto w = expert_slot_by_offset.find(d + (uint64_t)e * db);
         if (g == expert_slot_by_offset.end() || u == expert_slot_by_offset.end() || w == expert_slot_by_offset.end()) { h.misses.push_back(e); continue; }
-        if (layer < DS4_QWEN4_REUSE_LAYERS && e < DS4_QWEN4_REUSE_EXPERTS && promotion_unread[layer][e]) {
-            promotion_unread[layer][e] = false;
-            promotion_used++;
-            if (ds4_env_flag_enabled("DS4_QWEN4_MAMBA_REUSE_TRACE", 0))
-                fprintf(stderr, "ds4: Qwen first use layer=%u expert=%u\n", layer, e);
-        }
         for (unsigned j = h.pair_offsets[e]; j < h.pair_offsets[e + 1u]; j++) {
             const unsigned p = h.pair_ids[j];
             const unsigned q = row_kernels ? p : e; h.mask[0][p] = (int)e;
@@ -521,13 +515,7 @@ extern "C" int ds4_gpu_qwen4_moe_hybrid_tensor(ds4_gpu_tensor *mid, ds4_gpu_tens
                 if (submitted != h.workers) ok = false;
             }
         }
-        const double waited = cuda_wall_sec() - wait_start;
-        hybrid_cpu_seconds += waited;
-        if (reuse_cost) {
-            auto &cpu = reuse_cpu[tuning_phase(T)];
-            cpu.wait += waited;
-            cpu.pairs += h.n_cpu;
-        }
+        hybrid_cpu_seconds += cuda_wall_sec() - wait_start;
         if (ok) ok = cuda_ok(cudaMemcpyAsync(h.d_output->ptr, h.output, (uint64_t)h.n_cpu * E * 4u, cudaMemcpyHostToDevice, stream), "Qwen CPU expert results") &&
                      cuda_ok(cudaMemcpyAsync(h.d_cpu_pairs->ptr, h.cpu_pairs, h.n_cpu * sizeof(int), cudaMemcpyHostToDevice, stream), "Qwen CPU expert destinations");
         if (ok) {
@@ -537,19 +525,15 @@ extern "C" int ds4_gpu_qwen4_moe_hybrid_tensor(ds4_gpu_tensor *mid, ds4_gpu_tens
             ok = launched();
         }
     }
-    /* This forward already has every contribution. A forecast may now replace
-     * a resident expert, and only later forwards of this layer depend on it. */
+    /* This forward already has every contribution. A miss may now replace a
+     * resident expert, and only later forwards of this layer depend on it. */
     if (ok && layer < DS4_QWEN4_REUSE_LAYERS && expert_ram_is_pageable()) {
-        if (reuse_cost) {
-            ok = promotion_measure();
-            const auto &cpu = reuse_cpu[tuning_phase(T)];
-            reuse_price = q4_pair_price(promotion_link.seconds_per_byte, cpu.wait, cpu.pairs);
+        ok = promotion_advance(map, layer, copy);
+        const bool follow = T <= 8u && !stable_prefill && layer < stable_layers.size();
+        if (ok && (reuse_scores || follow) && !h.misses.empty() && promotion_prepare(gb * 2u + db)) {
+            if (reuse_scores) ok = expert_reuse_apply(map, go, h.ids, n, NE, copy, NULL, NULL, true);
+            else stable_follow(layer, h.misses);
         }
-        if (ok) ok = promotion_advance(map, layer, copy);
-        const bool ahead = reuse_ahead && T <= 8u && !stable_prefill;
-        if (ok && reuse_scores && (ahead ? promotion_busy < PROMOTION_WORKERS : !h.misses.empty()) &&
-            promotion_prepare(gb * 2u + db))
-            ok = expert_reuse_apply(map, go, h.ids, n, NE, copy, NULL, NULL, true, ahead);
     }
     hybrid_cpu_pairs += h.n_cpu; hybrid_windows++;
     if (!ok) (void)cudaStreamSynchronize(copy);

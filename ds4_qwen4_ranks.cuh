@@ -12,14 +12,37 @@ static std::unordered_map<uint64_t, decode_rank_tree> decode_gpu_ranks, decode_r
 static std::vector<size_t> decode_gpu_pins, decode_ram_pins;
 static bool decode_rank_active;
 
+/* A RAM copy of a resident is useful only once VRAM drops that expert, so the
+ * first one to go belongs to the resident most likely to stay. */
+static bool ram_victim_before(size_t a, size_t b, bool resident) {
+    return resident ? ds4_qwen4_expert_rank_before(ram_slots.data(), b, a)
+                    : ds4_qwen4_expert_rank_before(ram_slots.data(), a, b);
+}
+static size_t ram_victim_min(size_t a, size_t b, bool resident) {
+    if (a == SIZE_MAX) return b;
+    if (b == SIZE_MAX) return a;
+    return ram_victim_before(a, b, resident) ? a : b;
+}
+/* Reference order of every index below. */
+static size_t ram_victim_linear(uint64_t capacity) {
+    size_t resident = SIZE_MAX, other = SIZE_MAX;
+    for (size_t i = 0; i < ram_slots.size(); ++i) {
+        const auto &slot = ram_slots[i];
+        if (slot.capacity < capacity || slot.pinned_epoch == expert_epoch) continue;
+        if (expert_slot_by_offset.count(slot.offset)) resident = ram_victim_min(resident, i, true);
+        else other = ram_victim_min(other, i, false);
+    }
+    return resident != SIZE_MAX ? resident : other;
+}
+
 static size_t decode_rank_min(const std::vector<ds4_qwen4_expert_slot> &slots, size_t a, size_t b) {
     if (a == SIZE_MAX) return b;
     if (b == SIZE_MAX) return a;
     return ds4_qwen4_expert_rank_before(slots.data(), a, b) ? a : b;
 }
-static decode_rank_node decode_rank_merge(const std::vector<ds4_qwen4_expert_slot> &slots,
-                                          decode_rank_node a, decode_rank_node b) {
-    return {decode_rank_min(slots, a.gpu, b.gpu), decode_rank_min(slots, a.other, b.other)};
+static decode_rank_node decode_rank_merge(bool ram, decode_rank_node a, decode_rank_node b) {
+    if (!ram) return {decode_rank_min(expert_slots, a.gpu, b.gpu), SIZE_MAX};
+    return {ram_victim_min(a.gpu, b.gpu, true), ram_victim_min(a.other, b.other, false)};
 }
 static decode_rank_node decode_rank_leaf(bool ram, uint64_t bytes, size_t i) {
     const auto &slots = ram ? ram_slots : expert_slots;
@@ -36,15 +59,14 @@ static void decode_rank_build(decode_rank_tree &tree, bool ram) {
     for (size_t i = 0; i < slots.size(); ++i)
         tree.nodes[tree.leaves + i] = decode_rank_leaf(ram, tree.bytes, i);
     for (size_t i = tree.leaves - 1u; i; --i)
-        tree.nodes[i] = decode_rank_merge(slots, tree.nodes[i * 2u], tree.nodes[i * 2u + 1u]);
+        tree.nodes[i] = decode_rank_merge(ram, tree.nodes[i * 2u], tree.nodes[i * 2u + 1u]);
 }
 static void decode_rank_update(decode_rank_tree &tree, bool ram, size_t i) {
     if (i >= tree.leaves) { decode_rank_build(tree, ram); return; }
-    const auto &slots = ram ? ram_slots : expert_slots;
     size_t node = tree.leaves + i;
     tree.nodes[node] = decode_rank_leaf(ram, tree.bytes, i);
     while ((node /= 2u))
-        tree.nodes[node] = decode_rank_merge(slots, tree.nodes[node * 2u], tree.nodes[node * 2u + 1u]);
+        tree.nodes[node] = decode_rank_merge(ram, tree.nodes[node * 2u], tree.nodes[node * 2u + 1u]);
 }
 static void decode_rank_reset(void) {
     decode_gpu_ranks.clear(); decode_ram_ranks.clear();

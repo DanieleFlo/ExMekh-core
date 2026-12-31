@@ -1,5 +1,5 @@
-#include "ds4_qwen4_reuse_cost.h"
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -13,14 +13,21 @@ constexpr uint64_t gate = 0, up = 256, down = 512;
 
 struct Layout {
     uint64_t gate = 0, up = 256, down = 512;
-    unsigned gu_type = 0, down_type = 0, embd = 1, ff = 1;
+    unsigned gu_type = 0, down_type = 0, embd = 1, ff = 1, experts = DS4_QWEN4_REUSE_EXPERTS;
 };
+struct expert_matrix { uint64_t offset, bytes; };
 struct Layer {
     Layout layout;
     bool selected = true;
     unsigned quota = 4;
     std::vector<unsigned> order = {0, 1, 2, 3};
+    std::vector<double> rates = std::vector<double>(DS4_QWEN4_REUSE_EXPERTS);
+    double rate(unsigned e) const { return rates[e]; }
+    std::array<expert_matrix, 3> matrices(unsigned e) const {
+        return {{{layout.gate + e, 1}, {layout.up + e, 1}, {layout.down + e, 1}}};
+    }
 };
+static const double STABLE_EXCHANGE_GAIN = 0.02;
 struct Slot {
     bool permanent = false;
     unsigned pinned_epoch = 0;
@@ -36,14 +43,8 @@ static uint64_t reuse_evaluations, reuse_bypasses, reuse_promotions;
 static uint64_t reuse_history_epoch = 1, reuse_last_history_epoch;
 static unsigned reuse_admitted[40];
 static unsigned reuse_window_limit = 1;
-static bool reuse_direct;
-static uint64_t reuse_filtered, reuse_anticipated;
-static unsigned scheduled, candidate, displaced;
 static float values[256];
 static float *reuse_scores = values;
-static const float *reuse_classic;
-static bool reuse_cost;
-static double reuse_price;
 
 static bool tiered_cache(const void *) { return true; }
 static uint64_t expert_row_bytes(unsigned, unsigned) { return 1; }
@@ -60,13 +61,13 @@ static bool expert_cache_get(const void *, uint64_t offset, uint64_t bytes, cuda
     return true;
 }
 
-static bool promotion_involves(unsigned, unsigned) { return false; }
-static bool promotion_start(unsigned, unsigned in, unsigned out, const uint64_t *, const uint64_t *,
-                            const size_t *, bool ahead) {
-    assert(ahead || reuse_classic);
-    ++scheduled;
-    candidate = in;
-    displaced = out;
+static int moving = -1;
+static std::vector<std::pair<unsigned, unsigned>> started;
+static bool promotion_involves(unsigned, unsigned expert) { return (int)expert == moving; }
+static bool promotion_start(unsigned, unsigned in, unsigned out, const uint64_t *base, const uint64_t *sizes,
+                            const size_t *slots) {
+    for (unsigned w = 0; w < 3; ++w) assert(sizes[w] == 1 && expert_slots[slots[w]].offset == base[w] + out);
+    started.push_back({in, out});
     return true;
 }
 
@@ -82,6 +83,33 @@ static bool resident(unsigned expert) {
     return true;
 }
 
+/* Residents 0..3; 250 and 251 are only in RAM. */
+static void test_follow() {
+    auto &rates = stable_layers[0].rates;
+    const auto follow = [](std::vector<unsigned> misses) {
+        started.clear();
+        stable_follow(0, misses);
+        return started.empty() ? std::pair<unsigned, unsigned>{256, 256} : started[0];
+    };
+    const std::pair<unsigned, unsigned> none = {256, 256};
+    rates[0] = 0.5; rates[1] = 0.3; rates[2] = 0.10; rates[3] = 0.11;
+    rates[250] = 0.119; rates[251] = 0.05;
+    assert(follow({251, 250}) == none);          // The gain does not repay the upload.
+    rates[250] = 0.2;
+    assert((follow({251, 250}) == std::pair<unsigned, unsigned>{250, 2}));
+    assert(follow({252}) == none);               // No RAM copy.
+    moving = 250; assert(follow({250}) == none); // Already on its way.
+    moving = 2; assert((follow({250}) == std::pair<unsigned, unsigned>{250, 3}));
+    moving = -1;
+    auto &slot = expert_slots[expert_slot_by_offset.at(up + 2)];
+    slot.pinned_epoch = expert_epoch;            // Read by the current forward.
+    assert((follow({250}) == std::pair<unsigned, unsigned>{250, 3}));
+    slot.pinned_epoch = 0; slot.permanent = true;
+    assert((follow({250}) == std::pair<unsigned, unsigned>{250, 3}));
+    slot.permanent = false;
+    started.clear();
+}
+
 int main() {
     for (uint64_t base : {gate, up, down}) {
         for (unsigned e = 0; e < 4; ++e) {
@@ -92,84 +120,12 @@ int main() {
         ram_slot_by_offset[base + 250] = true;
         ram_slot_by_offset[base + 251] = true;
     }
+    test_follow();
     for (unsigned e = 10; e < 110; ++e) values[e] = 0.99f;
     values[250] = 0.73f;
     values[251] = 0.55f;
     values[2] = 0.62f;
     values[3] = 0.05f;
-    // All current routes are resident. Only anticipatory mode can schedule.
-    int hit = 0;
-    auto background = [&](bool ahead) {
-        assert(expert_reuse_apply(NULL, gate, &hit, 1, 256, NULL, NULL, NULL, true, ahead));
-    };
-    background(false);
-    assert(!scheduled);
-    background(true);
-    assert(scheduled == 1 && candidate == 250 && displaced == 3 && reuse_anticipated == 1);
-    background(true);
-    assert(scheduled == 1);
-    ++reuse_history_epoch;
-    ram_slot_by_offset.erase(down + 250);
-    expert_slots[expert_slot_by_offset.at(gate + 3)].pinned_epoch = expert_epoch;
-    background(true);
-    assert(scheduled == 1); // Incomplete 250, and 251 cannot beat victim 2.
-    expert_slots[expert_slot_by_offset.at(gate + 3)].pinned_epoch = 0;
-    background(true);
-    assert(scheduled == 2 && candidate == 251 && displaced == 3);
-    ram_slot_by_offset[down + 250] = true;
-    // With identical misses both estimates must support an exchange. In
-    // particular, a cheap victim alone cannot justify uploading a triplet.
-    ++reuse_history_epoch;
-    float classic[256] = {};
-    reuse_classic = classic;
-    int missing[] = {250, 251};
-    auto consensus = [&]() {
-        assert(expert_reuse_apply(NULL, gate, missing, 2, 256, NULL, NULL, NULL, true));
-    };
-    classic[250] = 0.20f;
-    classic[251] = 0.95f;
-    values[251] = 0.21f;
-    consensus();
-    assert(scheduled == 2 && !reuse_admitted[0]);
-    classic[250] = 0.72f;
-    classic[3] = 0.65f;
-    consensus(); // A hot resident according to either estimator must survive.
-    assert(scheduled == 2 && !reuse_admitted[0]);
-    classic[3] = 0.04f;
-    values[251] = 0.81f;
-    classic[251] = 0.66f;
-    consensus(); // Strongest lower bound wins even if SSD-L alone prefers 251.
-    assert(scheduled == 3 && candidate == 250 && displaced == 3 && reuse_admitted[0] == 1);
-    consensus();
-    assert(scheduled == 3);
-    // Same probabilities and CPU wait, different measured link speeds.
-    ++reuse_history_epoch;
-    double recent[3] = {};
-    assert(q4_link_price(recent, 0, 100) == 0);
-    assert(q4_link_price(recent, 1, 2) == 0);
-    assert(q4_link_price(recent, 2, 1) == 2);
-    assert(q4_link_price(recent, 3, 0.5) == 1);
-    reuse_cost = true;
-    classic[250] = values[250] = 2.0f;
-    reuse_price = q4_pair_price(1.0, 1.0, 1);
-    consensus();
-    assert(scheduled == 3 && !reuse_admitted[0]);
-    reuse_price = q4_pair_price(0.01, 1.0, 1);
-    consensus();
-    assert(scheduled == 4 && candidate == 250 && displaced == 3);
-    assert(q4_pair_price(0, 1, 1) == 0 && q4_pair_price(1, 0, 0) > 0);
-    float hot = 0.2f, cold = hot;
-    for (unsigned j = 0; j < 32; ++j) {
-        hot = q4_hot_update(hot, 1);
-        cold = q4_hot_update(cold, 0);
-    }
-    assert(std::fabs(q4_hot_count(0.2f) - 1) < 1e-5f);
-    assert(q4_hot_count(hot) > 1 && q4_hot_count(cold) < 1 && hot <= 1 && cold >= 0);
-    reuse_cost = false;
-    values[250] = 0.73f;
-    reuse_classic = NULL;
-    values[251] = 0.55f;
-    reuse_evaluations = reuse_promotions = reuse_bypasses = reuse_filtered = 0;
     demand(1, 250);
     assert(resident(250) && !resident(3));
     demand(2, 251);
@@ -270,14 +226,6 @@ int main() {
     ram_slot_by_offset[down + 248] = true;
     assert(expert_reuse_apply(NULL, gate, pinned_group, 2, 256, NULL));
     assert(resident(248) && !resident(247) && reuse_admitted[0] == 1);
-    ++expert_epoch;
-    ++reuse_origin;
-    const auto filtered = reuse_filtered;
-    demand(reuse_origin, 247);
-    assert(!resident(247) && reuse_filtered == filtered + 1);
-    reuse_direct = true;
-    demand(reuse_origin, 247);
-    assert(resident(247) && reuse_admitted[0] == 1);
-    assert(resident(0) && resident(1));
+    assert(started.empty()); // Foreground promotions never start a background job.
     puts("Qwen4 reuse: budgets, rewind, in-flight copies, and RAM-complete triplets passed.");
 }

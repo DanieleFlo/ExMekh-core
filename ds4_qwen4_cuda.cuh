@@ -1399,7 +1399,7 @@ struct gpu_victim_heap { uint64_t epoch = UINT64_MAX; std::vector<gpu_victim_ent
 static std::unordered_map<uint64_t, gpu_victim_heap> gpu_victim_heaps;
 struct ram_victim_heap {
     uint64_t epoch = UINT64_MAX;
-    std::vector<gpu_victim_entry> gpu, other;
+    std::vector<gpu_victim_entry> resident, other;
 };
 static std::unordered_map<uint64_t, ram_victim_heap> ram_victim_heaps;
 static double victim_cpu_seconds;
@@ -2061,85 +2061,59 @@ static size_t expert_gpu_victim(uint64_t bytes) {
     return i; /* a low-frequency admission may reject it without consuming it */
 }
 
-static size_t expert_ram_victim(uint64_t capacity) {
-    const double start = cuda_wall_sec();
-    if (decode_rank_active && !ds4_env_flag_enabled("DS4_CUDA_QWEN4_LINEAR_VICTIMS", 0)) {
-        const size_t i = decode_rank_victim(true, capacity);
-        if (ds4_env_flag_enabled("DS4_CUDA_QWEN4_CHECK_VICTIMS", 0)) {
-            size_t expected = SIZE_MAX;
-            for (unsigned pass = 0; pass < 2 && expected == SIZE_MAX; ++pass)
-                for (size_t j = 0; j < ram_slots.size(); ++j) {
-                    const auto &s = ram_slots[j];
-                    if (s.capacity < capacity || s.pinned_epoch == expert_epoch ||
-                        (!pass && !expert_slot_by_offset.count(s.offset))) continue;
-                    if (expected == SIZE_MAX || ds4_qwen4_expert_rank_before(ram_slots.data(), j, expected)) expected = j;
-                }
-            if (i != expected) { fprintf(stderr, "ds4: Qwen persistent RAM rank differs from linear oracle\n"); abort(); }
-        }
-        victim_cpu_seconds += cuda_wall_sec() - start;
-        return i;
-    }
-    if (ds4_env_flag_enabled("DS4_CUDA_QWEN4_LINEAR_VICTIMS", 0)) {
-        size_t index = SIZE_MAX;
-        for (unsigned pass = 0; pass < 2 && index == SIZE_MAX; pass++)
-            for (size_t i = 0; i < ram_slots.size(); i++) {
-                const auto &s = ram_slots[i];
-                if (s.capacity < capacity || s.pinned_epoch == expert_epoch ||
-                    (!pass && !expert_slot_by_offset.count(s.offset))) continue;
-                if (index == SIZE_MAX || ds4_qwen4_expert_rank_before(ram_slots.data(), i, index)) index = i;
-            }
-        victim_cpu_seconds += cuda_wall_sec() - start;
-        return index;
-    }
-    auto worse = [](const gpu_victim_entry &a, const gpu_victim_entry &b) {
+static size_t expert_ram_heap_victim(uint64_t capacity) {
+    auto warmer = [](const gpu_victim_entry &a, const gpu_victim_entry &b) {
         if (a.frequency != b.frequency) return a.frequency > b.frequency;
         if (a.last_used != b.last_used) return a.last_used > b.last_used;
         return a.index > b.index;
     };
+    auto colder = [warmer](const gpu_victim_entry &a, const gpu_victim_entry &b) { return warmer(b, a); };
     auto &heap = ram_victim_heaps[capacity];
     if (heap.epoch != expert_epoch) {
-        heap.gpu.clear(); heap.other.clear();
+        heap.resident.clear(); heap.other.clear();
         for (size_t i = 0; i < ram_slots.size(); i++) {
             const auto &s = ram_slots[i];
             if (s.capacity < capacity || s.pinned_epoch == expert_epoch) continue;
-            auto &v = expert_slot_by_offset.count(s.offset) ? heap.gpu : heap.other;
+            auto &v = expert_slot_by_offset.count(s.offset) ? heap.resident : heap.other;
             v.push_back({i, s.frequency, s.last_used});
         }
-        std::make_heap(heap.gpu.begin(), heap.gpu.end(), worse);
-        std::make_heap(heap.other.begin(), heap.other.end(), worse);
+        std::make_heap(heap.resident.begin(), heap.resident.end(), colder);
+        std::make_heap(heap.other.begin(), heap.other.end(), warmer);
         heap.epoch = expert_epoch;
     }
     /* Demoting a GPU victim can change its RAM preference during a projection.
      * Reclassify lazily before selecting; the frequency/recency order remains. */
-    for (unsigned pass = 0; pass < 2; pass++) {
-        auto &v = pass ? heap.other : heap.gpu;
-        while (!v.empty()) {
-            const gpu_victim_entry entry = v.front(); const size_t i = entry.index;
-            std::pop_heap(v.begin(), v.end(), worse); v.pop_back();
-            const auto &s = ram_slots[i];
-            if (s.pinned_epoch == expert_epoch) continue;
-            if (!pass && !expert_slot_by_offset.count(s.offset)) {
-                heap.other.push_back(entry);
-                std::push_heap(heap.other.begin(), heap.other.end(), worse);
-                continue;
-            }
-            if (ds4_env_flag_enabled("DS4_CUDA_QWEN4_CHECK_VICTIMS", 0)) {
-                size_t expected = SIZE_MAX;
-                for (unsigned tier = 0; tier < 2 && expected == SIZE_MAX; tier++)
-                    for (size_t j = 0; j < ram_slots.size(); j++) {
-                        const auto &candidate = ram_slots[j];
-                        if (candidate.capacity < capacity || candidate.pinned_epoch == expert_epoch ||
-                            (!tier && !expert_slot_by_offset.count(candidate.offset))) continue;
-                        if (expected == SIZE_MAX || ds4_qwen4_expert_rank_before(ram_slots.data(), j, expected)) expected = j;
-                    }
-                if (i != expected) { fprintf(stderr, "ds4: Qwen RAM victim differs from linear oracle (%zu != %zu)\n", i, expected); abort(); }
-            }
-            victim_cpu_seconds += cuda_wall_sec() - start;
-            return i;
+    for (auto &v = heap.resident; !v.empty();) {
+        const gpu_victim_entry entry = v.front();
+        std::pop_heap(v.begin(), v.end(), colder); v.pop_back();
+        const auto &s = ram_slots[entry.index];
+        if (s.pinned_epoch == expert_epoch) continue;
+        if (expert_slot_by_offset.count(s.offset)) return entry.index;
+        heap.other.push_back(entry);
+        std::push_heap(heap.other.begin(), heap.other.end(), warmer);
+    }
+    for (auto &v = heap.other; !v.empty();) {
+        const size_t i = v.front().index;
+        std::pop_heap(v.begin(), v.end(), warmer); v.pop_back();
+        if (ram_slots[i].pinned_epoch != expert_epoch) return i;
+    }
+    return SIZE_MAX;
+}
+
+static size_t expert_ram_victim(uint64_t capacity) {
+    const double start = cuda_wall_sec();
+    const bool linear = ds4_env_flag_enabled("DS4_CUDA_QWEN4_LINEAR_VICTIMS", 0);
+    const size_t index = linear ? ram_victim_linear(capacity) :
+        decode_rank_active ? decode_rank_victim(true, capacity) : expert_ram_heap_victim(capacity);
+    if (!linear && ds4_env_flag_enabled("DS4_CUDA_QWEN4_CHECK_VICTIMS", 0)) {
+        const size_t expected = ram_victim_linear(capacity);
+        if (index != expected) {
+            fprintf(stderr, "ds4: Qwen RAM victim differs from linear oracle (%zu != %zu)\n", index, expected);
+            abort();
         }
     }
     victim_cpu_seconds += cuda_wall_sec() - start;
-    return SIZE_MAX;
+    return index;
 }
 
 
@@ -2370,24 +2344,21 @@ static void expert_cache_next_epoch(unsigned layer = PROMOTION_ALL_LAYERS) {
     }
 }
 
+static void expert_slot_touch(bool ram, size_t index, uint64_t frequency) {
+    auto &slot = (ram ? ram_slots : expert_slots)[index];
+    const bool newly_pinned = slot.pinned_epoch != expert_epoch;
+    slot.frequency = frequency; slot.last_used = slot.pinned_epoch = expert_epoch;
+    decode_rank_changed(ram, index, newly_pinned);
+}
+
 static const char *expert_cache_touch(uint64_t off) {
     const uint64_t frequency = expert_frequency[off];
-    auto ram = ram_slot_by_offset.find(off);
-    if (ram != ram_slot_by_offset.end()) {
-        auto &slot = ram_slots[ram->second];
-        const bool newly_pinned = slot.pinned_epoch != expert_epoch;
-        slot.frequency = frequency; slot.last_used = slot.pinned_epoch = expert_epoch;
-        decode_rank_changed(true, ram->second, newly_pinned);
-    }
-    auto hit = expert_slot_by_offset.find(off);
-    if (hit != expert_slot_by_offset.end()) {
-        auto &slot = expert_slots[hit->second];
-        const bool newly_pinned = slot.pinned_epoch != expert_epoch;
-        slot.frequency = frequency; slot.last_used = slot.pinned_epoch = expert_epoch;
-        decode_rank_changed(false, hit->second, newly_pinned);
-        return slot.device_ptr;
-    }
-    return NULL;
+    const auto ram = ram_slot_by_offset.find(off);
+    if (ram != ram_slot_by_offset.end()) expert_slot_touch(true, ram->second, frequency);
+    const auto hit = expert_slot_by_offset.find(off);
+    if (hit == expert_slot_by_offset.end()) return NULL;
+    expert_slot_touch(false, hit->second, frequency);
+    return expert_slots[hit->second].device_ptr;
 }
 
 static void expert_cache_observe(uint64_t base, uint64_t bytes, unsigned NE,
@@ -2957,20 +2928,11 @@ extern "C" int ds4_gpu_qwen4_prefix_cost(const float *prob, const uint8_t *previ
 extern "C" void ds4_gpu_qwen4_reuse_set(const float *scores, uint64_t history_epoch,
                                          uint32_t origin, uint32_t position, bool retain_ranked) {
     qwen4_cuda::reuse_scores = scores;
-    qwen4_cuda::reuse_classic = NULL;
-    qwen4_cuda::reuse_cost = false;
     qwen4_cuda::reuse_retain_ranked = retain_ranked;
     qwen4_cuda::reuse_history_epoch = history_epoch;
     qwen4_cuda::reuse_origin = origin;
     qwen4_cuda::reuse_position = position;
     qwen4_cuda::reuse_managed_layer = UINT_MAX;
-}
-
-extern "C" void ds4_gpu_qwen4_reuse_consensus_set(const float *classic, const float *forecast, bool cost,
-                                                   uint64_t history_epoch, uint32_t origin, uint32_t position) {
-    ds4_gpu_qwen4_reuse_set(forecast, history_epoch, origin, position, false);
-    qwen4_cuda::reuse_classic = classic;
-    qwen4_cuda::reuse_cost = cost;
 }
 
 extern "C" void ds4_gpu_qwen4_routes_tap(const ds4_gpu_tensor *selected, uint32_t rows,
@@ -3084,6 +3046,7 @@ static int expert_state_import(const void *buffer, uint64_t size) {
     /* Complete validation precedes mutation. Physical residency is rebuilt on
      * demand under CURRENT budgets; child/cache pointers cannot enter a parent. */
     expert_windows.clear(); expert_decays.clear(); expert_frequency.clear();
+    stable_forget_routes();
     decode_rank_reset();
     for (auto &entry : gpu_victim_heaps) entry.second.epoch = UINT64_MAX;
     for (auto &entry : ram_victim_heaps) entry.second.epoch = UINT64_MAX;

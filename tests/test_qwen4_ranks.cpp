@@ -31,7 +31,8 @@ static size_t ram_oracle(uint64_t bytes) {
             const auto &s = ram_slots[i];
             if (s.capacity < bytes || s.pinned_epoch == expert_epoch ||
                 (!pass && !expert_slot_by_offset.count(s.offset))) continue;
-            if (best == SIZE_MAX || ds4_qwen4_expert_rank_before(ram_slots.data(), i, best)) best = i;
+            if (best == SIZE_MAX || (pass ? ds4_qwen4_expert_rank_before(ram_slots.data(), i, best)
+                                          : ds4_qwen4_expert_rank_before(ram_slots.data(), best, i))) best = i;
         }
     return best;
 }
@@ -40,6 +41,7 @@ static void verify() {
         assert(decode_rank_victim(false, bytes) ==
             ds4_qwen4_expert_victim(expert_slots.data(), expert_slots.size(), bytes, expert_epoch));
         assert(decode_rank_victim(true, bytes) == ram_oracle(bytes));
+        assert(ram_victim_linear(bytes) == ram_oracle(bytes));
     }
 }
 static void pin(bool ram, size_t i) {

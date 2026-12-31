@@ -294,6 +294,31 @@ extern "C" int ds4_gpu_qwen4_runtime_prepare(const void *map, uint64_t size,
     return profile_preload();
 }
 
+/* Load a triplet into free VRAM, or over the slots of `victim`. Sets *loaded
+ * to false when VRAM is full and there is no victim. */
+static int stable_load(const qwen4_cuda::stable_candidate &in, const qwen4_cuda::stable_candidate *victim,
+                       cudaStream_t stream, bool *loaded) {
+    using namespace qwen4_cuda;
+    const auto incoming = stable_layers[in.layer].matrices(in.expert);
+    std::array<expert_matrix, 3> outgoing = {};
+    if (victim) outgoing = stable_layers[victim->layer].matrices(victim->expert);
+    *loaded = true;
+    for (unsigned w = 0; w < 3; ++w) {
+        size_t slot = SIZE_MAX;
+        if (victim) {
+            slot = expert_slot_by_offset.at(outgoing[w].offset);
+            stable_offsets.erase(outgoing[w].offset);
+        }
+        stable_offsets[incoming[w].offset] = true;
+        const char *ptr = NULL;
+        if (!expert_cache_get(g_model_host_base, incoming[w].offset, incoming[w].bytes, stream, &ptr, slot)) return 0;
+        *loaded = *loaded && ptr;
+    }
+    return 1;
+}
+
+/* Recent routes of the whole prompt choose the experts that decode starts
+ * with, across all layers. The copies are charged to prefill. */
 extern "C" int ds4_gpu_qwen4_prefill_finish(void) {
     using namespace qwen4_cuda;
     if (!ring_ahead_clear()) return 0;
@@ -301,48 +326,34 @@ extern "C" int ds4_gpu_qwen4_prefill_finish(void) {
     if (stable_layers.empty()) return 1;
     const cudaStream_t stream = cuda_decode_stream();
     if (!cuda_ok(cudaStreamSynchronize(stream), "Qwen prefill experts consumed")) return 0;
-    stable_prefill = false;
-    stable_offsets.clear();
     expert_cache_next_epoch();
-    /* Recent final-prompt routing prepares decode. Pin desired hits across
-     * all layers before replacing anything; charge all copies to prefill. */
-    for (auto &layer : stable_layers) {
-        const auto &p = layer.layout;
-        if (!expert_windows.count(p.gate)) continue;
-        const uint64_t gb = expert_row_bytes(p.gu_type, p.embd) * p.ff;
-        const uint64_t db = expert_row_bytes(p.down_type, p.ff) * p.embd;
-        const auto &window = expert_windows.at(p.gate);
-        for (unsigned e = 0; e < p.experts; e++) layer.counts[e] = window.counts[2u * p.experts + e];
-        std::sort(layer.order.begin(), layer.order.end(), [&](unsigned a, unsigned b) {
-            const uint64_t x = layer.counts[a], y = layer.counts[b];
-            return x != y ? x > y : a < b;
-        });
-        for (unsigned i = 0; i < layer.quota; i++) {
-            const unsigned e = layer.order[i];
-            if (!layer.counts[e]) break;
-            stable_offsets[p.gate + (uint64_t)e * gb] = true;
-            stable_offsets[p.up + (uint64_t)e * gb] = true;
-            stable_offsets[p.down + (uint64_t)e * db] = true;
-            expert_cache_touch(p.gate + (uint64_t)e * gb);
-            expert_cache_touch(p.up + (uint64_t)e * gb);
-            expert_cache_touch(p.down + (uint64_t)e * db);
-        }
-    }
+    std::vector<stable_candidate> residents, absent;
+    stable_rank(residents, absent);
     if (!transfer_batch_begin(stream)) return 0;
-    bool ok = true;
-    for (const auto &layer : stable_layers) {
-        const auto &p = layer.layout;
-        if (!expert_windows.count(p.gate)) continue;
-        const uint64_t gb = expert_row_bytes(p.gu_type, p.embd) * p.ff;
-        const uint64_t db = expert_row_bytes(p.down_type, p.ff) * p.embd;
-        for (unsigned i = 0; i < layer.quota && ok; i++) {
-            const unsigned e = layer.order[i]; const char *g = NULL, *u = NULL, *d = NULL;
-            if (!layer.counts[e]) break;
-            ok = expert_cache_get(g_model_host_base, p.gate + (uint64_t)e * gb, gb, stream, &g) &&
-                 expert_cache_get(g_model_host_base, p.up + (uint64_t)e * gb, gb, stream, &u) &&
-                 expert_cache_get(g_model_host_base, p.down + (uint64_t)e * db, db, stream, &d);
-        }
-        if (!ok) break;
+    int ok = 1;
+    size_t next = 0;
+    /* While `stable_prefill` holds, admission only takes free VRAM. */
+    for (bool loaded = true; ok && loaded && next < absent.size() && absent[next].rate > 0; next += loaded)
+        ok = stable_load(absent[next], NULL, stream, &loaded);
+    stable_prefill = false;
+    /* The best absent expert replaces the worst resident, and so on. */
+    size_t exchanges = 0;
+    while (next + exchanges < absent.size() && exchanges < residents.size() &&
+           absent[next + exchanges].rate > residents[residents.size() - 1u - exchanges].rate + STABLE_EXCHANGE_GAIN)
+        ++exchanges;
+    /* Keep the RAM copies of both sides: the cache then discards those of the
+     * remaining residents, and a victim rarely has to be downloaded. */
+    for (size_t i = 0; i < exchanges; ++i)
+        for (const auto *c : {&absent[next + i], &residents[residents.size() - 1u - i]})
+            for (const expert_matrix &m : stable_layers[c->layer].matrices(c->expert)) {
+                const auto copy = ram_slot_by_offset.find(m.offset);
+                if (copy != ram_slot_by_offset.end()) expert_slot_touch(true, copy->second, expert_frequency[m.offset]);
+            }
+    for (size_t i = 0; ok && i < exchanges; ++i) {
+        const auto &in = absent[next + i], &out = residents[residents.size() - 1u - i];
+        const auto need = stable_layers[in.layer].matrices(in.expert), have = stable_layers[out.layer].matrices(out.expert);
+        bool loaded = need[0].bytes == have[0].bytes && need[2].bytes == have[2].bytes;
+        if (loaded) ok = stable_load(in, &out, stream, &loaded);
     }
     const int drained = transfer_batch_end();
     return ok && drained && cuda_ok(cudaStreamSynchronize(stream), "Qwen decode cache ready");
