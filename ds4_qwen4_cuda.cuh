@@ -169,6 +169,77 @@ __global__ void tile_max(unsigned *out, const float *scores, unsigned N, unsigne
     out[(uint64_t)t * tiles + tile] = v;
 }
 
+/* Shared by CUDA and ROCm. Each indexer row uses eight groups of 32 lanes.
+ * Return the number of items preceding this lane in the whole block. */
+__device__ __forceinline__ unsigned idx_prefix(unsigned count, unsigned *totals) {
+    const unsigned lane = threadIdx.x % 32, group = threadIdx.x / 32;
+    unsigned sum = count;
+    #pragma unroll
+    for (unsigned offset = 1; offset < 32; offset *= 2) {
+#ifdef __HIP_PLATFORM_AMD__
+        const unsigned prev = __shfl_up(sum, offset, 32);
+#else
+        const unsigned prev = __shfl_up_sync(0xffffffffu, sum, offset);
+#endif
+        if (lane >= offset) sum += prev;
+    }
+    if (lane == 31) totals[group] = sum;
+    __syncthreads();
+    #pragma unroll
+    for (unsigned i = 0; i < 8; i++)
+        if (i < group) sum += totals[i];
+    return sum - count;
+}
+
+/* Find the exact kth score a byte at a time. Scan the histogram from high
+ * to low so just the lane containing the requested rank updates the prefix.
+ * Gather in index order, with ties following the strictly greater scores. */
+__global__ void idx_select_parallel(int *out, const float *score, unsigned N, unsigned K) {
+    const unsigned tid = threadIdx.x, t = blockIdx.x;
+    __shared__ unsigned hist[256], greater[8], equal[8], threshold, need;
+    const float *row = score + (uint64_t)t * N;
+    if (!tid) { threshold = 0; need = K; }
+    __syncthreads();
+    for (unsigned pass = 0; pass < 4; pass++) {
+        const unsigned shift = 24 - 8 * pass, mask = pass ? (0xffffffffu << (shift + 8)) : 0;
+        const unsigned rank = need, prefix = threshold;
+        hist[tid] = 0;
+        __syncthreads();
+        for (unsigned i = tid; i < N; i += 256) {
+            const unsigned key = __float_as_uint(fmaxf(row[i], 0));
+            if ((key & mask) == prefix) atomicAdd(hist + ((key >> shift) & 255), 1u);
+        }
+        __syncthreads();
+        const unsigned digit = 255 - tid, count = hist[digit];
+        const unsigned before = idx_prefix(count, greater);
+        if (before < rank && rank <= before + count) {
+            threshold |= digit << shift;
+            need = rank - before;
+        }
+        __syncthreads();
+    }
+    /* Give each lane a contiguous range so the output order is stable.
+     * For long rows keep the ranges aligned to eight scores. Odd strides
+     * make adjacent lanes touch more cache sectors during both passes. */
+    const unsigned cutoff = threshold, ties = need;
+    unsigned chunk = (N + 255) / 256;
+    if (chunk >= 32) chunk = (chunk + 7) & ~7u;
+    const unsigned begin = min(N, tid * chunk), end = min(N, begin + chunk);
+    unsigned ng = 0, ne = 0;
+    for (unsigned i = begin; i < end; i++) {
+        const unsigned key = __float_as_uint(fmaxf(row[i], 0));
+        ng += key > cutoff;
+        ne += key == cutoff;
+    }
+    unsigned g = idx_prefix(ng, greater);
+    unsigned e = idx_prefix(ne, equal);
+    for (unsigned i = begin; i < end; i++) {
+        const unsigned key = __float_as_uint(fmaxf(row[i], 0));
+        if (key > cutoff) out[(uint64_t)t * K + g++] = i;
+        else if (key == cutoff && e < ties) out[(uint64_t)t * K + K - ties + e++] = i;
+    }
+}
+
 /* Exact radix threshold and stable gather, with the same greater-than then
  * equal-score ordering as Metal. No context-dependent candidate truncation. */
 template<bool WarpHistogram = false>
@@ -3713,7 +3784,7 @@ __global__ void matvec(float *out, const char *w, const float *x,
     if (!(threadIdx.x & 31)) out[(uint64_t)tok * M + row] = v;
 }
 
-template<unsigned TYPE, unsigned ROWS>
+template<unsigned TYPE, unsigned ROWS, unsigned WIDTH = 0>
 __global__ void matvec_rows(float *out, const char *w, const float *x,
         unsigned T, unsigned K, unsigned M, uint64_t stride) {
     const unsigned row = blockIdx.x*4+threadIdx.x/32, lane = threadIdx.x&31;
@@ -3730,7 +3801,10 @@ __global__ void matvec_rows(float *out, const char *w, const float *x,
             }
         }
     } else {
-        for (unsigned i = lane; i < K; i += 32) {
+        /* Specialize the trip count, retaining the original lane order. */
+        constexpr int factor = WIDTH ? 4 : 1;
+        #pragma unroll factor
+        for (unsigned i = lane; i < (WIDTH ? WIDTH : K); i += 32) {
             const float v = value<TYPE>(wr,i);
             #pragma unroll
             for (unsigned t = 0; t < ROWS; t++) if (t < T) a[t] += v*x[(uint64_t)t*K+i];
@@ -3785,6 +3859,18 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
         else { QWEN_Q8_ROWS(8); }
 #undef QWEN_Q8_ROWS
         return launched();
+    }
+    if (type == 30 && T <= 2 && ds4_env_flag_enabled("DS4_CUDA_QWEN4_BF16_UNROLL", 0)) {
+#define QWEN_BF16_WIDTH(N) case N: \
+        if (T == 1) matvec_rows<30,1,N><<<(M+3)/4,128,0,cuda_decode_stream()>>>(out,w,x,T,K,M,stride); \
+        else matvec_rows<30,2,N><<<(M+3)/4,128,0,cuda_decode_stream()>>>(out,w,x,T,K,M,stride); \
+        return launched()
+        switch (K) {
+            QWEN_BF16_WIDTH(2048);
+            QWEN_BF16_WIDTH(4096);
+            QWEN_BF16_WIDTH(8192);
+        }
+#undef QWEN_BF16_WIDTH
     }
 #define QWEN_MV(TYPE) case TYPE: \
     if (T == 2) matvec_rows<TYPE,2><<<(M+3)/4,128,0,cuda_decode_stream()>>>(out,w,x,T,K,M,stride); \
@@ -4340,27 +4426,74 @@ __global__ void hc_rows(float *dst, const float *up, const float *xn, unsigned E
 
 namespace qwen4_cuda {
 
-__global__ void conv(float *x, float *history, const float *w, unsigned T,
-                     unsigned C, unsigned K, bool activate,
-                     float *snap, unsigned snap_t, float *snap2, unsigned snap2_t) {
+/* Save the three input rows crossing each tile boundary before the
+ * in-place convolution overwrites them. Only the last tile updates history. */
+static constexpr unsigned conv_tile = 64;
+__global__ void conv_boundary(float *halo, const float *x, const float *history, unsigned C) {
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
+    const unsigned start = blockIdx.y * conv_tile;
+    const float *src = start ? x + (uint64_t)(start - 3) * C : history;
+    for (unsigned i = 0; i < 3; i++)
+        halo[((uint64_t)blockIdx.y * 3 + i) * C + c] = src[(uint64_t)i * C + c];
+}
+
+template<bool tiled>
+__global__ void conv(float *x, float *history, const float *w, unsigned T,
+                     unsigned C, unsigned K, bool activate,
+                     float *snap, unsigned snap_t, float *snap2, unsigned snap2_t,
+                     const float *halo) {
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const unsigned start = tiled ? blockIdx.y * conv_tile : 0;
+    const unsigned end = tiled ? start + min(T - start, conv_tile) : T;
+    if (tiled) K = 4;
+    const float *initial = tiled ? halo + (uint64_t)blockIdx.y * 3 * C : history;
     float win[3], taps[4];
-    for (unsigned i = 0; i < K - 1; i++) win[i] = history[(uint64_t)i * C + c];
+    for (unsigned i = 0; i < K - 1; i++) win[i] = initial[(uint64_t)i * C + c];
     for (unsigned i = 0; i < K; i++) taps[i] = w[c * K + i];
-    for (unsigned t = 0; t < T; t++) {
+    constexpr int unroll_factor = tiled ? 4 : 1;
+    #pragma unroll unroll_factor
+    for (unsigned t = start; t < end; t++) {
         const uint64_t pos = (uint64_t)t * C + c;
         const float raw = x[pos];
         float v = taps[K - 1] * raw;
-        for (unsigned i = 0; i < K - 1; i++) v += taps[i] * win[i];
+        /* With four known taps the compiler can fuse the first two products the
+         * other way around. Keep the same rounding as the streaming loop. */
+        for (unsigned i = 0; i < K - 1; i++) {
+            if (tiled) v = fmaf(taps[i], win[i], v);
+            else v += taps[i] * win[i];
+        }
         for (unsigned i = 0; i + 2 < K; i++) win[i] = win[i + 1];
         win[K - 2] = raw;
         x[pos] = activate ? silu(v) : v;
-        if (snap && t == snap_t) for (unsigned i = 0; i < K - 1; i++) snap[(uint64_t)i * C + c] = win[i];
-        if (snap2 && t == snap2_t) for (unsigned i = 0; i < K - 1; i++) snap2[(uint64_t)i * C + c] = win[i];
+        if (!tiled && snap && t == snap_t) for (unsigned i = 0; i < K - 1; i++) snap[(uint64_t)i * C + c] = win[i];
+        if (!tiled && snap2 && t == snap2_t) for (unsigned i = 0; i < K - 1; i++) snap2[(uint64_t)i * C + c] = win[i];
     }
+    if (end != T) return;
     for (unsigned i = 0; i < K - 1; i++) history[(uint64_t)i * C + c] = win[i];
 }
+
+static int launch_conv(float *x, float *history, const float *w, unsigned T, unsigned C,
+        unsigned K, bool activate, float *snap, unsigned st, float *snap2, unsigned st2) {
+    const cudaStream_t stream = cuda_decode_stream();
+    const unsigned tiles = (T - 1) / conv_tile + 1;
+    if (tiles > 1 && tiles <= 65535 && K == 4 && !snap && !snap2 &&
+        ds4_env_flag_enabled("DS4_CUDA_QWEN4_CONV_TILES", 0)) {
+        const uint64_t bytes = (uint64_t)tiles * 3 * C * sizeof(float);
+        float *halo = (float *)cuda_tmp_alloc(bytes, "Qwen convolution boundaries");
+        if (halo) {
+            const dim3 grid((C+127)/128, tiles);
+            conv_boundary<<<grid,128,0,stream>>>(halo,x,history,C);
+            if (!launched()) return 0;
+            conv<true><<<grid,128,0,stream>>>(x,history,w,T,C,K,activate,NULL,0,NULL,0,halo);
+            return launched();
+        }
+    }
+    conv<false><<<(C+255)/256,256,0,stream>>>(x,history,w,T,C,K,activate,snap,st,snap2,st2,NULL);
+    return launched();
+}
+
 
 __global__ void gdn_prep(float *qkv, float *a, float *b, const float *A, const float *bias,
                          unsigned Hk, unsigned Hv, unsigned D) {
@@ -4512,9 +4645,8 @@ extern "C" int ds4_gpu_qwen4_conv_stream_tensor(ds4_gpu_tensor *x, ds4_gpu_tenso
     if (!T || !C || K < 2 || K > 4 || !tensor(x, (uint64_t)T * C * 4) || !tensor(history, (uint64_t)(K - 1) * C * 4)) return 0;
     const char *w = weight(map, size, offset, (uint64_t)C * K * 4);
     if (!w) return 0;
-    conv<<<(C + 255) / 256, 256, 0, cuda_decode_stream()>>>((float *)x->ptr, (float *)history->ptr,
-        (const float *)w, T, C, K, activate, NULL, UINT_MAX, NULL, UINT_MAX);
-    return launched();
+    return launch_conv((float *)x->ptr, (float *)history->ptr, (const float *)w,
+                       T, C, K, activate, NULL, UINT_MAX, NULL, UINT_MAX);
 }
 
 extern "C" int ds4_gpu_qwen4_gdn_prep_tensor(ds4_gpu_tensor *qkv, ds4_gpu_tensor *a, ds4_gpu_tensor *b,
@@ -4549,7 +4681,8 @@ extern "C" int ds4_gpu_qwen4_gdn_scan_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor
         (float *)state->ptr,(const float *)qkv->ptr,(const float *)a->ptr,(const float *)b->ptr, \
         T,Hk,Hv,snap ? (float *)snap->ptr : NULL,st,snap2 ? (float *)snap2->ptr : NULL,st2)
     if (D == 128 && !(vector_bases & (alignof(float4) - 1u))) {
-        if (T > 8) { QWEN_GDN(4,128,true); }
+        if (T > 8 && ds4_env_flag_enabled("DS4_CUDA_QWEN4_GDN_TWO_ROWS", 0)) { QWEN_GDN(2,128,true); }
+        else if (T > 8) { QWEN_GDN(4,128,true); }
         else { QWEN_GDN(1,128,true); }
         return launched();
     }
@@ -4703,21 +4836,21 @@ extern "C" int ds4_gpu_qwen4_attn_prep_tensor(ds4_gpu_tensor *q, ds4_gpu_tensor 
         uint32_t Hi, uint32_t Di, uint32_t pos0, uint32_t cap, float base, float eps) {
     using namespace qwen4_cuda;
     const uint64_t qb = (uint64_t)T * H * D * 4, kb = (uint64_t)T * Hkv * D * 4, ib = (uint64_t)T * Hi * Di * 4;
-    if (!T || !H || !Hkv || H % Hkv || !Hi || D < 32 || D > 256 || D % 32 ||
+    if (!T || !H || !Hkv || H % Hkv || D < 32 || D > 256 || D % 32 ||
         Di < 32 || Di > 128 || Di % 32 || nrot > 64 || nrot > D || nrot > Di || nrot % 2 ||
         (uint64_t)pos0 + T > cap || !tensor(q, qb) || !tensor(gate, qb) || !tensor(qg, qb * 2) ||
-        !tensor(kp, kb) || !tensor(vp, kb) || !tensor(iq, ib) || !tensor(iqout, ib) ||
+        !tensor(kp, kb) || !tensor(vp, kb) || (Hi && (!tensor(iq, ib) || !tensor(iqout, ib))) ||
         !tensor(ik, (uint64_t)T * Di * 4) || !tensor(ikc, (uint64_t)cap * Di * 4) ||
         !tensor(kc, (uint64_t)cap * Hkv * D * 2) || !tensor(vc, (uint64_t)cap * Hkv * D * 2) ||
         !tensor(pos3, (uint64_t)cap * 16)) return 0;
-    const char *gq = weight(map, size, qo, D * 4), *gk = weight(map, size, ko, D * 4), *giq = weight(map, size, io, Di * 4);
-    if (!gq || !gk || !giq) return 0;
+    const char *gq = weight(map, size, qo, D * 4), *gk = weight(map, size, ko, D * 4), *giq = Hi ? weight(map, size, io, Di * 4) : NULL;
+    if (!gq || !gk || (Hi && !giq)) return 0;
     kv_cache *cache = kv_lookup(kc->ptr);
     if (cache && (kv_lookup(vc->ptr) != cache || cache->Hkv != Hkv || cache->D != D || T > cache->max_tokens)) return 0;
     attn_prep<<<dim3(H + Hkv + Hi + 1, T), 32, 0, cuda_decode_stream()>>>((float *)q->ptr,
         (float *)gate->ptr, (__half *)(cache ? cache->append_k->ptr : kc->ptr),
-        (__half *)(cache ? cache->append_v->ptr : vc->ptr), (float *)iqout->ptr, (float *)ikc->ptr,
-        (const float *)qg->ptr, (const float *)kp->ptr, (const float *)vp->ptr, (const float *)iq->ptr,
+        (__half *)(cache ? cache->append_v->ptr : vc->ptr), Hi ? (float *)iqout->ptr : NULL, (float *)ikc->ptr,
+        (const float *)qg->ptr, (const float *)kp->ptr, (const float *)vp->ptr, Hi ? (const float *)iq->ptr : NULL,
         (const float *)ik->ptr, (const uint32_t *)pos3->ptr, (const float *)gq, (const float *)gk, (const float *)giq,
         H, Hkv, D, Hi, Di, pos0, cache ? pos0 : 0u, eps, rope(nrot, base));
     return launched() && (!cache || kv_append(cache, pos0, T));
@@ -4771,6 +4904,8 @@ extern "C" int ds4_gpu_qwen4_idx_select_tensor(ds4_gpu_tensor *out, const ds4_gp
     else if (T >= 512u && N >= 32768u &&
         ds4_env_flag_enabled("DS4_CUDA_QWEN4_QSA_WARP_HIST", 0) && device_is_sm86(out))
         idx_select<true><<<T, 256, 0, cuda_decode_stream()>>>((int *)out->ptr, (const float *)score->ptr, N, K);
+    else if (ds4_env_flag_enabled("DS4_CUDA_QWEN4_RADIX_SCAN", 0))
+        idx_select_parallel<<<T,256,0,cuda_decode_stream()>>>((int *)out->ptr, (const float *)score->ptr, N, K);
     else idx_select<><<<T, 256, 0, cuda_decode_stream()>>>((int *)out->ptr, (const float *)score->ptr, N, K);
     return launched();
 }
@@ -5118,9 +5253,9 @@ extern "C" int ds4_gpu_qwen4_gdn_front_tensor(ds4_gpu_tensor *qkv, ds4_gpu_tenso
     const char *w = weight(map,size,co,C*CK*4);
     if (!w || !ds4_gpu_qwen4_dense_mm_tensor(ga,mixed,map,size,ao,type,T,K,Hv) ||
               !ds4_gpu_qwen4_dense_mm_tensor(gb,mixed,map,size,bo,type,T,K,Hv)) return 0;
-    conv<<<(C+255)/256,256,0,cuda_decode_stream()>>>((float *)qkv->ptr,(float *)state->ptr,(const float *)w,
-        T,C,CK,true,snap ? (float *)snap->ptr : NULL,st,snap2 ? (float *)snap2->ptr : NULL,st2);
-    return launched() && ds4_gpu_qwen4_gdn_prep_tensor(qkv,ga,gb,map,size,so,dto,T,Hk,Hv,D);
+    if (!launch_conv((float *)qkv->ptr, (float *)state->ptr, (const float *)w, T,C,CK,true,
+                     snap ? (float *)snap->ptr : NULL,st,snap2 ? (float *)snap2->ptr : NULL,st2)) return 0;
+    return ds4_gpu_qwen4_gdn_prep_tensor(qkv,ga,gb,map,size,so,dto,T,Hk,Hv,D);
 }
 
 extern "C" int ds4_gpu_qwen4_decode_fusions_enabled(void) { return 1; }

@@ -59745,6 +59745,7 @@ typedef struct ds4_qwen4_gpu_graph {
     ds4_gpu_tensor *draft_head;
     int32_t *draft_ids;
     uint32_t draft_rows;
+    uint32_t draft_prefix;  /* per-cycle upper bound for GPU proposal argmax only */
     bool draft_head_tried;
     ds4_gpu_tensor *snap_lin_state[DS4_MAX_LAYER];
     ds4_gpu_tensor *snap_lin_hist[DS4_MAX_LAYER];
@@ -60670,6 +60671,7 @@ static void qwen4_graph_reset(ds4_qwen4_gpu_graph *g) {
     for (uint32_t i = 0; i < DS4_MAX_PLE_NGRAM; i++) g->ple_prev[i] = DS4_PLE_EOS_ID;
     g->pos = 0;
     g->mtp_pos = 0;
+    g->draft_prefix = 0;
     (void)qwen4_graph_truncate_kv(g);
     g->mtp_last_rows = 0;
     g->mrope_delta = 0;
@@ -60906,9 +60908,10 @@ static bool qwen4_graph_fused(const ds4_qwen4_gpu_graph *g, uint32_t T) {
     return T == 3u && g->verify_rows_exact;
 }
 
-static uint32_t qwen4_mtp_draft_rows(void) {
+static uint32_t qwen4_mtp_draft_rows(const ds4_qwen4_gpu_graph *g) {
     /* read per cycle so the A/B harnesses can switch it per step */
     const char *env = getenv("DS4_QWEN4_MTP_DRAFT_ROWS");
+    if (!env && g->draft_prefix) return g->draft_prefix;
     const long long v = env && env[0] ? strtoll(env, NULL, 10) : 0;
     return v > 0 && v < (long long)DS4_N_VOCAB ? (uint32_t)v : DS4_N_VOCAB;
 }
@@ -61017,6 +61020,26 @@ static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const
     return ok;
 }
 
+/* A query needs sparse selection only after its complete four-token blocks
+ * exceed the budget. Share this boundary between query preparation and its
+ * consumer so a chunk crossing it cannot omit an indexer query. */
+static uint32_t qwen4_attention_dense_rows(uint32_t pos0, uint32_t n_tokens, uint32_t k_blocks) {
+    const uint64_t sparse_pos = ((uint64_t)k_blocks + 1u) * 4u - 1u;
+    if ((uint64_t)pos0 >= sparse_pos) return 0;
+    const uint64_t n_dense = sparse_pos - pos0;
+    return n_dense < n_tokens ? (uint32_t)n_dense : n_tokens;
+}
+
+static bool qwen4_need_iq(const ds4_qwen4_gpu_graph *g, uint32_t pos, uint32_t T) {
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    if (!g->mtp_R && qwen4_attention_dense_rows(pos, T, g->k_blocks) == T &&
+        ds4_env_flag_enabled("DS4_CUDA_QWEN4_SKIP_DENSE_IQ", 0)) return false;
+#else
+    (void)g; (void)pos; (void)T;
+#endif
+    return true;
+}
+
 /* T tokens at positions pos0.. of one attention layer.  Tokens with no more
  * complete blocks than the budget attend densely; the rest score the pooled
  * block keys and attend their top-k blocks plus the incomplete tail.  The
@@ -61031,9 +61054,7 @@ static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
     const uint32_t ratio = 4u;
     const uint32_t q_dim = DS4_N_HEAD * DS4_N_HEAD_DIM;
     const float scale = 1.0f / sqrtf((float)DS4_N_HEAD_DIM);
-    const uint32_t sparse_pos = (g->k_blocks + 1u) * ratio - 1u;
-    const uint32_t clast = cpos0 + cT - 1u;
-    const uint32_t n_dense = clast < sparse_pos ? cT : (sparse_pos > cpos0 ? sparse_pos - cpos0 : 0u);
+    const uint32_t n_dense = qwen4_attention_dense_rows(cpos0, cT, g->k_blocks);
     if (n_dense > 0 &&
         !ds4_gpu_qwen4_attn_decode_tensor(o_rows, q_rows, gate_rows, g->layer_k_cache[il], g->layer_v_cache[il],
                                           g->sel_tokens, g->n_sel, cT <= 2u ? g->attn_part : NULL, n_dense,
@@ -61091,7 +61112,8 @@ static bool qwen4_graph_attention_tail(ds4_qwen4_gpu_graph *g, const ds4_model *
                                          g->layer_ik_cache[il], g->qg, g->kp, g->vp, g->iq, g->ik, g->pos3,
                                          m->map, m->size, l->attn_q_norm->abs_offset, l->attn_k_norm->abs_offset,
                                          l->indexer_q_norm->abs_offset, T, DS4_N_HEAD, DS4_N_HEAD_KV,
-                                         DS4_N_HEAD_DIM, DS4_N_ROT, DS4_N_INDEXER_HEAD, DS4_N_INDEXER_HEAD_DIM,
+                                         DS4_N_HEAD_DIM, DS4_N_ROT,
+                                         qwen4_need_iq(g, pos0, T) ? DS4_N_INDEXER_HEAD : 0u, DS4_N_INDEXER_HEAD_DIM,
                                          pos0, g->ctx_cap, DS4_ROPE_FREQ_BASE, DS4_RMS_EPS))) {
         return false;
     }
@@ -61141,10 +61163,11 @@ static bool qwen4_graph_attention_tail(ds4_qwen4_gpu_graph *g, const ds4_model *
 }
 
 static bool qwen4_graph_attention_front(ds4_qwen4_gpu_graph *g, const ds4_model *m,
-                                       const ds4_layer_weights *l, uint32_t T) {
+                                       const ds4_layer_weights *l, uint32_t pos0, uint32_t T) {
     {
+        const bool need_iq = qwen4_need_iq(g, pos0, T);
         bool ok = qwen4_gemv(g->qg, m, l->attn_q, g->mixed, T);
-        if (ok && qwen4_graph_fused(g, T)) {
+        if (ok && need_iq && qwen4_graph_fused(g, T)) {
             ds4_gpu_tensor *outs[4] = { g->kp, g->vp, g->iq, g->ik };
             const uint64_t offs[4] = { l->attn_k->abs_offset, l->attn_v->abs_offset,
                                        l->indexer_q_proj->abs_offset, l->indexer_k_proj->abs_offset };
@@ -61155,7 +61178,7 @@ static bool qwen4_graph_attention_front(ds4_qwen4_gpu_graph *g, const ds4_model 
         } else if (ok) {
             ok = qwen4_gemv(g->kp, m, l->attn_k, g->mixed, T) &&
                  qwen4_gemv(g->vp, m, l->attn_v, g->mixed, T) &&
-                 qwen4_gemv(g->iq, m, l->indexer_q_proj, g->mixed, T) &&
+                 (!need_iq || qwen4_gemv(g->iq, m, l->indexer_q_proj, g->mixed, T)) &&
                  qwen4_gemv(g->ik, m, l->indexer_k_proj, g->mixed, T);
         }
         if (!ok) return false;
@@ -61165,7 +61188,7 @@ static bool qwen4_graph_attention_front(ds4_qwen4_gpu_graph *g, const ds4_model 
 
 static bool qwen4_graph_attention(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
                                   uint32_t il, uint32_t pos0, uint32_t T) {
-    return qwen4_graph_attention_front(g, m, l, T) &&
+    return qwen4_graph_attention_front(g, m, l, pos0, T) &&
            qwen4_graph_attention_tail(g, m, l, il, pos0, T) &&
            qwen4_gemv(g->blk, m, l->attn_output, g->attn_o, T);
 }
@@ -61417,6 +61440,8 @@ static bool qwen4_graph_decode_island(ds4_qwen4_gpu_graph *g, const ds4_model *m
         ((uint32_t)g->snap_after_second << 5) | ((uint32_t)g->verify_rows_exact << 6) |
         ((uint32_t)g->verify_attention_serial << 8) |
         ((uint32_t)(g->mtp_R != NULL) << 7);
+    if (!island && !ds4_qwen4_layer_is_linear(il) && !qwen4_need_iq(g, g->pos, T))
+        key.variant |= 1u << 9;
     /* Capture needs a separate stream; replay can use the same stream as
      * the surrounding eager kernels and their explicit DMA dependencies. */
     key.flags = ds4_env_flag_enabled("DS4_CUDA_QWEN4_GRAPH_DEFAULT_STREAM", 1) ? 1u : 0u;
@@ -61456,7 +61481,7 @@ static bool qwen4_graph_decode_island(ds4_qwen4_gpu_graph *g, const ds4_model *m
             ok = qwen4_graph_hc_mix(g, m, l->hc_attn_norm, &l->hc_attn_down,
                                    l->hc_attn_up, &l->hc_attn_inject, T) &&
                 (ds4_qwen4_layer_is_linear(il) ? qwen4_graph_linear(g, m, l, il, T) :
-                                                qwen4_graph_attention_front(g, m, l, T));
+                                                qwen4_graph_attention_front(g, m, l, g->pos, T));
         } else {
             ok = qwen4_graph_ffn_front(g, m, l, T) && qwen4_graph_router(g, m, l, T);
         }
@@ -62115,7 +62140,7 @@ static bool qwen4_graph_mtp_steps_inner(ds4_qwen4_gpu_graph *g, const ds4_model 
         (!argmax_env || strcmp(argmax_env, "0") != 0);
     /* draft-only rows: host logits consumers always see the full head */
     const bool gathered = gpu_argmax && qwen4_mtp_draft_head_load(g, m, w->output);
-    const uint32_t head_rows = gathered ? g->draft_rows : gpu_argmax ? qwen4_mtp_draft_rows() : DS4_N_VOCAB;
+    const uint32_t head_rows = gathered ? g->draft_rows : gpu_argmax ? qwen4_mtp_draft_rows(g) : DS4_N_VOCAB;
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
     bool observed = false;
 #endif
@@ -62243,7 +62268,7 @@ static bool qwen4_graph_mtp_chain_step_inner(ds4_qwen4_gpu_graph *g, const ds4_m
     if (ok) ok = qwen4_graph_moe(g, m, l, 1);
     /* the chained draft only needs its argmax; DS4_QWEN4_MTP_DRAFT_ROWS can
      * score the frequent-token prefix exactly like the first draft's head */
-    const uint32_t chain_head_rows = qwen4_mtp_draft_rows();
+    const uint32_t chain_head_rows = qwen4_mtp_draft_rows(g);
     if (ok) {
         last = ds4_gpu_tensor_view(g->mtp_R, 0, hc * emb_bytes);
         g->R = last;
@@ -81372,6 +81397,22 @@ static void qwen4_prefix_finish(ds4_session *s, bool constrained, int confirmed,
 }
 #endif
 
+static uint32_t qwen4_draft_prefix(const ds4_session *s, int first_token) {
+    const uint32_t prefix = 98304u;
+    if (!s->engine->qwen4_35b_mtp_experimental || s->engine->quality ||
+        !ds4_env_flag_enabled("DS4_QWEN4_MTP_ADAPTIVE_VOCAB", 0) ||
+        qwen4_spec_force_accept() || getenv("DS4_QWEN4_MTP_DRAFT_VOCAB")) return 0;
+    const ds4_vocab *v = &s->engine->vocab;
+    unsigned misses = 0;
+    for (int i = 0; i < 32 && i <= s->checkpoint.len; ++i) {
+        const int id = i ? s->checkpoint.v[s->checkpoint.len - i] : first_token;
+        if ((uint32_t)id < prefix || id == v->im_start_id || id == v->im_end_id ||
+            id == v->think_start_id || id == v->think_end_id) continue;
+        if (++misses == 2) return 0;
+    }
+    return prefix;
+}
+
 static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, float temperature, int top_k,
                                         float top_p, float min_p, uint64_t *rng, bool exact_sampling,
                                         int excluded_id, const qwen4_target_sampler *sampler,
@@ -81387,6 +81428,7 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
     if (stages) stages->replay = now_sec() - stage_started;
     const uint32_t pos = g->pos;
     const uint32_t V = DS4_N_VOCAB;
+    g->draft_prefix = qwen4_draft_prefix(s, first_token);
     const bool match_sample = e->qwen4_35b_mtp_experimental && !sampler &&
         exact_sampling && temperature > 0.0f && rng;
     const bool depth_two = sampler || (exact_sampling && temperature > 0.0f) ||
