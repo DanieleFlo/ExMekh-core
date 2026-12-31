@@ -208,7 +208,7 @@ static void test_prompt_prefix_qwen_turn_close(void) {
 }
 
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
-bool ds4_test_qwen4_cold_prefix(ds4_session *s);
+bool ds4_test_qwen4_prompt_prefix(ds4_session *s);
 uint32_t ds4_test_qwen4_depth_cycles(const ds4_session *s);
 
 static void test_qwen4_sampled_draws(void) {
@@ -272,7 +272,7 @@ static void test_qwen4_sampled_draws(void) {
          * predictor. Check all three planes, then serialize and restore them. */
         replay.v[replay.len / 2] = (replay.v[replay.len / 2] + 1) % 100;
         TEST_ASSERT(ds4_session_sync(s, &replay, err, sizeof(err)) == 0);
-        TEST_ASSERT(ds4_test_qwen4_cold_prefix(s));
+        TEST_ASSERT(ds4_test_qwen4_prompt_prefix(s));
         FILE *payload = tmpfile();
         TEST_ASSERT(payload != NULL);
         if (payload) {
@@ -281,7 +281,19 @@ static void test_qwen4_sampled_draws(void) {
             TEST_ASSERT(bytes > 0);
             rewind(payload);
             TEST_ASSERT(ds4_session_load_payload(s, payload, bytes, err, sizeof(err)) == 0);
-            TEST_ASSERT(ds4_test_qwen4_cold_prefix(s));
+            TEST_ASSERT(ds4_test_qwen4_prompt_prefix(s));
+            ds4_session_device_frontier *frontier = NULL;
+            TEST_ASSERT(ds4_session_capture_device_frontier(s, &frontier, err, sizeof(err)) == 0);
+            const int next = ds4_session_argmax(s);
+            TEST_ASSERT(ds4_session_eval(s, next, err, sizeof(err)) == 0);
+            const int after = ds4_session_argmax(s);
+            TEST_ASSERT(ds4_session_restore_device_frontier(s, frontier, &replay, err, sizeof(err)) == 0);
+            ds4_session_device_frontier_free(frontier);
+            TEST_ASSERT(ds4_test_qwen4_prompt_prefix(s));
+            ds4_tokens_push(&replay, next);
+            TEST_ASSERT(ds4_session_sync(s, &replay, err, sizeof(err)) == 0);
+            TEST_ASSERT(ds4_test_qwen4_prompt_prefix(s));
+            TEST_ASSERT(ds4_session_argmax(s) == after);
             fclose(payload);
         }
         ds4_tokens_free(&replay);
