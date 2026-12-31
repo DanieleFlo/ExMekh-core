@@ -13,6 +13,10 @@ typedef enum { Q4_PREFIX_OFF, Q4_PREFIX_BETA, Q4_PREFIX_LOGISTIC, Q4_PREFIX_GUAR
                Q4_PREFIX_COLLECT0, Q4_PREFIX_COLLECT1, Q4_PREFIX_COLLECT2,
                Q4_PREFIX_FIT, Q4_PREFIX_TAIL } q4_prefix_mode;
 
+static inline bool q4_prefix_needs_confidence(q4_prefix_mode mode) {
+    return mode >= Q4_PREFIX_COLLECT0;
+}
+
 static inline q4_prefix_mode q4_prefix_parse(const char *v) {
     if (v && !strcmp(v, "beta")) return Q4_PREFIX_BETA;
     if (v && !strcmp(v, "logistic")) return Q4_PREFIX_LOGISTIC;

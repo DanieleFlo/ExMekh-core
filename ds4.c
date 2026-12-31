@@ -62242,7 +62242,7 @@ static bool qwen4_graph_mtp_steps_inner(ds4_qwen4_gpu_graph *g, const ds4_model 
     bool confidence = false;
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
     confidence = ok && gpu_argmax && !gathered && head_rows == DS4_N_VOCAB &&
-                 g->mamba && g->mamba->prefix_mode >= Q4_PREFIX_COLLECT0;
+                 g->mamba && q4_prefix_needs_confidence(g->mamba->prefix_mode);
     if (confidence) ok = ds4_gpu_qwen4_draft_confidence_tensor(g->mtp_argmax, g->logits, head_rows);
     if (g->mamba) g->mamba->draft_prob = 0;
 #endif
@@ -81430,7 +81430,7 @@ static int qwen4_prefix_prepare(ds4_session *s, bool constrained, int cap,
         s->glm_mtp_have = 0;
         return 2;
     }
-    if (obs->prefix_mode >= Q4_PREFIX_COLLECT0 && !(obs->draft_prob > 0)) return 2;
+    if (q4_prefix_needs_confidence(obs->prefix_mode) && !(obs->draft_prob > 0)) return 2;
     if (!s->glm_mtp_have || cap < 2 || pos + 2u > g->ctx_cap || !g->mtp_R ||
         g->cap_tokens < 2u || !qwen4_graph_fused(g, 2u) || pos < obs->prefix_origin ||
         pos - obs->prefix_origin > Q4_PREFIX_ROWS - 3u) return 2;
@@ -81478,7 +81478,7 @@ static void qwen4_prefix_finish(ds4_session *s, bool constrained, int confirmed,
     obs->prefix_chain_ready = confirmed > 0 && s->glm_mtp_have && !s->glm_mtp_have2;
     /* Resubmit once the first real NextN feature is available. The first
      * submission at decode entry may still be using only prompt routes. */
-    if (obs->prefix_mode >= Q4_PREFIX_COLLECT0 && !obs->first_feature &&
+    if (q4_prefix_needs_confidence(obs->prefix_mode) && !obs->first_feature &&
         obs->prefix_chain_ready && obs->draft_prob > 0) {
         obs->first_feature = true;
         obs->submitted_position = UINT32_MAX;
@@ -81528,6 +81528,11 @@ static uint32_t qwen4_draft_prefix(const ds4_session *s, int first_token) {
     if (!s->engine->qwen4_35b_mtp_experimental || s->engine->quality ||
         !ds4_env_flag_enabled("DS4_QWEN4_MTP_ADAPTIVE_VOCAB", 0) ||
         qwen4_spec_force_accept() || getenv("DS4_QWEN4_MTP_DRAFT_VOCAB")) return 0;
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+    /* A truncated softmax cannot supply the confidence used by the depth controller. */
+    const qwen4_mamba_observer *obs = s->qwen4_graph.mamba;
+    if (obs && q4_prefix_needs_confidence(obs->prefix_mode)) return 0;
+#endif
     const ds4_vocab *v = &s->engine->vocab;
     unsigned misses = 0;
     for (int i = 0; i < 32 && i <= s->checkpoint.len; ++i) {
@@ -81608,7 +81613,7 @@ static int ds4_session_qwen4_spec_cycle_inner(ds4_session *s, int first_token, f
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
         if (adaptive_prefix && stages->prefix_sample && !stages->trial.chosen && !sampler &&
             (g->mamba->prefix_mode == Q4_PREFIX_GUARDED ||
-             g->mamba->prefix_mode >= Q4_PREFIX_COLLECT0)) {
+             q4_prefix_needs_confidence(g->mamba->prefix_mode))) {
             stages->trial.observed_first = true;
             stages->trial.first_matched = parent == s->glm_mtp_draft;
         }

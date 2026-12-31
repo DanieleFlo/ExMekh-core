@@ -29,6 +29,12 @@ static void test_hardware_feedback(void) {
 
 int main(void) {
     test_hardware_feedback();
+    assert(!q4_prefix_needs_confidence(Q4_PREFIX_OFF));
+    assert(!q4_prefix_needs_confidence(Q4_PREFIX_GUARDED));
+    assert(q4_prefix_needs_confidence(Q4_PREFIX_COLLECT0));
+    assert(q4_prefix_needs_confidence(Q4_PREFIX_COLLECT2));
+    assert(q4_prefix_needs_confidence(Q4_PREFIX_FIT));
+    assert(q4_prefix_needs_confidence(Q4_PREFIX_TAIL));
     assert(!q4_prefix_parse(NULL) && !q4_prefix_parse("unknown"));
     assert(q4_prefix_parse("beta") == Q4_PREFIX_BETA);
     assert(q4_prefix_parse("logistic") == Q4_PREFIX_LOGISTIC);

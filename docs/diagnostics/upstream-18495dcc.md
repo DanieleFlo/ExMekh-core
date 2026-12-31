@@ -381,3 +381,16 @@ Strata, llama.cpp e Transformers riportate sopra valgono per la medesima
 operazione. Nessuna ipotesi di equivalenza tra stato azzerato e proiettato.
 Verificare logit e RNG del target, salvataggio, ripresa e append con
 lo stesso campione prima di valutare tempi e numero di proposte accettate.
+
+### Interazione tra lessico adattivo e confidenza
+
+Prima di qualificare la combinazione, l'ispezione statica su `2ef269c5`
+ha evidenziato che `ds4.c:qwen4_graph_mtp_steps_inner` calcola la
+probabilità soltanto sulla testa completa. Una proposta ridotta attiverebbe
+il ritorno anticipato di `qwen4_prefix_prepare` nei modi di raccolta, fit
+e tail di `ds4_qwen4_mtp_prefix.h`. Il selettore di antirez
+`bfa6ff324a1c4103a7d93951c95bea4fd6740ff3:ds4.c` non ha questo
+consumatore. Nessun equivalente nel target Transformers, che esclude NextN.
+Proteggere il denominatore della probabilità disabilitando la sola riduzione
+automatica in tali modi. Lasciare inalterate le opzioni diagnostiche
+esplicite. Verificare la classificazione dei modi separatamente.
