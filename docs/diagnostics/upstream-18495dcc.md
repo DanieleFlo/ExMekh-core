@@ -394,3 +394,288 @@ consumatore. Nessun equivalente nel target Transformers, che esclude NextN.
 Proteggere il denominatore della probabilità disabilitando la sola riduzione
 automatica in tali modi. Lasciare inalterate le opzioni diagnostiche
 esplicite. Verificare la classificazione dei modi separatamente.
+
+### Esito dei sei punti
+
+Gli interventi partono da `7b3c3c4a`. Le [fonti e le prove preliminari](../performance/qwen4-35b/ds4-upstream-opportunities-20261231.md)
+fissano ambiente, revisioni, punti di confronto e impronte degli shard.
+Le [misure del port](../performance/qwen4-35b/ds4-upstream-20261231/port/)
+si riferiscono a RTX 3090 sm_86, CUDA 12.4, i9-14900K, WSL Ubuntu 24.04 e
+Qwen4-35B-A3B UD-Q8_K_XL. L'esperimento usa il NextN BF16 incorporato,
+con esperti del predittore in RAM. Nessun sidecar ufficiale separato è
+stato misurato in questo ciclo.
+
+#### 1. Prefisso e lessico NextN
+
+- `2de40ef9` inizializza i buchi di K, V, IK e aggiorna le chiavi aggregate
+  dei blocchi completati. Un append invalida le proposte provvisorie.
+  I checkpoint MTP hanno tag distinti. Un vecchio payload con righe MTP
+  senza garanzia di inizializzazione viene rifiutato. Il formato del solo
+  target resta invariato.
+- `2ef269c5` aggiunge `DS4_QWEN4_MTP_PREFILL=1` per sessioni CUDA testuali.
+  Proietta gli stati del prompt a gruppi di massimo tre righe, saltando
+  lettura di attenzione, esperti e testa. Conserva l'ultimo residuo fino
+  al token successivo, anche fra chunk, in un payload o nella copia GPU
+  della sessione. Il bit alto del contatore delle righe indica il residuo
+  pendente. Il percorso a freddo resta quello ordinario.
+- Il [replay a freddo](../performance/qwen4-35b/ds4-upstream-20261231/port/nextn-cold.txt)
+  ha 0/28 righe residue per piano. Nel [replay proiettato](../performance/qwen4-35b/ds4-upstream-20261231/port/nextn-projected.txt)
+  il cursore vale 42 su 43. La sonda legge fisicamente anche lo slot 42,
+  fuori dal prefisso valido, che viene scritto solo al primo successore.
+  In entrambe le configurazioni, quattro prove con 24/24 token del target,
+  stato iniziale identico e sei confronti senza bozze diverse (0/16 a
+  freddo, 0/14 con proiezione). Prima della correzione alcune storie
+  producevano 3 bozze diverse su 12 confrontabili.
+- `08df247b` introduce `DS4_QWEN4_MTP_ADAPTIVE_VOCAB=1`. Per l'argmax
+  della proposta usa 98304 righe se negli ultimi 32 token, compreso quello
+  corrente, trova meno di due ID elevati esclusi i delimitatori. Qualità,
+  prove forzate e selezione esplicita mantengono le proprie regole.
+  `b3e609fb` esclude il taglio automatico quando il controllo di profondità
+  richiede probabilità calibrate. Verifica e campionamento del target
+  conservano 248320 righe.
+
+[Confronto CLI su 2ef269c5](../performance/qwen4-35b/ds4-upstream-20261231/port/prompt.csv).
+Una esecuzione per cella, nell'ordine del CSV. Medesimo SHA-256 dello
+stdout per ogni variante di ciascun prompt. Il lessico adattivo è provato
+insieme al prefisso proiettato. I valori sono token generati/s e,
+tra parentesi, proposte accettate su cicli. La profondità può variare.
+
+| Prompt | Target | Freddo | Proiettato | Proiettato e adattivo |
+| --- | ---: | ---: | ---: | ---: |
+| Codice | 22,10 | 25,75 (43/51) | 26,23 (36/38) | 26,23 (36/38) |
+| Cinese | 18,91 | 20,55 (36/55) | 21,18 (35/47) | 21,99 (35/47) |
+| QSA 2856 | 27,42 | 24,23 (2/2) | 23,95 (2/2) | 26,20 (2/2) |
+
+La domanda QSA richiede solo un numero e termina presto. Conta soprattutto
+il tempo dell'intero processo, 17,25 / 17,42 / 18,55 / 18,36 s. Durante
+parte delle prove QSA era attiva anche una compilazione a bassa priorità.
+I casi brevi motivano ulteriori misure per lunghezza, senza cambiare la
+configurazione standard.
+
+#### 2 e 3. Prefill CUDA, proiezioni e selezione
+
+`08df247b` e `85d5fdd3` mantengono sperimentali cinque varianti indipendenti.
+
+| Variabile impostata a 1 | Condizione e verifica |
+| --- | --- |
+| `DS4_CUDA_QWEN4_CONV_TILES` | Blocchi da 64, K=4, più blocchi, senza snapshot. Riserva le tre righe di bordo per blocco e torna alla via seriale se manca spazio. Test 129×259 con e senza attivazione, output e history identici. |
+| `DS4_CUDA_QWEN4_GDN_TWO_ROWS` | Due righe per warp anziché quattro con D=128, T>8 e accessi float4 allineati. Verificati output, stato, snapshot, viste e T=8191/8192/8193. |
+| `DS4_CUDA_QWEN4_SKIP_DENSE_IQ` | Solo chunk completamente densi e senza MTP. Chiave del grafo distinta. Il test con IQ assente confronta Q, gate, K, V e IK byte per byte. |
+| `DS4_CUDA_QWEN4_BF16_UNROLL` | Stesso ordine per lane, T=1/2 e K=2048/4096/8192, parità esatta con la via generica. |
+| `DS4_CUDA_QWEN4_RADIX_SCAN` | Scansione parallela stabile nel ramo generico. Conservate le vie register keys e warp histogram. Test con parità e punteggi identici. |
+
+Q8 denso e Q4_K per esperti non sono applicabili alle proiezioni BF16
+e agli esperti Q8_0 del target esaminato. Nessuna conversione dei pesi.
+Il [profilo](../performance/qwen4-35b/ds4-upstream-20261231/port/profile.txt)
+a 2048 righe mostra GDN 396,1 → 349,0 ms e attenzione 224,3 → 214,6 ms.
+La fase MoE varia da 8503,3 a 10601,0 ms e domina il tempo.
+Una traccia per variante non permette di attribuire il guadagno ai singoli
+kernel. Nessuna misura diretta di occupazione o registri via Nsight.
+
+#### 4. Agente e SDK
+
+Sorgenti separati in ExMekh-Lib `6aa8612ca531aa6dfadd09db4ac3b4f1fade48c6`,
+integrazione e wheel in `928a5b1c`. Build ripetuta due volte, identica a
+`agent/wheels/exmekh_lib-0.1.0-py3-none-any.whl`, SHA-256
+`3aa16a19bbaa683b596ab86c58f09b82de182753b7615fb2bf93a2e5e70db708`.
+
+- Il nodo sorveglia il ragionamento in streaming con una coda limitata
+  e interrompe tre copie complete di un segmento lungo. Dopo tre round
+  identici con almeno 128 token di ragionamento, chiamate e risultati
+  identici, chiede di cambiare strategia. Al quarto interrompe il ciclo.
+  Esclude polling, lavoro ancora attivo, risultati opachi e nuove istruzioni.
+- `get_execution_history` visita in modo incrementale il ramo corrente.
+  Ispezione e ripristino mantengono copie indipendenti. Nella [prova
+  sintetica](../performance/qwen4-35b/ds4-upstream-20261231/port/history-new.csv)
+  con due risultati all'inizio di 10000 messaggi, la mediana scende da
+  8562,623 a 23,290 µs (15 misure). Il dato riguarda la prima pagina.
+- Il timeout di lettura e scrittura HTTP segue il traffico SSE. La scadenza
+  della richiesta resta condivisa tra tentativi e riprese. Le impostazioni
+  sono `EXMEKH_INTERACTIVE_IDLE_SECONDS` e `EXMEKH_INTERACTIVE_TIMEOUT_SECONDS`.
+  La riserva prima delle chiamate e la ripresa con ID e ricevuta erano
+  già presenti. Mantenuti e verificati JSON frammentato, UTF-8 e
+  disconnessione dopo un edit, senza rieseguire comandi ambigui.
+  Il mapper OpenAI già esclude i ragionamenti storici dal testo inviato.
+- PNG verificati anche al recupero da archivio e cache. La prima suite
+  Playwright ha rilevato che il simulatore di avanzamento ripeteva la
+  stessa frase 250 volte. Ora genera passaggi numerati. Le asserzioni
+  sull'interfaccia sono invariate e il test SDK del ciclo resta separato.
+  Suite SDK 3873 passati, 78 saltati. Agente 1734 passati, 59 saltati,
+  copertura di righe e rami 100%. Ruff superato.
+
+#### 5. Verifica congiunta
+
+[Gate](../performance/qwen4-35b/ds4-upstream-20261231/port/gates.txt)
+e [statistiche complete](../performance/qwen4-35b/ds4-upstream-20261231/port/stats.csv).
+Le statistiche usano percentili interpolati inclusivi e deviazione standard
+campionaria. I CSV contengono anche il primo giro di riscaldamento.
+
+| ds4-bench, cinque campioni dopo il riscaldamento | Base | Cinque varianti CUDA |
+| --- | ---: | ---: |
+| Prefill a 2048, mediana t/s | 597,01 | 602,43 |
+| CV prefill | 2,36% | 1,01% |
+| Decode teacher forcing, mediana t/s | 46,08 | 49,21 |
+| CV decode | 11,64% | 2,26% |
+| Primo token di generazione, mediana ms | 19,753 | 18,816 |
+
+**NEED_MORE_DATA**. Il +0,91% nel prefill è inferiore alla variabilità.
+Il CV del decode nella baseline supera il 5%. Questi dati non qualificano
+un nuovo default. Al confine QSA di 2856 token, confronto byte per byte
+dell'intero JSON di 248320 logits fra baseline, candidato e profilo.
+SHA-256 `63f0da82ce1af3d5ab4c9c41e32ce6c9d1ffac62d47bbd6029bfc0f00c6ff461`.
+Superati anche il riferimento indipendente di tokenizzazione, storage,
+greedy e attenzione sparsa e i controlli di append, rewind, RNG e
+ripristino da disco e GPU. Con top-k 20 e 0 per entrambi i prefissi,
+32 token, 16 cicli, 15 accettazioni e stato finale `8671275529815323314`.
+
+I contratti CPU di memoria, reclaim, budget immagini, prefisso MTP,
+Mamba e riuso sono separati dai risultati CUDA. Gli altri backend, la
+suite lenta su tutti i modelli, il vecchio shard Q6 opzionale e il
+controllore con worker GPU esterno restano fuori da questa misura.
+Per i percorsi hardware non provati vale `NOT_VERIFIED_ON_HARDWARE`.
+
+#### 6. MTP con e senza filtro sulle previsioni Mamba
+
+`78254830` rende disponibili in sessione le route del target anche nella
+CLI greedy senza MTP. Il primo tentativo senza sessione non attivava il
+consumer Mamba ed è stato scartato. Il controllo successivo senza forzare
+la sessione rileva 152 promozioni pubblicate, 83 usate. Lo
+[strumento](../../tools/bench_qwen4_mamba_admission.py) forza lo stesso
+percorso per tutti i casi, misura il processo con orologio monotono,
+controlla la policy realmente attiva e richiede lo stesso hash del target.
+
+[Matrice iniziale](../performance/qwen4-35b/ds4-upstream-20261231/port/mamba.csv)
+su `78254830` e prefisso freddo. Due prompt di 96 token generati, due
+ripetizioni in ordine inverso, quattro misure per mediana. Confronto
+esplorativo su macchina condivisa. La suite SDK ha occupato parte di una
+prova. La modalità diretta conserva graduatoria, quote e vincoli di
+residenza. Salta il confronto fra score entrante e costo della vittima
+moltiplicato per 1,10 più 0,05. Le profondità delle bozze restano a parte.
+
+| NextN | Previsore | t/s | Processo s | Coppie CPU | Attesa CPU ms | Predizione ms | H2D GiB | Pubblicate | Usate |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| No | Spento | 21,53 | 12,23 | 6871 | 1022 | 0 | 0 | 0 | 0 |
+| No | Filtro | 20,28 | 12,75 | 3520 | 715 | 451 | 2,668 | 857 | 618 |
+| No | Diretto | 18,91 | 13,04 | 3494 | 757 | 467 | 3,953 | 1270 | 684,5 |
+| Sì | Spento | 21,98 | 11,95 | 8456,5 | 1004 | 0 | 0 | 0 | 0 |
+| Sì | Filtro | 21,37 | 12,59 | 4942 | 699 | 454 | 2,328 | 748 | 537,5 |
+| Sì | Diretto | 21,69 | 12,37 | 5008 | 720 | 448 | 2,596 | 834 | 535 |
+
+H2D somma solo il traffico degli esperti nelle fasi decode e MTP.
+La colonna delle predizioni somma lavoro asincrono, in parte sovrapposto
+all'inferenza. Le promozioni usate contano una volta la prima lettura
+effettiva dopo la pubblicazione, anche se il valore è poi riutilizzato.
+Il file distingue richieste di promozione, pubblicazioni, scarti, ricariche
+e annullamenti. Con filtro e NextN, mediana di 475 candidati scartati.
+Per il profilo ibrido adottato i miss vengono eseguiti dalla CPU. Non si
+può trasferire il risultato a un profilo con esperti freddi su SSD.
+
+[Ripetizione con prefisso proiettato e lessico adattivo](../performance/qwen4-35b/ds4-upstream-20261231/port/mamba-projected.csv)
+su `2ef269c5`, una volta per combinazione. Tutti i 36 output delle due
+matrici coincidono con il target per prompt. Con MTP il codice passa
+da 26,12 t/s senza Mamba a 23,23 con il filtro e 23,99 in modalità diretta.
+Per l'italiano si osservano 22,40, 21,88 e 21,04 t/s. Sul codice entrambe
+le policy ottengono 367 primi accessi utili e mantengono 36 proposte
+accettate su 38 cicli. La CPU esegue meno esperti ma il beneficio non
+compensa stabilmente la previsione e gli scambi.
+
+**Decisione**. Conservare il target come default. MTP resta sperimentale,
+il filtro rimane attivo per chi abilita le promozioni Mamba. La previsione
+diretta si attiva con `DS4_QWEN4_MAMBA_DIRECT=1`. Il confronto riguarda
+l'ammissione in cache di esperti predetti dal modello nativo SSD-L a partire
+dalle route confermate. Il verificatore del target rimane sempre attivo.
+
+### Riproduzione e provenienza
+
+Dalla radice del fork su WSL, con i due shard verificati e la toolchain
+CUDA indicata nell'audit. Il codice del benchmark e i [dati](../performance/qwen4-35b/ds4-upstream-20261231/port/)
+sono conservati con terminatori LF. Le due matrici usano rispettivamente
+`78254830049251b2467ee133ae7cddd74a44cfb1` e
+`2ef269c5e47788b7441a8057ce4dde875a8e3bcb`.
+La verifica finale usa `b3e609fb8d4e6edb7119848c454373889ab14277`.
+La sonda privata si compila come indicato nella
+[procedura iniziale](../performance/qwen4-35b/ds4-upstream-opportunities-20261231.md#riproduzione)
+con `DS4_QWEN4_MTP_PREFILL` posto a 0 e 1.
+
+```bash
+ev="$PWD/docs/performance/qwen4-35b/ds4-upstream-20261231"
+d=$(mktemp -d "$PWD/.test-tmp/port-18495dcc.XXXXXXXX")
+pack=.test-tmp/qwen4-mamba/P2.dbIGpo/ssd-l.pack
+make -j4 ds4 ds4-server ds4-bench ds4_test tests/test_qwen4_cuda
+make test-qwen4-reuse-gap test-qwen4-mtp-prefix test-qwen4-mamba-reuse \
+     test-memory-policy-contracts test-memory-policy-matrix \
+     test-qwen4-reclaim-plan test-qwen-image-cache-budget
+export DS4_CUDA_QWEN4_CONV_TILES=1 DS4_CUDA_QWEN4_SKIP_DENSE_IQ=1
+export DS4_CUDA_QWEN4_GDN_TWO_ROWS=1 DS4_CUDA_QWEN4_RADIX_SCAN=1
+export DS4_CUDA_QWEN4_BF16_UNROLL=1
+./tests/test_qwen4_cuda
+set -a
+source <(tr -d '\r' <config/qwen4-35b-cuda-standard.env)
+set +a
+export DS4_TEST_MODEL=gguf/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf
+python3 - "$d/prompt" <<'PY'
+import json, pathlib, sys
+cases = json.loads(pathlib.Path("docs/diagnostics/qwen4-35b-llamacpp-ud-q8-k-xl.json").read_bytes())["cases"]
+pathlib.Path(sys.argv[1]).write_text(next(c["rendered"] for c in cases if c["id"] == "qsa-over-budget"))
+PY
+for warm in 0 1; do
+    DS4_TEST_QWEN4_35B_MTP=1 DS4_QWEN4_MTP_PREFILL=$warm DS4_QWEN4_MTP_ADAPTIVE_VOCAB=1 \
+        ./ds4_test --qwen4-sampled-draws --prompt-prefix-qwen --session-rewind-resample
+done
+python3 -B tests/test_qwen4_35b_live.py --sparse --model "$DS4_TEST_MODEL"
+DS4_QWEN4_TIMING=2 ./ds4 --cuda -m "$DS4_TEST_MODEL" --ctx 65536 --no-mtp \
+    --nothink --temp 0 --prompt-file "$d/prompt" --prefill-chunk 2048 --dump-logits "$d/logits.json"
+./ds4-bench --cuda -m "$DS4_TEST_MODEL" --prompt-file "$d/prompt" --ctx-start 2048 \
+    --ctx-max 2048 --ctx-alloc 4096 --prefill-chunk 2048 --gen-tokens 16 \
+    --repetitions 6 --teacher-forced-decode --csv "$d/bench.csv"
+python3 -B "$ev/port/check-prompt.py" "$d/prompts" "$d/prompt"
+python3 -B tools/bench_qwen4_mamba_admission.py "$d/cold" "$pack" 2
+DS4_QWEN4_MTP_PREFILL=1 DS4_QWEN4_MTP_ADAPTIVE_VOCAB=1 \
+    python3 -B tools/bench_qwen4_mamba_admission.py "$d/projected" "$pack" 1
+(cd exmekh_lib && PYTHONPATH=src .venv/bin/python -m pytest -n 3 -q && uv build --offline)
+cmp exmekh_lib/dist/exmekh_lib-0.1.0-py3-none-any.whl agent/wheels/exmekh_lib-0.1.0-py3-none-any.whl
+(cd agent && uv sync --offline --locked --reinstall-package exmekh-lib && \
+    COVERAGE_FILE="$d/.coverage" uv run --offline --locked pytest -n 8 -q)
+(cd agent && PYTHONPATH=src .venv/bin/python "$ev/history_probe.py")
+```
+
+Per la baseline usare il binario di `7b3c3c4a` e il profilo standard senza
+le cinque variabili sperimentali. Per il confronto dei kernel usare
+`08df247b` con le cinque variabili. L'impronta SHA-256 del prompt è
+`eac5dc5df168de914f501e15f46eee17fa33ec422a1fba91333743bdad0cd766`.
+Il file SSD-L da 48 MiB, preesistente e riutilizzato sul posto, ha SHA-256
+`d6aa9c7b8bf18dde86244e39fa03e39c7e168cdacd16230c8d3413eee0f6cb4f`.
+Il percorso del pack è locale e va adattato su altre macchine.
+
+### Controlli finali del binario b3e609fb
+
+Tre prove separate con `DS4_QWEN4_MAMBA_ROUTE_AUDIT=1` confrontano
+il percorso di riuso con le route di riferimento. Per ripeterle usare
+il prompt `code` dello strumento con prefill proiettato e lessico adattivo,
+MTP con filtro, MTP diretto e target con filtro. L'[audit](../performance/qwen4-35b/ds4-upstream-20261231/port/route-audit.csv)
+registra zero divergenze su 1640 + 1640 + 3840 riusi e nessun fallback.
+Le matrici temporizzate precedenti avevano l'audit disattivato.
+
+Per il replay lungo sostituire nel prompt QSA la richiesta
+`Quale codice ha la voce 17? Rispondi solo con il numero.` con
+`Trascrivi tutte le voci del registro in una tabella Markdown, con una riga per voce e una colonna per il codice.`
+e scrivere il risultato in `$d/long.txt`. Con le stesse cinque varianti
+CUDA, eseguire per ciascuna delle due opzioni di modello.
+
+```bash
+for flag in --no-mtp --qwen4-35b-mtp-experimental; do
+    DS4_CLI_FORCE_SESSION=1 DS4_QWEN4_MTP_PREFILL=1 DS4_QWEN4_MTP_ADAPTIVE_VOCAB=1 \
+        ./ds4 --cuda -m "$DS4_TEST_MODEL" --ctx 65536 --prefill-chunk 2048 \
+        --temp 0.85 --seed 919279 --top-p 0.95 --min-p 0.01 --nothink -n 128 \
+        --prompt-file "$d/long.txt" "$flag" >"$d/$flag.txt"
+done
+cmp "$d/--no-mtp.txt" "$d/--qwen4-35b-mtp-experimental.txt"
+```
+
+Con 2866 token di input e 128 di generazione, output identici, 63 proposte
+accettate su 64 cicli, 23,80 → 37,13 t/s in generazione e 207,43 → 191,09
+t/s in prefill. È un singolo esempio tabellare ad alta prevedibilità.
+Sul prompt QSA originale il confronto finale dell'intero JSON di logits
+con la baseline passa di nuovo. Le [impronte dei binari](../performance/qwen4-35b/ds4-upstream-20261231/port/builds.txt)
+e il [manifest delle misure](../performance/qwen4-35b/ds4-upstream-20261231/port/SHA256SUMS)
+permettono di distinguere gli eseguibili delle diverse prove.

@@ -1,0 +1,1 @@
+{"revision":"7b3c3c4a","upstream":"18495dcc","workload":"RTX3090 Qwen4 UD-Q8_K_XL 2048 prompt 16 teacher forced 4096 ctx 1 warm 5 measured","hypothesis":"parallel conv and omitting dense index queries reduce prefill time with identical logits","target":"prefill_tps, decode_tps, full sparse logits"}

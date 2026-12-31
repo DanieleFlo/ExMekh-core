@@ -1,0 +1,6 @@
+baseline
+ds4: Qwen4-35B-A3B prefill stage ms/chunk (pos=0 T=2048 ok=1): ple 81.9 hc_attn 143.6 gdn 396.1 attn 224.3 hc_ffn 93.1 moe 8503.3
+ds4: Qwen4-35B-A3B prefill stage ms/chunk (pos=2048 T=808 ok=1): ple 7.8 hc_attn 38.6 gdn 167.6 attn 164.3 hc_ffn 42.7 moe 2731.0
+bundle
+ds4: Qwen4-35B-A3B prefill stage ms/chunk (pos=0 T=2048 ok=1): ple 25.4 hc_attn 145.9 gdn 349.0 attn 214.6 hc_ffn 92.2 moe 10601.0
+ds4: Qwen4-35B-A3B prefill stage ms/chunk (pos=2048 T=808 ok=1): ple 7.1 hc_attn 38.1 gdn 149.8 attn 163.7 hc_ffn 41.9 moe 2838.5

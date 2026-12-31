@@ -310,6 +310,14 @@ registrano correttezza, memoria, prestazioni e prove applicative rimandate. Il m
 `download_model.sh qwen38-27b-vision`; il modello selezionato resta Qwen27.
 Le [guide upstream](docs/upstream/_INDEX.md) sono incluse nella wiki indicizzata.
 
+Il [port selettivo del 31 dicembre](docs/diagnostics/upstream-18495dcc.md#esito-dei-sei-punti)
+documenta il prefisso NextN e i checkpoint, le cinque varianti CUDA,
+la ricerca incrementale dell'agente e la wheel di ExMekh-Lib.
+`tools/bench_qwen4_mamba_admission.py` confronta il target e MTP con
+previsione degli esperti spenta, filtrata o diretta. Il
+[registro CUDA](docs/roadmaps/qwen4-35b-cuda-strata-20261209.md#port-selettivo-del-31-dicembre-2026)
+riporta le decisioni sui valori predefiniti.
+
 | Componente importato | Responsabilità |
 | --- | --- |
 | `ds4_qwen4_cuda.cuh`, `ds4_qwen4_reclaim.cuh`, `ds4_qwen4_reclaim_plan.h`, `ds4_qwen4_vision.h`, `ds4_qwen4_unicode.inc` | Kernel, reclaim cooperativo, vision e tokenizer Qwen4-35B/Flash Next/Mini, distinti da Qwen27; cache CUDA VRAM/RAM/SSD, routing condiviso mid/down, copie a gruppi con eventi e doppio staging, slab RAM bounded, bucket geometrici adattivi fino all'85% compatibili con `EXPERT_POLICY=stable` e demotion asincrona `VRAM → RAM` prima del `cudaFree` |

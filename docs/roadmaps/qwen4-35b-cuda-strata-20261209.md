@@ -499,3 +499,19 @@ con convoluzione parallela e DeltaNet, T04 con BF16, T05 con IQ e radix,
 T08 con i contratti di agente e SDK. Dopo la qualifica del bundle,
 l'ultima fase ripete MTP con previsione Mamba degli esperti diretta e
 con valutazione di utilità, contro target e MTP senza predittore.
+
+### Esito del secondo port
+
+| Punto | Implementazione | Decisione |
+| --- | --- | --- |
+| 1 · T06 | `2de40ef9`, `2ef269c5`, `b3e609fb` | Correzione del prefisso NextN e protezione dei checkpoint attive. Prefill proiettato e lessico adattivo sperimentali. |
+| 2 · T03 | `08df247b`, `85d5fdd3` | Convoluzione a blocchi e GDN a due righe verificati sulla 3090. |
+| 3 · T04 e T05 | `08df247b`, `85d5fdd3` | Proiezioni BF16, esclusione IQ e radix verificati. Q8 dense e Q4_K esperti non pertinenti alle matrici esaminate. |
+| 4 · T08 | ExMekh-Lib `6aa8612`, agente `928a5b1c` | Wheel riproducibile, ricerca incrementale, protezione dai cicli, timeout e PNG. Suite SDK e agente superate. |
+| 5 · Qualifica | [Dati e gate](../performance/qwen4-35b/ds4-upstream-20261231/port/) | Logits identici alla frontiera QSA. Prefill +0,91%, CV della baseline decode 11,64%. `NEED_MORE_DATA` per il passaggio a default. |
+| 6 · MTP e Mamba | `78254830` e ripetizione su `2ef269c5` | 36 esecuzioni con output identico per prompt. La riduzione dei miss CPU non compensa stabilmente i trasferimenti. Mantenere il target come default. |
+
+Il [report dei sei punti](../diagnostics/upstream-18495dcc.md#esito-dei-sei-punti)
+separa controlli CPU, prove CUDA e percorsi non qualificati. L'esperimento
+riguarda il NextN BF16 incorporato nel GGUF UD-Q8_K_XL. La qualifica del
+sidecar ufficiale resta distinta.

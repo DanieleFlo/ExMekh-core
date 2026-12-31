@@ -1,0 +1,59 @@
+agent-final.log:Required test coverage of 100.0% reached. Total coverage: 100.00%
+agent-final.log:1734 passed, 59 skipped in 269.22s (0:04:29)
+sdk-all.log:3873 passed, 78 skipped in 15.00s
+Qwen4 reuse: budgets, rewind, in-flight copies, and RAM-complete triplets passed.
+Memory policy contracts: PASS exhaustive family capabilities, lazy vision, and symmetric suite handoff
+Qwen4 reclaim plan: PASS adaptive geometric buckets, permanent exclusion, and fine shortfall
+Image cache budget: PASS byte limits, unified reserve, retry, hardware matrix, and 256k chat pressure
+Ran 7 tests in 0.036s
+OK
+Qwen4 native Mamba reuse: 120 horizons, discount and input guards passed.
+Qwen4 MTP prefix tests passed
+  HC norm reuse/default type=1 E=2560 hc=4 T=8192 inject=4: byte-exact xn/inj, guards
+GDN FP32 views: exact output, state and both snapshots
+  GDN prefill T=8191: byte-exact split/batch output, state and snapshot
+  GDN prefill T=8192: byte-exact split/batch output, state and snapshot
+  GDN prefill T=8193: byte-exact split/batch output, state and snapshot
+all qwen4 kernel tests passed
+DS4_QWEN4_MTP_PREFILL=0
+qwen4-sampled-draws: OK
+prompt-prefix-qwen: OK
+session-rewind-resample: OK
+NextN top_k=20 tokens=32 verified=16 accepted=15 rng=8671275529815323314
+NextN top_k=0 tokens=32 verified=16 accepted=15 rng=8671275529815323314
+ds4 tests: ok
+DS4_QWEN4_MTP_PREFILL=1
+qwen4-sampled-draws: OK
+prompt-prefix-qwen: OK
+session-rewind-resample: OK
+NextN top_k=20 tokens=32 verified=16 accepted=15 rng=8671275529815323314
+NextN top_k=0 tokens=32 verified=16 accepted=15 rng=8671275529815323314
+ds4 tests: ok
+Qwen4 UD-Q8_K_XL CLI tokenization, greedy prefill/decode and storage parity passed.
+Qwen4 UD-Q8_K_XL sparse prefill matches the frozen greedy token.
+Forecast CLI --no-mtp, no DS4_CLI_FORCE_SESSION
+ds4: Qwen background promotions=152 cancelled=1
+ds4: Qwen background first_hits=83
+ds4: Qwen reuse policy=evaluated filtered=25
+b3e609fb DS4_QWEN4_MAMBA_ROUTE_AUDIT=1
+code-0-evaluated-0.log:ds4: Mamba routes reused=3840 fallback=0 mismatches=0
+code-1-direct-0.log:ds4: Mamba routes reused=1640 fallback=0 mismatches=0
+code-1-evaluated-0.log:ds4: Mamba routes reused=1640 fallback=0 mismatches=0
+ds4: Qwen4-35B mtp: 1 verify cycles, 1 drafts accepted (100.0%)
+session-rewind-resample: OK
+NextN top_k=20 tokens=32 verified=16 accepted=15 rng=8671275529815323314
+NextN top_k=0 tokens=32 verified=16 accepted=15 rng=8671275529815323314
+ds4 tests: ok
+b3e609fb sparse replay 2866 tokens, 128 generated, seed 919279
+target
+ds4: prefill: 207.43 t/s, generation: 23.80 t/s
+projected
+ds4: prefill: 191.09 t/s, generation: 37.13 t/s
+ds4: Qwen4-35B mtp: 64 verify cycles, 63 drafts accepted (98.4%)
+0c5d28a6eff1164674495f586d88163e0c54dc094dd83c6838529db8f28aeac5  long.txt
+97fcd74d6d0a4f1ede3c064f08d21de06faa39430cb6be2acabd27e5ca618945  long-target.txt
+97fcd74d6d0a4f1ede3c064f08d21de06faa39430cb6be2acabd27e5ca618945  long-projected.txt
+63f0da82ce1af3d5ab4c9c41e32ce6c9d1ffac62d47bbd6029bfc0f00c6ff461  base.json
+63f0da82ce1af3d5ab4c9c41e32ce6c9d1ffac62d47bbd6029bfc0f00c6ff461  candidate.json
+63f0da82ce1af3d5ab4c9c41e32ce6c9d1ffac62d47bbd6029bfc0f00c6ff461  post.json
+63f0da82ce1af3d5ab4c9c41e32ce6c9d1ffac62d47bbd6029bfc0f00c6ff461  current.json

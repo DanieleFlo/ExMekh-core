@@ -1,0 +1,4 @@
+case,rep,mtp,policy,prefill_tps,decode_tps,seconds,cycles,accepted,evaluated,promotions,filtered,first_hits,cancelled,GPU_hit_pairs,CPU_pairs,PCIe_pairs,CPU_H2D_bytes,CPU_wait_ms,predict_ms,decode_h2d,decode_reload,mtp_h2d,mtp_reload,published,route_mismatches,sha256
+code,0,1,evaluated,10.45,24.88,12.372,38,36,1312,591,223,359,14,29537,4703,0,57790464,553.211,438.522,0,0,1911816192,110297088,572,0,ecbf5654a18482a005b39f6305d3de6142bad1c979ed173551dfe9f7cae5f450
+code,0,1,direct,10.85,25.98,12.055,38,36,1316,608,0,358,23,29450,4790,0,58859520,532.173,429.254,0,0,1905131520,167116800,570,0,ecbf5654a18482a005b39f6305d3de6142bad1c979ed173551dfe9f7cae5f450
+code,0,0,evaluated,10.84,20.26,12.86,,,1980,888,929,570,10,26904,3496,0,42958848,699.987,494.155,2921201664,407764992,0,0,874,0,ecbf5654a18482a005b39f6305d3de6142bad1c979ed173551dfe9f7cae5f450

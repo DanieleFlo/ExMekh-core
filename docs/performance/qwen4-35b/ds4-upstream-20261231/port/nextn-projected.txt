@@ -1,0 +1,26 @@
+pass=0 previous_start=15 old_mtp_pos=55 new_pos=43 new_mtp_pos=42
+K bytes=28672 previous_nonzero=28/28 unchanged=1/28
+V bytes=28672 previous_nonzero=28/28 unchanged=1/28
+IK bytes=14336 previous_nonzero=28/28 unchanged=1/28
+target_match=24/24
+pass=1 previous_start=15 old_mtp_pos=55 new_pos=43 new_mtp_pos=42
+K bytes=28672 previous_nonzero=28/28 unchanged=1/28
+V bytes=28672 previous_nonzero=28/28 unchanged=1/28
+IK bytes=14336 previous_nonzero=28/28 unchanged=1/28
+target_match=24/24
+pass=2 previous_start=15 old_mtp_pos=55 new_pos=43 new_mtp_pos=42
+K bytes=28672 previous_nonzero=28/28 unchanged=1/28
+V bytes=28672 previous_nonzero=28/28 unchanged=1/28
+IK bytes=14336 previous_nonzero=28/28 unchanged=1/28
+target_match=24/24
+pass=3 previous_start=15 old_mtp_pos=55 new_pos=43 new_mtp_pos=42
+K bytes=28672 previous_nonzero=28/28 unchanged=1/28
+V bytes=28672 previous_nonzero=28/28 unchanged=1/28
+IK bytes=14336 previous_nonzero=28/28 unchanged=1/28
+target_match=24/24
+passes=0,1 first_hidden_bytes=32768 identical=1 first_drafts=540,540 changed_drafts=0/14
+passes=0,2 first_hidden_bytes=32768 identical=1 first_drafts=540,540 changed_drafts=0/14
+passes=0,3 first_hidden_bytes=32768 identical=1 first_drafts=540,540 changed_drafts=0/14
+passes=1,2 first_hidden_bytes=32768 identical=1 first_drafts=540,540 changed_drafts=0/14
+passes=1,3 first_hidden_bytes=32768 identical=1 first_drafts=540,540 changed_drafts=0/14
+passes=2,3 first_hidden_bytes=32768 identical=1 first_drafts=540,540 changed_drafts=0/14
