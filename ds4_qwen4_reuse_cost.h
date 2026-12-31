@@ -24,6 +24,16 @@ static inline float q4_hot_count(float hot) {
     return count;
 }
 
+/* The first asynchronous upload may be an outlier. Do not let one
+ * sample price every later exchange out of contention. */
+static inline double q4_link_price(double recent[3], unsigned samples, double elapsed_per_byte) {
+    recent[samples % 3] = elapsed_per_byte;
+    if (samples < 2) return 0;
+    const double a = recent[0], b = recent[1], c = recent[2];
+    const double lo = a < b ? a : b, hi = a > b ? a : b;
+    return c < lo ? lo : c > hi ? hi : c;
+}
+
 /* Return the number of CPU pairs needed to pay for a byte. A missing
  * link measurement bootstraps on an eligible exchange. */
 static inline double q4_pair_price(double seconds_per_byte, double cpu_wait, double pairs) {

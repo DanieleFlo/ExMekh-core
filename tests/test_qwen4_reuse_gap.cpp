@@ -1,3 +1,4 @@
+#include "ds4_qwen4_reuse_cost.h"
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -40,7 +41,6 @@ static uint64_t reuse_filtered, reuse_anticipated;
 static unsigned scheduled, candidate, displaced;
 static float values[256];
 static float *reuse_scores = values;
-#include "ds4_qwen4_reuse_cost.h"
 static const float *reuse_classic;
 static bool reuse_cost;
 static double reuse_price;
@@ -144,6 +144,11 @@ int main() {
     assert(scheduled == 3);
     // Same probabilities and CPU wait, different measured link speeds.
     ++reuse_history_epoch;
+    double recent[3] = {};
+    assert(q4_link_price(recent, 0, 100) == 0);
+    assert(q4_link_price(recent, 1, 2) == 0);
+    assert(q4_link_price(recent, 2, 1) == 2);
+    assert(q4_link_price(recent, 3, 0.5) == 1);
     reuse_cost = true;
     classic[250] = values[250] = 2.0f;
     reuse_price = q4_pair_price(1.0, 1.0, 1);
@@ -161,7 +166,7 @@ int main() {
     assert(std::fabs(q4_hot_count(0.2f) - 1) < 1e-5f);
     assert(q4_hot_count(hot) > 1 && q4_hot_count(cold) < 1 && hot <= 1 && cold >= 0);
     reuse_cost = false;
-    values[250] = 0.75f;
+    values[250] = 0.73f;
     reuse_classic = NULL;
     values[251] = 0.55f;
     reuse_evaluations = reuse_promotions = reuse_bypasses = reuse_filtered = 0;

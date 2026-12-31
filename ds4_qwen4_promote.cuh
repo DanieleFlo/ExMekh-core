@@ -49,7 +49,7 @@ static unsigned promotion_busy;
 static struct {
     cudaEvent_t start, stop;
     uint64_t bytes;
-    double seconds_per_byte;
+    double seconds_per_byte, recent[3];
     unsigned samples;
 } promotion_link;
 
@@ -63,7 +63,10 @@ static int promotion_measure(void) {
         !cuda_ok(cudaEventElapsedTime(&ms, link.start, link.stop), "Qwen promotion duration")) return 0;
     if (ms > 0) {
         const double value = ms * 0.001 / link.bytes;
-        link.seconds_per_byte = link.samples ? (7 * link.seconds_per_byte + value) / 8 : value;
+        link.seconds_per_byte = q4_link_price(link.recent, link.samples, value);
+        if (ds4_env_flag_enabled("DS4_QWEN4_MAMBA_REUSE_TRACE", 0))
+            fprintf(stderr, "ds4: Qwen copy sample bytes=%llu ms=%.6f\n",
+                    (unsigned long long)link.bytes, ms);
         ++link.samples;
     }
     link.bytes = 0;
@@ -208,7 +211,8 @@ static void promotion_stop(void) {
     }
     if (promotion_link.samples && ds4_env_flag_enabled("DS4_CUDA_QWEN4_CACHE_STATS", 0))
         fprintf(stderr, "ds4: Qwen measured copies=%u link_GBs=%.4f\n",
-                promotion_link.samples, 1e-9 / promotion_link.seconds_per_byte);
+                promotion_link.samples, promotion_link.seconds_per_byte > 0 ?
+                1e-9 / promotion_link.seconds_per_byte : 0.0);
     if (promotion_link.start) (void)cudaEventDestroy(promotion_link.start);
     if (promotion_link.stop) (void)cudaEventDestroy(promotion_link.stop);
     promotion_link = {};
