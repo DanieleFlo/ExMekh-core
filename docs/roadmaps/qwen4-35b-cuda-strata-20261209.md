@@ -536,3 +536,17 @@ con 8 riscaldamenti e 20 coppie misurate, target e NextN. Output e
 logits invariati. In 18 coppie su 20 aumenta il tempo di inferenza.
 **REJECT per il default**. Mantenere la residenza stabile e SSD-L
 opzionale per il decode. Nessuna previsione CPU nel prefill.
+
+### Promozioni nel decode a 128 Ki token
+
+[Misure e riproduzione](../performance/qwen4-35b/mamba128-f2f0bafb.md)
+sul ramo CUDA con e senza NextN. A parità di cache, SSD-L carica 283
+triplette contro 198 del classico, con 24 espulsioni senza uso contro
+una. Con NextN sono 315 contro 227. Il consenso su otto token futuri
+riduce le copie a 36 e 39. Il prezzo misurato con CUDA e i conteggi
+attesi su 32 token, con frequenza classica o HMM, fermano gli scambi
+dopo 3 e 4 copie di calibrazione. Sulla RTX 3090 collegata a Gen4 ×2
+il tempo di una copia supera quello di cinque attese CPU medie nel decode.
+Mantenere la residenza stabile e i tre esperimenti su richiesta.
+Per valutare la generalizzazione servono altri testi, altri collegamenti
+e una misura della frazione di copia realmente nascosta dal calcolo.

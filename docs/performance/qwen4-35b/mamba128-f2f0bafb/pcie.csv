@@ -1,0 +1,6 @@
+timestamp, name, pcie.link.gen.current, pcie.link.gen.max, pcie.link.width.current, pcie.link.width.max, utilization.gpu [%]
+2026/12/31 17:06:52.982, NVIDIA GeForce RTX 3090, 4, 4, 2, 16, 100 %
+2026/12/31 17:06:54.193, NVIDIA GeForce RTX 3090, 4, 4, 2, 16, 90 %
+2026/12/31 17:06:55.233, NVIDIA GeForce RTX 3090, 4, 4, 2, 16, 99 %
+2026/12/31 17:06:56.288, NVIDIA GeForce RTX 3090, 4, 4, 2, 16, 100 %
+2026/12/31 17:06:57.326, NVIDIA GeForce RTX 3090, 4, 4, 2, 16, 92 %
