@@ -62016,6 +62016,47 @@ static bool qwen4_graph_mtp_stage(ds4_gpu_tensor *cat, const ds4_gpu_tensor *e,
         DS4_N_EMBD, DS4_N_HC, DS4_RMS_EPS) != 0;
 }
 
+/* NextN attends from position zero even when prompt projection is skipped.
+ * Only initialize missing rows. An append can finish a block that starts in
+ * the real predictor prefix, so its pooled key must be recomputed. */
+static bool qwen4_mtp_fill_gap(ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                      const ds4_weights *w, uint32_t end) {
+    if (!g->mtp_R || end <= g->mtp_pos) return true;
+    if (end > g->ctx_cap) return false;
+    const uint32_t idx = g->mtp_pos, T = end - idx;
+    /* Metal fills shared tensors on the host. Drain prior work before
+     * clearing them; CUDA fills are ordered before the pooling dispatch. */
+    if (!ds4_gpu_synchronize()) return false;
+    const uint32_t il = DS4_N_LAYER - 1u;
+    const uint64_t kv_bytes = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u;
+    const uint64_t ik_bytes = (uint64_t)DS4_N_INDEXER_HEAD_DIM * sizeof(float);
+    ds4_gpu_tensor *cache[] = {g->layer_k_cache[il], g->layer_v_cache[il], g->layer_ik_cache[il]};
+    const uint64_t row_bytes[] = {kv_bytes, kv_bytes, ik_bytes};
+    bool ok = true;
+    for (uint32_t i = 0; i < 3u && ok; i++) {
+        const uint64_t bytes = T * row_bytes[i];
+        ds4_gpu_tensor *view = ds4_gpu_tensor_view(cache[i], idx * row_bytes[i], bytes);
+        /* IEEE half and float share the all-zero representation. */
+        ok = view && bytes % sizeof(float) == 0 &&
+             ds4_gpu_tensor_fill_f32(view, 0.0f, bytes / sizeof(float));
+        ds4_gpu_tensor_free(view);
+    }
+    const uint32_t first_block = idx / 4u, n_blocks_after = (idx + T) / 4u;
+    if (ok && n_blocks_after > first_block) {
+        /* An append may complete a block containing real, retained keys.
+         * Re-pool it rather than erasing that part of the existing prefix. */
+        ok = glm_graph_begin_commands_if_needed() &&
+             ds4_gpu_qwen4_idx_block_key_tensor(g->layer_block_key[il], g->layer_ik_cache[il],
+                 g->pos3, m->map, m->size, w->layer[il].indexer_k_norm->abs_offset,
+                 first_block, n_blocks_after - first_block, 4u, DS4_N_INDEXER_HEAD_DIM,
+                 DS4_N_ROT, DS4_ROPE_FREQ_BASE, DS4_RMS_EPS);
+    }
+    if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
+    g->mtp_last_rows = 0;
+    if (ok) g->mtp_pos = idx + T;
+    return ok;
+}
+
 /* The steering bank contains trunk layers only. The predictor remains
  * unsteered; its drafts are verified by the steered target trunk.
  * One to three causal predictor steps at idx, using consecutive rows of the
@@ -62142,7 +62183,8 @@ static bool qwen4_graph_mtp_steps(ds4_qwen4_gpu_graph *g, const ds4_model *m, co
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     const ds4_qwen4_workload previous = ds4_gpu_qwen4_workload_scope(DS4_QWEN4_WORKLOAD_MTP);
 #endif
-    const bool ok = qwen4_graph_mtp_steps_inner(g, m, w, row, next_tokens, T, idx,
+    const bool ok = qwen4_mtp_fill_gap(g, m, w, idx) &&
+                    qwen4_graph_mtp_steps_inner(g, m, w, row, next_tokens, T, idx,
                                                want_logits, logits_out, draft_out);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     ds4_gpu_qwen4_workload_scope(previous);
@@ -67470,6 +67512,12 @@ int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
 #define DS4_QWEN4_CACHE_PAYLOAD_TAG 0x51573803u
 #define DS4_QWEN4_35B_PAYLOAD_TAG 0x51573804u
 #define DS4_QWEN4_35B_CACHE_PAYLOAD_TAG 0x51573805u
+/* Payloads with a contiguous, initialized predictor prefix. Target-only
+ * checkpoints retain their existing tags and stay reusable. */
+#define DS4_QWEN4_MTP_PAYLOAD_TAG 0x51573806u
+#define DS4_QWEN4_MTP_CACHE_PAYLOAD_TAG 0x51573807u
+#define DS4_QWEN4_35B_MTP_PAYLOAD_TAG 0x51573808u
+#define DS4_QWEN4_35B_MTP_CACHE_PAYLOAD_TAG 0x51573809u
 
 static uint64_t qwen4_payload_lin_state_bytes(void) {
     return (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM * DS4_N_LIN_HEAD_DIM * sizeof(float);
@@ -67546,6 +67594,8 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
         DS4_N_HEAD_DIM,
         DS4_N_INDEXER_HEAD_DIM,
         DS4_N_VOCAB,
+        g->mtp_R && bound ? (cache_bytes ? DS4_QWEN4_35B_MTP_CACHE_PAYLOAD_TAG : DS4_QWEN4_35B_MTP_PAYLOAD_TAG) :
+        g->mtp_R ? (cache_bytes ? DS4_QWEN4_MTP_CACHE_PAYLOAD_TAG : DS4_QWEN4_MTP_PAYLOAD_TAG) :
         bound ? (cache_bytes ? DS4_QWEN4_35B_CACHE_PAYLOAD_TAG : DS4_QWEN4_35B_PAYLOAD_TAG) :
                 (cache_bytes ? DS4_QWEN4_CACHE_PAYLOAD_TAG : DS4_QWEN4_PAYLOAD_TAG),
     };
@@ -67628,7 +67678,10 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
     const bool bound = ds4_model_is_qwen4_35b();
     const uint32_t tag = bound ? DS4_QWEN4_35B_PAYLOAD_TAG : DS4_QWEN4_PAYLOAD_TAG;
     const uint32_t cache_tag = bound ? DS4_QWEN4_35B_CACHE_PAYLOAD_TAG : DS4_QWEN4_CACHE_PAYLOAD_TAG;
-    if ((h[12] != tag && h[12] != cache_tag) || h[8] != DS4_N_LAYER || h[9] != DS4_N_HEAD_DIM ||
+    const uint32_t mtp_tag = bound ? DS4_QWEN4_35B_MTP_PAYLOAD_TAG : DS4_QWEN4_MTP_PAYLOAD_TAG;
+    const uint32_t mtp_cache_tag = bound ? DS4_QWEN4_35B_MTP_CACHE_PAYLOAD_TAG : DS4_QWEN4_MTP_CACHE_PAYLOAD_TAG;
+    const bool initialized = h[12] == mtp_tag || h[12] == mtp_cache_tag;
+    if ((!initialized && h[12] != tag && h[12] != cache_tag) || h[8] != DS4_N_LAYER || h[9] != DS4_N_HEAD_DIM ||
         h[10] != DS4_N_INDEXER_HEAD_DIM || h[11] != DS4_N_VOCAB || h[6] != DS4_N_EMBD * DS4_N_HC) {
         payload_set_err(err, errlen, "KV checkpoint was written by a different model family or shape");
         return 1;
@@ -67685,6 +67738,10 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
     }
     uint32_t mtp_rows = 0;
     int rc = payload_read_u32(fp, &mtp_rows, remaining, err, errlen);
+    if (rc == 0 && mtp_rows && !initialized) {
+        payload_set_err(err, errlen, "legacy Qwen checkpoint lacks an initialized NextN prefix");
+        rc = 1;
+    }
     if (rc == 0 && mtp_rows > rows) {
         payload_set_err(err, errlen, "KV checkpoint MTP rows exceed the token count");
         rc = 1;
@@ -67746,7 +67803,7 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
                                       buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
     }
     free(buf);
-    if (!rc && h[12] == cache_tag) {
+    if (!rc && (h[12] == cache_tag || h[12] == mtp_cache_tag)) {
         uint32_t n = 0;
         rc = payload_read_u32(fp, &n, remaining, err, errlen);
         if (!rc && (n < 32 || n > 16u * 1048576u || n > *remaining)) rc = 1;
@@ -67772,6 +67829,7 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
     }
     g->pos = rows;
     g->mtp_pos = g->mtp_R ? mtp_rows : 0u;
+    g->mtp_last_rows = 0;
     if (!qwen4_graph_truncate_kv(g)) {
         token_vec_free(&new_checkpoint);
         qwen4_graph_reset(g);
@@ -81075,6 +81133,25 @@ static void qwen4_session_draft(ds4_session *s, uint32_t row, int parent, uint32
 }
 
 #ifdef DS4_TEST_HOOKS
+/* Verify the actual resident rows after replacing the prompt in a reused session. */
+bool ds4_test_qwen4_cold_prefix(ds4_session *s) {
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    if (!g->mtp_R || !g->pos || g->mtp_pos != g->pos) return false;
+    const unsigned il = DS4_N_LAYER - 1u;
+    ds4_gpu_tensor *planes[] = {g->layer_k_cache[il], g->layer_v_cache[il], g->layer_ik_cache[il]};
+    const size_t kv = DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u;
+    const size_t widths[] = {kv, kv, DS4_N_INDEXER_HEAD_DIM * sizeof(float)};
+    for (unsigned i = 0; i < 3; ++i) {
+        size_t bytes = widths[i] * g->pos;
+        unsigned char *data = xmalloc(bytes);
+        bool ok = ds4_gpu_tensor_read(planes[i], 0, data, bytes) != 0;
+        for (size_t j = 0; ok && j < bytes; ++j) ok = !data[j];
+        free(data);
+        if (!ok) return false;
+    }
+    return true;
+}
+
 uint32_t ds4_test_qwen4_depth_cycles(const ds4_session *s) {
     return s->qwen4_depth_cycles;
 }
@@ -82785,6 +82862,13 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             prompt->len >= s->checkpoint.len &&
             ds4_tokens_starts_with(prompt, &s->checkpoint);
         if (reuse) start = s->checkpoint.len;
+        if (reuse && start < prompt->len && s->qwen4_graph.mtp_R) {
+            /* The last draft row was conditioned on a provisional successor.
+             * The appended prompt supersedes it and any recursive draft. */
+            const uint32_t keep = start ? (uint32_t)start - 1u : 0u;
+            if (s->qwen4_graph.mtp_pos > keep) s->qwen4_graph.mtp_pos = keep;
+            s->qwen4_graph.mtp_last_rows = 0;
+        }
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
         const uint32_t suffix = (uint32_t)(prompt->len - start);
         const uint32_t cap = s->qwen4_graph.cap_tokens;
@@ -82885,7 +82969,8 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             }
 #endif
             if (!qwen4_graph_forward_prefill_tokens(&s->qwen4_graph, &e->model, &e->weights,
-                                            prompt->v + i, chunk, s->logits, false)) {
+                                            prompt->v + i, chunk, s->logits, false) ||
+                !qwen4_mtp_fill_gap(&s->qwen4_graph, &e->model, &e->weights, (uint32_t)i + chunk)) {
                 snprintf(err, errlen, "Qwen3.8 prefill failed at token %d", i);
                 s->checkpoint_valid = false;
                 prefill_rc = 1;
@@ -87593,7 +87678,8 @@ static bool qwen4_batch_mtp_drafts(qwen4_batch_member *mem, int count, const uin
     ds4_gpu_qwen4_attn_row arows[2 * QWEN4_BATCH_MAX_ROWS];
     const uint32_t sparse_pos = (g->k_blocks + 1u) * 4u - 1u;
     for (int i = 0; i < count; i++) {
-        const ds4_qwen4_gpu_graph *r = &mem[i].session->qwen4_graph;
+        ds4_qwen4_gpu_graph *r = &mem[i].session->qwen4_graph;
+        if (!qwen4_mtp_fill_gap(r, m, w, idx0[i])) return false;
         for (uint32_t t = 0; t < mem[i].n; t++) {
             ids[mem[i].row0 + t] = t + 1u < committed[i] ? mem[i].tokens[t + 1u] : parents[i];
             ds4_gpu_qwen4_attn_row *e = &arows[mem[i].row0 + t];

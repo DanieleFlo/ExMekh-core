@@ -208,6 +208,7 @@ static void test_prompt_prefix_qwen_turn_close(void) {
 }
 
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+bool ds4_test_qwen4_cold_prefix(ds4_session *s);
 uint32_t ds4_test_qwen4_depth_cycles(const ds4_session *s);
 
 static void test_qwen4_sampled_draws(void) {
@@ -267,6 +268,22 @@ static void test_qwen4_sampled_draws(void) {
         ds4_tokens_push(&replay, ds4_session_argmax(s));
         TEST_ASSERT(ds4_session_sync(s, &replay, err, sizeof(err)) == 0);
         TEST_ASSERT(ds4_test_qwen4_depth_cycles(s) == 0);
+        /* Replace the transcript with one spanning rows written by the old
+         * predictor. Check all three planes, then serialize and restore them. */
+        replay.v[replay.len / 2] = (replay.v[replay.len / 2] + 1) % 100;
+        TEST_ASSERT(ds4_session_sync(s, &replay, err, sizeof(err)) == 0);
+        TEST_ASSERT(ds4_test_qwen4_cold_prefix(s));
+        FILE *payload = tmpfile();
+        TEST_ASSERT(payload != NULL);
+        if (payload) {
+            TEST_ASSERT(ds4_session_save_payload(s, payload, err, sizeof(err)) == 0);
+            const long bytes = ftell(payload);
+            TEST_ASSERT(bytes > 0);
+            rewind(payload);
+            TEST_ASSERT(ds4_session_load_payload(s, payload, bytes, err, sizeof(err)) == 0);
+            TEST_ASSERT(ds4_test_qwen4_cold_prefix(s));
+            fclose(payload);
+        }
         ds4_tokens_free(&replay);
         ds4_session_free(s);
     }
